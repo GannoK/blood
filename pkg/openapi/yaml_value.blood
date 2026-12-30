@@ -1,0 +1,304 @@
+/// Strict JSON and YAML 1.2.2 loading into [[std.json.Value]] with duplicate-key
+/// rejection and bounded alias, node, byte, and depth expansion.
+namespace openapi
+
+priv const MAX_YAML_ALIASES: u64 = 10_000
+priv const MAX_YAML_NODES: u64 = 1_000_000
+priv const MAX_YAML_EXPANDED_BYTES: u64 = 67_108_864
+
+@derive(Copy)
+priv struct YamlBudget {
+    priv aliases: u64
+    priv nodes: u64
+    priv bytes: u64
+}
+
+priv fn charge_bytes(mut budget: YamlBudget, n: u64) -> bool {
+    if n > budget.bytes { return false }
+    budget.bytes -= n
+    true
+}
+
+priv fn push_diag(mut diags: Vec<Diagnostic>, code: Code, file: str, pointer: str, message: str) {
+    diags.push(Diagnostic {
+        code,
+        file: file.clone(),
+        pointer: pointer.clone(),
+        message: message.clone(),
+    })
+}
+
+/// Detects [[Format]] from a file path extension (`.yaml` / `.yml` -> `.Yaml`).
+pub fn detect_format(path: str) -> Format {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") { .Yaml } else { .Json }
+}
+
+priv fn parse_document(
+    file: str,
+    source: str,
+    opts: ParseOptions,
+    mut diags: Vec<Diagnostic>,
+) -> Option<std.json.Value> {
+    if source.len() > opts.max_input_bytes {
+        push_diag(
+            mut diags, .LimitExceeded, file, "",
+            "input size ${source.len()} exceeds limit ${opts.max_input_bytes}",
+        )
+        return .None
+    }
+    match opts.format ?? detect_format(file) {
+        .Json => parse_json_doc(file, source, opts.max_depth, mut diags),
+        .Yaml => parse_yaml_doc(file, source, opts, mut diags),
+    }
+}
+
+priv fn parse_json_doc(
+    file: str,
+    source: str,
+    max_depth: u64,
+    mut diags: Vec<Diagnostic>,
+) -> Option<std.json.Value> {
+    let val: std.json.Value = std.json.Value.parse(source) catch {
+        std.json.Bad { .. } => {
+            push_diag(mut diags, .Syntax, file, "", "invalid JSON document")
+            return .None
+        },
+    }
+    if !check_json_value(file, val, "", 0, max_depth, mut diags) { return .None }
+    .Some(val)
+}
+
+/// Checks object duplicate keys (via `BTreeSet`) and nesting depth in one pass.
+priv fn check_json_value(
+    file: str,
+    val: std.json.Value,
+    pointer: str,
+    depth: u64,
+    max_depth: u64,
+    mut diags: Vec<Diagnostic>,
+) -> bool {
+    if depth > max_depth {
+        push_diag(
+            mut diags, .LimitExceeded, file, pointer,
+            "document nesting exceeds limit ${max_depth}",
+        )
+        return false
+    }
+    match val {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let seen = std.BTreeSet.new<str>()
+            for i in 0..n {
+                let k = keys.get(i)
+                let child_ptr = pointer_child(pointer, k)
+                if !seen.insert(k.clone()) {
+                    push_diag(
+                        mut diags, .Syntax, file, child_ptr, "duplicate JSON object key '${k}'",
+                    )
+                    return false
+                }
+                if !check_json_value(
+                    file, values.get(i), child_ptr, depth + 1, max_depth, mut diags,
+                ) {
+                    return false
+                }
+            }
+            true
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let child_ptr = pointer_child(pointer, "${i}")
+                if !check_json_value(
+                    file, items.get(i), child_ptr, depth + 1, max_depth, mut diags,
+                ) {
+                    return false
+                }
+            }
+            true
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => true,
+    }
+}
+
+priv fn parse_yaml_doc(
+    file: str,
+    source: str,
+    opts: ParseOptions,
+    mut diags: Vec<Diagnostic>,
+) -> Option<std.json.Value> {
+    let yopts = yaml.Options {
+        max_depth: opts.max_depth,
+        max_nodes: MAX_YAML_NODES,
+        max_alias_expansions: MAX_YAML_ALIASES,
+        max_decoded_bytes: MAX_YAML_EXPANDED_BYTES,
+        max_input_bytes: opts.max_input_bytes,
+        allow_duplicate_keys: false,
+        validate_aliases: true,
+        documents: .Single,
+        hash_seed: 0,
+    }
+    let doc: yaml.Doc = yaml.Doc.parse(source, yopts) catch {
+        yaml.Error { line, col, msg, .. } => {
+            push_diag(mut diags, .Syntax, file, "", "YAML error at ${line}:${col}: ${msg}")
+            return .None
+        },
+    }
+    let root_id = match doc.root_id() {
+        .Some(id) => id,
+        .None => {
+            push_diag(mut diags, .InvalidDocument, file, "", "empty YAML document")
+            return .None
+        },
+    }
+    let budget = YamlBudget {
+        aliases: MAX_YAML_ALIASES,
+        nodes: MAX_YAML_NODES,
+        bytes: MAX_YAML_EXPANDED_BYTES,
+    }
+    yaml_node_to_json(file, doc, root_id, "", 0, opts.max_depth, mut budget, mut diags)
+}
+
+priv fn resolve_yaml_alias(
+    file: str,
+    doc: yaml.Doc,
+    id: yaml.NodeId,
+    pointer: str,
+    mut budget: YamlBudget,
+    mut diags: Vec<Diagnostic>,
+) -> Option<yaml.NodeId> {
+    if !(doc.kind(id) is .Alias) { return .Some(id) }
+    match doc.resolve_with_budget(id, mut budget.aliases) {
+        .Some(target) => .Some(target),
+        .None => {
+            push_diag(
+                mut diags, .LimitExceeded, file, pointer, "unresolved or over-budget YAML alias",
+            )
+            .None
+        },
+    }
+}
+
+priv fn yaml_node_to_json(
+    file: str,
+    doc: yaml.Doc,
+    raw_id: yaml.NodeId,
+    pointer: str,
+    depth: u64,
+    max_depth: u64,
+    mut budget: YamlBudget,
+    mut diags: Vec<Diagnostic>,
+) -> Option<std.json.Value> {
+    if depth > max_depth {
+        push_diag(
+            mut diags, .LimitExceeded, file, pointer, "YAML nesting exceeds limit ${max_depth}",
+        )
+        return .None
+    }
+    if budget.nodes == 0 {
+        push_diag(mut diags, .LimitExceeded, file, pointer, "YAML expanded node budget exceeded")
+        return .None
+    }
+    budget.nodes -= 1
+
+    let id = resolve_yaml_alias(file, doc, raw_id, pointer, mut budget, mut diags) ?? return .None
+    match doc.kind(id) {
+        .Doc => match doc.first_child(id) {
+            .Some(child) => yaml_node_to_json(
+                file, doc, child, pointer, depth, max_depth, mut budget, mut diags,
+            ),
+            .None => .Some(.Null),
+        },
+        .Scalar => yaml_scalar_to_json(file, doc, id, pointer, mut budget, mut diags),
+        .Seq => {
+            let items = std.buf.new<std.json.Value>()
+            let cur = doc.first_child(id)
+            let idx: u64 = 0
+            while cur is .Some(cid) {
+                let child_ptr = pointer_child(pointer, "${idx}")
+                let v = yaml_node_to_json(
+                    file, doc, cid, child_ptr, depth + 1, max_depth, mut budget, mut diags,
+                ) ?? return .None
+                items.push(move v)
+                cur = doc.next_child(id, cid)
+                idx += 1
+            }
+            .Some(.List { items })
+        },
+        .Map => {
+            let keys = std.buf.new<str>()
+            let values = std.buf.new<std.json.Value>()
+            let seen = std.BTreeSet.new<str>()
+            let cur = doc.first_child(id)
+            while cur is .Some(kid) {
+                let vid = doc.next_child(id, kid) ?? break
+                let rk = resolve_yaml_alias(
+                    file, doc, kid, pointer, mut budget, mut diags,
+                ) ?? return .None
+                if !(doc.kind(rk) is .Scalar) {
+                    push_diag(
+                        mut diags, .Syntax, file, pointer, "YAML mapping keys must be scalars",
+                    )
+                    return .None
+                }
+                let key_str = doc.as_str(rk) ?? ""
+                if !charge_bytes(mut budget, key_str.len()) {
+                    push_diag(
+                        mut diags, .LimitExceeded, file, pointer,
+                        "YAML expanded byte budget exceeded",
+                    )
+                    return .None
+                }
+                let child_ptr = pointer_child(pointer, key_str)
+                if !seen.insert(key_str.clone()) {
+                    push_diag(
+                        mut diags, .Syntax, file, child_ptr,
+                        "duplicate YAML mapping key '${key_str}'",
+                    )
+                    return .None
+                }
+                let v = yaml_node_to_json(
+                    file, doc, vid, child_ptr, depth + 1, max_depth, mut budget, mut diags,
+                ) ?? return .None
+                keys.push(move key_str)
+                values.push(move v)
+                cur = doc.next_child(id, vid)
+            }
+            .Some(.Object { keys, values })
+        },
+        .Alias => {
+            push_diag(mut diags, .Syntax, file, pointer, "cyclic YAML alias")
+            .None
+        },
+    }
+}
+
+priv fn yaml_scalar_to_json(
+    file: str,
+    doc: yaml.Doc,
+    id: yaml.NodeId,
+    pointer: str,
+    mut budget: YamlBudget,
+    mut diags: Vec<Diagnostic>,
+) -> Option<std.json.Value> {
+    if doc.is_null(id) { return .Some(.Null) }
+    if doc.as_bool(id) is .Some(b) { return .Some(.Bool { value: b }) }
+    if doc.as_i64(id) is .Some(n) { return .Some(std.json.Value.from_i64(n)) }
+    if doc.as_u64(id) is .Some(n) { return .Some(std.json.Value.from_u64(n)) }
+    if doc.as_f64(id) is .Some(f) {
+        if !std.f64.is_finite(f) {
+            push_diag(
+                mut diags, .Syntax, file, pointer,
+                "non-finite YAML float is not valid in OpenAPI JSON model",
+            )
+            return .None
+        }
+        return .Some(std.json.Value.from_f64(f))
+    }
+    let s = doc.as_str(id) ?? ""
+    if !charge_bytes(mut budget, s.len()) {
+        push_diag(mut diags, .LimitExceeded, file, pointer, "YAML expanded byte budget exceeded")
+        return .None
+    }
+    .Some(.Str { value: s })
+}

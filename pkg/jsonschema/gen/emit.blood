@@ -10,9 +10,10 @@ namespace jsonschema.gen
 
 /// Header metadata passed to `planner_render_file`.
 @derive(Eq, Show)
-priv struct FileHeader {
-    priv generator_line: str
-    priv target_namespace: str
+pub struct FileHeader {
+    pub generator_line: str
+    pub doc_line: str = ""
+    pub target_namespace: str
 }
 
 /// Conservative upper bound on `Copy` struct/newtype size (per `docs/style.md`).
@@ -90,11 +91,12 @@ priv enum EmittedDecl {
 
 /// Stateful type-name planner that hoists inline objects, string enums, and
 /// tagged unions into deterministic top-level declarations, memoized per
-/// `TypeId` and bounded by `max_nodes`, `wrapper_cap`, and `steps_left`.
-priv struct Planner {
+/// `SchemaId` and bounded by `max_nodes`, `wrapper_cap`, and `steps_left`.
+pub struct Planner {
+    priv extra_reserved: std.BTreeSet<str>
     priv types: NameScope
     priv named_blood: std.BTreeMap<str, str>
-    priv named_ids: std.BTreeMap<str, TypeId>
+    priv named_ids: std.BTreeMap<str, SchemaId>
     priv named_vnodes: std.BTreeMap<str, u32>
     priv scc_direct: SccTable
     priv scc_any: SccTable
@@ -159,7 +161,7 @@ priv fn child_hint(base: str, suffix: str) -> str {
 priv fn can_inline_array(
     mut p: Planner,
     arena: SchemaSet,
-    item: TypeId,
+    item: SchemaId,
     owner: str,
     cap: u64,
 ) -> bool fails { Error } {
@@ -194,12 +196,17 @@ priv fn can_inline_array(
     }
 }
 
-priv fn planner_new(arena: SchemaSet) -> Planner fails { Error } {
+/// Creates a [[Planner]] and plans all named schemas in `arena`.
+/// Names in `reserved` (for example `["Client", "Auth", "http"]`) are suffixed with `Type`.
+pub fn Planner.new(arena: SchemaSet, reserved: [str] = []) -> Planner fails { Error } {
+    let extra = std.BTreeSet.new<str>()
+    for i in 0..reserved.len() { let _ = extra.insert(reserved[i].clone()) }
     let wrapper_cap = std.num.min<u64>(arena.options.max_depth, MAX_GENERIC_WRAPPERS)
     let p = Planner {
+        extra_reserved: extra,
         types: scope_new(),
         named_blood: std.BTreeMap.new<str, str>(),
-        named_ids: std.BTreeMap.new<str, TypeId>(),
+        named_ids: std.BTreeMap.new<str, SchemaId>(),
         named_vnodes: std.BTreeMap.new<str, u32>(),
         scc_direct: SccTable { comp: [], cyclic: [] },
         scc_any: SccTable { comp: [], cyclic: [] },
@@ -245,7 +252,7 @@ priv fn planner_new(arena: SchemaSet) -> Planner fails { Error } {
                 continue
             }
         }
-        let bname = scope_claim_type(mut p.types, entry.name)
+        let bname = scope_claim_type_reserved(mut p.types, entry.name, p.extra_reserved)
         let k = pclone(mut p, entry.name)?
         p.named_blood.insert(move k, bname)
     }
@@ -269,17 +276,110 @@ priv fn load_named_map(
     let entries = jsonschema.internal.sorted_object_indices(keys.view_of(), values.len())
     for i in 0..entries.len() {
         charge(mut arena, map_ptr, entries[i].0.len())?
-        schema_set_register(mut arena, entries[i].0.clone())
+        arena.register_name(entries[i].0.clone())
     }
     for i in 0..entries.len() {
         let (k, vi) = entries[i]
         let kptr = arena.ptrs.intern(map_ptr, k)
         let id = lower_schema(mut arena, root, values.get(vi), kptr, 0, 0)?
         charge(mut arena, kptr, k.len())?
-        schema_set_insert(mut arena, k.clone(), id)
+        arena.insert(k.clone(), id)
     }
 }
 
+/// Claims a unique, non-reserved `UpperCamel` type name in this planner's scope
+/// (for example, an operation's `Params` struct sharing the same namespace).
+pub fn Planner.claim_type(mut p: Planner, raw: str) -> str {
+    scope_claim_type_reserved(mut p.types, raw, p.extra_reserved)
+}
+
+/// Plans a Blood type expression for `id`, hoisting inline declarations using `hint`.
+pub fn Planner.plan_expr(
+    mut p: Planner,
+    schemas: SchemaSet,
+    id: SchemaId,
+    hint: str,
+) -> PlannedType fails { Error } {
+    plan_type_expr(mut p, schemas, id, hint, .Global, 0)?
+}
+
+/// Returns the element [[SchemaId]] when `id` is an array (peeling nullability and
+/// inlined named array aliases), or `.None` otherwise.
+pub fn Planner.array_item(p: Planner, schemas: SchemaSet, id: SchemaId) -> Option<SchemaId> {
+    let cur = id
+    for _ in 0..16u64 {
+        if cur.raw.to_u64() >= schemas.nodes.len() { return .None }
+        match schemas.nodes[cur.raw.to_u64()].kind {
+            .Array { item } => return .Some(item),
+            .Nullable { inner } => cur = inner,
+            .Ref { name } => {
+                if !p.inlined_arrays.contains(name) { return .None }
+                cur = p.named_ids.get_cloned(name) ?? return .None
+            },
+            .Any | .Null | .Primitive { .. } | .StringEnum { .. }
+            | .Map { .. } | .Object { .. } | .Union { .. } => return .None,
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `id` lowers to an `Option<...>` (nullable).
+pub fn Planner.is_nullable(p: Planner, schemas: SchemaSet, id: SchemaId) -> bool {
+    let _ = p
+    if id.raw.to_u64() >= schemas.nodes.len() { return false }
+    schemas.nodes[id.raw.to_u64()].kind is .Nullable { .. }
+}
+
+/// Renders a Blood expression converting a non-`Option` value `expr` of schema
+/// `id` into a `str` for URL path, query, header, or cookie parameters.
+pub fn Planner.format_expr(p: Planner, schemas: SchemaSet, id: SchemaId, expr: str) -> str {
+    let cur = id
+    let acc = expr.clone()
+    for _ in 0..16u64 {
+        if cur.raw.to_u64() >= schemas.nodes.len() { break }
+        match schemas.nodes[cur.raw.to_u64()].kind {
+            .Primitive { kind } => return match kind {
+                .Str => acc,
+                .Bool | .I32 | .I64 | .U32 | .U64 | .F32 | .F64 => "\"$${${acc}}\"",
+            },
+            .StringEnum { values } => {
+                let empty = for i in 0..values.len() {
+                    if values[i].len() == 0 { break true }
+                } else {
+                    false
+                }
+                return if empty { acc } else { "${acc}.as_str()" }
+            },
+            .Nullable { inner } => cur = inner,
+            .Ref { name } => {
+                if p.inlined_arrays.contains(name) { break }
+                let tid = p.named_ids.get_cloned(name) ?? break
+                match schemas.nodes[tid.raw.to_u64()].kind {
+                    .StringEnum { values } => {
+                        let empty = for i in 0..values.len() {
+                            if values[i].len() == 0 { break true }
+                        } else {
+                            false
+                        }
+                        return if empty { "${acc}.raw" } else { "${acc}.as_str()" }
+                    },
+                    .Object { .. } | .Union { .. } => break,
+                    .Any | .Null | .Primitive { .. } | .Array { .. }
+                    | .Map { .. } | .Ref { .. } | .Nullable { .. } => {
+                        if p.named_vnodes.get_cloned(name) is .Some(vn) {
+                            if scc_is_cyclic(p.scc_direct, vn) { break }
+                        }
+                        acc = "${acc}.raw"
+                        cur = tid
+                    },
+                }
+            },
+            .Any | .Null | .Array { .. } | .Map { .. }
+            | .Object { .. } | .Union { .. } => break,
+        }
+    }
+    "std.json.encode(${acc})"
+}
 /// Generates a complete, deterministic Blood module from a parsed JSON Schema.
 ///
 /// Validates `target_namespace` as a dot-separated list of non-keyword ASCII
@@ -301,7 +401,7 @@ pub fn generate(
             message: "invalid target namespace '${target_namespace}'",
         }
     }
-    let arena = schema_set_new(options)
+    let arena = SchemaSet.new(options)
     if root.is_object() {
         match options.ref_root {
             .Defs => if root.get_view("$$defs") is .Some(defs) {
@@ -320,10 +420,12 @@ pub fn generate(
         }
     }
     let root_id = lower_schema(mut arena, root, root, 0u32, 0, 0)?
-    let planner = planner_new(arena)?
-    let root_bname = scope_claim_type(mut planner.types, root_name)
+    let planner = Planner.new(arena)?
+    let root_bname = scope_claim_type_reserved(
+        mut planner.types, root_name, planner.extra_reserved,
+    )
     plan_named(mut planner, arena, .None, root_bname, root_id)?
-    planner_render_file(mut planner, FileHeader {
+    planner.render_file(FileHeader {
         generator_line: "// @generated by jsonschema.gen v1",
         target_namespace: target_namespace.clone(),
     })?
@@ -354,7 +456,11 @@ priv fn align8(n: u64) -> u64 {
 /// heap containers, empty/open objects emitted as `std.json.Value`, unions, and
 /// cycles). Uses an explicit post-order stack so deep `.Ref` chains cannot
 /// overflow the call stack.
-priv fn copy_bytes(mut p: Planner, arena: SchemaSet, start: TypeId) -> Option<u64> fails { Error } {
+priv fn copy_bytes(
+    mut p: Planner,
+    arena: SchemaSet,
+    start: SchemaId,
+) -> Option<u64> fails { Error } {
     if p.copy_cache.get_cloned(start.raw) is .Some(cached) {
         plan_charge(mut p, 1)?
         return cached
@@ -454,7 +560,7 @@ priv fn copy_bytes(mut p: Planner, arena: SchemaSet, start: TypeId) -> Option<u6
 priv fn copyability_of(
     mut p: Planner,
     arena: SchemaSet,
-    id: TypeId,
+    id: SchemaId,
 ) -> Copyability fails { Error } {
     if copy_bytes(mut p, arena, id)? is .Some(_) { .Copy } else { .Owned }
 }
@@ -581,7 +687,7 @@ priv fn plan_named(
     arena: SchemaSet,
     owner_vnode: Option<u32>,
     bname: str,
-    id: TypeId,
+    id: SchemaId,
 ) fails { Error } {
     plan_charge(mut p, 1)?
     let scope: OwnerScope = match owner_vnode {
@@ -663,7 +769,7 @@ priv fn plan_named(
 priv fn plan_type_expr(
     mut p: Planner,
     arena: SchemaSet,
-    id: TypeId,
+    id: SchemaId,
     hint: str,
     scope: OwnerScope,
     depth: u64,
@@ -751,7 +857,7 @@ priv fn plan_type_expr(
             {
                 PlannedType { expr: "std.json.Value", nullability: .NonNull, wrappers: 0 }
             } else {
-                let name = scope_claim_type(mut p.types, hint)
+                let name = scope_claim_type_reserved(mut p.types, hint, p.extra_reserved)
                 let fields = plan_fields(
                     mut p, arena, name, scope, properties.view_of(), .None, depth + 1,
                 )?
@@ -769,7 +875,7 @@ priv fn plan_type_expr(
             if has_empty_str(mut p, values.view_of())? {
                 PlannedType { expr: "str", nullability: .NonNull, wrappers: 0 }
             } else {
-                let name = scope_claim_type(mut p.types, hint)
+                let name = scope_claim_type_reserved(mut p.types, hint, p.extra_reserved)
                 push_decl(mut p, .StringEnum {
                     name: name.clone(),
                     description: pclone(mut p, node.description)?,
@@ -779,7 +885,7 @@ priv fn plan_type_expr(
             }
         },
         .Union { variants, discriminator } => {
-            let name = scope_claim_type(mut p.types, hint)
+            let name = scope_claim_type_reserved(mut p.types, hint, p.extra_reserved)
             if try_plan_tagged_union(
                 mut p, arena, name, scope, variants.view_of(), discriminator, depth + 1,
             )? is .Some((tag_field, tvs)) {
@@ -866,8 +972,8 @@ priv fn plan_str_variants(
 priv fn resolve_object_branch(
     mut p: Planner,
     arena: SchemaSet,
-    id: TypeId,
-) -> Option<(Option<str>, TypeId)> fails { Error } {
+    id: SchemaId,
+) -> Option<(Option<str>, SchemaId)> fails { Error } {
     let cur = id
     let ref_name: Option<str> = .None
     for _ in 0..16u64 {
@@ -893,7 +999,7 @@ priv fn resolve_object_branch(
 priv fn single_literal_tag(
     mut p: Planner,
     arena: SchemaSet,
-    id: TypeId,
+    id: SchemaId,
 ) -> Option<str> fails { Error } {
     let cur = id
     for _ in 0..16u64 {
@@ -935,7 +1041,7 @@ priv fn mapped_tag(
 priv fn match_tag_field(
     mut p: Planner,
     arena: SchemaSet,
-    branches: [(Option<str>, TypeId)],
+    branches: [(Option<str>, SchemaId)],
     tag: str,
     mapping: [(str, str)],
 ) -> Option<Vec<str>> fails { Error } {
@@ -971,7 +1077,7 @@ priv fn try_plan_tagged_union(
     arena: SchemaSet,
     enum_name: str,
     scope: OwnerScope,
-    variants: [TypeId],
+    variants: [SchemaId],
     discriminator: Option<Discriminator>,
     depth: u64,
 ) -> Option<(str, Vec<EmittedTaggedVariant>)> fails { Error } {
@@ -982,7 +1088,7 @@ priv fn try_plan_tagged_union(
             if scc_same_cycle(p.scc_any, p.owner_raw, variants[i].raw) { return .None }
         }
     }
-    let branches: Vec<(Option<str>, TypeId)> = Vec.with_capacity(variants.len())
+    let branches: Vec<(Option<str>, SchemaId)> = Vec.with_capacity(variants.len())
     for i in 0..variants.len() {
         branches.push(resolve_object_branch(mut p, arena, variants[i])? ?? return .None)
     }
@@ -1092,11 +1198,14 @@ priv fn render_field(mut b: std.text.Builder, indent: str, f: EmittedField, owne
     }
 }
 
-priv fn planner_render_file(mut p: Planner, header: FileHeader) -> str fails { Error } {
+/// Renders all planned declarations into a deterministic Blood source file.
+pub fn Planner.render_file(mut p: Planner, header: FileHeader) -> str fails { Error } {
     plan_charge(mut p, header.generator_line.len() + header.target_namespace.len() + 32)?
     let b = std.text.Builder.with_capacity(p.decls.len() * 200 + 256)
     b.push_str(header.generator_line)
-    b.push_str("\n// DO NOT EDIT.\nnamespace ")
+    b.push_str("\n// DO NOT EDIT.\n")
+    push_doc_line(mut b, "", header.doc_line)
+    b.push_str("namespace ")
     b.push_str(header.target_namespace)
     b.push_byte('\n')
 

@@ -43,4 +43,9 @@ Pure-Blood, zero-`unsafe` deterministic JSON Schema to Blood type generator
 
 ## API
 
-`generate`, `Options`, `RefRoot`, `Error`, and `Error.Kind`.
+- **One-call:** `generate`, `Options`, `RefRoot`, `Error`, `Error.Kind`.
+- **Incremental (for multi-schema tools such as `pkg/openapi`):** `SchemaSet`
+  (`new`, `any_id`, `register_name`, `insert`, `parse_schema`), `Planner` (`new`,
+  `claim_type`, `plan_expr`, `array_item`, `is_nullable`, `format_expr`,
+  `render_file`), `FileHeader`, `PlannedType`, `Presence`, `Nullability`,
+  `SchemaId`.

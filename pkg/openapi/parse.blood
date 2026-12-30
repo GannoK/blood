@@ -1,0 +1,591 @@
+/// OpenAPI 3.0.x and 3.1.x document parser, local `$ref` resolver, and validator.
+/// Delegates schema lowering to `jsonschema.gen`.
+namespace openapi
+
+priv struct Parser {
+    priv file: str
+    priv opts: ParseOptions
+    priv version: Version
+    priv arena: jsonschema.gen.SchemaSet
+    priv diagnostics: Vec<Diagnostic>
+}
+
+priv fn diags_full(p: Parser) -> bool {
+    let cap = if p.opts.max_diagnostics == 0 { 1u64 } else { p.opts.max_diagnostics }
+    p.diagnostics.len() >= cap
+}
+
+priv fn parser_err(mut p: Parser, code: Code, pointer: str, message: str) {
+    if diags_full(p) { return }
+    push_diag(mut p.diagnostics, code, p.file, pointer, message)
+}
+
+priv fn map_gen_code(kind: jsonschema.gen.Error.Kind) -> Code {
+    match kind {
+        .InvalidSchema => .InvalidSchema,
+        .InvalidRef => .InvalidRef,
+        .UnsupportedRef => .UnsupportedRef,
+        .LimitExceeded => .LimitExceeded,
+    }
+}
+
+priv fn parse_schema_node(
+    mut p: Parser,
+    root: std.json.Value,
+    val: std.json.Value,
+    at: str,
+) -> jsonschema.gen.SchemaId {
+    if diags_full(p) { return p.arena.any_id() }
+    p.arena.parse_schema(root, val, at) catch {
+        jsonschema.gen.Error { kind, pointer, message } => {
+            parser_err(mut p, map_gen_code(kind), pointer, message)
+            p.arena.any_id()
+        },
+    }
+}
+
+priv fn deref_object(
+    mut p: Parser,
+    root: std.json.Value,
+    val: std.json.Value,
+    at: str,
+) -> Option<std.json.Value> {
+    let cur = val.clone()
+    let seen = std.BTreeSet.new<str>()
+    let hops: u64 = 0
+    loop {
+        if !cur.is_object() { return .Some(cur) }
+        let ref_str = match cur.get_view("$$ref") {
+            .Some(rv) => rv.as_str() ?? return .Some(cur),
+            .None => return .Some(cur),
+        }
+        if hops >= p.opts.max_ref_hops {
+            parser_err(
+                mut p, .LimitExceeded, at,
+                "$$ref chain exceeds limit ${p.opts.max_ref_hops}",
+            )
+            return .None
+        }
+        if !seen.insert(ref_str.clone()) {
+            parser_err(mut p, .InvalidRef, at, "cyclic $$ref '${ref_str}'")
+            return .None
+        }
+        if !ref_str.starts_with("#") {
+            parser_err(
+                mut p, .UnsupportedRef, at,
+                "external $$ref '${ref_str}' is not supported (only local '#/' references)",
+            )
+            return .None
+        }
+        let tokens = std.json.parse_pointer_fragment(ref_str) catch {
+            std.Malformed { .. } => {
+                parser_err(mut p, .InvalidRef, at, "invalid JSON Pointer fragment '${ref_str}'")
+                return .None
+            },
+        }
+        cur = match lookup_pointer(root, tokens.view_of()) {
+            .Some(target) => target,
+            .None => {
+                parser_err(mut p, .InvalidRef, at, "unresolved $$ref '${ref_str}'")
+                return .None
+            },
+        }
+        hops += 1
+    }
+}
+
+priv fn parse_version(text: str) -> Option<Version> {
+    if text.starts_with("3.0.") && text.len() > 4 {
+        .Some(.V3_0)
+    } else if text.starts_with("3.1.") && text.len() > 4 {
+        .Some(.V3_1)
+    } else {
+        .None
+    }
+}
+
+priv fn get_str_field(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn get_bool_field(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn single_err(code: Code, file: str, pointer: str, message: str) -> SpecResult {
+    .Invalid { diagnostics: [Diagnostic {
+        code,
+        file: file.clone(),
+        pointer: pointer.clone(),
+        message: message.clone(),
+    }] }
+}
+
+priv fn parse_spec(
+    file: str,
+    source_sha256: str,
+    root: std.json.Value,
+    opts: ParseOptions,
+) -> SpecResult {
+    if !root.is_object() {
+        return single_err(.InvalidDocument, file, "", "OpenAPI root must be a JSON/YAML object")
+    }
+    let version_text = get_str_field(root, "openapi") ?? return single_err(
+        .InvalidDocument, file, "/openapi", "missing required string field 'openapi'",
+    )
+    let version = parse_version(version_text) ?? return single_err(
+        .UnsupportedVersion, file, "/openapi",
+        "unsupported OpenAPI version '${version_text}' (expected 3.0.x or 3.1.x)",
+    )
+
+    let scaled_steps = opts.max_schemas.checked_mul(128) ?? std.u64.MAX
+    let arena_opts = jsonschema.gen.Options {
+        dialect: version.dialect(),
+        ref_root: .OpenApiComponents,
+        max_depth: opts.max_depth,
+        max_nodes: opts.max_schemas,
+        max_ref_hops: opts.max_ref_hops,
+        max_steps: std.num.max<u64>(4_000_000, scaled_steps),
+    }
+    let p = Parser {
+        file: file.clone(),
+        opts,
+        version,
+        arena: jsonschema.gen.SchemaSet.new(arena_opts),
+        diagnostics: [],
+    }
+
+    let (title, info_version, info_desc) = parse_info(mut p, root)
+    parse_component_schemas(mut p, root)
+
+    let operations: Vec<Operation> = []
+    match root.get_view("paths") {
+        .Some(paths_val) => match paths_val {
+            .Object { keys, values } => parse_paths(
+                mut p, root, keys.view_of(), values.view_of(), mut operations,
+            ),
+            _ => parser_err(mut p, .InvalidDocument, "/paths", "'paths' must be an object"),
+        },
+        .None => if version is .V3_0 {
+            parser_err(
+                mut p, .InvalidDocument, "/paths",
+                "missing required object 'paths' in OpenAPI 3.0",
+            )
+        },
+    }
+
+    validate_operations(mut p, operations.view_of())
+
+    if p.diagnostics.len() > 0 {
+        return .Invalid { diagnostics: p.diagnostics }
+    }
+    .Ok { spec: Spec {
+        source_path: file.clone(),
+        source_sha256: source_sha256.clone(),
+        version,
+        version_text,
+        title,
+        info_version,
+        description: info_desc,
+        arena: p.arena,
+        operations,
+    } }
+}
+
+priv fn parse_info(mut p: Parser, root: std.json.Value) -> (str, str, str) {
+    let .Some(info) = root.get_view("info") else {
+        parser_err(mut p, .InvalidDocument, "/info", "missing required object 'info'")
+        return ("", "", "")
+    }
+    if !info.is_object() {
+        parser_err(mut p, .InvalidDocument, "/info", "'info' must be an object")
+        return ("", "", "")
+    }
+    let title = match get_str_field(info, "title") {
+        .Some(t) => t,
+        .None => {
+            parser_err(
+                mut p, .InvalidDocument, "/info/title",
+                "missing required string field 'info.title'",
+            )
+            ""
+        },
+    }
+    let ver = match get_str_field(info, "version") {
+        .Some(v) => v,
+        .None => {
+            parser_err(
+                mut p, .InvalidDocument, "/info/version",
+                "missing required string field 'info.version'",
+            )
+            ""
+        },
+    }
+    (title, ver, get_str_field(info, "description") ?? "")
+}
+
+priv fn parse_component_schemas(mut p: Parser, root: std.json.Value) {
+    let .Some(comps) = root.get_view("components") else { return }
+    if !comps.is_object() {
+        parser_err(mut p, .InvalidDocument, "/components", "'components' must be an object")
+        return
+    }
+    let .Some(cs) = comps.get_view("schemas") else { return }
+    let .Object { keys, values } = cs else {
+        parser_err(
+            mut p, .InvalidDocument, "/components/schemas",
+            "'components.schemas' must be an object",
+        )
+        return
+    }
+    let entries = sorted_object_entries(keys.view_of(), values.len())
+    for i in 0..entries.len() {
+        p.arena.register_name(entries[i].0.clone())
+    }
+    for i in 0..entries.len() {
+        if diags_full(p) { return }
+        let (name, vi) = entries[i]
+        let ptr = pointer_child("/components/schemas", name)
+        let id = parse_schema_node(mut p, root, values.get(vi), ptr)
+        p.arena.insert(name.clone(), id)
+    }
+}
+
+priv const HTTP_METHODS: [Method; 8] = [
+    .Get, .Put, .Post, .Delete, .Options, .Head, .Patch, .Trace,
+]
+
+priv fn parse_paths(
+    mut p: Parser,
+    root: std.json.Value,
+    keys: [str],
+    values: [std.json.Value],
+    mut out: Vec<Operation>,
+) {
+    let entries = sorted_object_entries(keys, values.len())
+    for i in 0..entries.len() {
+        if diags_full(p) { return }
+        let (path, vi) = entries[i]
+        if path.starts_with("x-") { continue }
+        let ptr = pointer_child("/paths", path)
+        if !path.starts_with("/") {
+            parser_err(mut p, .InvalidOperation, ptr, "path '${path}' must start with '/'")
+            continue
+        }
+        let item = deref_object(mut p, root, values[vi], ptr) ?? continue
+        if !item.is_object() {
+            parser_err(mut p, .InvalidOperation, ptr, "path item must be an object")
+            continue
+        }
+        let shared_params = parse_param_list(mut p, root, item, ptr)
+        for m in 0..HTTP_METHODS.len() {
+            if diags_full(p) { return }
+            let method = HTTP_METHODS[m]
+            let mname = method.lower()
+            let .Some(op_val) = item.get_view(mname) else { continue }
+            let optr = pointer_child(ptr, mname)
+            if out.len() >= p.opts.max_operations {
+                parser_err(
+                    mut p, .LimitExceeded, optr,
+                    "operation count exceeds limit ${p.opts.max_operations}",
+                )
+                return
+            }
+            if parse_operation(
+                mut p, root, path, method, op_val, shared_params.view_of(), optr,
+            ) is .Some(op) {
+                out.push(op)
+            }
+        }
+    }
+}
+
+priv fn parse_param_list(
+    mut p: Parser,
+    root: std.json.Value,
+    owner: std.json.Value,
+    at: str,
+) -> Vec<Parameter> {
+    let out: Vec<Parameter> = []
+    let .Some(arr) = owner.get_view("parameters") else { return out }
+    let pptr = pointer_child(at, "parameters")
+    if !arr.is_array() {
+        parser_err(mut p, .InvalidOperation, pptr, "'parameters' must be an array")
+        return out
+    }
+    for i in 0..arr.len() {
+        let .Some(raw) = arr.at_view(i) else { continue }
+        let iptr = pointer_child(pptr, "${i}")
+        let pv = deref_object(mut p, root, raw, iptr) ?? continue
+        if !pv.is_object() {
+            parser_err(mut p, .InvalidOperation, iptr, "parameter must be an object")
+            continue
+        }
+        let .Some(name) = get_str_field(pv, "name") else {
+            parser_err(mut p, .InvalidOperation, iptr, "parameter missing 'name'")
+            continue
+        }
+        let .Some(loc_str) = get_str_field(pv, "in") else {
+            parser_err(mut p, .InvalidOperation, iptr, "parameter missing 'in'")
+            continue
+        }
+        let location: Parameter.Location = match loc_str {
+            "path" => .Path,
+            "query" => .Query,
+            "header" => .Header,
+            "cookie" => .Cookie,
+            _ => {
+                parser_err(
+                    mut p, .InvalidOperation, iptr, "invalid parameter location '${loc_str}'",
+                )
+                continue
+            },
+        }
+        let is_req = (location is .Path) || get_bool_field(pv, "required", false)
+        let presence: jsonschema.gen.Presence = if is_req { .Required } else { .Optional }
+        let schema = match pv.get_view("schema") {
+            .Some(sv) => parse_schema_node(mut p, root, sv, pointer_child(iptr, "schema")),
+            .None => p.arena.any_id(),
+        }
+        let desc = get_str_field(pv, "description") ?? ""
+        out.push(Parameter { wire_name: name, location, presence, schema, description: desc })
+    }
+    out
+}
+
+priv fn merge_params(shared: [Parameter], local: [Parameter]) -> Vec<Parameter> {
+    let out: Vec<Parameter> = Vec.with_capacity<Parameter>(shared.len() + local.len())
+    for i in 0..shared.len() {
+        let sp = shared[i]
+        let overridden = for j in 0..local.len() {
+            if local[j].wire_name == sp.wire_name && local[j].location == sp.location {
+                break true
+            }
+        } else {
+            false
+        }
+        if !overridden { out.push(sp.clone()) }
+    }
+    for j in 0..local.len() { out.push(local[j].clone()) }
+    out
+}
+
+/// Classifies a media type by its lowercase MIME essence (before `;`), returning
+/// `(priority_rank, BodyKind)` where lower rank wins. `application/jsonl` and
+/// `application/json-seq` are intentionally `.Raw`, not `.Json`.
+priv fn classify_media_type(raw: str) -> (u8, BodyKind) {
+    let semi = std.bytes.find_byte(raw, 0, raw.len(), ';')
+    let lo: u64 = 0
+    let hi: u64 = semi
+    while lo < hi && (raw.byte(lo) == ' ' || raw.byte(lo) == '\t') { lo += 1 }
+    while hi > lo && (raw.byte(hi - 1) == ' ' || raw.byte(hi - 1) == '\t') { hi -= 1 }
+    let essence = std.text.ascii_lower_str(raw[lo..hi].clone())
+    if essence == "application/json" {
+        (0u8, .Json)
+    } else if essence.ends_with("+json") {
+        (1u8, .Json)
+    } else if essence == "text/event-stream" {
+        (2u8, .EventStream)
+    } else if essence == "text/plain" {
+        (3u8, .Text)
+    } else {
+        (4u8, .Raw)
+    }
+}
+
+priv fn select_media_type(
+    mut p: Parser,
+    root: std.json.Value,
+    content: std.json.Value,
+    at: str,
+) -> (BodyKind, str, Option<jsonschema.gen.SchemaId>) {
+    let .Object { keys, values } = content else { return (.Empty, "", .None) }
+    let entries = sorted_object_entries(keys.view_of(), values.len())
+    if entries.len() == 0 { return (.Empty, "", .None) }
+    let best_idx: u64 = 0
+    let (best_rank, best_kind) = classify_media_type(entries[0].0)
+    for i in 1..entries.len() {
+        let (rank, kind) = classify_media_type(entries[i].0)
+        if rank < best_rank {
+            best_idx = i
+            best_rank = rank
+            best_kind = kind
+        }
+    }
+    let (chosen, vi) = entries[best_idx]
+    let mt = values.get(vi)
+    let schema: Option<jsonschema.gen.SchemaId> = if mt.is_object() {
+        match mt.get_view("schema") {
+            .Some(sv) => {
+                let sptr = pointer_child(pointer_child(at, chosen), "schema")
+                .Some(parse_schema_node(mut p, root, sv, sptr))
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    (best_kind, chosen.clone(), schema)
+}
+
+priv fn parse_content(
+    mut p: Parser,
+    root: std.json.Value,
+    owner: std.json.Value,
+    at: str,
+) -> (BodyKind, str, Option<jsonschema.gen.SchemaId>) {
+    match owner.get_view("content") {
+        .Some(cv) => select_media_type(mut p, root, cv, pointer_child(at, "content")),
+        .None => (.Empty, "", .None),
+    }
+}
+
+priv fn parse_operation(
+    mut p: Parser,
+    root: std.json.Value,
+    path: str,
+    method: Method,
+    op_val: std.json.Value,
+    shared_params: [Parameter],
+    at: str,
+) -> Option<Operation> {
+    if !op_val.is_object() {
+        parser_err(mut p, .InvalidOperation, at, "operation must be an object")
+        return .None
+    }
+    let operation_id = get_str_field(op_val, "operationId")
+    let summary = get_str_field(op_val, "summary") ?? ""
+    let description = get_str_field(op_val, "description") ?? ""
+    let security: Security = match op_val.get_view("security") {
+        .Some(sv) => if sv.is_array() && sv.len() == 0 { .Public } else { .Inherit },
+        .None => .Inherit,
+    }
+    let local_params = parse_param_list(mut p, root, op_val, at)
+    let parameters = merge_params(shared_params, local_params.view_of())
+
+    let request_body: Option<RequestBody> = match op_val.get_view("requestBody") {
+        .Some(raw_rb) => {
+            let rb_ptr = pointer_child(at, "requestBody")
+            match deref_object(mut p, root, raw_rb, rb_ptr) {
+                .Some(rb) => if !rb.is_object() {
+                    parser_err(mut p, .InvalidOperation, rb_ptr, "'requestBody' must be an object")
+                    .None
+                } else {
+                    let is_req = get_bool_field(rb, "required", false)
+                    let presence: jsonschema.gen.Presence = if is_req {
+                        .Required
+                    } else {
+                        .Optional
+                    }
+                    let rdesc = get_str_field(rb, "description") ?? ""
+                    let (kind, ct, schema) = parse_content(mut p, root, rb, rb_ptr)
+                    if kind is .Empty {
+                        .None
+                    } else {
+                        .Some(RequestBody {
+                            kind, content_type: ct, schema, presence, description: rdesc,
+                        })
+                    }
+                },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+
+    let responses: Vec<Response> = []
+    let success: Option<Response> = .None
+    if op_val.get_view("responses") is .Some(rv) {
+        let rptr = pointer_child(at, "responses")
+        match rv {
+            .Object { keys, values } => {
+                let entries = sorted_object_entries(keys.view_of(), values.len())
+                for i in 0..entries.len() {
+                    let (code, vi) = entries[i]
+                    if code.starts_with("x-") { continue }
+                    let cptr = pointer_child(rptr, code)
+                    let resp = deref_object(mut p, root, values.get(vi), cptr) ?? continue
+                    if !resp.is_object() { continue }
+                    let rdesc = get_str_field(resp, "description") ?? ""
+                    let (kind, ct, schema) = parse_content(mut p, root, resp, cptr)
+                    let parsed = Response {
+                        status: code.clone(), kind, content_type: ct, schema, description: rdesc,
+                    }
+                    if (success is .None) && code.len() == 3 && code.byte(0) == '2' {
+                        success = .Some(parsed.clone())
+                    }
+                    responses.push(parsed)
+                }
+            },
+            _ => parser_err(mut p, .InvalidOperation, rptr, "'responses' must be an object"),
+        }
+    } else if p.version is .V3_0 {
+        parser_err(
+            mut p, .InvalidOperation, pointer_child(at, "responses"),
+            "missing required 'responses' in OpenAPI 3.0",
+        )
+    }
+
+    .Some(Operation {
+        path: path.clone(),
+        method,
+        operation_id,
+        summary,
+        description,
+        security,
+        parameters,
+        request_body,
+        success,
+        responses,
+    })
+}
+
+priv fn validate_operations(mut p: Parser, ops: [Operation]) {
+    let seen_ids = std.BTreeSet.new<str>()
+    for i in 0..ops.len() {
+        if diags_full(p) { return }
+        let op = ops[i]
+        let ptr = pointer_child(pointer_child("/paths", op.path), op.method.lower())
+        if op.operation_id is .Some(id) {
+            if !seen_ids.insert(id.clone()) {
+                parser_err(mut p, .InvalidOperation, ptr, "duplicate operationId '${id}'")
+            }
+        }
+        let path = op.path
+        let n = path.len()
+        let pos: u64 = 0
+        while pos < n {
+            let hit = std.bytes.find_byte2(path, pos, n, '{', '}')
+            if hit >= n { break }
+            if path.byte(hit) == '}' {
+                parser_err(mut p, .InvalidOperation, ptr, "unmatched '}' in path '${path}'")
+                break
+            }
+            let close = std.bytes.find_byte2(path, hit + 1, n, '{', '}')
+            if close >= n || path.byte(close) != '}' || close == hit + 1 {
+                parser_err(mut p, .InvalidOperation, ptr, "malformed path template '${path}'")
+                break
+            }
+            let pname = path[hit + 1..close]
+            let found = for k in 0..op.parameters.len() {
+                let param = op.parameters[k]
+                if (param.location is .Path) && param.wire_name == pname { break true }
+            } else {
+                false
+            }
+            if !found {
+                parser_err(
+                    mut p, .InvalidOperation, ptr,
+                    "path template parameter '{${pname}}' is not declared in parameters",
+                )
+            }
+            pos = close + 1
+        }
+    }
+}
