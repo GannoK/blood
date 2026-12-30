@@ -46,6 +46,8 @@ pub struct WaveRecorder {
     // Products the member's next phase reads on every full pass (`FrontReads.hint`). Scheduling
     // only: never a read, never part of an answer, and kept only inside a shared frontier.
     priv hints: Vec<blood_core.Product> = []
+    /// Unprobed compile-time files requested during this attempt.
+    missing_files: Vec<MetaFileDemand> = []
 }
 
 /// A host closing a pinned selection has no worker horizon.
@@ -312,6 +314,8 @@ pub trait FrontReads {
     ) -> std.Result<blood.own.CheckedBody, ConductFault> {
         body_solve_one_in(one, move owned_cfg)
     }
+    /// Record an unprobed `(pkg, path)` compile-time file so the host can stage it into `store_v2`.
+    fn need_meta_file(mut ctx: Self, pkg: str, path: str) {}
 }
 
 /// Which read a `FrontReads.shared_row` stands in for.
@@ -1230,10 +1234,44 @@ priv fn derive_program(
         expand_quote_helpers(mut r, world, rows)?
     } else { .None }
     let active: view blood.eval.World = if expanded is .Some(copy) { copy } else { world }
-    match tables {
-        .Some(t) => run_derive_vm(active, move seal, m, t.callees, t.hosts, t.vm_derive, t.quotes)?,
-        .None => run_derive_vm(active, move seal, m, blood.eval.eval_callees(m), blood.eval.meta_host_table(m), .None, fresh_quotes)?,
+    let fresh_callees = if tables is .None { blood.eval.eval_callees(m) } else { [] }
+    let fresh_hosts = if tables is .None { blood.eval.meta_host_table(m) } else { blood.eval.meta_hosts_empty() }
+    let has_files = active.files.demand && active.files.pkg != "" && match tables {
+        .Some(t) => blood.eval.meta_hosts_has_file_op(t.hosts)
+        .None => blood.eval.meta_hosts_has_file_op(fresh_hosts)
     }
+    if !has_files {
+        return match tables {
+            .Some(t) => run_derive_vm(active, move seal, m, t.callees, t.hosts, t.vm_derive, t.quotes)?,
+            .None => run_derive_vm(active, move seal, m, fresh_callees, fresh_hosts, .None, fresh_quotes)?,
+        }
+    }
+    let run_world: blood.eval.World = active.to_owned()
+    let pkg = run_world.files.pkg.clone()
+    for _ in 0..=MAX_META_FILES_PER_EVAL {
+        let attempt: Result<blood.eval.DerivedBatch, str> = try {
+            let got = match tables {
+                .Some(t) => run_derive_vm(run_world, seal.clone(), m, t.callees, t.hosts, t.vm_derive, t.quotes)?,
+                .None => run_derive_vm(run_world, seal.clone(), m, fresh_callees, fresh_hosts, .None, fresh_quotes)?,
+            }
+            .Ok(move got)
+        } catch {
+            blood.eval.Gap { need_file: .Some(p), .. } => .Err(p.clone())
+            _ => ?
+        }
+        let path = match move attempt {
+            .Ok(batch) => return batch
+            .Err(p) => p
+        }
+        if run_world.files.entries.contains(path) {
+            fail blood.eval.Gap { what: "compile-time file `${path}` in package `${pkg}` could not be settled" }
+        }
+        match meta_file_observe(mut r, pkg, path)? {
+            .Some(state) => { run_world.files.entries.insert(path, move state) }
+            .None => fail blood.eval.Gap { what: "compile-time file `${path}` in package `${pkg}` is not recorded in the store snapshot" }
+        }
+    }
+    fail blood.eval.Gap { what: "deriver exceeded the limit of $MAX_META_FILES_PER_EVAL distinct compile-time files" }
 }
 
 impl FrontReads for WaveRecorder {
@@ -1284,6 +1322,11 @@ impl FrontReads for WaveRecorder {
 
     fn poison(mut r: Self) { r.invalid = true }
 
+    fn need_meta_file(mut r: Self, pkg: str, path: str) {
+        let d = MetaFileDemand { pkg: pkg.clone(), path: path.clone() }
+        if !r.missing_files.contains(d) { r.missing_files.push(move d) }
+    }
+
     // The runtime declarations are compiler constants. Lend their index to
     // each local environment, once all of the unit's demands have settled.
     fn direct_unit(mut r: Self, id: blood.link.UnitId, dec: blood.link.DecodedClosed, steps: compiler.StepCount, opts: blood.link.UnitDirectOptions, move env: blood.link.DirectEmitEnv) -> compiler.UnitInput fails { std.Malformed, compiler.BodyGap } {
@@ -1313,7 +1356,7 @@ impl FrontReads for WaveRecorder {
                 r.reads.push(behavior)
                 let expanded = expand_quote_helpers(mut r, world, quote_rows)?
                 let active: view blood.eval.World = if expanded is .Some(copy) { copy } else { world }
-                return .Some(horizon_derive(r.horizon, r.dag, id, active, move seal)?)
+                return .Some(horizon_derive_tracked(mut r, id, active, move seal)?)
             }
             if !r.warm_programs.contains(id) { r.warm_programs.push(id) }
         }
@@ -1978,10 +2021,58 @@ fn horizon_run_derive(world: blood.eval.World, move seal: blood.eval.Sealed, hit
     try {
         .Ok(run_derive_vm(world, move seal, hit.module, hit.callees, hit.hosts, hit.vm_derive, hit.quotes)?)
     } catch {
-        blood.eval.Gap { what } => .Gap(blood.eval.Gap { what }),
+        blood.eval.Gap { what, need_file } => .Gap(blood.eval.Gap { what, need_file }),
         blood.eval.Trap { kind, func, steps, site, detail } => .Trap(blood.eval.Trap { kind, func, steps, site, detail }),
         blood.eval.Refused { field, reason } => .Refused(blood.eval.Refused { field, reason }),
     }
+}
+
+priv fn horizon_program_has_file_op(raw: u64, dag: u64, id: blood_core.DefId) -> bool {
+    let found = false
+    if dag != 0 {
+        if dag_program(dag, id) is .Some(p) {
+            std.rt.shared_with_at<DecodedProgram, ()>(p.item, |item: DecodedProgram| {
+                found = blood.eval.meta_hosts_has_file_op(item.hosts)
+            })
+        }
+    } else {
+        std.rt.shared_with_at<Horizon, ()>(raw, |h: Horizon| {
+            if h.decoded_programs.by_id.get_cloned(id) is .Some((_, idx)) && idx < h.decoded_programs.items.len() {
+                found = blood.eval.meta_hosts_has_file_op(h.decoded_programs.items[idx].hosts)
+            }
+        })
+    }
+    found
+}
+
+priv fn horizon_derive_tracked(mut r: WaveRecorder, id: blood_core.DefId, world: blood.eval.World, move seal: blood.eval.Sealed) -> blood.eval.DerivedBatch fails { blood_core.ReadFault, blood.eval.Gap, blood.eval.Trap, blood.eval.Refused } {
+    let raw = r.horizon
+    let dag = r.dag
+    if !world.files.demand || world.files.pkg == "" || !horizon_program_has_file_op(raw, dag, id) {
+        return horizon_derive(raw, dag, id, world, move seal)?
+    }
+    let run_world = world.clone()
+    let pkg = run_world.files.pkg.clone()
+    for _ in 0..=MAX_META_FILES_PER_EVAL {
+        let attempt: Result<blood.eval.DerivedBatch, str> = try {
+            .Ok(horizon_derive(raw, dag, id, run_world, seal.clone())?)
+        } catch {
+            blood.eval.Gap { need_file: .Some(p), .. } => .Err(p.clone())
+            _ => ?
+        }
+        let path = match move attempt {
+            .Ok(batch) => return batch
+            .Err(p) => p
+        }
+        if run_world.files.entries.contains(path) {
+            fail blood.eval.Gap { what: "compile-time file `${path}` in package `${pkg}` could not be settled" }
+        }
+        match meta_file_observe(mut r, pkg, path)? {
+            .Some(state) => { run_world.files.entries.insert(path, move state) }
+            .None => fail blood.eval.Gap { what: "compile-time file `${path}` in package `${pkg}` is not recorded in the store snapshot" }
+        }
+    }
+    fail blood.eval.Gap { what: "deriver exceeded the limit of $MAX_META_FILES_PER_EVAL distinct compile-time files" }
 }
 
 priv fn horizon_derive(raw: u64, dag: u64, id: blood_core.DefId, world: blood.eval.World, move seal: blood.eval.Sealed) -> blood.eval.DerivedBatch fails { blood_core.ReadFault, blood.eval.Gap, blood.eval.Trap, blood.eval.Refused } {
@@ -2153,7 +2244,7 @@ struct Ticket {
     // First refused provider that triggered `Finished.Blocked`, when observed via an `.Output` read.
     priv blocked_provider: Option<blood_core.Product> = .None
 }
-struct Replies { tickets: Vec<Ticket> = [], timing: PhaseStats = PhaseStats {}, warm_programs: Vec<blood_core.DefId> = [] }
+struct Replies { tickets: Vec<Ticket> = [], timing: PhaseStats = PhaseStats {}, warm_programs: Vec<blood_core.DefId> = [], missing_files: Vec<MetaFileDemand> = [] }
 
 /// Takes only the buffers an answer carries; the lane reclaims the rest of `r`.
 fn finish_ticket(mut r: WaveRecorder, fence: blood_core.PublishFence, probe: blood_core.Probe, move result: std.Result<Vec<blood_core.Output>, blood_core.ReadFault>) -> Finished {
@@ -2319,6 +2410,7 @@ fn reclaim_scratch(mut s: LaneScratch, mut r: WaveRecorder) {
     if r.inputs.len() <= SCRATCH_LIMIT { r.inputs.clear(); s.inputs = move r.inputs; r.inputs = Map.new() }
     if r.outputs.len() <= SCRATCH_LIMIT { r.outputs.clear(); s.outputs = move r.outputs; r.outputs = Map.new() }
     if r.warm_programs.len() <= SCRATCH_LIMIT { r.warm_programs.clear(); s.warm_programs = move r.warm_programs; r.warm_programs = [] }
+    r.missing_files.clear()
 }
 
 const LANE_SIG_LIMIT: u64 = 4096
@@ -2449,6 +2541,7 @@ fn frontier_worker<S: blood_core.Stage<WaveRecorder> + std.Copy>(job: FrontierJo
         memo = move r.memo
         r.memo = FrontMemo {}
         for pid in r.warm_programs { if !done.warm_programs.contains(pid) { done.warm_programs.push(pid) } }
+        if r.missing_files.len() != 0 { merge_meta_file_demands(mut done.missing_files, r.missing_files.view_of()) }
         let gap = r.gap
         let blocked_provider = r.blocked_provider
         let follow_budget = r.follow_budget
@@ -2481,6 +2574,7 @@ struct Round {
     active: u64 = 0
     invalid: bool = false
     warm_programs: Vec<blood_core.DefId> = []
+    missing_files: Vec<MetaFileDemand> = []
 }
 
 fn PhaseStats.add_work(mut t: PhaseStats, info: PhaseStats) {
@@ -2519,6 +2613,7 @@ priv fn frontier_share<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut lanes: 
         if part.tickets.len() != 0 { round.active += 1 }
         round.timing.add_work(part.timing)
         for pid in part.warm_programs { if !round.warm_programs.contains(pid) { round.warm_programs.push(pid) } }
+        if part.missing_files.len() != 0 { merge_meta_file_demands(mut round.missing_files, part.missing_files.view_of()) }
         loop {
             let t = part.tickets.pop() ?? break
             let i = t.index
@@ -2643,6 +2738,7 @@ fn frontier_batch<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut owner: blood
     }) ?? fail QueryFault.SchedulerFault
     // Promote any deriver first demanded in this round into the single shared Horizon cache and
     // drop per-lane duplicate copies of it so 18 lanes share one decoded module.
+    if round.missing_files.len() != 0 { merge_meta_file_demands(mut wave.missing_files, round.missing_files.view_of()) }
     if share_front && round.warm_programs.len() != 0 {
         let promoted = false
         for pid in round.warm_programs {
