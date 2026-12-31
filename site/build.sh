@@ -9,29 +9,36 @@ BLOOD_BIN="${BLOOD_BIN:-blood}"
 BLOOD_DB="${BLOOD_DB:-target/blood-store}"
 BASE_PATH="${BASE_PATH:-}"
 
+# True when directory $1 is the same as or an ancestor of $2 (by device/inode).
+is_ancestor_of() {
+  anc="$1"
+  cur="$2"
+  while :; do
+    if [ "$cur" -ef "$anc" ]; then return 0; fi
+    parent="$(cd -P "${cur%/}/.." && pwd -P)" || {
+      echo "error: cannot resolve parent of $cur" >&2
+      exit 1
+    }
+    if [ "$parent" -ef "$cur" ]; then return 1; fi
+    cur="$parent"
+  done
+}
+
 BLOOD_WEB_SRC=""
 if [ -n "${BLOOD_WEB_DIR:-}" ]; then
   BLOOD_WEB_SRC="$(cd "$BLOOD_WEB_DIR" && pwd -P)"
 fi
 
 cd "$(dirname "$0")"
-BLOOD_WEB_DST="$(pwd -P)/.blood-web"
+SITE_DIR="$(pwd -P)"
 
 if [ -n "$BLOOD_WEB_SRC" ]; then
-  if [ "$BLOOD_WEB_SRC" != "$BLOOD_WEB_DST" ]; then
-    src_prefix="${BLOOD_WEB_SRC%/}/"
-    case "$BLOOD_WEB_SRC" in
-      "$BLOOD_WEB_DST"/*)
-        echo "error: BLOOD_WEB_DIR overlaps .blood-web: $BLOOD_WEB_SRC" >&2
-        exit 1
-        ;;
-    esac
-    case "$BLOOD_WEB_DST" in
-      "$src_prefix"*)
-        echo "error: BLOOD_WEB_DIR overlaps .blood-web: $BLOOD_WEB_SRC" >&2
-        exit 1
-        ;;
-    esac
+  if [ ! -d .blood-web ] || [ -L .blood-web ] || ! [ "$BLOOD_WEB_SRC" -ef .blood-web ]; then
+    if is_ancestor_of "$BLOOD_WEB_SRC" "$SITE_DIR" ||
+       { [ -d .blood-web ] && [ ! -L .blood-web ] && is_ancestor_of .blood-web "$BLOOD_WEB_SRC"; }; then
+      echo "error: BLOOD_WEB_DIR overlaps .blood-web: $BLOOD_WEB_SRC" >&2
+      exit 1
+    fi
     tmp_bw="$(mktemp -d .blood-web.tmp.XXXXXX)"
     trap 'rm -rf "$tmp_bw"' EXIT
     trap 'rm -rf "$tmp_bw"; exit 1' INT TERM
