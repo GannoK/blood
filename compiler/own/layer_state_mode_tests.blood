@@ -246,3 +246,122 @@ test "LayerStateMode.SharedMutex admits Shared<Mutex<T>> and wrappers, failing c
     let g_fd = sct_slot_splice_cfg([ev_fd], [e0])
     assert cfg_has_elided_disallowed_layer_state(g_fd, env, .SharedMutex)
 }
+
+test "LayerStateMode.SharedMutex shares plain-origin proofs, depth bounds, and visit budget" {
+    let u64_ty = blood.TyNode.Int { signed: false, bits: 64 }
+    let p0 = blood.TyNode.Param { index: 0 }
+    let g1 = blood.SigGeneric { bounds: [] }
+    let n: u64 = 256u64
+    let shared_s = lsm_struct(
+        blood.STD_SYNC_SHARED_ORIGIN, [g1.clone()], [u64_ty.clone()], [lsm_field("p", 0)], .Linear,
+    )
+    let mutex_s = lsm_struct(
+        blood.STD_SYNC_MUTEX_ORIGIN, [g1], [p0], [lsm_field("v", 0)], .Linear,
+    )
+    // Row 2: Wide Copy struct with 256 scalar fields (height 1).
+    let wide_fields: Vec<blood.SigField> = [lsm_field("x", 0) for _ in 0..n]
+    let wide_s = lsm_struct(
+        blood.NominalOrigin { a: 701, b: 2 }, [], [u64_ty.clone()], move wide_fields, .Copy,
+    )
+    // Row 3: Outer linear wrapper holding 1 Shared<Mutex<u64>> + 256 repeated Wide fields.
+    let outer_fields: Vec<blood.SigField> = [lsm_field("m", 2)]
+    for _ in 0..n { outer_fields.push(lsm_field("w", 3)) }
+    let outer_s = lsm_struct(
+        blood.NominalOrigin { a: 701, b: 3 }, [],
+        [u64_ty.clone(), sct_named(1, [sct_ty(0)]), sct_named(0, [sct_ty(1)]), sct_named(2, [])],
+        move outer_fields, .Linear,
+    )
+    // Row 4: Distinct wrapper sharing Outer and Wide from a different home frame.
+    let peer_s = lsm_struct(
+        blood.NominalOrigin { a: 701, b: 4 }, [],
+        [sct_named(0, []), sct_named(1, [])],
+        [lsm_field("o", 0), lsm_field("w", 1)], .Linear,
+    )
+    // Row 5: Second distinct Copy struct (to verify plain subtrees charge ORIGIN_VISIT_LIMIT).
+    let wide2_s = lsm_struct(
+        blood.NominalOrigin { a: 701, b: 5 }, [], [u64_ty.clone()], [lsm_field("y", 0)], .Copy,
+    )
+    // Rows 6..=26: 20-level diamond wrapper DAG (2^20 paths; D0 holds Shared<Mutex<u64>>).
+    let sigs: Vec<blood.Sig> = [shared_s, mutex_s, wide_s, outer_s, peer_s, wide2_s]
+    let edges: Vec<Vec<Option<u32>>> = [
+        [], [], [],
+        [.Some(0u32), .Some(1u32), .Some(2u32)],
+        [.Some(3u32), .Some(2u32)],
+        [],
+    ]
+    sigs.push(lsm_struct(
+        blood.NominalOrigin { a: 702, b: 0 }, [],
+        [u64_ty.clone(), sct_named(1, [sct_ty(0)]), sct_named(0, [sct_ty(1)])],
+        [lsm_field("m", 2)], .Linear,
+    ))
+    edges.push([.Some(0u32), .Some(1u32)])
+    for k: u64 in 1..=20 {
+        sigs.push(lsm_struct(
+            blood.NominalOrigin { a: 702, b: k }, [], [sct_named(0, [])],
+            [lsm_field("a", 0), lsm_field("b", 0)], .Linear,
+        ))
+        edges.push([.Some((5u64 + k).to_u32())])
+    }
+    let total = sigs.len()
+    let env = blood.Sigs {
+        lineages: Vec.filled(total, blood.DefSubject.Instance { id: blood.zero_hash() }),
+        slot: [i.to_u32() for i in 0..total],
+        defs: Vec.filled(total, blood.zero_hash()),
+        sigs,
+        edges,
+    }
+    let types = blood.Types {
+        nodes: [
+            u64_ty,
+            sct_named(2, []),   // 1: Wide (h=1)
+            sct_named(3, []),   // 2: Outer (h=2)
+            sct_named(4, []),   // 3: Peer (h=2)
+            sct_named(5, []),   // 4: Wide2 (h=1)
+            sct_named(6, []),   // 5: D0 (h=1)
+            sct_named(26, []),  // 6: D20 (h=21)
+        ],
+    }
+    let grants = type_grants(blood.zero_hash(), types, env, [], [])
+    let m = type_memo_new()
+    let walk = PlainOriginWalk {}
+
+    // 1. Repeated Wide (256x256) visits only Outer, Shared<Mutex<u64>>, and Wide once (3 total).
+    let c_out = sg_ty_layer_state_class(grants, types, env, mut m, mut walk, 0u32, sct_ty(2), 0u32)
+    assert c_out == .HasSharedMutex(2u32) && walk.visits == 3u64
+    // Peer reuses Outer (mutex_frames) and Wide (safe_frames) from a new home frame (+1 visit).
+    let c_peer = sg_ty_layer_state_class(grants, types, env, mut m, mut walk, 0u32, sct_ty(3), 0u32)
+    assert c_peer == .HasSharedMutex(3u32) && walk.visits == 4u64
+
+    // 2. Depth-safe reuse: cached Wide (h=1) fits at MAX_TYPE_DEPTH - 2, fails at - 1.
+    let d_ok = MAX_TYPE_DEPTH - 2u32
+    let d_bad = MAX_TYPE_DEPTH - 1u32
+    assert sg_ty_layer_state_class(grants, types, env, mut m, mut walk, 0u32, sct_ty(1), d_ok)
+        == .Plain(1u32)
+    assert sg_ty_layer_state_class(grants, types, env, mut m, mut walk, 0u32, sct_ty(1), d_bad)
+        == .Rejected
+    // Same depth boundary when re-entering via safe_frames with a cold plain_nodes map.
+    walk.plain_nodes = Map.new()
+    assert sg_ty_layer_state_class(grants, types, env, mut m, mut walk, 0u32, sct_ty(1), d_bad)
+        == .Rejected
+
+    // 3. 20-level diamond wrapper DAG completes in 22 visits (D0..D20 + Shared<Mutex<u64>>).
+    let w_dag = PlainOriginWalk {}
+    let c_dag = sg_ty_layer_state_class(grants, types, env, mut m, mut w_dag, 0u32, sct_ty(6), 0u32)
+    assert c_dag == .HasSharedMutex(21u32) && w_dag.visits == 22u64
+    assert sg_ty_layer_state_class(grants, types, env, mut m, mut w_dag, 0u32, sct_ty(5), d_ok)
+        == .HasSharedMutex(1u32)
+    assert sg_ty_layer_state_class(grants, types, env, mut m, mut w_dag, 0u32, sct_ty(5), d_bad)
+        == .Rejected
+
+    // 4. Plain subtrees charge the shared ORIGIN_VISIT_LIMIT budget (Wide's scalar field checks
+    //    require visits < ORIGIN_VISIT_LIMIT after incrementing for Outer, Shared, and Wide).
+    let w_fit = PlainOriginWalk { visits: ORIGIN_VISIT_LIMIT - 4u64 }
+    assert sg_ty_layer_state_class(grants, types, env, mut m, mut w_fit, 0u32, sct_ty(2), 0u32)
+        == .HasSharedMutex(2u32)
+    assert w_fit.visits == ORIGIN_VISIT_LIMIT - 1u64
+    assert sg_ty_layer_state_class(grants, types, env, mut m, mut w_fit, 0u32, sct_ty(4), 0u32)
+        == .Rejected
+    let w_cut = PlainOriginWalk { visits: ORIGIN_VISIT_LIMIT - 3u64 }
+    assert sg_ty_layer_state_class(grants, types, env, mut m, mut w_cut, 0u32, sct_ty(2), 0u32)
+        == .Rejected
+}
