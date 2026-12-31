@@ -153,18 +153,196 @@ priv fn ty_plain_state(grants: TypeGrants, types: blood.Types, env: blood.Sigs, 
     sg_ty_no_handle(grants.def_hash, types, env, mut m, mut safe_frames, mut visiting, mut safe_nodes, mut visits, home, ty, 0)
 }
 
+/// Which layer-state types a determinism or test-tier query admits.
+@derive(Copy, Eq)
+pub enum LayerStateMode {
+    /// Strictly plain immutable `CopyKind.Bits` state ([[ty_plain_state]]).
+    Plain,
+    /// Plain state plus `std.sync.Shared<std.sync.Mutex<T>>` and bounded structural wrapper
+    /// structs containing at least one such handle (such as `std.gen.Handle`), where `T` is
+    /// closed (`HasParam == 0`), borrow-free (`Reference == 0`), and free of inline
+    /// `@interior_mut` cells (`InlineCell == 0`). Callers must verify that every `env` row with
+    /// `STD_SYNC_SHARED_ORIGIN` or `STD_SYNC_MUTEX_ORIGIN` belongs to trusted `std` before
+    /// passing `.SharedMutex`.
+    SharedMutex,
+}
+
+@derive(Copy, Eq)
+priv enum LayerStateClass { Rejected, Plain, HasSharedMutex }
+
+/// Opens `ty` in `home` only when it resolves to a `TyNode.Named` (never `Variant`) pointing to a
+/// non-shell `Sig` row with matching generic arity and `VariantScope.Any`. Fails closed (`.None`).
+priv fn sg_open_named_row(
+    dh: blood.Hash,
+    types: blood.Types,
+    env: blood.Sigs,
+    mut m: TypeMemo,
+    home: u32,
+    ty: blood.TyId,
+) -> Option<(u32, u64)> {
+    if !sg_frame_table_ok(env, m, home) { return .None }
+    let a = try { tm_arg(dh, types, env, 0, m, home, ty)? }
+        catch { blood.Unsupported { .. } => return .None }
+    if !sg_frame_table_ok(env, m, a.home) { return .None }
+    let node = try { tm_node(dh, types, env, 0, m, a.home, a.ty)? }
+        catch { blood.Unsupported { .. } => return .None }
+    if !(node is blood.TyNode.Named { .. }) { return .None }
+    let id = try { tm_open(dh, types, env, 0, mut m, a)? }
+        catch { blood.Unsupported { .. } => return .None }
+    let ki = id.to_u64()
+    if ki >= m.keys.len() || !(m.keys[ki].scope is VariantScope.Any) { return .None }
+    let TypeTable.Sig { row } = m.keys[ki].table else { return .None }
+    let r = row.to_u64()
+    if r >= env.sig_count() || env.shell(r) is Option.Some { return .None }
+    if m.keys[ki].args.len() != env.sig_view(r).generics.len() { return .None }
+    .Some((id, r))
+}
+
+/// Whether `q` evaluates to `0` on `arg` in `arg.home`, failing closed (`false`) on `Unsupported`.
+priv fn sg_ty_query_zero(
+    grants: TypeGrants,
+    types: blood.Types,
+    env: blood.Sigs,
+    mut m: TypeMemo,
+    q: TypeQ,
+    arg: ArgKey,
+) -> bool {
+    let root: Vec<StackFrame> = [StackFrame { id: arg.home, q: CrossingQ.Portable, guards: 0 }]
+    try {
+        tm_walk_basic(grants, types, env, 0, q, mut m, mut root, arg.home, arg.ty, 0, 0)?.value == 0
+    }
+        catch { blood.Unsupported { .. } => false }
+}
+
+/// Whether an already-opened `STD_SYNC_SHARED_ORIGIN` struct frame `(shared_id, shared_row)` is
+/// `Shared<Mutex<T>>` with closed, borrow-free, inline-cell-free `T`. Does not run
+/// `sg_ty_no_handle` on `T` because owned heap payloads (`Vec`, `str`, `buf`) are valid inside
+/// `Mutex<T>` (e.g. `GenInner`, `EnvState`).
+priv fn sg_is_shared_mutex_frame(
+    grants: TypeGrants,
+    types: blood.Types,
+    env: blood.Sigs,
+    mut m: TypeMemo,
+    shared_id: u32,
+    shared_row: u64,
+) -> bool {
+    let si = shared_id.to_u64()
+    if env.sig_view(shared_row).generics.len() != 1u64 || m.keys[si].args.len() != 1u64 {
+        return false
+    }
+    let inner = m.keys[si].args[0]
+    let .Some((mut_id, mut_row)) =
+        sg_open_named_row(grants.def_hash, types, env, mut m, inner.home, inner.ty)
+        else { return false }
+    let m_sig = env.sig_view(mut_row)
+    let mi = mut_id.to_u64()
+    if m_sig.generics.len() != 1u64 || m.keys[mi].args.len() != 1u64 { return false }
+    let is_mutex = m_sig.node is blood.SigNode.Struct { origin, .. }
+        && origin == blood.STD_SYNC_MUTEX_ORIGIN
+    if !is_mutex {
+        return false
+    }
+    let t_arg = m.keys[mi].args[0]
+    if !sg_frame_table_ok(env, m, t_arg.home) { return false }
+    sg_ty_query_zero(grants, types, env, mut m, TypeQ.HasParam, t_arg)
+        && sg_ty_query_zero(grants, types, env, mut m, TypeQ.Reference, t_arg)
+        && sg_ty_query_zero(grants, types, env, mut m, TypeQ.InlineCell, t_arg)
+}
+
+/// Classifies `ty` under [[LayerStateMode.SharedMutex]]. Non-`Copy` wrapper structs must be
+/// non-union, non-`@interior_mut`, `Structural` (not `sg_is_nonplain_origin`), acyclic within
+/// `MAX_TYPE_DEPTH` and `ORIGIN_VISIT_LIMIT`, and contain at least one `Shared<Mutex<T>>` field
+/// (so bare affine/linear wrappers such as `struct Fd { raw: i32 }` stay rejected).
+priv fn sg_ty_layer_state_class(
+    grants: TypeGrants,
+    types: blood.Types,
+    env: blood.Sigs,
+    mut m: TypeMemo,
+    mut visiting: Vec<u32>,
+    mut visits: u64,
+    home: u32,
+    ty: blood.TyId,
+    depth: u32,
+) -> LayerStateClass {
+    if depth >= MAX_TYPE_DEPTH || visits >= ORIGIN_VISIT_LIMIT || !sg_frame_table_ok(env, m, home) {
+        return .Rejected
+    }
+    if ty_plain_state(grants, types, env, mut m, home, ty) { return .Plain }
+    let .Some((id, r)) = sg_open_named_row(grants.def_hash, types, env, mut m, home, ty)
+        else { return .Rejected }
+    let sig = env.sig_view(r)
+    let blood.SigNode.Struct { origin, fields, repr, interior_mut, .. } = sig.node
+        else { return .Rejected }
+    visits += 1u64
+    if origin == blood.STD_SYNC_SHARED_ORIGIN {
+        return if sg_is_shared_mutex_frame(grants, types, env, mut m, id, r) {
+            .HasSharedMutex
+        } else {
+            .Rejected
+        }
+    }
+    if interior_mut || repr is blood.StructRepr.Union || sg_is_nonplain_origin(origin) {
+        return .Rejected
+    }
+    if visiting.contains(id) { return .Rejected }
+    visiting.push(id)
+    let saw_mutex = false
+    let ok = for f in fields {
+        match sg_ty_layer_state_class(
+            grants, types, env, mut m, mut visiting, mut visits, id, f.ty, depth + 1u32,
+        ) {
+            .Rejected => break false
+            .Plain => ()
+            .HasSharedMutex => saw_mutex = true
+        }
+    } else { true }
+    visiting.truncate(visiting.len() - 1u64)
+    if ok && saw_mutex { .HasSharedMutex } else { .Rejected }
+}
+
+priv fn ty_layer_state_allowed(
+    grants: TypeGrants,
+    types: blood.Types,
+    env: blood.Sigs,
+    mut m: TypeMemo,
+    home: u32,
+    ty: blood.TyId,
+    mode: LayerStateMode,
+) -> bool {
+    match mode {
+        .Plain => ty_plain_state(grants, types, env, mut m, home, ty)
+        .SharedMutex => {
+            let visiting: Vec<u32> = []
+            let visits: u64 = 0u64
+            !(sg_ty_layer_state_class(
+                grants, types, env, mut m, mut visiting, mut visits, home, ty, 0u32,
+            ) is .Rejected)
+        }
+    }
+}
+
 /// Whether every trailing layer-state parameter in `g` (`from_param..g.header.param_count`)
-/// satisfies `ty_plain_state`. Fails closed (`false`) on out-of-range counts or types.
-pub fn layer_state_params_plain(g: blood.cfg.Cfg, env: blood.Sigs, from_param: u64) -> bool {
+/// satisfies `mode`. Fails closed (`false`) on out-of-range counts or types.
+pub fn layer_state_params_allowed(
+    g: blood.cfg.Cfg, env: blood.Sigs, from_param: u64, mode: LayerStateMode,
+) -> bool {
     let pc = g.header.param_count.to_u64()
     if from_param > pc || pc > g.locals.rows.len() { return false }
     if from_param == pc { return true }
     let grants = type_grants(g.header.hash, g.types, env, g.evidence, g.header.linear_params)
     let memo = type_memo_new()
     for i in from_param..pc {
-        if !ty_plain_state(grants, g.types, env, mut memo, 0, g.locals.rows[i].ty) { return false }
+        if !ty_layer_state_allowed(grants, g.types, env, mut memo, 0, g.locals.rows[i].ty, mode) {
+            return false
+        }
     }
     true
+}
+
+/// Whether every trailing layer-state parameter in `g` (`from_param..g.header.param_count`)
+/// satisfies `ty_plain_state`. Fails closed (`false`) on out-of-range counts or types.
+pub fn layer_state_params_plain(g: blood.cfg.Cfg, env: blood.Sigs, from_param: u64) -> bool {
+    layer_state_params_allowed(g, env, from_param, .Plain)
 }
 
 @derive(Copy)
@@ -172,6 +350,12 @@ priv enum CalleeOpKind { None, ServiceOp, TraitOp { op: u32 }, Invalid }
 
 @derive(Copy)
 priv enum SlotSigCheck { Skip, Require }
+
+@derive(Copy)
+priv struct EvidenceStateOpts {
+    priv sig_check: SlotSigCheck,
+    priv mode: LayerStateMode,
+}
 
 @derive(Copy)
 priv enum SplicedPrecheck { Empty, Invalid, HasEvidence }
@@ -318,13 +502,39 @@ priv fn evidence_node_valid(
 /// marker traits carry no published summary). Rejects `Bound` rows, mismatched type-arg,
 /// `op_needs`, or `inner` arity, out-of-range ops, non-provider rows, foreign/non-service needs,
 /// truncated tables (including `env.lineages`), and unresolved edges.
-priv fn sg_evidence_state_plain(grants: TypeGrants, g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, ev: blood.EvidenceId, depth: u32, role: EvidenceRole, sig_check: SlotSigCheck, slot_sigs: Vec<Option<blood.FactsSig>>) -> bool {
+priv fn sg_evidence_state_plain(
+    grants: TypeGrants,
+    g: blood.cfg.Cfg,
+    env: blood.Sigs,
+    mut m: TypeMemo,
+    ev: blood.EvidenceId,
+    depth: u32,
+    role: EvidenceRole,
+    sig_check: SlotSigCheck,
+    slot_sigs: Vec<Option<blood.FactsSig>>,
+    mode: LayerStateMode = .Plain,
+) -> bool {
     let memo = blood.EvidenceMemo.new<u8>()
     let h = 0u32
-    sg_evidence_state_plain_in(grants, g, env, mut m, ev, depth, role, sig_check, slot_sigs, mut memo, mut h)
+    let opts = EvidenceStateOpts { sig_check, mode }
+    sg_evidence_state_plain_in(
+        grants, g, env, mut m, ev, depth, role, opts, slot_sigs, mut memo, mut h,
+    )
 }
 
-priv fn sg_evidence_state_plain_in(grants: TypeGrants, g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, ev: blood.EvidenceId, depth: u32, role: EvidenceRole, sig_check: SlotSigCheck, slot_sigs: Vec<Option<blood.FactsSig>>, mut memo: blood.EvidenceMemo<u8>, mut out_h: u32) -> bool {
+priv fn sg_evidence_state_plain_in(
+    grants: TypeGrants,
+    g: blood.cfg.Cfg,
+    env: blood.Sigs,
+    mut m: TypeMemo,
+    ev: blood.EvidenceId,
+    depth: u32,
+    role: EvidenceRole,
+    opts: EvidenceStateOpts,
+    slot_sigs: Vec<Option<blood.FactsSig>>,
+    mut memo: blood.EvidenceMemo<u8>,
+    mut out_h: u32,
+) -> bool {
     let i = blood.Ordinal.index(ev)
     if depth > MAX_TYPE_DEPTH || i >= g.evidence.len() { return false }
     let blood.Evidence.Impl { slot, args, inner } = g.evidence[i] else { return false }
@@ -336,7 +546,7 @@ priv fn sg_evidence_state_plain_in(grants: TypeGrants, g: blood.cfg.Cfg, env: bl
             .Miss => ()
         }
     }
-    match evidence_node_valid(env, slot, args, inner.len(), role, sig_check, slot_sigs) {
+    match evidence_node_valid(env, slot, args, inner.len(), role, opts.sig_check, slot_sigs) {
         EvidenceNode.Invalid => return false
         EvidenceNode.Ok => ()
         EvidenceNode.Layer { row } => {
@@ -345,7 +555,9 @@ priv fn sg_evidence_state_plain_in(grants: TypeGrants, g: blood.cfg.Cfg, env: bl
                 let frame_args: Vec<ArgKey> = [ArgKey { home: 0, ty } for ty in args]
                 let home = tm_intern(mut m, FrameKey { table: TypeTable.Sig { row }, scope: VariantScope.Any, args: frame_args })
                 for f in state {
-                    if !ty_plain_state(grants, g.types, env, mut m, home, f.ty) { return false }
+                    if !ty_layer_state_allowed(grants, g.types, env, mut m, home, f.ty, opts.mode) {
+                        return false
+                    }
                 }
             }
         }
@@ -353,7 +565,10 @@ priv fn sg_evidence_state_plain_in(grants: TypeGrants, g: blood.cfg.Cfg, env: bl
     let height = 0u32
     for child in inner {
         let ch = 0u32
-        if !sg_evidence_state_plain_in(grants, g, env, mut m, child, depth + 1, EvidenceRole.Any, sig_check, slot_sigs, mut memo, mut ch) { return false }
+        if !sg_evidence_state_plain_in(
+            grants, g, env, mut m, child, depth + 1, EvidenceRole.Any, opts, slot_sigs,
+            mut memo, mut ch,
+        ) { return false }
         if ch + 1 > height { height = ch + 1 }
     }
     if cache { memo.finish(i, 0u8, height) }
@@ -412,12 +627,24 @@ priv fn spliced_calls_precheck(g: blood.cfg.Cfg, env: blood.Sigs) -> SplicedPrec
 /// `EvidenceRole.Any`, with (when `sig_check` is `SlotSigCheck.Require`) a published
 /// deterministic, shareable summary in `slot_sigs` for every `Layer`/`Impl` provider.
 /// Zero-evidence non-`Op` splices undergo the header checks and walk no evidence rows.
-priv fn spliced_calls_walk_plain(g: blood.cfg.Cfg, env: blood.Sigs, grants: TypeGrants, mut memo: TypeMemo, sig_check: SlotSigCheck, slot_sigs: Vec<Option<blood.FactsSig>>) -> bool {
+priv fn spliced_calls_walk_plain(
+    g: blood.cfg.Cfg,
+    env: blood.Sigs,
+    grants: TypeGrants,
+    mut memo: TypeMemo,
+    sig_check: SlotSigCheck,
+    slot_sigs: Vec<Option<blood.FactsSig>>,
+    mode: LayerStateMode = .Plain,
+) -> bool {
     for sc in g.spliced_calls {
-        let Option.Some { value: recv_role } = spliced_call_valid_role(env, sc.forwarded_caps, sc.callee, sc.evidence.len()) else { return false }
+        let Option.Some { value: recv_role } =
+            spliced_call_valid_role(env, sc.forwarded_caps, sc.callee, sc.evidence.len())
+            else { return false }
         for ei in 0..sc.evidence.len() {
             let role = if ei == 0 { recv_role } else { EvidenceRole.Any }
-            if !sg_evidence_state_plain(grants, g, env, mut memo, sc.evidence[ei], 0, role, sig_check, slot_sigs) { return false }
+            if !sg_evidence_state_plain(
+                grants, g, env, mut memo, sc.evidence[ei], 0, role, sig_check, slot_sigs, mode,
+            ) { return false }
         }
     }
     true
@@ -457,6 +684,15 @@ priv fn sg_spliced_state_plain(g: blood.cfg.Cfg, env: blood.Sigs, slot_sigs: Vec
 /// forwarded providers and on full CFGs in `stage_inst` so rejected state is preserved without
 /// changing wire formats. Fails closed (`true`).
 pub fn cfg_has_elided_nonplain_layer_state(g: blood.cfg.Cfg, env: blood.Sigs) -> bool {
+    cfg_has_elided_disallowed_layer_state(g, env, .Plain)
+}
+
+/// Like [[cfg_has_elided_nonplain_layer_state]], testing each layer-state field against `mode`.
+/// Explicit reject polarity: returns `true` (fail-closed) when any disallowed state, forwarded
+/// ambient cap, host I/O layer lineage, or malformed/unresolved call is present.
+pub fn cfg_has_elided_disallowed_layer_state(
+    g: blood.cfg.Cfg, env: blood.Sigs, mode: LayerStateMode,
+) -> bool {
     let no_sigs: Vec<Option<blood.FactsSig>> = []
     let pre = spliced_calls_precheck(g, env)
     if pre is SplicedPrecheck.Invalid { return true }
@@ -486,9 +722,13 @@ pub fn cfg_has_elided_nonplain_layer_state(g: blood.cfg.Cfg, env: blood.Sigs) ->
     if !has_spliced && forwarded.len() == 0 { return false }
     let grants = type_grants(g.header.hash, g.types, env, g.evidence, g.header.linear_params)
     let memo = type_memo_new()
-    if has_spliced && !spliced_calls_walk_plain(g, env, grants, mut memo, SlotSigCheck.Skip, no_sigs) { return true }
+    if has_spliced && !spliced_calls_walk_plain(
+        g, env, grants, mut memo, SlotSigCheck.Skip, no_sigs, mode,
+    ) { return true }
     for ev in forwarded {
-        if !sg_evidence_state_plain(grants, g, env, mut memo, ev, 0, EvidenceRole.Any, SlotSigCheck.Skip, no_sigs) { return true }
+        if !sg_evidence_state_plain(
+            grants, g, env, mut memo, ev, 0, EvidenceRole.Any, SlotSigCheck.Skip, no_sigs, mode,
+        ) { return true }
     }
     false
 }
