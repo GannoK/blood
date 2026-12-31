@@ -14,8 +14,11 @@ pub fn is_view_str_ty(types: blood.Types, t: blood.TyId) -> bool {
 /// keeping both `str` and `view str` bases on the zero-count 2-word view path. A `Vec<T>` base
 /// slices its buffer. An open end (`a[i..]`, `a[..]`, resolved as the unit literal) is the base's
 /// length: an array's own `N`, a text literal's byte count, or the length op over a second read
-/// of the held base, so the base expression still runs once. A start that may write a local
-/// slices the base held before it ran, never one it rebound or grew.
+/// of the held base, so the base expression still runs once. A non-quiet start on an open
+/// non-array slice (text, `[T]`, or `Vec<T>`), or a non-quiet start or end on a bounded
+/// read-only `Vec` slice over a settled (indexed or `view`-indirected) place, holds the base
+/// before the bounds run; bounded pure `Vec` places stay direct so `v[0..v.len()]` in loops does
+/// not spill, and addressable fixed-array bases stay direct via `coerce_spill_place`.
 pub fn byte_slice_checked(env: Env, mut s: State, r: Request, base: std.meta.Expr, start: std.meta.Expr, end: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     byte_slice_with(env, mut s, r, base, start, end, false)?
 }
@@ -52,14 +55,15 @@ priv fn coerce_unwind_place(
     s: State,
     value: u32,
     mode: CoercePlaceMode,
-) -> CoercePlaceTarget {
+) -> CoercePlaceTarget fails { blood.Unsupported } {
     let rev: Vec<VStep> = Vec.new<VStep>()
     let cur = value
     for _ in 0..s.vals.len() {
         if cur.to_u64() >= s.vals.len() { return .Invalid }
         match s.vals[cur.to_u64()].shape {
             .Place { local, path } => {
-                if mode is .MutSlice && closed_local_ty(s, local) is .Some(lt) && v_view_elem(s, lt) is .Some {
+                if mode is .MutSlice && closed_local_ty(s, local) is .Some(lt)
+                    && v_view_elem(s, lt) is .Some {
                     return .ThroughView
                 }
                 let full: Vec<VStep> = Vec.with_capacity(path.len() + rev.len())
@@ -69,8 +73,11 @@ priv fn coerce_unwind_place(
                     k -= 1
                     full.push(rev[k])
                 }
-                if mode is .ViewRead { value_ty } && !coerce_view_chain_ok(env, s, local, full, value_ty) {
-                    return .Invalid
+                if mode is .ViewRead { value_ty } {
+                    let at = site(v_origin(s, value))
+                    if !coerce_view_chain_ok(env, s, local, full, value_ty, at)? {
+                        return .Invalid
+                    }
                 }
                 return .Place { local, path: full }
             }
@@ -82,7 +89,9 @@ priv fn coerce_unwind_place(
                 if base.to_u64() >= s.vals.len() || v_is_lend(env, s, cur) { return .Invalid }
                 match mode {
                     .MutSlice => {
-                        if closed_ty(s, base) is .Some(it) && v_view_elem(s, it) is .Some { return .ThroughView }
+                        if closed_ty(s, base) is .Some(it) && v_view_elem(s, it) is .Some {
+                            return .ThroughView
+                        }
                         if path.len() == 0 { return .Invalid }
                         let k = path.len()
                         while k > 0 {
@@ -116,7 +125,9 @@ priv fn coerce_unwind_place(
                     cur = buffer
                 }
                 .ViewRead => {
-                    if buffer.to_u64() >= s.vals.len() || at.to_u64() >= s.vals.len() { return .Invalid }
+                    if buffer.to_u64() >= s.vals.len() || at.to_u64() >= s.vals.len() {
+                        return .Invalid
+                    }
                     let .Some(g) = v_lent_get(s, cur) else { return .Invalid }
                     let .Some(elem_ty) = closed_ty(s, cur) else { return .Invalid }
                     rev.push(.Index { at: g.at, ty: elem_ty })
@@ -146,7 +157,7 @@ priv fn coerce_mut_slice_access(env: Env, mut s: State, read: u32, read_ty: bloo
     let target: CoercePlaceTarget = if s.b.g.types.nodes[blood.Ordinal.index(read_ty)] is .View {
         .ThroughView
     } else {
-        coerce_unwind_place(env, s, read, .MutSlice)
+        coerce_unwind_place(env, s, read, .MutSlice)?
     }
     match target {
         .Place { local, path } => {
@@ -167,7 +178,8 @@ priv fn is_text_ty(types: blood.Types, t: blood.TyId) -> bool {
 priv fn byte_slice_with(env: Env, mut s: State, r: Request, base: std.meta.Expr, start: std.meta.Expr, end: std.meta.Expr, mut_arg: bool) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let expected = Mode.closed(mut s, r.ctx.elab)?
     let open = slice_end_open(env, end)
-    let quiet = !open || v_expr_quiet(env, start)
+    let start_quiet = v_expr_quiet(env, start)
+    let quiet = !open || start_quiet
     let m0 = v_mark(s)
     let read = if mut_arg && base.id < env.d.exprs.len() && env.d.exprs[base.id] is std.meta.ExprNode.ByteSlice {
         byte_slice_mut(env, mut s, child(r, base, Option.None))?
@@ -201,14 +213,18 @@ priv fn byte_slice_with(env: Env, mut s: State, r: Request, base: std.meta.Expr,
         let vt = known_ty(mut s, vb, site(base))?
         match s.b.g.types.nodes[blood.Ordinal.index(vt)] {
             blood.TyNode.Str => {
-                let .Some((held, tail)) = slice_text_end(env, mut s, open, quiet, unview_str(s, vb), base)? else {
+                let text = unview_str(s, vb)
+                let end_res = slice_text_end(env, mut s, open, quiet, text, base)?
+                let .Some((held, tail)) = end_res else {
                     return slice_dead(env, mut s, r, start, end, open, vt)?
                 }
                 ("str_slice", held, vt, tail)
             }
             blood.TyNode.Slice => {
                 if mut_arg {
-                    if v_is_dead(s, read) { return slice_dead(env, mut s, r, start, end, open, vt)? }
+                    if v_is_dead(s, read) {
+                        return slice_dead(env, mut s, r, start, end, open, vt)?
+                    }
                     let (local, path) = coerce_mut_slice_place(env, mut s, read, read_ty, vt, base, site(r.expr))?
                     if !open {
                         ("slice_sub", v_local_use(mut s, local, move path, vt, base), vt, SliceEnd.Bounded)
@@ -221,7 +237,9 @@ priv fn byte_slice_with(env: Env, mut s: State, r: Request, base: std.meta.Expr,
                         // loan across `start` and `slice_len` can read `held_local` before `slice_sub`.
                         let src = v_local_use(mut s, local, move path, vt, base)
                         let held_local = new_local(mut s, vt, blood.Binder.Mut)
-                        if !v_bind(env, mut s, held_local, src)? { return slice_dead(env, mut s, r, start, end, open, vt)? }
+                        if !v_bind(env, mut s, held_local, src)? {
+                            return slice_dead(env, mut s, r, start, end, open, vt)?
+                        }
                         coerce_promote_fill_read_mut(mut s, held_local)
                         ("slice_sub", v_local_use(mut s, held_local, [], vt, base), vt, SliceEnd.Held { local: held_local, path: [], ty: vt, op: "slice_len" })
                     }
@@ -239,7 +257,9 @@ priv fn byte_slice_with(env: Env, mut s: State, r: Request, base: std.meta.Expr,
                 let slice_ty = ty(mut s, blood.TyNode.Slice { elem }, site(r.expr))?
                 let tail = if open { SliceEnd.Fixed { n: len.to_u64() } } else { SliceEnd.Bounded }
                 if mut_arg {
-                    if v_is_dead(s, read) { return slice_dead(env, mut s, r, start, end, open, slice_ty)? }
+                    if v_is_dead(s, read) {
+                        return slice_dead(env, mut s, r, start, end, open, slice_ty)?
+                    }
                     let (local, arr_path) = coerce_mut_slice_place(env, mut s, read, read_ty, vt, base, site(r.expr))?
                     ("buf_slice_mut", v_local_use(mut s, local, move arr_path, vt, base), slice_ty, tail)
                 } else {
@@ -254,7 +274,9 @@ priv fn byte_slice_with(env: Env, mut s: State, r: Request, base: std.meta.Expr,
                 let slice_ty = ty(mut s, blood.TyNode.Slice { elem }, site(r.expr))?
                 let buf_ty = ty(mut s, blood.TyNode.Buf { elem }, site(base))?
                 if mut_arg {
-                    if v_is_dead(s, read) { return slice_dead(env, mut s, r, start, end, open, slice_ty)? }
+                    if v_is_dead(s, read) {
+                        return slice_dead(env, mut s, r, start, end, open, slice_ty)?
+                    }
                     let (local, path) = coerce_mut_slice_place(env, mut s, read, read_ty, vt, base, site(r.expr))?
                     path.push(VStep.Field { index: 0, ty: buf_ty })
                     if open {
@@ -264,7 +286,17 @@ priv fn byte_slice_with(env: Env, mut s: State, r: Request, base: std.meta.Expr,
                         ("buf_slice_mut", v_local_use(mut s, local, move path, buf_ty, base), slice_ty, SliceEnd.Bounded)
                     }
                 } else {
-                    let .Some((local, path)) = slice_hold(env, mut s, vb, vt, quiet)? else {
+                    // `BufSlice` re-walks its place after `start` and `end` run, so borrow a
+                    // settled (indexed or `view`-indirected) place only when every bound is quiet.
+                    // Keep bounded pure places direct so `v[0..v.len()]` in loops does not spill.
+                    let bounds_quiet = start_quiet && (open || v_expr_quiet(env, end))
+                    let held: Option<(u32, Vec<VStep>)> = if !open
+                        && coerce_pure_place(s, vb) is .Some(pure) {
+                        .Some(pure)
+                    } else {
+                        slice_hold(env, mut s, vb, vt, bounds_quiet)?
+                    }
+                    let .Some((local, path)) = held else {
                         return slice_dead(env, mut s, r, start, end, open, slice_ty)?
                     }
                     path.push(VStep.Field { index: 0, ty: buf_ty })
@@ -307,8 +339,8 @@ priv fn byte_slice_with(env: Env, mut s: State, r: Request, base: std.meta.Expr,
     out
 }
 
-/// Finishes visiting and type-checking slice bounds when the base diverged so the stage
-/// completeness check sees every expression instead of reporting `InternalError`.
+/// Finishes visiting and type-checking slice bounds when the base is dead or diverged so the
+/// stage completeness check sees every expression instead of reporting `InternalError`.
 priv fn slice_dead(
     env: Env,
     mut s: State,
@@ -320,7 +352,11 @@ priv fn slice_dead(
 ) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let word = index_ty(mut s, site(r.expr))?
     let _ = array_offset(env, mut s, r, start, word)?
-    if open { visit_expr(mut s, end)? } else { let _ = slice_upper_bound(env, mut s, r, end, word)? }
+    if open {
+        visit_expr(mut s, end)?
+    } else {
+        let _ = slice_upper_bound(env, mut s, r, end, word)?
+    }
     s.b.at = .None
     v_dead(mut s, out_ty, r.expr)
 }
@@ -413,24 +449,20 @@ priv enum CoerceViewPlace {
 /// Whether `elem` behind a `view` can be stepped in place by `v_step_one` / `v_deref_to`:
 /// thin shared targets, or `[T]` followed immediately by `VStep.Index` (`view [T]`).
 /// Excludes nested borrows, `str`, refinements, and open types.
-priv fn coerce_view_deref_ok(env: Env, s: State, elem: blood.TyId, next_step: Option<VStep>) -> bool {
+priv fn coerce_view_deref_ok(
+    env: Env,
+    s: State,
+    elem: blood.TyId,
+    next_step: Option<VStep>,
+    at: blood.Site,
+) -> bool fails { blood.Unsupported } {
     if ty_open_in(s, elem) { return false }
     let ei = blood.Ordinal.index(elem)
     if ei >= s.b.g.types.nodes.len() { return false }
     match s.b.g.types.nodes[ei] {
         .View | .Mut | .Str | .Param | .Infer | .Never => false
         .Slice => next_step is .Some(.Index)
-        .Named { slot, .. } => {
-            if slot.slots.len() == 0 {
-                env.own.node is .Struct | .Enum
-            } else {
-                match blood.row_at(env.sigs, slot) {
-                    .Some(row) => row.to_u64() < env.sigs.sig_count()
-                        && env.sigs.sig_view(row.to_u64()).node is .Struct | .Enum
-                    .None => false
-                }
-            }
-        }
+        .Named { slot, .. } => nominal_sig_view(env, slot, at)?.node is .Struct | .Enum
         .Unit | .Bool | .Int | .Float | .Array | .Tuple | .Simd
         | .Buf | .Fn | .Closure | .Variant => true
     }
@@ -444,15 +476,18 @@ priv fn coerce_view_holder_ty_ok(
     holder_ty: blood.TyId,
     next_step: Option<VStep>,
     final_ty: Option<blood.TyId>,
-) -> bool {
+    at: blood.Site,
+) -> bool fails { blood.Unsupported } {
     if ty_open_in(s, holder_ty) { return false }
     let i = blood.Ordinal.index(holder_ty)
     if i >= s.b.g.types.nodes.len() { return false }
     match s.b.g.types.nodes[i] {
         .View { elem } => match next_step {
-            .Some(_) => coerce_view_deref_ok(env, s, elem, next_step)
+            .Some(_) => coerce_view_deref_ok(env, s, elem, next_step, at)?
             .None => match final_ty {
-                .Some(want) if v_same_ty(env, s, elem, want) => coerce_view_deref_ok(env, s, elem, .None)
+                .Some(want) if v_same_ty(env, s, elem, want) => {
+                    coerce_view_deref_ok(env, s, elem, .None, at)?
+                }
                 .Some(want) => v_same_ty(env, s, holder_ty, want)
                 .None => false
             }
@@ -465,11 +500,18 @@ priv fn coerce_view_holder_ty_ok(
 
 /// Validates that `local` and every `Field`/`Index` step in `full` have closed, in-place-steppable
 /// types and normalized unsigned index values (`blood.is_idx_int`) when read at `value_ty`.
-priv fn coerce_view_chain_ok(env: Env, s: State, local: u32, full: Vec<VStep>, value_ty: blood.TyId) -> bool {
+priv fn coerce_view_chain_ok(
+    env: Env,
+    s: State,
+    local: u32,
+    full: [VStep],
+    value_ty: blood.TyId,
+    site_at: blood.Site,
+) -> bool fails { blood.Unsupported } {
     let .Some(lt) = closed_local_ty(s, local) else { return false }
     let first: Option<VStep> = if full.len() > 0 { .Some(full[0]) } else { .None }
     let root_final: Option<blood.TyId> = if full.len() == 0 { .Some(value_ty) } else { .None }
-    if !coerce_view_holder_ty_ok(env, s, lt, first, root_final) { return false }
+    if !coerce_view_holder_ty_ok(env, s, lt, first, root_final, site_at)? { return false }
     for idx in 0..full.len() {
         let step_ty = match full[idx] {
             .Field { ty: t, .. } => t
@@ -477,14 +519,20 @@ priv fn coerce_view_chain_ok(env: Env, s: State, local: u32, full: Vec<VStep>, v
                 if at.to_u64() >= s.vals.len() { return false }
                 let .Some(at_ty) = closed_ty(s, at) else { return false }
                 let ai = blood.Ordinal.index(at_ty)
-                if ai >= s.b.g.types.nodes.len() || !blood.is_idx_int(s.b.g.types.nodes[ai]) { return false }
+                if ai >= s.b.g.types.nodes.len() || !blood.is_idx_int(s.b.g.types.nodes[ai]) {
+                    return false
+                }
                 t
             }
             .UnionField | .VariantField => return false
         }
         let next: Option<VStep> = if idx + 1 < full.len() { .Some(full[idx + 1]) } else { .None }
-        let tail_ty: Option<blood.TyId> = if idx + 1 == full.len() { .Some(value_ty) } else { .None }
-        if !coerce_view_holder_ty_ok(env, s, step_ty, next, tail_ty) { return false }
+        let tail_ty: Option<blood.TyId> = if idx + 1 == full.len() {
+            .Some(value_ty)
+        } else {
+            .None
+        }
+        if !coerce_view_holder_ty_ok(env, s, step_ty, next, tail_ty, site_at)? { return false }
     }
     true
 }
@@ -498,7 +546,9 @@ priv fn coerce_settled_place(
     value: u32,
     value_ty: blood.TyId,
 ) -> CoerceViewPlace fails { blood.Unsupported } {
-    let .Place { local, path } = coerce_unwind_place(env, s, value, .ViewRead { value_ty }) else { return .NotPlace }
+    let .Place { local, path } = coerce_unwind_place(env, s, value, .ViewRead { value_ty })? else {
+        return .NotPlace
+    }
     if !v_settle_indexes_live(env, mut s, value)? { return .Dead }
     .Place { local, path }
 }
@@ -509,20 +559,26 @@ priv fn coerce_hold_view(env: Env, mut s: State, value: u32, value_ty: blood.TyI
     if coerce_pure_place(s, value) is .Some(held) { return .Some(held) }
     match coerce_settled_place(env, mut s, value, value_ty)? {
         .Place { local, path } => .Some((local, path))
-        .Dead => .None
+        .Dead => {
+            // Callers such as `coerce_str_to_view` and `coerce_named_slice` emit `v_lit(0)`
+            // before calling here, which re-opens an orphan block; keep the builder dead just as
+            // `v_operands` does on a diverged operand so `defer` does not see a normal exit.
+            s.b.at = .None
+            .None
+        }
         .NotPlace => coerce_bind_view(env, mut s, value, value_ty)?
     }
 }
 
-/// `value` held where an open slice can read it twice (once to slice, once for its length): a
-/// pure place reads again when the `quiet` start between the reads writes no local; anything
-/// else is bound to a view local first, so it runs once and the length is the sliced base's.
+/// `value` held across slice bounds (for an open slice's length read or a `Vec` slice's `BufSlice`
+/// re-walk): a pure or settled place stays direct when `quiet` holds (no bound between the reads
+/// can write a local); anything else is bound to a view local first so it runs once.
 priv fn slice_hold(env: Env, mut s: State, value: u32, value_ty: blood.TyId, quiet: bool) -> Option<(u32, Vec<VStep>)> fails { blood.Unsupported } {
     if quiet { coerce_hold_view(env, mut s, value, value_ty)? } else { coerce_bind_view(env, mut s, value, value_ty)? }
 }
 
-/// The read a held base slices through: `value` itself while it is still that place, else a
-/// read of the local it was bound to.
+/// The read a held base slices through: `value` itself while it is still that pure place, else a
+/// read of `local` along `path` (the settled place, or the view local it was bound to).
 priv fn slice_reread(mut s: State, value: u32, local: u32, path: Vec<VStep>, value_ty: blood.TyId, origin: std.meta.Expr) -> u32 {
     if coerce_pure_local(s, value) is Option.Some(l) && l == local { value } else { v_local_use(mut s, local, path.clone(), value_ty, origin) }
 }
@@ -610,8 +666,9 @@ priv fn coerce_spill_place(env: Env, mut s: State, value: u32, value_ty: blood.T
     Option.Some(v_local_use(mut s, local, [], value_ty, origin))
 }
 
-/// Spill a non-place owned `str` (excluding static `.rodata` literals) into a frame local
-/// so zero-count `view str` / `[u8]` borrows carry a tracked loan for the scope.
+/// Keep static `.rodata` literals and pure or settled local-rooted `str` places borrowed in
+/// place, spilling only non-place owned `str` values into a frame local so zero-count `view str`
+/// / `[u8]` borrows carry a tracked loan for the scope.
 pub fn coerce_spill_str(env: Env, mut s: State, value: u32, str_ty: blood.TyId, origin: std.meta.Expr) -> Option<u32> fails { blood.Unsupported } {
     if value.to_u64() < s.vals.len() && s.vals[value.to_u64()].info is .Text { return .Some(value) }
     if coerce_pure_local(s, value) is .Some { return .Some(value) }
@@ -672,8 +729,10 @@ priv fn coerce_str_to_view(env: Env, mut s: State, value: u32, view_ty: blood.Ty
     let (local, path, base): (u32, Vec<VStep>, u32) = match coerce_pure_place(s, value) {
         .Some((l, p)) => (l, p, value)
         .None => {
-            // A settled local-rooted place borrows in place; a non-place value spills into a frame local.
-            let .Some((l, p)) = coerce_hold_view(env, mut s, value, str_ty)? else { return v_dead(mut s, view_ty, origin) }
+            // A settled local-rooted place borrows in place; a non-place value spills to a local.
+            let .Some((l, p)) = coerce_hold_view(env, mut s, value, str_ty)? else {
+                return v_dead(mut s, view_ty, origin)
+            }
             let b = v_local_use(mut s, l, p.clone(), str_ty, origin)
             (l, p, b)
         }
@@ -690,8 +749,9 @@ priv enum SliceMode { View, Mut }
 priv enum NamedSlice { Vec, BytesVec { vec_ty: blood.TyId } }
 
 /// Auto-borrow a `Vec<T>` or `std.bytes.Bytes` (`{ std.Vec<u8> }`) as `[T]` or `mut [T]`. `View`
-/// lends the backing buffer directly from pure places and spills a temporary into a view local;
-/// `Mut` settles the lent place and holds its descriptor in a `mut` local.
+/// lends the backing buffer directly from pure or settled local-rooted places and spills a
+/// non-place into a view local; `Mut` settles the lent place and holds its descriptor in a `mut`
+/// local.
 priv fn coerce_named_slice(env: Env, mut s: State, mode: SliceMode, kind: NamedSlice, value: u32, named_ty: blood.TyId, elem_ty: blood.TyId, slice_ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     if mode is SliceMode.Mut && !coerce_settle_mut(env, mut s, value)? { return value }
     let word = index_ty(mut s, site(origin))?
@@ -765,9 +825,9 @@ pub fn std_bytes(env: Env, s: State, nominal: blood.TyId, at: blood.Site) -> boo
     std_bytes_in(env, s.b.g.types, nominal, at)?
 }
 
-/// Auto-borrow `std.bytes.Bytes` as `0..len`: lends the backing buffer directly from pure places
-/// and spills temporaries into a view local. `bytes_ty` may carry an outer `view` from
-/// `scalar_unview_once`.
+/// Auto-borrow `std.bytes.Bytes` as `0..len`: lends the backing buffer directly from pure or
+/// settled local-rooted places and spills non-places into a view local. `bytes_ty` may carry an
+/// outer `view` from `scalar_unview_once`.
 priv fn coerce_std_bytes_to_slice(env: Env, mut s: State, value: u32, bytes_ty: blood.TyId, byte_ty: blood.TyId, slice_ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(origin)
     let inner = scalar_peel_view_ty(s.b.g.types, bytes_ty)
