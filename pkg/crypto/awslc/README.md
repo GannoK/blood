@@ -23,9 +23,9 @@ with `anomaly_awslc_`, `phc-winner-argon2` `20190702` prefixed with `anomaly_arg
   binary.
 - **Capabilities and trust boundary:** `crypto.awslc` declares `caps: [.Random]` for AWS-LC's own
   OS-seeded DRBG (used for ECDSA nonces, RSA-PSS salt, and RSA blinding; `Live` does not add
-  `std.sys.Random` to `needs` and does not obey a mocked `std.sys.Random`). It implements all 19
+  `std.sys.Random` to `needs` and does not obey a mocked `std.sys.Random`). It implements all 31
   `crypto.Crypto` operations (`test_caps: [.Scheduler]` is used only by its own concurrency test),
-  uses zero `std.Unsafe`, and restricts `ffi.symbols` to the 14 `blood_crypto_*` functions. All raw
+  uses zero `std.Unsafe`, and restricts `ffi.symbols` to the 19 `blood_crypto_*` functions. All raw
   operations on `Sys` are `priv fn`. Linking this package executes trusted native C code from
   `crypto_shim.c`, `crypto_asym_shim.c`, `libanomaly_awslc_crypto`, and `libanomaly_argon2` with
   host process privileges; Blood does not sandbox foreign code.
@@ -63,9 +63,15 @@ provide { crypto.awslc.Sys, crypto.awslc.Live } {
 | `argon2_hash_into` | `argon2_ctx` (`libanomaly_argon2`) | Argon2d/i/id, v`0x13`, `lanes = parallelism`, `threads = 1` |
 | `ed25519_{public_key,sign,verify}` | `ED25519_keypair_from_seed`, `ED25519_sign`, `ED25519_verify` | Stack-only; see strictness note below |
 | `aes_gcm_{seal,open}_into` | `EVP_AEAD_CTX_seal`, `EVP_AEAD_CTX_open_gather` | 12 B nonce, 16 B tag, `size_t` lengths |
-| `rsa_{public_key,sign,verify}` | `EVP_parse_private_key`, `EVP_DigestSign`, `EVP_DigestVerify` | Strict PKCS#8 DER, `2048..=8192`-bit odd `n`, odd `65537 <= e < 2^33`, PKCS#1 v1.5 and PSS (MGF1 = digest, `salt_len = digest_len`) |
+| `rsa_{public_key,sign,verify}` | `EVP_parse_private_key`, `EVP_DigestSign`, `EVP_DigestVerify` | Strict PKCS#8 DER, `2048..=8192`-bit odd `n`, odd `65537 <= e < 2^33`, PKCS#1 v1.5 and PSS (MGF1 = digest; `.Pss` = digest-length salt, `.PssSalt(n)` = explicit `0..=max`, `.PssMaxSalt` = exact `em_len - h_len - 2` resolved to an explicit length for both sign and verify) |
+| `rsa_prehash_{sign,verify}` | `RSA_sign`, `RSA_verify`, `RSA_sign_pss_mgf1`, `RSA_verify_pss_mgf1` | Precomputed digest length must equal 32/48/64 for SHA-256/384/512; PKCS#1 v1.5 and variable-salt PSS |
 | `p256_{public_key,sign,verify}` | `EC_POINT_mul`, `EC_POINT_oct2point`, `ECDSA_do_{sign,verify}` | SHA-256, 64 B IEEE P1363 `r \|\| s`, on-curve and non-identity check |
+| `p256_prehash_{sign,verify}` | `ECDSA_do_{sign,verify}` | 32 B precomputed digest, 64 B IEEE P1363 `r \|\| s` |
 | `p384_{public_key,sign,verify}` | `EC_POINT_mul`, `EC_POINT_oct2point`, `ECDSA_do_{sign,verify}` | SHA-384, 96 B IEEE P1363 `r \|\| s`, on-curve and non-identity check |
+| `p384_prehash_{sign,verify}` | `ECDSA_do_{sign,verify}` | 48 B precomputed digest, 96 B IEEE P1363 `r \|\| s` |
+| `p521_{public_key,sign,verify}` | `EC_POINT_mul`, `EC_POINT_oct2point`, `ECDSA_do_{sign,verify}` | SHA-512 (64 B digest), 66 B coordinates, 132 B IEEE P1363 `r \|\| s`, on-curve and non-identity check |
+| `p521_prehash_{sign,verify}` | `ECDSA_do_{sign,verify}` | 64 B precomputed digest, 132 B IEEE P1363 `r \|\| s` |
+| `p521_ecdh_into` | `ECDH_compute_key` | Writes the 66 B x-coordinate shared secret into `out`; rejects `out.len() != 66` with `InvalidOutputLength`; validates peer point on curve and not infinity; zeroes `out` on failure and rejects all-zero output |
 
 - **Stateless and thread-safe:** unlike OpenSSL 3, AWS-LC needs no `OSSL_LIB_CTX`, provider
   fetching, or `OPENSSL_CONF` suppression. Every C call clears `ERR_clear_error()` on entry and exit
