@@ -123,9 +123,8 @@ priv fn elab_finish_call(env: Env, mut s: State, move pc: PendingCall) fails { b
                     let want = pc.args_cty.len()
                     let got = args.len()
                     let slots: Vec<TypeArgSlot> = Vec.with_capacity(want)
-                    for _ in 0..got { slots.push(.Fixed) }
-                    for j in got..want {
-                        slots.push(type_arg_slot_of_ty(mut s, pc.args_cty[j]))
+                    for j in 0..want {
+                        slots.push(type_arg_slot_of_deferred_ty(mut s, pc.args_cty[j]))
                     }
                     let dargs: Vec<blood.DiagArg> = if has_open_param_unreachable_from_ret(
                         pc.target.sig, pc.ret, slots.view_of(),
@@ -556,33 +555,96 @@ pub fn elab_join_nodes(env: Env, mut s: State, a: u32, b: u32, rel: Rel, origin:
 priv enum TypeArgSlot {
     Fixed
     Fresh
-    Open {
+    Defaulted {
         priv roots: Vec<blood.UVarId>
     }
+    Open {
+        priv roots: Vec<blood.UVarId>
+        priv hist: Vec<blood.UVarId>
+    }
 }
+
 
 priv fn type_arg_slot_of_ty(mut s: State, ty: blood.TyId) -> TypeArgSlot {
     let roots: Vec<blood.UVarId> = []
     elab_collect_open_roots(mut s, ty, mut roots)
-    if roots.len() == 0 { .Fixed } else { .Open { roots } }
+    if roots.len() == 0 { .Fixed } else { .Open { roots: roots.clone(), hist: roots } }
 }
 
-priv fn type_arg_slots_of_binds(mut s: State, binds: [Bind]) -> Vec<TypeArgSlot> {
+/// Classify a queued deferred-call type argument; a raw `TyNode.Infer` keeps its union-find roots
+/// as history since `InferTable` omits why a variable bound, while surviving roots stay `Open`.
+priv fn type_arg_slot_of_deferred_ty(mut s: State, ty: blood.TyId) -> TypeArgSlot {
+    let slot = type_arg_slot_of_ty(mut s, ty)
+    if !ty_open(mut s, ty) { return slot }
+    let n = s.b.g.types.nodes.len()
+    let hist: Vec<blood.UVarId> = []
+    let seen = TypeVisit { limit: n }
+    let work: Vec<blood.TyId> = [ty]
+    let wi: u64 = 0
+    while wi < work.len() {
+        let k = blood.Ordinal.index(work[wi])
+        wi += 1
+        if k >= n || !type_visit_mark(mut seen, k) { continue }
+        if s.b.g.types.nodes[k] is .Infer { var } {
+            if blood.Ordinal.index(var) >= s.elab.inf.slots.len() { continue }
+            let root = InferTable.find(mut s.elab.inf, var)
+            let ri = blood.Ordinal.index(root)
+            if ri < s.elab.inf.slots.len()
+                && s.elab.inf.slots[ri] is .Bound { ty: bty }
+                && ty_open(mut s, bty)
+            {
+                work.push(bty)
+            } else if !hist.contains(root) {
+                hist.push(root)
+            }
+            continue
+        }
+        let ci: u64 = 0
+        while blood.ty_child_at(s.b.g.types.nodes[k], ci) is .Some(child) {
+            work.push(child)
+            ci += 1
+        }
+    }
+    match slot { .Open { roots } => .Open { roots, hist }, _ => .Defaulted { roots: hist } }
+}
+
+/// Snapshot `binds`; slots closed since `pre` become `Defaulted` with their pre-default roots,
+/// and an `Open` slot keeps those roots as history for propagation.
+priv fn type_arg_slots_of_binds(
+    mut s: State, binds: [Bind], pre: [TypeArgSlot],
+) -> Vec<TypeArgSlot> {
     let out: Vec<TypeArgSlot> = Vec.with_capacity(binds.len())
-    for b in binds {
-        out.push(match b {
+    for i in 0..binds.len() {
+        let now: TypeArgSlot = match binds[i] {
             .Fixed => .Fixed
             .Open => .Fresh
             .Var { var } => type_arg_slot_of_ty(mut s, InferTable.ty_of(s.elab.inf, var))
-        })
+        }
+        match now {
+            .Fixed if i < pre.len() => out.push(match pre[i] {
+                .Open { hist, .. } | .Defaulted { roots: hist } =>
+                    .Defaulted { roots: hist.clone() }
+                .Fresh => .Defaulted { roots: [] }
+                .Fixed => .Fixed
+            }),
+            .Open { roots } if i < pre.len() => {
+                let hist: Vec<blood.UVarId> = match pre[i] {
+                    .Open { hist, .. } => hist.clone(),
+                    .Defaulted { roots } => roots.clone(),
+                    .Fixed | .Fresh => roots.clone(),
+                }
+                out.push(.Open { roots, hist })
+            }
+            other => out.push(other),
+        }
     }
     out
 }
 
-/// Whether any open slot in `slots` cannot be newly constrained by annotating `ret` in `sig`.
-/// Propagates only from open slots (fixed slots carry no new information), closed transitively
-/// over `sig.generics` bounds, fixed-owner bounds mentioning a newly reached open slot, and
-/// shared canonical unbound `UVarId` roots.
+/// Whether any still-open slot in `slots` cannot be newly constrained by annotating `ret`.
+/// A reached slot propagates pre-default roots; an `Open` alias needs all surviving roots known
+/// while a `Defaulted` owner activates on any shared root; bounds flow through reached params
+/// and fixed/defaulted owners mentioning a newly reached one.
 priv fn has_open_param_unreachable_from_ret(
     sig: blood.Sig,
     ret: blood.TyId,
@@ -620,34 +682,37 @@ priv fn has_open_param_unreachable_from_ret(
         if pi >= limit || reached[pi] || slots[pi] is .Fixed { continue }
         reached[pi] = true
         let pidx = pi.to_u32()
-        for b in sig.generics[pi].bounds {
-            work.append_cloned(b.args)
-        }
+        for b in sig.generics[pi].bounds { work.append_cloned(b.args) }
         for fi in 0..limit {
-            if !(slots[fi] is .Fixed) { continue }
+            if !(slots[fi] is .Fixed) && !(slots[fi] is .Defaulted) { continue }
             for b in sig.generics[fi].bounds {
                 if b.args.any({ a => sig_ty_mentions_param(sig.types, a, pidx) }) {
                     work.append_cloned(b.args)
                 }
             }
         }
-        if slots[pi] is .Open { roots } {
-            for r in roots {
-                if !known_roots.contains(r) { known_roots.push(r) }
+        let roots = match slots[pi] {
+            .Open { hist, .. } => hist.view_of(),
+            .Defaulted { roots } => roots.view_of(),
+            .Fixed | .Fresh => continue,
+        }
+        let prev = known_roots.len()
+        for r in roots { if !known_roots.contains(r) { known_roots.push(r) } }
+        if known_roots.len() == prev { continue }
+        for qi in 0..limit {
+            if reached[qi] || queued.contains(qi) { continue }
+            let hit = match slots[qi] {
+                .Open { roots } => roots.len() != 0
+                    && roots.all({ r => known_roots.contains(r) }),
+                .Defaulted { roots } => roots.len() != 0
+                    && roots.any({ r => known_roots.contains(r) }),
+                .Fixed | .Fresh => false,
             }
-            for qi in 0..limit {
-                if !reached[qi]
-                    && slots[qi] is .Open { roots: qroots }
-                    && qroots.len() != 0
-                    && qroots.all({ r => known_roots.contains(r) })
-                {
-                    queued.push(qi)
-                }
-            }
+            if hit { queued.push(qi) }
         }
     }
     for i in 0..limit {
-        if !(slots[i] is .Fixed) && !reached[i] { return true }
+        if (slots[i] is .Fresh || slots[i] is .Open) && !reached[i] { return true }
     }
     false
 }
