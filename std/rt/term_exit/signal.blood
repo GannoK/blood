@@ -10,7 +10,7 @@ namespace std.rt;
 
 @overflow(wrap)
 priv fn te_terminate_with_restore(st: u64, signo: i32, need_restore: bool) needs { TermExitSigSys } {
-    if std.os.target_os() >= 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     let all: std.sys.SigSet = te_sigset_fill()
     let prev: std.sys.SigSet = te_sigset_empty()
     let dummy: std.sys.SigSet = te_sigset_empty()
@@ -113,7 +113,7 @@ priv fn te_drain_atomic_pending_fatal(st: u64) -> i32 {
 
 @overflow(wrap)
 priv fn te_drain_pending_fatal(st: u64, has_orig: bool, orig_lo: u64) -> i32 needs { TermExitSigSys } {
-    if std.os.target_os() >= 2u8 { return 0i32 }
+    if std.os.target() is .Windows | .Wasm { return 0i32 }
     let fatal: i32 = te_drain_atomic_pending_fatal(st)
     if fatal != 0i32 { return fatal }
     let pend: std.sys.SigSet = te_sigset_empty()
@@ -136,7 +136,7 @@ priv fn te_drain_pending_fatal(st: u64, has_orig: bool, orig_lo: u64) -> i32 nee
 
 @overflow(wrap)
 priv fn te_sigpipe_pending_unblocked(has_orig: bool, orig_lo: u64) -> bool needs { TermExitSigSys } {
-    if std.os.target_os() >= 2u8 { return false }
+    if std.os.target() is .Windows | .Wasm { return false }
     if has_orig && te_mask_lo_has(orig_lo, std.os.SIGPIPE) { return false }
     let (ok, handler, flags): (bool, u64, i32) = te_sigaction_query(std.os.SIGPIPE)
     if ok && (flags & TE_SA_SIGINFO) == 0i32 && handler == std.os.SIG_IGN { return false }
@@ -165,7 +165,7 @@ priv fn te_finish_phase_fatal(st: u64, from_phase: i32, signo: i32, need_restore
 @inline
 @overflow(wrap)
 priv fn te_suspend_done_no_winch(st: u64, tstp_dfl: bool, prev_mask: std.sys.SigSet, saved_errno: i32) needs { TermExitSigSys } {
-    if std.os.target_os() >= 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     if tstp_dfl
         && (te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32
             || te_ld_u32(st, TE_OFF_TSTP_DISARMED, std.sync.Ordering.SeqCst) != 0u32
@@ -178,9 +178,51 @@ priv fn te_suspend_done_no_winch(st: u64, tstp_dfl: bool, prev_mask: std.sys.Sig
     te_set_errno(saved_errno)
 }
 
+@derive(Copy)
+priv enum TeReinstallAction {
+    /// A crash or fatal disarm owns teardown; return without releasing `TE_IDLE`.
+    Stop,
+    /// `sigaction` failed; abort resume and fall through to the `TE_IDLE` epilogue.
+    Abort,
+    /// Same as `Abort`, keeping `s` published because the stop restore was incomplete.
+    AbortKeepSnap,
+}
+
+/// Handles a failed `SIGTSTP` handler reinstall after resume in `te_suspend_self`.
+/// Keeps `TE_STOPPED` only when `te_disarm_sigtstp` is handing off to a fatal or crash exit;
+/// a `sigaction` error records a sticky `TE_OFF_RESUME_ERR` so the caller falls through to the
+/// `TE_SUSPENDING -> TE_IDLE` epilogue instead of stranding `te_begin`.
+@overflow(wrap)
+priv fn te_on_reinstall_fail(st: u64, s: u64, install_errno: i32, susp_err: i32, orig_lo: u64) -> TeReinstallAction needs { TermExitSigSys } {
+    if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+        return .Stop
+    }
+    let need_restore = susp_err != 0i32 || te_restore_incomplete(st, s)
+    if te_ld_u32(st, TE_OFF_TSTP_DISARMED, std.sync.Ordering.SeqCst) != 0u32 {
+        let (_, back_stop) = te_cas_i32(st, TE_OFF_PHASE, TE_SUSPENDING, TE_STOPPED)
+        if back_stop {
+            let f_back = te_drain_pending_fatal(st, true, orig_lo)
+            if f_back != 0i32 { te_finish_phase_fatal(st, TE_STOPPED, f_back, need_restore) }
+        }
+        return .Stop
+    }
+    let err = if install_errno != 0i32 { install_errno } else { std.os.EIO }
+    te_st_u32(st, TE_OFF_RESUMED, 0u32, std.sync.Ordering.Release)
+    if te_ld_i32(st, TE_OFF_RESUME_ERR, std.sync.Ordering.Acquire) == 0i32 {
+        te_st_i32(st, TE_OFF_RESUME_ERR, err, std.sync.Ordering.Release)
+    }
+    if need_restore {
+        if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) == 0u32 {
+            te_publish_snap(st, s)
+        }
+        return .AbortKeepSnap
+    }
+    .Abort
+}
+
 @overflow(wrap)
 priv fn te_suspend_self(st: u64, has_orig_in: bool, orig_lo_in: u64) needs { TermExitSigSys } {
-    if std.os.target_os() >= 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     let saved_errno: i32 = te_get_errno()
     let tstp_dfl: bool = false
     let all: std.sys.SigSet = te_sigset_fill_except(std.os.SIGCONT)
@@ -284,23 +326,20 @@ priv fn te_suspend_self(st: u64, has_orig_in: bool, orig_lo_in: u64) needs { Ter
     let replay_err: i32 = 0i32
     if s != 0u64 {
         let sig_addr: u64 = rt_load_u64(st, TE_OFF_ON_SIGNAL_ADDR)
-        if !te_install_sigtstp_guarded(st, sig_addr, TE_SA_SIGINFO, all) {
-            if tstp_dfl {
-                te_ignore_sigtstp()
-                tstp_dfl = false
-            }
-            if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) == 0u32 {
-                let (_, back_stop): (i32, bool) = te_cas_i32(st, TE_OFF_PHASE, TE_SUSPENDING, TE_STOPPED)
-                if back_stop {
-                    let f_back: i32 = te_drain_pending_fatal(st, true, orig_lo)
-                    if f_back != 0i32 { te_finish_phase_fatal(st, TE_STOPPED, f_back, need_stop_restore) }
-                }
-            }
-            te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
-            return
+        let reinstalled = te_install_sigtstp_guarded(st, sig_addr, TE_SA_SIGINFO, all)
+        let install_errno = if reinstalled { 0i32 } else { te_get_errno() }
+        if !reinstalled && tstp_dfl {
+            te_ignore_sigtstp()
         }
         tstp_dfl = false
-        if already_failed {
+        if !reinstalled {
+            let action = te_on_reinstall_fail(st, s, install_errno, susp_err, orig_lo)
+            if action is .Stop {
+                te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+                return
+            }
+            reentered = action is .AbortKeepSnap
+        } else if already_failed {
             if need_stop_restore || te_restore_incomplete(st, s) {
                 if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) == 0u32 {
                     te_publish_snap(st, s)
@@ -550,7 +589,7 @@ priv fn te_dispatch_signal(st: u64, signo: i32, has_orig: bool, orig_lo: u64) ne
 @c_fn("blood_term_on_signal", signal_safe: true)
 @overflow(wrap)
 priv fn te_on_signal(signo: i32, _info: u64, uctx: u64) needs { TermExitSigSys } {
-    if std.os.target_os() >= 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     let st: u64 = te_get_state()
     if st == 0u64 { return }
     let has_orig: bool = uctx != 0u64
@@ -572,7 +611,7 @@ priv fn te_on_signal(signo: i32, _info: u64, uctx: u64) needs { TermExitSigSys }
 @c_fn("blood_term_on_sigcont", signal_safe: true)
 @overflow(wrap)
 priv fn te_on_sigcont(_signo: i32) {
-    if std.os.target_os() >= 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     let st: u64 = te_get_state()
     if st == 0u64 { return }
     let _ = std.rt.atomic_fetch_add_at<u32>(st + TE_OFF_CONT_GEN, 1u32, std.sync.Ordering.SeqCst)
@@ -582,7 +621,7 @@ priv fn te_on_sigcont(_signo: i32) {
 
 @overflow(wrap)
 priv fn te_begin(st: u64) -> bool needs { TermExitSigSys } {
-    if std.os.target_os() >= 2u8 { return false }
+    if std.os.target() is .Windows | .Wasm { return false }
     te_lock(st)
     loop {
         if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
@@ -745,7 +784,7 @@ priv fn te_wait_crash_done(st: u64) needs { TermExitSigSys } {
 /// Async-signal-safe POSIX half of `blood_restore_abnormal_exit_async`.
 @overflow(wrap)
 priv fn te_restore_abnormal_exit_async() needs { TermExitSigSys } {
-    if std.os.target_os() >= 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     let st: u64 = te_get_state()
     if st == 0u64 { return }
     let saved_errno: i32 = te_get_errno()
@@ -772,7 +811,7 @@ priv fn te_restore_abnormal_exit_async() needs { TermExitSigSys } {
         if tty >= 0i32 {
             let attrs: std.sys.TtyMode = te_load_termios(snap, TE_SNAP_ATTRS)
             let tries: i32 = 0i32
-            while tries < 16i32 {
+            while tries < COOKED_EINTR_LIMIT {
                 if TermExitSigSys.tcsetattr(tty, std.os.TCSANOW, attrs) == 0i32 || te_get_errno() != std.os.EINTR {
                     break ()
                 }
@@ -782,7 +821,7 @@ priv fn te_restore_abnormal_exit_async() needs { TermExitSigSys } {
         }
         let out_fd: i32 = te_get_fd(snap, TE_SNAP_OUT_ENC)
         if drained && te_ld_u32(snap, TE_SNAP_VT_RESTORED, std.sync.Ordering.Acquire) == 0u32 {
-            let flags: i32 = TermExitSigSys.fcntl(out_fd, std.os.F_GETFL, 0i32)
+            let flags: i32 = te_fcntl_getfl_retry(out_fd)
             if flags >= 0i32
                 && ((flags & std.os.O_NONBLOCK) != 0i32
                     || TermExitSigSys.fcntl(out_fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK) == 0i32)
@@ -814,7 +853,7 @@ priv fn te_restore_abnormal_exit_async() needs { TermExitSigSys } {
 /// Falls back to the lock-free async path if the mutex is busy or `phase != IDLE`.
 @overflow(wrap)
 priv fn te_restore_abnormal_exit() needs { TermExitSigSys } {
-    if std.os.target_os() >= 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     let st: u64 = te_get_state()
     if st == 0u64 { return }
     if !te_trylock(st) {
@@ -850,7 +889,7 @@ priv fn te_restore_abnormal_exit() needs { TermExitSigSys } {
 /// Keeps the two POSIX signal `@c_fn` callbacks and the two runtime-called abnormal-exit hooks
 /// rooted for `close.blood` (both `@c_symbol` address-of targets and `rt.ll`'s invisible calls).
 priv fn te_root_hooks() {
-    if std.os.target_os() >= 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     if false {
         provide { WinKernelSys, std.rt.WinRtSys, WinTermSym, TermExitSigSys } {
             te_on_signal(0i32, 0u64, 0u64)

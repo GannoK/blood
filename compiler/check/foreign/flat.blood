@@ -16,10 +16,20 @@ priv enum ForeignActiveState { None, ByValueCycle, CoveredByPtr }
 /// callback nesting depth, and pointer-crossing depth so deep/cyclic COM-style vtable graphs
 /// neither exhaust the 16-level by-value nesting budget nor re-walk shared DAG interfaces
 /// exponentially, while distinguishing true by-value cycles from pointer-broken cycles.
-priv struct ForeignWalk { active: Vec<ForeignSeen>, memo: Map<u64, ForeignMemo>, cb_depth: u32, ptr_gen: u32 }
+priv struct ForeignWalk {
+    priv active: Vec<ForeignSeen>,
+    priv memo: Map<u64, ForeignMemo>,
+    priv cb_depth: u32,
+    priv ptr_gen: u32,
+    priv ptr_active: Set<u32>,
+    priv ptr_memo: Set<u32>,
+}
 
 priv fn foreign_walk() -> ForeignWalk {
-    ForeignWalk { active: [], memo: Map.new<u64, ForeignMemo>(), cb_depth: 0, ptr_gen: 0 }
+    ForeignWalk {
+        active: [], memo: Map.new<u64, ForeignMemo>(), cb_depth: 0, ptr_gen: 0,
+        ptr_active: Set.new<u32>(), ptr_memo: Set.new<u32>(),
+    }
 }
 
 priv fn foreign_seen_key(row: u32, flow: ForeignFlow) -> u64 {
@@ -250,21 +260,29 @@ priv fn flat_class_at_seen(env: blood.Sigs, row: u32, types: blood.Types, ty: bl
     match types.nodes[blood.Ordinal.index(ty)] {
         blood.TyNode.Int { .. } | blood.TyNode.Float { .. } => FlatClass.BitExact
         blood.TyNode.Bool => FlatClass.Flat
-        .Array { elem, .. } => match foreign_deeper(depth) { .Some(value) => flat_class_at_seen(env, row, types, elem, value, flow, mut seen), _ => .BloodOnly }
+        .Array { elem, .. } => match compiler.foreign_deeper(depth) {
+            .Some(value) => flat_class_at_seen(env, row, types, elem, value, flow, mut seen)
+            .None => .BloodOnly
+        }
         blood.TyNode.Simd { lane, width } => {
             // Wider vectors have target-dependent C alignment, while Blood caps it at 16 bytes.
-            if foreign_deeper(depth) is .None || blood.Ordinal.index(lane) >= types.nodes.len() { return FlatClass.BloodOnly }
-            if width != 2 && width != 4 && width != 8 && width != 16 { return FlatClass.BloodOnly }
-            match types.nodes[blood.Ordinal.index(lane)] {
-                blood.TyNode.Int { bits, .. } | blood.TyNode.Float { bits } if bits.to_u64() * width.to_u64() <= 128 => FlatClass.BitExact
-                _ => FlatClass.BloodOnly
+            let lane_idx = blood.Ordinal.index(lane)
+            if compiler.foreign_deeper(depth) is .None || lane_idx >= types.nodes.len() {
+                return .BloodOnly
+            }
+            match types.nodes[lane_idx] {
+                .Int { bits, .. } | .Float { bits }
+                    if compiler.c_simd_bits_ok(bits.to_u64(), width) => .BitExact
+                _ => .BloodOnly
             }
         }
         blood.TyNode.Named { slot, args } => match flat_target(env, row, slot) {
             .Some(value) if args.len() == 1 && foreign_typed_ptr(env, value) => {
                 let elem_ty: blood.TyId = args[0]
-                if foreign_data_ptr(env, value) && foreign_cb_node(types, elem_ty) is .Some { return FlatClass.BloodOnly }
-                match foreign_deeper(depth) {
+                if foreign_data_ptr(env, value) && foreign_cb_node(types, elem_ty) is .Some {
+                    return .BloodOnly
+                }
+                match compiler.foreign_deeper(depth) {
                     .Some(next) => if !flat_linear(env, value) && foreign_c_names_at_seen(env, row, types, elem_ty, next, mut seen) { FlatClass.CPtrSafe } else { FlatClass.BloodOnly }
                     .None => FlatClass.BloodOnly
                 }
@@ -306,7 +324,9 @@ priv fn flat_fields_widest(env: blood.Sigs, row: u32, types: blood.Types, fields
 }
 
 priv fn flat_row_seen(env: blood.Sigs, row: u32, depth: u32, flow: ForeignFlow, mut seen: ForeignWalk) -> FlatClass {
-    if row.to_u64() >= env.sig_count() || foreign_deeper(depth) is .None { return FlatClass.BloodOnly }
+    if row.to_u64() >= env.sig_count() || compiler.foreign_deeper(depth) is .None {
+        return .BloodOnly
+    }
     // A cycle that never crossed a C pointer has infinite size; a cycle across a pointer closes
     // once an enclosing frame already validates `(row, flow)` at `depth` or deeper.
     match foreign_active_state(seen.active, row, flow, depth, seen.ptr_gen) {
@@ -317,21 +337,27 @@ priv fn flat_row_seen(env: blood.Sigs, row: u32, depth: u32, flow: ForeignFlow, 
     if foreign_target_int(env, row) is Option.Some { return FlatClass.Flat }
     if foreign_invalid_target_int(env, row) { return FlatClass.BloodOnly }
     let sig = env.sig_view(row.to_u64())
-    if foreign_handle(env, row) { return if flat_linear(env, row) { FlatClass.BloodOnly } else { FlatClass.CPtrSafe } }
+    if foreign_direct_handle(env, row) {
+        return if flat_linear(env, row) { FlatClass.BloodOnly } else { FlatClass.CPtrSafe }
+    }
     if sig.generics.len() != 0 { return FlatClass.BloodOnly }
     match sig.node {
         blood.SigNode.Refined { base } => match flow {
             ForeignFlow.FromC => FlatClass.BloodOnly
             ForeignFlow.ToC => flat_wider(FlatClass.CPtrSafe, flat_class_at_seen(env, row, sig.types, base, depth, flow, mut seen))
         }
-        blood.SigNode.Struct { fields, ownership, repr } => {
+        blood.SigNode.Struct { fields, ownership, repr, sealed } => {
             if ownership.is_linear() || repr is blood.StructRepr.Default || fields.len() == 0 { return FlatClass.BloodOnly }
-            if repr is blood.StructRepr.Transparent && !foreign_transparent(env, row) { return FlatClass.BloodOnly }
+            if repr is blood.StructRepr.Transparent
+                && (!foreign_transparent(env, row) || foreign_refined_transparent_handle(env, row))
+            {
+                return FlatClass.BloodOnly
+            }
             let key = foreign_seen_key(row, flow)
             if seen.memo.get_view(key) is .Some(m) && depth <= m.depth { return m.flat }
             let frame = ForeignSeen { row, flow, depth, ptr_gen: seen.ptr_gen }
             seen.active.push(frame); let prev_cb = seen.cb_depth; seen.cb_depth = 0
-            let init = if (for f in fields { if f.private { break true } } else { false }) { FlatClass.Flat } else { FlatClass.BitExact }
+            let init = if sealed || (for f in fields { if f.private { break true } } else { false }) { FlatClass.Flat } else { FlatClass.BitExact }
             let widest = flat_fields_widest(env, row, sig.types, fields, depth, flow, init, mut seen)
             seen.cb_depth = prev_cb; let _ = seen.active.pop() ?? frame
             if !flat_record_crosses(widest) { return FlatClass.BloodOnly }
@@ -356,7 +382,7 @@ priv fn flat_row_seen(env: blood.Sigs, row: u32, depth: u32, flow: ForeignFlow, 
                 foreign_memo_put(mut seen, key, depth, widest)
                 widest
             }
-            ForeignEnumKind.None => FlatClass.BloodOnly
+            .OveralignedFieldless | .None => .BloodOnly
         }
         _ => FlatClass.BloodOnly
     }
@@ -369,8 +395,8 @@ priv fn flat_exact_repr(r: blood.StructRepr) -> bool {
 
 /// Whether reading field type `ty` of a `@repr(C, union)` is a plain bit reinterpretation: every
 /// bit pattern of its bytes is a value of it (`BitExact`: fixed-width numbers, vectors, arrays and
-/// unpadded records of them with no `priv` fields). Any other member (a `bool`, an enum, a `Ptr<T>`
-/// or handle, a padded record, or a sealed record with a `priv` field) is read only under
+/// unsealed, unpadded records of them with no `priv` fields). Any other member (a `bool`, an enum,
+/// a `Ptr<T>` or handle, a padded record, or a `@sealed` or `priv`-field record) is read only under
 /// `needs { std.Unsafe }`: which member C last wrote is C's to know.
 pub fn union_field_exact(env: blood.Sigs, row: u32, types: blood.Types, ty: blood.TyId) -> bool {
     flat_class_at(env, row, types, ty, 0, ForeignFlow.FromC) == FlatClass.BitExact
@@ -413,5 +439,68 @@ priv fn foreign_is(env: blood.Sigs, row: u32, ty: blood.TyId, want: blood.TyNode
 /// The row a slot path in the table at `row` names, following that definition's own edges.
 priv fn foreign_row(env: blood.Sigs, row: u32, path: blood.SlotPath) -> Option<u32> {
     if row == std.u32.MAX { Option<u32>.None } else { c_abi_row(env, row, path) }
+}
+
+/// Exact, order-independent O(V + E) check for whether a flat C element type `root_ty` (already
+/// admitted by `flat_elem_crosses(..., true)`) contains a `bool` or enum tag that C writes would
+/// need validated, matching `compiler.has_foreign_tags` on BIR (every flat enum has an explicit
+/// integer or C repr so it is never niche-encoded; `@repr(C, union)` holds no checked tag; invalid
+/// ids, unresolved slots, and unexpected nodes fail closed).
+priv fn foreign_has_tags(env: blood.Sigs, root_row: u32, root_types: blood.Types, root_ty: blood.TyId) -> bool {
+    let root_idx = blood.Ordinal.index(root_ty)
+    if root_idx >= root_types.nodes.len() { return true }
+    match root_types.nodes[root_idx] {
+        .Int | .Float => return false
+        .Bool => return true
+        _ => ()
+    }
+    let seen_rows = Set.new<u32>()
+    let visited = Set.new<ForeignTiAt>()
+    let work: Vec<ForeignTiAt> = [ForeignTiAt { arena: 0u64, ty: root_idx }]
+    while work.len() > 0 {
+        let at = work.pop() ?? break
+        if !visited.insert(at) { continue }
+        let row = if at.arena == 0u64 { root_row } else { (at.arena - 1u64).to_u32() }
+        if at.arena == 0u64 {
+            if foreign_has_tags_step(env, row, root_types.nodes, at, mut seen_rows, mut work) { return true }
+        } else {
+            let sig = env.sig_view(at.arena - 1u64)
+            if foreign_has_tags_step(env, row, sig.types.nodes, at, mut seen_rows, mut work) { return true }
+        }
+    }
+    false
+}
+
+priv fn foreign_has_tags_step(env: blood.Sigs, row: u32, nodes: Vec<blood.TyNode>, at: ForeignTiAt, mut seen_rows: Set<u32>, mut work: Vec<ForeignTiAt>) -> bool {
+    if at.ty >= nodes.len() { return true }
+    match nodes[at.ty] {
+        .Int | .Float => false
+        .Bool => true
+        .Simd { lane, .. } => {
+            work.push(ForeignTiAt { arena: at.arena, ty: blood.Ordinal.index(lane) })
+            false
+        }
+        .Array { elem, len } => {
+            if len != 0 { work.push(ForeignTiAt { arena: at.arena, ty: blood.Ordinal.index(elem) }) }
+            false
+        }
+        .Named { slot, args } => {
+            if args.len() != 0 { return true }
+            let .Some(target) = flat_target(env, row, slot) else { return true }
+            if target.to_u64() >= env.sig_count() { return true }
+            if !seen_rows.insert(target) { return false }
+            let target_sig = env.sig_view(target.to_u64())
+            if target_sig.generics.len() != 0 { return true }
+            if target_sig.node is .Struct { repr, fields, .. } {
+                if !(repr is .Union) {
+                    let next_arena = target.to_u64() + 1u64
+                    for f in fields { work.push(ForeignTiAt { arena: next_arena, ty: blood.Ordinal.index(f.ty) }) }
+                }
+                return false
+            }
+            true
+        }
+        _ => true
+    }
 }
 

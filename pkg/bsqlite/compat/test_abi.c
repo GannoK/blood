@@ -358,20 +358,6 @@ int main(int argc, char **argv) {
 #include "blood_sqlite.h"
 #include "bsqlite_ext.h"
 
-extern int32_t bsqlite_trusted_schema(uint64_t db, int32_t val, uint32_t force_expire, uint32_t *out);
-extern int32_t bsqlite_prepare_next_quiet(uint64_t db, const uint8_t *sql_ptr, size_t sql_len,
-                                          uint32_t expire, uint64_t *stmt, uint64_t *tail,
-                                          uint32_t *is_empty);
-extern int32_t bsqlite_drain_rows(uint64_t stmt, uint32_t ncol, uint32_t max_rows, uint32_t advance,
-                                  uint8_t *tags_ptr, size_t tags_len,
-                                  uint64_t *vals_ptr, size_t vals_len,
-                                  uint8_t *bytes_ptr, size_t bytes_len,
-                                  uint32_t *out_rows, uint32_t *out_bytes, int32_t *out_status);
-extern int32_t bsqlite_bind_and_step(uint64_t stmt, uint32_t flags,
-                                     const uint8_t *binds_ptr, size_t binds_len,
-                                     uint32_t *out_applied);
-extern int32_t bsqlite_format_real(uint64_t bits, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
-extern int32_t bsqlite_parse_real(const uint8_t *bytes_ptr, size_t bytes_len, double *out);
 void *bs_test_calloc(size_t nmemb, size_t size);
 
 #include <sqlite3.h>
@@ -649,6 +635,7 @@ int32_t bsqlite_total_changes(uint64_t d, int64_t *v) { (void)d; *v = 0; return 
 int32_t bsqlite_last_insert_rowid(uint64_t d, int64_t *v) { (void)d; *v = 0; return BSQLITE_OK; }
 int32_t bsqlite_set_clock_ns(uint64_t d, int64_t w, int32_t z) { (void)d; (void)w; (void)z; return BSQLITE_OK; }
 int32_t bsqlite_set_real_clock(uint64_t d, uint32_t e) { (void)d; (void)e; return g_mock_real_clock_rc; }
+int32_t bsqlite_set_random_seed(uint64_t d, const uint8_t *p, size_t n) { (void)d; (void)p; return n == 32 ? BSQLITE_OK : BSQLITE_MISUSE; }
 int32_t bsqlite_bind_parameter_name(uint64_t s, uint32_t i, uint8_t *o, size_t n, uint64_t *need) { (void)s; (void)i; (void)o; (void)n; *need = 0; return BSQLITE_OK; }
 int32_t bsqlite_bind_parameter_index(uint64_t s, const uint8_t *p, size_t n, uint32_t *idx) { (void)s; (void)p; (void)n; *idx = 0; return BSQLITE_OK; }
 int32_t bsqlite_export_db(uint64_t d, uint8_t *o, size_t n, uint64_t *need) { (void)d; (void)o; (void)n; *need = 0; return BSQLITE_OK; }
@@ -1006,7 +993,7 @@ int32_t bsqlite_bind_and_step(uint64_t stmt, uint32_t flags,
         return BSQLITE_OK;
     }
     if (g_mock_bas_mode == 6) {
-        *out_applied = rflag | (count > 0u ? 1u : 0u);
+        *out_applied = rflag | rb | (count > 0u ? 1u : 0u);
         return BSQLITE_LIMIT;
     }
     if (g_mock_bas_mode == 7) {
@@ -1028,7 +1015,8 @@ int32_t bsqlite_bind_and_step(uint64_t stmt, uint32_t flags,
     if (g_mock_stale && want_step) return BSQLITE_BUSY;
     if (want_step && g_file_busy_left > 0) {
         g_file_busy_left--;
-        *out_applied = rflag | count;
+        *out_applied = rflag | rb | count;
+        if (rb) g_mock_bas_rebound = 0;
         return BSQLITE_FILE_BUSY;
     }
     if (!want_step) {
@@ -3411,8 +3399,43 @@ int main(void) {
                 CHECK_EQ_INT(sqlite3_column_count(mst), 9);
                 CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
             }
-            CHECK_EQ_INT(sqlite3_finalize(mst), SQLITE_OK);
-            CHECK_EQ_INT(sqlite3_close(mdb), SQLITE_OK);
+            /* Pending-bind error (before BS_FLAG_POISONED) + OOM keeps error and latches DIRTY. */
+            int prev_nc = sqlite3_column_count(mst);
+            CHECK_EQ_INT(sqlite3_bind_int64(mst, 1, 1), SQLITE_OK);
+            g_mock_bas_mode = 6; g_mock_bas_rebound = 1; g_mock_ncol = 10u; g_mock_calloc_fail_next = 1;
+            CHECK_EQ_INT(sqlite3_step(mst), SQLITE_TOOBIG);
+            if (mmodes[i] == SQLITE_OPEN_NOMUTEX) CHECK_EQ_INT((int)g_mock_bas_last_count, 1);
+            CHECK_EQ_INT(sqlite3_errcode(mdb), SQLITE_TOOBIG);
+            CHECK_EQ_INT(sqlite3_column_count(mst), prev_nc);
+            g_mock_bas_mode = 0; g_mock_bas_rebound = 0;
+            CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+            CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+            CHECK_EQ_INT(sqlite3_column_count(mst), 10);
+            CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+            /* Normal step error refreshes, preserves error, and stays armed without reset. */
+            g_mock_bas_mode = 6; g_mock_bas_rebound = 1; g_mock_ncol = 4u;
+            CHECK_EQ_INT(sqlite3_step(mst), SQLITE_TOOBIG);
+            CHECK_EQ_INT(sqlite3_errcode(mdb), SQLITE_TOOBIG);
+            CHECK_EQ_INT(sqlite3_column_count(mst), 4);
+            g_mock_bas_mode = 0; g_mock_ncol = 5u;
+            CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+            CHECK_EQ_INT(sqlite3_column_count(mst), 5);
+            g_mock_bas_rebound = 0;
+            CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+            /* BSQLITE_FILE_BUSY + REBOUND syncs before busy_handler (even if it interrupts). */
+            int bcalls = 0;
+            CHECK_EQ_INT(sqlite3_busy_handler(mdb, mock_busy_cb, &bcalls), SQLITE_OK);
+            g_busy_interrupt_db = mdb; g_file_busy_left = 1; g_mock_bas_rebound = 1; g_mock_ncol = 2u;
+            CHECK_EQ_INT(sqlite3_step(mst), SQLITE_INTERRUPT);
+            g_busy_interrupt_db = NULL; CHECK_EQ_INT(bcalls, 1);
+            CHECK_EQ_INT(sqlite3_column_count(mst), 2);
+            CHECK_EQ_INT(sqlite3_busy_handler(mdb, NULL, NULL), SQLITE_OK);
+            CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+            /* TRAP_STMT_INFO during error-path refresh returns SQLITE_INTERNAL and traps db. */
+            g_mock_bas_mode = 6; g_mock_bas_rebound = 1; g_trap = TRAP_STMT_INFO;
+            CHECK_EQ_INT(sqlite3_step(mst), SQLITE_INTERNAL);
+            g_mock_bas_mode = 0; g_mock_bas_rebound = 0; g_trap = TRAP_NONE;
+            check_trapped_latched(mdb, mst);
         }
 
         /* TRAP_COL_NAME after same-width rebound (dropped lazily on step) latches db->trapped. */
@@ -3500,6 +3523,37 @@ int main(void) {
  * ========================================================================= */
 
 #include <sqlite3.h>
+
+static char g_tmp_db_dir[512];
+static int g_tmp_db_atexit = 0;
+
+static void cleanup_temp_db(void) {
+    if (!g_tmp_db_dir[0]) return;
+    static const char *const suf[] = { "", "-wal", "-shm", "-journal" };
+    char p[544];
+    for (size_t i = 0; i < sizeof(suf) / sizeof(suf[0]); i++) {
+        snprintf(p, sizeof(p), "%s/t.db%s", g_tmp_db_dir, suf[i]);
+        (void)unlink(p);
+    }
+    (void)rmdir(g_tmp_db_dir);
+    g_tmp_db_dir[0] = '\0';
+}
+
+static void make_temp_db(char *path, size_t cap) {
+    CHECK(!g_tmp_db_dir[0]);
+    if (!g_tmp_db_atexit) { (void)atexit(cleanup_temp_db); g_tmp_db_atexit = 1; }
+    const char *base = getenv("TMPDIR");
+    if (!base || !base[0]) base = "/tmp";
+    size_t blen = strlen(base);
+    while (blen > 0 && base[blen - 1] == '/') blen--;
+    char dir[sizeof(g_tmp_db_dir)]; CHECK(blen < sizeof(dir));
+    int n = snprintf(dir, sizeof(dir), "%.*s/bsqlite_abi_XXXXXX", (int)blen, base);
+    CHECK(n > 0 && (size_t)n < sizeof(dir));
+    CHECK(mkdtemp(dir) != NULL);
+    memcpy(g_tmp_db_dir, dir, (size_t)n + 1);
+    n = snprintf(path, cap, "%s/t.db", g_tmp_db_dir);
+    CHECK(n > 0 && (size_t)n < cap);
+}
 
 static int g_del_count = 0;
 static void *g_del_last = NULL;
@@ -4340,12 +4394,14 @@ extern int sqlite3_set_errmsg(sqlite3 *db, int errcode, const char *zErrMsg);
 
 static int g_log_count = 0;
 static int g_log_last_code = 0;
-static char g_log_last_msg[256];
+static size_t g_log_last_len = 0;
+static char g_log_last_msg[2048];
 
 static void test_log_cb(void *arg, int code, const char *msg) {
     int *tag = (int *)arg;
     if (tag && *tag == 77) g_log_count++;
     g_log_last_code = code;
+    g_log_last_len = msg ? strlen(msg) : 0;
     snprintf(g_log_last_msg, sizeof(g_log_last_msg), "%s", msg ? msg : "");
 }
 
@@ -4674,6 +4730,89 @@ static void test_introspection_and_config(void) {
     CHECK_EQ_INT(g_log_count, 1);
     CHECK_EQ_INT(g_log_last_code, SQLITE_WARNING);
     CHECK(strcmp(g_log_last_msg, "hello bsqlite 7") == 0);
+
+    /* SQLite-specific format specifiers, NULL strings, %z ownership, and truncation. */
+    sqlite3_log(SQLITE_ERROR, "table=%Q row=%d msg=%s", "users", 42, "locked");
+    CHECK_EQ_INT(g_log_last_code, SQLITE_ERROR);
+    CHECK(strcmp(g_log_last_msg, "table='users' row=42 msg=locked") == 0);
+
+    sqlite3_log(SQLITE_NOTICE, "q=%q Q=%Q w=%w", "a'b", "c'd", "e\"f");
+    CHECK(strcmp(g_log_last_msg, "q=a''b Q='c''d' w=e\"\"f") == 0);
+
+    sqlite3_log(SQLITE_NOTICE, "s=[%s] q=%q Q=%Q w=%w j=[%j] J=%J z=[%z] n=%d",
+                (const char *)NULL, (const char *)NULL, (const char *)NULL,
+                (const char *)NULL, (const char *)NULL, (const char *)NULL,
+                (char *)NULL, 9);
+    CHECK(strcmp(g_log_last_msg, "s=[] q=(NULL) Q=NULL w=(NULL) j=[] J=null z=[] n=9") == 0);
+    sqlite3_log(SQLITE_NOTICE, "%.2J %.2q %.2Q",
+                (const char *)NULL, (const char *)NULL, (const char *)NULL);
+    CHECK(strcmp(g_log_last_msg, "null (N NU") == 0);
+
+    sqlite3_log(SQLITE_NOTICE, "j=%j J=%J r=%r,%r,%r,%r pct=%%",
+                "a\"b\nc\x01", "x\\y", 1, 2, 3, 11);
+    CHECK(strcmp(g_log_last_msg, "j=a\\\"b\\nc\\u0001 J=\"x\\\\y\" r=1st,2nd,3rd,11th pct=%") == 0);
+
+    sqlite3_log(SQLITE_NOTICE, "prec=%.3s %.3q %.3Q w=[%5s][%-5s] hex=%04x ll=%lld f=%.2f",
+                "abcdef", "a'bcdef", "a'bcdef", "hi", "hi", 0x2a, -1234567890123LL, 1.5);
+    CHECK(strcmp(g_log_last_msg, "prec=abc a''b 'a''b' w=[   hi][hi   ] hex=002a ll=-1234567890123 f=1.50") == 0);
+
+    {
+        sqlite3_int64 mem_before = sqlite3_memory_used();
+        char *dyn = (char *)sqlite3_malloc(16);
+        CHECK(dyn != NULL);
+        memcpy(dyn, "owned", 6);
+        sqlite3_log(SQLITE_NOTICE, "z=%zdone %d", dyn, 5);
+        CHECK(strcmp(g_log_last_msg, "z=owneddone 5") == 0);
+        CHECK(sqlite3_memory_used() == mem_before);
+
+        /* Truncation stays NUL-terminated at 1023 bytes and still frees trailing %z. */
+        char long_s[1500];
+        memset(long_s, 'x', sizeof(long_s) - 1u);
+        long_s[sizeof(long_s) - 1u] = '\0';
+        char *dyn_tail = (char *)sqlite3_malloc(16);
+        CHECK(dyn_tail != NULL);
+        memcpy(dyn_tail, "tail", 5);
+        sqlite3_log(SQLITE_NOTICE, "%s %z", long_s, dyn_tail);
+        CHECK_EQ_INT((int)g_log_last_len, 1023);
+        CHECK(g_log_last_msg[0] == 'x' && g_log_last_msg[1022] == 'x' && g_log_last_msg[1023] == '\0');
+        CHECK(sqlite3_memory_used() == mem_before);
+    }
+
+    /* Trailing bare % is kept; incomplete, unknown, and unsupported length specs stop. */
+    sqlite3_log(SQLITE_NOTICE, "head%");
+    CHECK(strcmp(g_log_last_msg, "head%") == 0);
+    sqlite3_log(SQLITE_NOTICE, "head%5");
+    CHECK(strcmp(g_log_last_msg, "head") == 0);
+    sqlite3_log(SQLITE_NOTICE, "head%Ztail");
+    CHECK(strcmp(g_log_last_msg, "head") == 0);
+    sqlite3_log(SQLITE_NOTICE, "head%Ftail", 1.5);
+    CHECK(strcmp(g_log_last_msg, "head") == 0);
+    sqlite3_log(SQLITE_NOTICE, "head%Ld");
+    CHECK(strcmp(g_log_last_msg, "head") == 0);
+    sqlite3_log(SQLITE_NOTICE, "head%Lztail");
+    CHECK(strcmp(g_log_last_msg, "head") == 0);
+    sqlite3_log(SQLITE_NOTICE, "head%hd");
+    CHECK(strcmp(g_log_last_msg, "head") == 0);
+
+    /* Edge cases: %*p width 0, %n, INT_MIN width, negative .* precision, LLONG_MIN %llr. */
+    {
+        int sentinel = 1234;
+        char want_p[64];
+        snprintf(want_p, sizeof(want_p), "%p", (void *)&sentinel);
+        sqlite3_log(SQLITE_NOTICE, "%*p", 0, (void *)&sentinel);
+        CHECK(strcmp(g_log_last_msg, want_p) == 0);
+        sqlite3_log(SQLITE_NOTICE, "ab%ncd", &sentinel);
+        CHECK(strcmp(g_log_last_msg, "ab") == 0);
+        CHECK_EQ_INT(sentinel, 1234);
+        sqlite3_log(SQLITE_NOTICE, "%*s", INT_MIN, "hi");
+        CHECK_EQ_INT((int)g_log_last_len, 2);
+        CHECK(strcmp(g_log_last_msg, "hi") == 0);
+        const char raw[3] = { 'a', 'b', 'c' };
+        sqlite3_log(SQLITE_NOTICE, "%.*s", -2, raw);
+        CHECK(strcmp(g_log_last_msg, "ab") == 0);
+        sqlite3_log(SQLITE_NOTICE, "%llr", LLONG_MIN);
+        CHECK(strcmp(g_log_last_msg, "-9223372036854775808th") == 0);
+    }
 
     /* SQLITE_CONFIG_LOG is allowed anytime (even while initialized). */
     CHECK_EQ_INT(sqlite3_config(SQLITE_CONFIG_LOG, NULL, NULL), SQLITE_OK);
@@ -6255,15 +6394,10 @@ static void test_batch_drain_mode(int mutex_flag) {
 
     /* 12. WAL file DB: batched scan + interleaved DML + close_v2 while paused mid-batch. */
     {
-        char wpath[256];
-        char wwal[264];
-        char wshm[264];
-        snprintf(wpath, sizeof(wpath), "/tmp/bsqlite_batch_wal_%d_%d.db", (int)getpid(), mutex_flag);
-        snprintf(wwal, sizeof(wwal), "%s-wal", wpath);
-        snprintf(wshm, sizeof(wshm), "%s-shm", wpath);
-        unlink(wpath); unlink(wwal); unlink(wshm);
+        char wpath[544];
+        make_temp_db(wpath, sizeof(wpath));
         sqlite3 *wdb = NULL;
-        CHECK_EQ_INT(sqlite3_open_v2(wpath, &wdb, flags, NULL), SQLITE_OK);
+        CHECK_EQ_INT(sqlite3_open_v2(wpath, &wdb, flags | SQLITE_OPEN_NOFOLLOW, NULL), SQLITE_OK);
         CHECK_EQ_INT(sqlite3_exec(wdb, "PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE wt(id INTEGER PRIMARY KEY, v INTEGER);", NULL, NULL, NULL), SQLITE_OK);
         CHECK_EQ_INT(sqlite3_exec(wdb, "BEGIN", NULL, NULL, NULL), SQLITE_OK);
         sqlite3_stmt *wi = NULL;
@@ -6326,7 +6460,7 @@ static void test_batch_drain_mode(int mutex_flag) {
         CHECK_EQ_INT(sqlite3_step(ws), SQLITE_ROW);
         CHECK_EQ_INT(sqlite3_close_v2(wdb), SQLITE_OK);
         CHECK_EQ_INT(sqlite3_finalize(ws), SQLITE_OK);
-        unlink(wpath); unlink(wwal); unlink(wshm);
+        cleanup_temp_db();
     }
 
     /* 13. Materialized batch (.Flat and .Stored) schema revalidation on write-epoch changes. */
@@ -7845,14 +7979,9 @@ static void test_get_autocommit(void) {
     CHECK_EQ_INT(sqlite3_close(db), SQLITE_OK);
 
     /* File-backed DELETE and WAL modes, plus read-only reopen. */
-    char path[160];
-    char side[180];
+    char path[544];
     for (int wal = 0; wal <= 1; wal++) {
-        snprintf(path, sizeof(path), "/tmp/bsqlite_ac_%d_%d.db", (int)getpid(), wal);
-        (void)unlink(path);
-        snprintf(side, sizeof(side), "%s-wal", path); (void)unlink(side);
-        snprintf(side, sizeof(side), "%s-shm", path); (void)unlink(side);
-        snprintf(side, sizeof(side), "%s-journal", path); (void)unlink(side);
+        make_temp_db(path, sizeof(path));
 
         CHECK_EQ_INT(sqlite3_open(path, &db), SQLITE_OK);
         if (wal) {
@@ -7884,10 +8013,7 @@ static void test_get_autocommit(void) {
         CHECK_EQ_INT(sqlite3_get_autocommit(ro), 1);
         CHECK_EQ_INT(sqlite3_close(ro), SQLITE_OK);
 
-        snprintf(side, sizeof(side), "%s-wal", path); (void)unlink(side);
-        snprintf(side, sizeof(side), "%s-shm", path); (void)unlink(side);
-        snprintf(side, sizeof(side), "%s-journal", path); (void)unlink(side);
-        (void)unlink(path);
+        cleanup_temp_db();
     }
 }
 
@@ -8181,12 +8307,11 @@ static void test_pull_index_drain(void) {
 
     /* 2. File-backed RO (.Window) + RW index range scan, re-bind, DESC, NULL bounds,
      *    mid-batch index DML, ALTER TABLE / DROP TABLE mid-batch. */
-    char path[160];
-    snprintf(path, sizeof(path), "/tmp/bsqlite_tpd_%d.db", (int)getpid());
-    (void)unlink(path);
+    char path[544];
+    make_temp_db(path, sizeof(path));
     sqlite3 *db = NULL;
     CHECK_EQ_INT(sqlite3_open_v2(path, &db,
-        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, NULL), SQLITE_OK);
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW, NULL), SQLITE_OK);
     CHECK_EQ_INT(sqlite3_exec(db,
         "PRAGMA page_size = 4096;"
         "CREATE TABLE comp(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT);"
@@ -8347,7 +8472,7 @@ static void test_pull_index_drain(void) {
     CHECK_EQ_INT(sqlite3_finalize(st), SQLITE_OK);
     CHECK_EQ_INT(sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL), SQLITE_OK);
     CHECK_EQ_INT(sqlite3_close(db), SQLITE_OK);
-    (void)unlink(path);
+    cleanup_temp_db();
 }
 static void test_w11_eager_done_and_batch_step(void) {
     sqlite3 *db = NULL;
@@ -8867,6 +8992,28 @@ static void run_schema_rebind_case(int mutex_flag) {
     CHECK_EQ_INT(sqlite3_column_int(s, 9), 99);
     CHECK_EQ_INT(sqlite3_reset(s), SQLITE_OK);
 
+    /* Failed step after rebind (before any error sets BS_FLAG_POISONED) refreshes metadata. */
+    sqlite3_stmt *rf = NULL;
+    CHECK_EQ_INT(sqlite3_exec(db, "CREATE TABLE rf(id INTEGER PRIMARY KEY, a TEXT, b INT);"
+        " INSERT INTO rf VALUES(1, 'x', 10);", NULL, NULL, NULL), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_prepare_v2(db, "INSERT INTO rf(id) VALUES(?1) RETURNING *", -1, &rf, NULL), SQLITE_OK);
+    check_col_str(sqlite3_column_name(rf, 0), "id"); check_col_str(sqlite3_column_name(rf, 2), "b");
+    CHECK_EQ_INT(sqlite3_exec(db, "DROP TABLE rf; CREATE TABLE rf(id INTEGER PRIMARY KEY, z REAL);"
+        " INSERT INTO rf VALUES(1, 2.5);", NULL, NULL, NULL), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_bind_int(rf, 1, 1), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_step(rf), SQLITE_CONSTRAINT);
+    CHECK_EQ_INT(sqlite3_column_count(rf), 2);
+    check_col_str(sqlite3_column_name(rf, 1), "z"); check_col_str(sqlite3_column_decltype(rf, 1), "REAL");
+    CHECK(sqlite3_column_name(rf, 2) == NULL);
+    CHECK_EQ_INT(sqlite3_errcode(db), SQLITE_CONSTRAINT);
+    CHECK_EQ_INT(sqlite3_reset(rf), SQLITE_CONSTRAINT);
+    CHECK_EQ_INT(sqlite3_exec(db, "ALTER TABLE rf ADD COLUMN w BLOB;", NULL, NULL, NULL), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_step(rf), SQLITE_CONSTRAINT);
+    CHECK_EQ_INT(sqlite3_column_count(rf), 3);
+    check_col_str(sqlite3_column_name(rf, 2), "w"); check_col_str(sqlite3_column_decltype(rf, 2), "BLOB");
+    CHECK_EQ_INT(sqlite3_errcode(db), SQLITE_CONSTRAINT);
+    CHECK_EQ_INT(sqlite3_finalize(rf), SQLITE_CONSTRAINT);
+
     /* DROP TABLE -> step error -> reset (returns error) -> recreate -> step succeeds. */
     CHECK_EQ_INT(sqlite3_exec(db, "DROP TABLE fruit;", NULL, NULL, NULL), SQLITE_OK);
     CHECK_EQ_INT(sqlite3_step(s), SQLITE_ERROR);
@@ -9134,16 +9281,12 @@ static void test_schema_rebind_meta(void) {
     run_schema_rebind_case(SQLITE_OPEN_NOMUTEX);
 
     /* Cross-connection DDL on a file DB (c1 write_epoch unchanged; tests batch fallback). */
-    char path[128], side[140];
-    snprintf(path, sizeof(path), "/tmp/bsqlite_rebind_meta_%d.db", (int)getpid());
-    (void)unlink(path);
-    snprintf(side, sizeof(side), "%s-wal", path); (void)unlink(side);
-    snprintf(side, sizeof(side), "%s-shm", path); (void)unlink(side);
-    snprintf(side, sizeof(side), "%s-journal", path); (void)unlink(side);
+    char path[544];
+    make_temp_db(path, sizeof(path));
 
     sqlite3 *c1 = NULL, *c2 = NULL;
     sqlite3_stmt *s = NULL;
-    int f = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX;
+    int f = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW;
     CHECK_EQ_INT(sqlite3_open_v2(path, &c1, f, NULL), SQLITE_OK);
     CHECK_EQ_INT(sqlite3_exec(c1, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL), SQLITE_OK);
     CHECK_EQ_INT(sqlite3_open_v2(path, &c2, f, NULL), SQLITE_OK);
@@ -9222,10 +9365,7 @@ static void test_schema_rebind_meta(void) {
     CHECK_EQ_INT(sqlite3_close(c2), SQLITE_OK);
     CHECK_EQ_INT(sqlite3_close(c1), SQLITE_OK);
 
-    (void)unlink(path);
-    snprintf(side, sizeof(side), "%s-wal", path); (void)unlink(side);
-    snprintf(side, sizeof(side), "%s-shm", path); (void)unlink(side);
-    snprintf(side, sizeof(side), "%s-journal", path); (void)unlink(side);
+    cleanup_temp_db();
 
     test_schema_rebind_fullmutex_race();
 }
