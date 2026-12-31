@@ -1,37 +1,20 @@
 name: Windows Native CI
 
 on:
-  # Triggers on the installer, seed manifest, and Windows platform layer.
-  # Requires the pinned windows-x86_64 seed in .github/release/seed.json.
-  pull_request:
-    branches: [dev]
-    paths:
-      - "tools/install/*.ps1"
-      - "std/sys/pal/win/**"
-      - "std/sys/win_*"
-      - "compiler/ir/version.blood"
-      - ".github/release/lib.sh"
-      - ".github/release/seed.json"
-      - ".github/release/seed-windows.ps1"
-      - ".github/release/seed.sh"
-      - ".github/workflows/windows.yml"
-      - "tools/stage-compiler-share.sh"
-      - "pkg/**"
-      - "std/**"
-      - "compiler/drive_core/**"
-      - "compiler/drive/pkg*/**"
-      - "compiler/drive/pkg*"
-      - "compiler/drive/packages/**"
-      - "compiler/emit/**"
-      - "compiler/link/**"
-      - "workspace.blood"
-      - "package.blood"
+  # Periodic Windows sweeps on dev (hourly windows-pr + windows-clean-room, daily nightly),
+  # manual workflow_dispatch, and workflow_call from compiler-release.yml.
   schedule:
     - cron: "0 7 * * *"
+    - cron: "15 * * * *"
   workflow_dispatch:
     inputs:
       cold_bootstrap:
         description: "Run cold cross-emit (ubuntu-latest) -> Windows 3-stage B2 == B3 bootstrap"
+        required: false
+        type: boolean
+        default: true
+      run_windows_pr:
+        description: "Run Windows installer & ARM64 C probes (windows-2025)"
         required: false
         type: boolean
         default: true
@@ -89,7 +72,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-native-ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: windows-native-ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'schedule' && github.event.schedule || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 env:
@@ -100,86 +83,55 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 0. PR path scope (blacksmith-4vcpu-ubuntu-2404, ~3s): keeps `windows-pr` untouched for PRs
-  #    that only touch pkg/, std/, or package/emit/link inputs for clean-room.
+  # 0. Hourly sweep gate (blacksmith-4vcpu-ubuntu-2404): skips cleanly when dev HEAD already
+  #    completed an hourly sweep; restores the last green sweep SHA for bisect summaries.
   # ---------------------------------------------------------------------------
-  windows-scope:
-    name: Windows PR scope
-    if: inputs.release_sha == '' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+  windows-sweep-gate:
+    name: Windows sweep gate (skip unchanged dev SHA)
+    if: inputs.release_sha == '' && github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev' && github.event_name == 'schedule' && github.event.schedule == '15 * * * *'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     outputs:
-      windows_pr: ${{ steps.scope.outputs.windows_pr }}
-      clean_room: ${{ steps.scope.outputs.clean_room }}
+      run: ${{ steps.decide.outputs.run }}
+      prev_good_sha: ${{ steps.decide.outputs.prev_good_sha }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: github.event_name == 'pull_request'
+      - name: Probe completed-sweep marker for HEAD SHA
+        id: probe-done
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          fetch-depth: 2
-          filter: blob:none
-          sparse-checkout: .github/
-          persist-credentials: false
-      - id: scope
+          path: ${{ runner.temp }}/win-sweep-done
+          key: blood-win-sweep-done-v1-${{ github.sha }}
+          lookup-only: true
+      - name: Restore last green Windows sweep SHA (for bisect range)
+        if: steps.probe-done.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/win-sweep-good
+          key: blood-win-sweep-good-v1-lookup-${{ github.run_id }}
+          restore-keys: |
+            blood-win-sweep-good-v1-
+      - name: Decide whether to run hourly Windows sweep
+        id: decide
         env:
-          EVENT: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.sha }}
+          DONE_HIT: ${{ steps.probe-done.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" != "pull_request" ]; then
-            { echo "windows_pr=false"; echo "clean_room=true"; } >> "$GITHUB_OUTPUT"
+          if [ "$DONE_HIT" = 'true' ]; then
+            echo "::notice::Skipping hourly Windows sweep: dev HEAD $HEAD_SHA already completed a sweep."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "prev_good_sha=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          fail_closed() {
-            echo "::notice::$1; enabling windows-pr and windows-clean-room."
-            { echo "windows_pr=true"; echo "clean_room=true"; } >> "$GITHUB_OUTPUT"
-            exit 0
-          }
-          if ! git cat-file -e "HEAD^1^{commit}" 2>/dev/null; then
-            fail_closed "Unable to inspect PR base commit HEAD^1"
+          prev=""
+          if [ -f "$RUNNER_TEMP/win-sweep-good/sha" ] && [ ! -L "$RUNNER_TEMP/win-sweep-good/sha" ]; then
+            cand=$(head -c 40 "$RUNNER_TEMP/win-sweep-good/sha" | tr -d '\r\n')
+            if [[ "$cand" =~ ^[0-9a-f]{40}$ ]]; then prev="$cand"; fi
           fi
-          TMP_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/win-scope.XXXXXX")
-          trap 'rm -rf -- "$TMP_DIR"' EXIT
-          CHANGED="$TMP_DIR/changed.z"
-          CODE="$TMP_DIR/code.z"
-          if ! GIT_NO_LAZY_FETCH=1 git diff --name-only -z --no-renames HEAD^1 HEAD > "$CHANGED" 2>/dev/null; then
-            fail_closed "Unable to compute git diff HEAD^1..HEAD"
-          fi
-          rc=0
-          LC_ALL=C grep -aizvE -e '(\.md$|^docs/|^skills/)' -- "$CHANGED" > "$CODE" 2>/dev/null || rc=$?
-          [ "$rc" -le 1 ] || fail_closed "Doc filter failed with exit $rc"
-          # Skip only modified or deleted pkg/ test-only .blood files (conservative subset of
-          # is_test_file_path in compiler/drive_core/workspace/manifest.blood; omits non-suffixed
-          # files under tests/). Keep the broad pkg/ trigger (no duplicated dep allowlist) and keep
-          # added, renamed, or type-changed pkg/ test paths because windows-clean-room checks out
-          # the full repo and copies all of pkg/ on Windows (e.g. reserved device names, symlinks).
-          PKG_TEST_RE='^pkg/(.*/)?([^/]*_(tests|test|spec)|tests)\.blood$'
-          CR_CODE="$TMP_DIR/cr-code.z"
-          NEW_OR_TYPE="$TMP_DIR/new-or-type.z"
-          rc=0
-          LC_ALL=C grep -azvE -e "$PKG_TEST_RE" -- "$CODE" > "$CR_CODE" 2>/dev/null || rc=$?
-          [ "$rc" -le 1 ] || fail_closed "Pkg-test filter failed with exit $rc"
-          if ! GIT_NO_LAZY_FETCH=1 git diff --name-only -z --no-renames --diff-filter=md HEAD^1 HEAD > "$NEW_OR_TYPE" 2>/dev/null; then
-            fail_closed "Unable to compute non-M/D git diff HEAD^1..HEAD"
-          fi
-          match_z() {
-            local f="$1" pat="$2" mrc=0
-            LC_ALL=C grep -aqzE -e "$pat" -- "$f" 2>/dev/null || mrc=$?
-            [ "$mrc" -eq 0 ] && return 0
-            [ "$mrc" -eq 1 ] && return 1
-            fail_closed "Scope pattern match failed with exit $mrc"
-          }
-          OUT_PR=false
-          OUT_CR=false
-          if match_z "$CHANGED" '^(tools/install/[^/]*\.ps1$|std/sys/pal/win/|std/sys/win_|compiler/ir/version\.blood$|\.github/release/lib\.sh$|\.github/release/seed(-windows\.ps1|\.json)$|\.github/release/seed\.sh$|\.github/workflows/windows\.yml$|tools/stage-compiler-share\.sh$)'; then
-            OUT_PR=true
-          fi
-          if match_z "$CR_CODE" '^(pkg/|std/|compiler/drive_core/|compiler/drive/pkg|compiler/drive/packages/|compiler/emit/|compiler/link/|workspace\.blood$|package\.blood$|\.github/workflows/windows\.yml$)' \
-            || match_z "$NEW_OR_TYPE" "$PKG_TEST_RE"; then
-            OUT_CR=true
-          fi
-          {
-            echo "windows_pr=$OUT_PR"
-            echo "clean_room=$OUT_CR"
-          } >> "$GITHUB_OUTPUT"
+          echo "run=true" >> "$GITHUB_OUTPUT"
+          echo "prev_good_sha=$prev" >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------------
   # 1. PR probe (windows-2025): installer self-test plus B0/B1 build and tests
@@ -187,8 +139,12 @@ jobs:
   # ---------------------------------------------------------------------------
   windows-pr:
     name: Windows installer & ARM64 C probes (windows-2025)
-    needs: windows-scope
-    if: inputs.release_sha == '' && github.event_name == 'pull_request' && needs.windows-scope.outputs.windows_pr == 'true'
+    needs: windows-sweep-gate
+    if: >-
+      !cancelled() && inputs.release_sha == '' && (
+        (github.event_name == 'schedule' && github.event.schedule == '15 * * * *' && needs.windows-sweep-gate.result == 'success' && needs.windows-sweep-gate.outputs.run == 'true') ||
+        (github.event_name == 'workflow_dispatch' && inputs.run_windows_pr)
+      )
     runs-on: windows-2025
     timeout-minutes: 110
     env:
@@ -277,7 +233,7 @@ jobs:
 
       - name: Restore immutable LLVM ${{ env.LLVM_VERSION }} cache (same-repo PRs, read-only)
         id: restore-llvm
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: github.repository == 'anomalyco/blood' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -333,7 +289,7 @@ jobs:
 
       - name: Restore immutable B0 seed ${{ env.BLOOD_SEED_TAG }} cache (same-repo PRs, read-only, zero .blood cache)
         id: cache-b0
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: github.repository == 'anomalyco/blood' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -694,10 +650,10 @@ jobs:
   # ---------------------------------------------------------------------------
   windows-clean-room:
     name: Windows MSVC clean-room packages (windows-2025)
-    needs: windows-scope
+    needs: windows-sweep-gate
     if: >-
-      inputs.release_sha == '' && (
-        (github.event_name == 'pull_request' && needs.windows-scope.outputs.clean_room == 'true') ||
+      !cancelled() && inputs.release_sha == '' && (
+        (github.event_name == 'schedule' && github.event.schedule == '15 * * * *' && needs.windows-sweep-gate.result == 'success' && needs.windows-sweep-gate.outputs.run == 'true') ||
         (github.event_name == 'workflow_dispatch' && inputs.run_clean_room)
       )
     runs-on: windows-2025
@@ -769,7 +725,7 @@ jobs:
 
       - name: Restore immutable LLVM ${{ env.LLVM_VERSION }} cache (same-repo PRs, read-only)
         id: restore-llvm
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: github.repository == 'anomalyco/blood' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -809,7 +765,7 @@ jobs:
 
       - name: Restore immutable B0 seed ${{ env.BLOOD_SEED_TAG }} cache (same-repo PRs, read-only, zero .blood cache)
         id: cache-b0
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: github.repository == 'anomalyco/blood' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -858,6 +814,73 @@ jobs:
         run: |
           & $env:B1_BDEV ci clean-room --blood $env:B1_BLOOD --std-store $env:B1_STD_STORE
           if ($LASTEXITCODE -ne 0) { throw "Windows clean-room failed ($LASTEXITCODE)" }
+
+  windows-sweep-summary:
+    name: Windows sweep summary (hourly dev sweep, alert-only)
+    needs: [windows-sweep-gate, windows-pr, windows-clean-room]
+    if: ${{ !cancelled() && inputs.release_sha == '' && github.repository == 'anomalyco/blood' && github.event_name == 'schedule' && github.event.schedule == '15 * * * *' && needs.windows-sweep-gate.result == 'success' && needs.windows-sweep-gate.outputs.run == 'true' }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate Windows sweep results and write summary
+        id: eval
+        env:
+          HEAD_SHA: ${{ github.sha }}
+          PREV_GOOD: ${{ needs.windows-sweep-gate.outputs.prev_good_sha }}
+          REPO: ${{ github.repository }}
+          WIN_PR: ${{ needs.windows-pr.result }}
+          WIN_CR: ${{ needs.windows-clean-room.result }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/win-sweep-done" "$RUNNER_TEMP/win-sweep-good"
+          printf '%s\n' "$HEAD_SHA" > "$RUNNER_TEMP/win-sweep-done/sha"
+          printf '%s\n' "$HEAD_SHA" > "$RUNNER_TEMP/win-sweep-good/sha"
+          all_ok=true
+          {
+            echo "### Hourly Windows sweep on \`$HEAD_SHA\`"
+            echo ""
+            echo "| Job | Result |"
+            echo "| --- | --- |"
+            echo "| windows-pr | $WIN_PR |"
+            echo "| windows-clean-room | $WIN_CR |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for pair in "windows-pr:$WIN_PR" "windows-clean-room:$WIN_CR"; do
+            name=${pair%%:*}
+            res=${pair#*:}
+            if [ "$res" != "success" ]; then
+              echo "::error::Windows sweep job $name did not succeed on $HEAD_SHA (got: $res)"
+              all_ok=false
+            fi
+          done
+          if [ "$all_ok" = "false" ]; then
+            {
+              echo ""
+              echo "Alert-only (no auto-revert)."
+              if [[ "$PREV_GOOD" =~ ^[0-9a-f]{40}$ ]] && [ "$PREV_GOOD" != "$HEAD_SHA" ]; then
+                echo "- Compare: https://github.com/${REPO}/compare/${PREV_GOOD}...${HEAD_SHA}"
+                echo "- Bisect: \`git bisect start ${HEAD_SHA} ${PREV_GOOD}\`"
+              else
+                echo "- No prior green Windows sweep SHA recorded yet; inspect recent commits ending at \`${HEAD_SHA}\`."
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "all_ok=$all_ok" >> "$GITHUB_OUTPUT"
+      - name: Record completed-sweep marker for HEAD SHA
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/win-sweep-done
+          key: blood-win-sweep-done-v1-${{ github.sha }}
+      - name: Record last green Windows sweep SHA
+        if: steps.eval.outputs.all_ok == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/win-sweep-good
+          key: blood-win-sweep-good-v1-${{ github.run_id }}-${{ github.sha }}
+      - name: Fail sweep if any Windows sweep job failed
+        if: steps.eval.outputs.all_ok != 'true'
+        run: exit 1
 
   # ---------------------------------------------------------------------------
   # 2A. Cold Bootstrap Stage A (Linux 32-vCPU): emit native Win64 LLVM IR shards
@@ -2060,7 +2083,7 @@ jobs:
   # ---------------------------------------------------------------------------
   windows-nightly:
     name: Windows Nightly Release B2 == B3 + Scrub (${{ matrix.os }})
-    if: inputs.release_sha == '' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_nightly))
+    if: inputs.release_sha == '' && ((github.event_name == 'schedule' && github.event.schedule == '0 7 * * *') || (github.event_name == 'workflow_dispatch' && inputs.run_nightly))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
