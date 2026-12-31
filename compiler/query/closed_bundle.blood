@@ -437,6 +437,80 @@ priv fn is_engine_bound_rd_edge(parent: UnitSummary, child: UnitSummary) -> bool
     }
 }
 
+/// `UnitFlags` bits stamped by `stage_inst` on a verified [[AUDITED_SYNC_BOUNDARY_STD]] instance.
+/// `UNIT_FLAG_PROCESS` stays set so unverified or direct walks fail closed; `close_cone_boundaries`
+/// admits a node only after checking `PackageTrust.Std` and its entire reachable sub-cone.
+priv const SYNC_BOUNDARY_FLAGS: u8 =
+    UNIT_FLAG_PROCESS | UNIT_FLAG_TARGET_ABI | UNIT_FLAG_ENGINE_BOUND
+
+/// Allowed nondeterministic BIR-op profile for one [[AUDITED_SYNC_BOUNDARY_STD]] entry, checked in
+/// `stage_inst` (`inst_sync_boundary_ops_ok`). Every profile also forbids `.Interrupt`, `.CCall`,
+/// `.CallFn`, `.MakeFn`, `.MakeStackFn`, `@export`, and declared `needs`.
+// compat: expires: 2027-01-28 delete once PackageTrust.Std engine-bound marker lands
+@derive(Copy, Eq)
+priv enum SyncBoundaryOps {
+    /// Zero nondeterministic BIR ops (`Shared.release_mutex`).
+    None,
+    /// `CellStore` only (`Shared.new_mutex`).
+    CellStore,
+    /// `CellLoad` and `AtomicAddr` only (`shared_mutex_enter`).
+    Enter,
+    /// `CellLoad` and `CellStore` only (`shared_mutex_leave`).
+    Leave,
+}
+
+priv struct SyncBoundaryStdEntry {
+    priv label: str
+    priv ops: SyncBoundaryOps
+}
+
+/// Interim audited trusted-`std` `Shared<Mutex<T>>` lifecycle boundaries. None takes a closure or
+/// exposes the box address (and `inst_touches_sealed_repr` marks any other unit constructing,
+/// casting, or projecting a field of `std.sync.Shared` as `UNIT_FLAG_PROCESS`). In a test cone
+/// with no unmasked `Fork`, fiber, native-task, or `CCall` edge, locking is single-threaded and
+/// re-entrant lock traps deterministically in `mutex_lock_slow_inner` before parking.
+// compat: expires: 2027-01-28 delete once PackageTrust.Std engine-bound marker lands
+priv const AUDITED_SYNC_BOUNDARY_STD: [SyncBoundaryStdEntry; 4] = [
+    SyncBoundaryStdEntry { label: "std.sync.Shared.new_mutex", ops: .CellStore },
+    SyncBoundaryStdEntry { label: "std.sync.Shared.release_mutex", ops: .None },
+    SyncBoundaryStdEntry { label: "std.sync.shared_mutex_enter", ops: .Enter },
+    SyncBoundaryStdEntry { label: "std.sync.shared_mutex_leave", ops: .Leave },
+]
+
+priv fn audited_sync_boundary_ops(label: str) -> Option<SyncBoundaryOps> {
+    for row in AUDITED_SYNC_BOUNDARY_STD {
+        if row.label == label { return .Some(row.ops) }
+    }
+    .None
+}
+
+/// The 6 `RT_PROCESS_BOUNDARIES` symbols where `sync_subcone_ok` may stop walking inside an
+/// audited `Shared<Mutex<T>>` sub-cone (all other `RT_PROCESS_BOUNDARIES` entries are rejected).
+priv const SYNC_SUBCONE_RT_STOP_SYMS: [compiler.SymbolHash; 6] = [
+    compiler.symbol_hash(compiler.public_symbol("std.rt.rt_alloc")),
+    compiler.symbol_hash(compiler.public_symbol("std.rt.rt_free")),
+    compiler.symbol_hash(compiler.public_symbol("std.rt.pool_block_hint")),
+    compiler.symbol_hash(compiler.public_symbol("std.rt.lockdep_dispatch")),
+    compiler.symbol_hash(compiler.public_symbol("std.rt.enter_blocking")),
+    compiler.symbol_hash(compiler.public_symbol("std.rt.exit_blocking")),
+]
+
+priv fn is_sync_subcone_rt_stop(id: blood.link.UnitId) -> bool {
+    let .Symbol { sym } = id else { return false }
+    runner_sym_in_6(SYNC_SUBCONE_RT_STOP_SYMS, sym)
+}
+
+priv fn is_sync_subcone_forbidden_sym(id: blood.link.UnitId) -> bool {
+    let .Symbol { sym } = id else { return false }
+    runner_sym_in_6(RUNNER_NATIVE_TASK_SYMS, sym) || runner_sym_in_6(RUNNER_FIBER_SYMS, sym)
+}
+
+/// Close-time verified boundary nodes masked during `close_build_test_cones` tier walks while
+/// remaining in `cone_obj_digest` and `sandbox_effects`.
+priv struct ConeBoundaries {
+    priv sync_nodes: Set<CloseNode> = Set.new()
+}
+
 priv fn runner_sym_in_6(syms: [compiler.SymbolHash; 6], h: compiler.SymbolHash) -> bool {
     for i in 0..6 {
         if syms[i] == h { return true }
@@ -479,19 +553,19 @@ fn is_vm_safe_boundary(sym: compiler.SymbolHash) -> bool {
 /// `!fibers && std.perf.steps() == 0`). Skipping only this edge (without marking `child` visited)
 /// rejects any unguarded call to either park helper in the same graph regardless of traversal
 /// order.
+/// Whether `parent -> child` is the guarded `std.sync.mutex_lock_slow_inner ->
+/// std.rt.park_u32_timeout` edge (reached only when `pool_host_wait_slice_ns() != 0`, never in
+/// the BIR VM or in a single-threaded cone without a thread pool).
+priv fn is_guarded_mutex_park_edge(parent: blood.link.UnitId, child: blood.link.UnitId) -> bool {
+    parent is .Symbol { sym: psym } && psym == RUNNER_MUTEX_LOCK_SLOW_SYM
+        && child is .Symbol { sym: csym } && csym == RUNNER_PARK_TIMEOUT_SYM
+}
+
 fn is_guarded_park_timeout_edge(parent: blood.link.UnitId, child: blood.Hash, nodes: Map<blood.Hash, FiberNode>) -> bool {
-    let .Symbol { sym: psym } = parent else { return false }
-    let want = if psym == RUNNER_MUTEX_LOCK_SLOW_SYM {
-        RUNNER_PARK_TIMEOUT_SYM
-    } else if psym == RUNNER_SEM_PARK_ONCE_SYM {
-        RUNNER_PARK_POINT_SYM
-    } else {
-        return false
-    }
-    match nodes.get_view(child) {
-        .Some(cn) => cn.id is .Symbol { sym: csym } && csym == want
-        .None => false
-    }
+    let .Some(cn) = nodes.get_view(child) else { return false }
+    if is_guarded_mutex_park_edge(parent, cn.id) { return true }
+    parent is .Symbol { sym: psym } && psym == RUNNER_SEM_PARK_ONCE_SYM
+        && cn.id is .Symbol { sym: csym } && csym == RUNNER_PARK_POINT_SYM
 }
 
 /// Follow only program edges to record fiber use and VM safety. Callers must populate `nodes`
