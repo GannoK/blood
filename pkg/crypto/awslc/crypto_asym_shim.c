@@ -1,10 +1,10 @@
 /*
  * Narrow C11 shim bridging Blood's `pkg/crypto/awslc` asymmetric operations (RSA PKCS#1 v1.5 /
- * PSS with variable salt length, NIST P-256 / P-384 / P-521 ECDSA sign/verify and prehash
- * variants, and NIST P-256 / P-384 / P-521 ECDH) to symbol-prefixed AWS-LC
+ * PSS with variable salt length, NIST P-256 / P-384 / P-521 ECDSA key generation, sign/verify and
+ * prehash variants, and NIST P-256 / P-384 / P-521 ECDH) to symbol-prefixed AWS-LC
  * (`libanomaly_awslc_crypto`).
  *
- * - Exports strictly the 11 asymmetric `blood_crypto_*` entry points; all helpers are `static`.
+ * - Exports strictly the 12 asymmetric `blood_crypto_*` entry points; all helpers are `static`.
  * - Completely stateless: no global mutable state, no handle table, no lock, no inline assembly,
  *   and no `OSSL_LIB_CTX` / config-file loading.
  * - Clears the thread-local AWS-LC error queue (`ERR_clear_error()`) on entry and exit.
@@ -958,6 +958,47 @@ int32_t blood_crypto_ecdsa_verify_prehash(
         return BC_ERR_INVALID_PARAMS;
     }
     int32_t ret = ecdsa_verify_digest(nid, coord_len, want_digest_len, pub_xy, digest, sig_rs);
+    ERR_clear_error();
+    return ret;
+}
+
+int32_t blood_crypto_ecdsa_generate(
+    uint32_t curve,
+    uint8_t *out_scalar, size_t out_scalar_len
+) {
+    ERR_clear_error();
+    int nid = 0;
+    size_t coord_len = 0;
+    if (!select_curve(curve, &nid, &coord_len) ||
+        out_scalar == NULL || out_scalar_len != coord_len) {
+        ERR_clear_error();
+        return BC_ERR_BACKEND;
+    }
+
+    int32_t ret = BC_ERR_BACKEND;
+    EC_KEY *key = EC_KEY_new_by_curve_name(nid);
+    if (key == NULL) {
+        goto done;
+    }
+    if (EC_KEY_generate_key(key) != 1) {
+        goto done;
+    }
+    const BIGNUM *d = EC_KEY_get0_private_key(key);
+    const EC_GROUP *group = EC_KEY_get0_group(key);
+    const BIGNUM *order = group != NULL ? EC_GROUP_get0_order(group) : NULL;
+    if (d == NULL || order == NULL || BN_is_zero(d) || BN_ucmp(d, order) >= 0) {
+        goto done;
+    }
+    if (BN_bn2bin_padded(out_scalar, coord_len, d) != 1) {
+        goto done;
+    }
+    ret = BC_OK;
+
+done:
+    if (ret != BC_OK) {
+        cleanse_opt(out_scalar, out_scalar_len);
+    }
+    EC_KEY_free(key);
     ERR_clear_error();
     return ret;
 }

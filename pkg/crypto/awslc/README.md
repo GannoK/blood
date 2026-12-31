@@ -22,11 +22,12 @@ with `anomaly_awslc_`, `phc-winner-argon2` `20190702` prefixed with `anomaly_arg
   `awslc-5.19.0-1` archive SHA-256s, so they share one cache entry and link cleanly in the same
   binary.
 - **Capabilities and trust boundary:** `crypto.awslc` declares `caps: [.Random]` for AWS-LC's own
-  OS-seeded DRBG (used for ECDSA nonces, RSA-PSS salt, and RSA blinding; `Live` does not add
-  `std.sys.Random` to `needs` and does not obey a mocked `std.sys.Random`). It implements all 31
-  `crypto.Crypto` operations (`test_caps: [.Scheduler]` is used only by its own concurrency test),
-  uses zero `std.Unsafe`, and restricts `ffi.symbols` to the 19 `blood_crypto_*` functions. All raw
-  operations on `Sys` are `priv fn`. Linking this package executes trusted native C code from
+  OS-seeded DRBG (used for ECDSA nonces, P-521 key generation, RSA-PSS salt, and RSA blinding; `Live`
+  does not add `std.sys.Random` to `needs` and does not obey a mocked `std.sys.Random`). It
+  implements all 32 `crypto.Crypto` operations (`test_caps: [.Scheduler]` is used only by its own
+  concurrency test), uses zero `std.Unsafe`, and restricts `ffi.symbols` to the 20
+  `blood_crypto_*` functions. All raw operations on `Sys` are `priv fn`. Linking this package
+  executes trusted native C code from
   `crypto_shim.c`, `crypto_asym_shim.c`, `libanomaly_awslc_crypto`, and `libanomaly_argon2` with
   host process privileges; Blood does not sandbox foreign code.
 
@@ -71,6 +72,7 @@ provide { crypto.awslc.Sys, crypto.awslc.Live } {
 | `p384_prehash_{sign,verify}` | `ECDSA_do_{sign,verify}` | 48 B precomputed digest, 96 B IEEE P1363 `r \|\| s` |
 | `p521_{public_key,sign,verify}` | `EC_POINT_mul`, `EC_POINT_oct2point`, `ECDSA_do_{sign,verify}` | SHA-512 (64 B digest), 66 B coordinates, 132 B IEEE P1363 `r \|\| s`, on-curve and non-identity check |
 | `p521_prehash_{sign,verify}` | `ECDSA_do_{sign,verify}` | 64 B precomputed digest, 132 B IEEE P1363 `r \|\| s` |
+| `p521_generate_into` | `EC_KEY_generate_key`, `EC_KEY_get0_private_key` | Generates a fresh 66 B scalar in `1..n` with AWS-LC's OS-seeded DRBG; rejects `out.len() != 66` with `InvalidOutputLength`; zeroes `out` on failure |
 | `p521_ecdh_into` | `ECDH_compute_key` | Writes the 66 B x-coordinate shared secret into `out`; rejects `out.len() != 66` with `InvalidOutputLength`; validates peer point on curve and not infinity; zeroes `out` on failure and rejects all-zero output |
 
 - **Stateless and thread-safe:** unlike OpenSSL 3, AWS-LC needs no `OSSL_LIB_CTX`, provider
