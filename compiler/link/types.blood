@@ -408,7 +408,11 @@ priv fn cx_named(ctx: CxNamedCtx, idx: u64, slot: blood.SlotPath, args: Vec<bloo
         TypeMode.Compact => match resolve_compact_named(ctx.subst.row, slot, ctx.src, args, idx, ctx.named_ids, ctx.env)? {
             .Refined { at, base } => {
                 let sig = ctx.env.sig_view(at)
-                cx_translate_inner(ctx.mode, ctx.env, sig.types, base, TypeSubst { row: at }, mut cx, ctx.depth + 1, ctx.collect_cb, ctx.named_ids)?
+                let ty = cx_translate_inner(
+                    ctx.mode, ctx.env, sig.types, base, TypeSubst { row: at },
+                    mut cx, ctx.depth + 1, ctx.collect_cb, ctx.named_ids,
+                )?
+                cx_stamp_refined_scalar(ctx.mode, ctx.env, at, ty, mut cx)
             }
             .Struct { identity } => {
                 let def = cx_intern_layout(mut cx, layout_id_content(identity))
@@ -672,7 +676,17 @@ priv fn cx_translate_node(mode: TypeMode, env: blood.Sigs, src: blood.Types, idx
         blood.TyNode.Bool => compiler.BirTypeNode.Bool
         blood.TyNode.Str => compiler.BirTypeNode.Str
         blood.TyNode.Int | blood.TyNode.Float => compiler.BirTypeNode.Scalar { scalar: bir_scalar_strict(t)? }
-        blood.TyNode.View { elem } => compiler.BirTypeNode.View { elem: cx_child(mode, env, src, elem, subst, mut cx, depth, collect_cb, named_ids)? }
+        blood.TyNode.View { elem } => {
+            let child = cx_child(mode, env, src, elem, subst, mut cx, depth, collect_cb, named_ids)?
+            // Erase Scalar.range under view so refinement coercions and branch joins share one
+            // BIR View type; LendPlace widens covariantly and refined reads emit RangeChecked.
+            if child.to_u64() < cx.types.len()
+                && cx.types[child.to_u64()] is .Scalar { scalar, range: .Some(_) }
+            {
+                child = cx_intern(mode, compiler.BirTypeNode.Scalar { scalar }, mut cx)
+            }
+            compiler.BirTypeNode.View { elem: child }
+        }
         blood.TyNode.Tuple { items } => compiler.BirTypeNode.Tuple { items: [cx_child(mode, env, src, x, subst, mut cx, depth, collect_cb, named_ids)? for x in items] }
         blood.TyNode.Array { len, elem } => compiler.BirTypeNode.Array { elem: cx_child(mode, env, src, elem, subst, mut cx, depth, collect_cb, named_ids)?, len }
         blood.TyNode.Slice { elem } => compiler.BirTypeNode.Slice { elem: cx_child(mode, env, src, elem, subst, mut cx, depth, collect_cb, named_ids)? }
@@ -750,7 +764,8 @@ priv fn module_import_compact(
         compiler.BirTypeNode.Unit => compiler.BirTypeNode.Unit
         compiler.BirTypeNode.Bool => compiler.BirTypeNode.Bool
         compiler.BirTypeNode.Str => compiler.BirTypeNode.Str
-        compiler.BirTypeNode.Scalar { scalar } => compiler.BirTypeNode.Scalar { scalar }
+        compiler.BirTypeNode.Scalar { scalar, range } =>
+            compiler.BirTypeNode.Scalar { scalar, range }
         compiler.BirTypeNode.Simd { lane, width } => compiler.BirTypeNode.Simd { lane, width }
         compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => {
             let di = def.to_u64()
@@ -891,6 +906,70 @@ pub fn refined_range(env: blood.Sigs, row: u64) -> Option<compiler.WrappingRange
 priv fn refined_range_allows_bir(bir_types: [compiler.BirTypeNode], bir_ty: u32) -> bool {
     let bt = bir_ty.to_u64()
     bt >= bir_types.len() || bir_types[bt] is .Scalar { scalar: .U8 | .U16 | .U32 | .U64 }
+}
+
+/// The inclusive range of a refined unsigned integer at sig row `row`, folding only complete
+/// `InSpan` layers via [[blood.check.law_domain]] and skipping layers with `Unread` clauses.
+/// [[refined_range]] continues to supply `field_ranges` for layout.
+priv fn refined_complete_range(env: blood.Sigs, row: u64) -> Option<compiler.WrappingRange> {
+    let acc: Option<blood.check.IntSpan> = .Some(blood.check.IntSpan { lo: 0, hi: std.u64.MAX })
+    let seen = false
+    let at = row
+    for _ in 0..32 {
+        if at >= env.sig_count() { break Option.None }
+        let sig = env.sig_view(at)
+        if sig.generics.len() != 0 { break Option.None }
+        let blood.SigNode.Refined { base, .. } = sig.node else { break Option.None }
+        match blood.check.law_domain(sig) {
+            .Span { lo, hi } => {
+                seen = true
+                let .Some(cur) = acc else { break Option.None }
+                acc = blood.check.law_meet(cur, blood.check.IntSpan { lo, hi })
+                if acc is .None { break Option.None }
+            }
+            .Empty => break Option.None
+            .Open => ()
+        }
+        let bi = blood.Ordinal.index(base)
+        if bi >= sig.types.nodes.len() { break Option.None }
+        match sig.types.nodes[bi] {
+            blood.TyNode.Int { signed: false, bits } => {
+                if !seen || bits == 0 || bits > 64 { break Option.None }
+                let max = blood.prove.unsigned_max(bits)
+                let .Some(cur) = acc else { break Option.None }
+                let width = blood.check.IntSpan { lo: 0, hi: max }
+                let .Some(s) = blood.check.law_meet(cur, width) else { break Option.None }
+                break if !(s.lo == 0 && s.hi == max) {
+                    Option.Some(compiler.WrappingRange { start: s.lo, end: s.hi })
+                } else {
+                    Option.None
+                }
+            }
+            blood.TyNode.Named { slot, args } => {
+                if args.len() != 0 { break Option.None }
+                at = (try nominal_target(at, slot, env)).ok() ?? break Option.None
+            }
+            blood.TyNode.Int { signed: true, .. } | blood.TyNode.Unit | blood.TyNode.Never
+            | blood.TyNode.Bool | blood.TyNode.Float | blood.TyNode.Str | blood.TyNode.Param
+            | blood.TyNode.Slice | blood.TyNode.Array | blood.TyNode.Tuple | blood.TyNode.Simd
+            | blood.TyNode.Buf | blood.TyNode.Fn | blood.TyNode.Closure | blood.TyNode.View
+            | blood.TyNode.Mut | blood.TyNode.Variant | blood.TyNode.Infer => break Option.None
+        }
+    } else { Option.None }
+}
+
+/// Overwrite a translated scalar's `range` with [[refined_complete_range]] for sig row `row`,
+/// clearing an inherited range when an outer layer yields an empty domain.
+priv fn cx_stamp_refined_scalar(
+    mode: TypeMode, env: blood.Sigs, row: u64, ty: u32, mut cx: TypeCx,
+) -> u32 {
+    if ty.to_u64() >= cx.types.len() { return ty }
+    let compiler.BirTypeNode.Scalar { scalar, range: cur } = cx.types[ty.to_u64()] else {
+        return ty
+    }
+    let want = refined_complete_range(env, row)
+    if std.Eq.eq(cur, want) { return ty }
+    cx_intern(mode, compiler.BirTypeNode.Scalar { scalar, range: want }, mut cx)
 }
 
 /// The range a field of type `t` holds, `t` read from the pool of concrete sig row `row`: a
