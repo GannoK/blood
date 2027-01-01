@@ -14,6 +14,12 @@ priv struct LliConstVal {
     // expression that folds target-independently to a ConstantInt/ConstantFP/null
     // (excludes symbols, undef/poison, legacy removed ops, and nonzero GEPs/inttoptr).
     pub is_imm: bool = false,
+    // True only for a symbolic constant verified as a 32-bit bitcast to float.
+    priv sym_f32: bool = false,
+}
+
+priv fn lli_cv_is_sym_f32(cv: LliConstVal) -> bool {
+    cv.sym_f32
 }
 
 priv fn lli_cv_int(lo: u64, hi: u64) -> LliConstVal {
@@ -106,11 +112,20 @@ priv fn lli_eval_const_gep(mut ctx: ImportState, m: backend.ir.Module, exp_rt: u
     let base_tid = lli_parse_ty(mut ctx)?
     lli_expect(mut ctx.lex, .Comma, "','")?
     let ptr_tid = lli_parse_ty(mut ctx)?
-    let base = lli_eval_const_scalar(mut ctx, m, ptr_tid)?
-    let off: i64 = base.lo.to_i64()
-    // Only an all-zero-index GEP on a matching null pointer folds target-independently to null.
     let exp_t = ctx.types.tys[exp_rt.to_u64()]
     let ptr_t = ctx.types.tys[lli_resolve_ty(ctx.types, ptr_tid).to_u64()]
+    if ptr_t.kind != .Ptr {
+        if ptr_t.kind == .Vec {
+            fail lli_unsup(ctx.lex, "vector getelementptr is not supported")
+        }
+        fail lli_malformed(ctx.lex, "getelementptr base must be a pointer")
+    }
+    let base = lli_eval_const_scalar(mut ctx, m, ptr_tid)?
+    if (base.has_sym || base.has_sub) && exp_t.kind != .Ptr {
+        fail lli_malformed(ctx.lex, "constant getelementptr requires pointer type")
+    }
+    let off: i64 = base.lo.to_i64()
+    // Only an all-zero-index GEP on a matching null pointer folds target-independently to null.
     let imm_ok = exp_t.kind == .Ptr && ptr_t == exp_t &&
         base.is_imm && !base.has_sym && !base.has_sub && base.lo == 0 && base.hi == 0
     let cur_tid = base_tid
@@ -118,15 +133,21 @@ priv fn lli_eval_const_gep(mut ctx: ImportState, m: backend.ir.Module, exp_rt: u
     while lli_eat(mut ctx.lex, .Comma) {
         let _ = lli_eat_kw(mut ctx.lex, "inrange")
         let itid = lli_parse_ty(mut ctx)?
+        let it_kind = ctx.types.tys[lli_resolve_ty(ctx.types, itid).to_u64()].kind
+        if it_kind != .Int {
+            if it_kind == .Vec {
+                fail lli_unsup(ctx.lex, "vector getelementptr is not supported")
+            }
+            fail lli_malformed(ctx.lex, "getelementptr index must be an integer")
+        }
         let iv = lli_eval_const_scalar(mut ctx, m, itid)?
         if iv.has_sym || iv.has_sub {
             fail lli_malformed(ctx.lex, "non-constant symbol index in constant getelementptr")
         }
-        let idx_is_int = ctx.types.tys[lli_resolve_ty(ctx.types, itid).to_u64()].kind == .Int
         let ity = lli_need_ir_ty(ctx, itid, "gep index")?
         let isw = lli_small_int_width(ctx.types, itid)
         let idx_s = if isw != 0 { lli_narrow_sext64(iv.lo, isw) } else { ity.sext64(iv.lo) }
-        if !idx_is_int || !iv.is_imm || idx_s != 0 || (ity == .I128 && iv.hi != 0) {
+        if !iv.is_imm || idx_s != 0 || (ity == .I128 && iv.hi != 0) {
             imm_ok = false
         }
         if first {
@@ -137,6 +158,9 @@ priv fn lli_eval_const_gep(mut ctx: ImportState, m: backend.ir.Module, exp_rt: u
             let crt = lli_resolve_ty(ctx.types, cur_tid)
             let ct = ctx.types.tys[crt.to_u64()]
             if ct.kind == .Struct {
+                if ity != .I32 || isw != 0 {
+                    fail lli_malformed(ctx.lex, "struct getelementptr index must be i32")
+                }
                 if idx_s < 0 { fail lli_malformed(ctx.lex, "negative struct index in constant gep") }
                 let (foff, ft) = lli_struct_field_off(ctx, crt, idx_s.to_u64())?
                 off = off + foff.to_i64()
@@ -187,6 +211,9 @@ priv fn lli_eval_const_binop(mut ctx: ImportState, m: backend.ir.Module, s: str,
     let ty0 = ctx.types.tys[lli_resolve_ty(ctx.types, t0).to_u64()]
     let ty1 = ctx.types.tys[lli_resolve_ty(ctx.types, t1).to_u64()]
     let ty_ok = et.kind == .Int && ty0.kind == .Int && ty1.kind == .Int && ty0.a == et.a && ty1.a == et.a
+    if (a.has_sym || b.has_sym || a.has_sub || b.has_sub) && !ty_ok {
+        fail lli_malformed(ctx.lex, "constant '$s' requires matching integer operand types")
+    }
     if s == "add" {
         if a.has_sym && !b.has_sym && !b.has_sub {
             let r = a.lo + b.lo
@@ -310,6 +337,52 @@ priv fn lli_const_nonptr_bits(t: LliTy) -> u32 {
     }
 }
 
+priv fn lli_const_bitcast_ok(st: LliTy, dt: LliTy) -> bool {
+    let sb = lli_const_nonptr_bits(st)
+    (sb != 0 && sb == lli_const_nonptr_bits(dt)) || (st.kind == .Ptr && st == dt)
+}
+
+priv fn lli_check_sym_const_cast(
+    cur: LliCursor,
+    cast_kind: u8,
+    is_bitcast: bool,
+    st: LliTy,
+    dt: LliTy,
+    exp: LliTy,
+) fails { Error } {
+    if dt != exp {
+        fail lli_malformed(cur, "constant cast destination type mismatch")
+    }
+    if cast_kind == 1 {
+        if st.kind != .Int || dt.kind != .Int || st.a <= dt.a {
+            fail lli_malformed(cur, "constant trunc requires narrower integer destination")
+        }
+    } else if cast_kind == 2 || cast_kind == 3 {
+        if st.kind != .Int || dt.kind != .Int || st.a >= dt.a {
+            fail lli_malformed(cur, "constant integer extend requires wider integer destination")
+        }
+    } else if is_bitcast {
+        if st.kind == .Vec || dt.kind == .Vec {
+            fail lli_unsup(cur, "unsupported symbolic vector constant bitcast")
+        }
+        if !lli_const_bitcast_ok(st, dt) {
+            fail lli_malformed(cur, "constant bitcast type or width mismatch")
+        }
+    } else if cast_kind == 4 {
+        if st.kind != .Ptr || dt.kind != .Ptr {
+            fail lli_malformed(cur, "constant addrspacecast requires pointer types")
+        }
+    } else if cast_kind == 5 {
+        if st.kind != .Ptr || dt.kind != .Int {
+            fail lli_malformed(cur, "constant ptrtoint requires pointer to integer")
+        }
+    } else if cast_kind == 6 {
+        if st.kind != .Int || dt.kind != .Ptr {
+            fail lli_malformed(cur, "constant inttoptr requires integer to pointer")
+        }
+    }
+}
+
 priv fn lli_const_int_bits(types: LliTypeTable, tid: u32) -> u64 {
     let rt = lli_resolve_ty(types, tid)
     let t = types.tys[rt.to_u64()]
@@ -323,6 +396,9 @@ priv fn lli_eval_const_scalar(mut ctx: ImportState, m: backend.ir.Module, tid: u
     let tok = lli_tok(ctx.lex, 0)
     let tag = tok.meta & LLI_TOK_KIND_MASK
     if tag == LLI_TAG_GLOBAL {
+        if t.kind != .Ptr {
+            fail lli_malformed(ctx.lex, "global symbol constant requires pointer type")
+        }
         ctx.lex.pos += 1
         if lli_tok_quoted(tok) {
             let nm = lli_decode_str(ctx.lex, tok, ctx.lex.pos - 1, "global symbol")?
@@ -400,17 +476,7 @@ priv fn lli_eval_const_scalar(mut ctx: ImportState, m: backend.ir.Module, tid: u
         if v.has_sym || v.has_sub {
             let st = ctx.types.tys[lli_resolve_ty(ctx.types, src_tid).to_u64()]
             let dt = ctx.types.tys[lli_resolve_ty(ctx.types, dst_tid).to_u64()]
-            if cast_kind == 5 && (st.kind != .Ptr || dt.kind != .Int) {
-                fail lli_malformed(ctx.lex, "constant ptrtoint requires pointer to integer")
-            }
-            if is_bitcast {
-                let sb = lli_const_nonptr_bits(st)
-                let bc_ok = (sb != 0 && sb == lli_const_nonptr_bits(dt)) ||
-                    (st.kind == .Ptr && st == dt)
-                if !bc_ok {
-                    fail lli_malformed(ctx.lex, "constant bitcast type or width mismatch")
-                }
-            }
+            lli_check_sym_const_cast(ctx.lex, cast_kind, is_bitcast, st, dt, t)?
             // LliConstVal stores an untruncated 64-bit symbol (or symbol diff)
             // without recording whether a widening cast is signed or unsigned.
             // Widening a <64-bit symbolic value via inttoptr/zext/sext would
@@ -429,6 +495,7 @@ priv fn lli_eval_const_scalar(mut ctx: ImportState, m: backend.ir.Module, tid: u
             if (cast_kind == 1 || cast_kind == 5) && lli_small_int_width(ctx.types, dst_tid) != 0 {
                 fail lli_unsup(ctx.lex, "unsupported symbolic constant cast to odd-width integer")
             }
+            v.sym_f32 = is_bitcast && dt.kind == .Float
             return v
         }
         if cast_kind == 1 || cast_kind == 2 || cast_kind == 5 || cast_kind == 6 {
@@ -471,9 +538,7 @@ priv fn lli_eval_const_scalar(mut ctx: ImportState, m: backend.ir.Module, tid: u
         if is_bitcast && !had_cast_flag && v.is_imm {
             let st = ctx.types.tys[lli_resolve_ty(ctx.types, src_tid).to_u64()]
             let dt = ctx.types.tys[lli_resolve_ty(ctx.types, dst_tid).to_u64()]
-            let sb = lli_const_nonptr_bits(st)
-            let bc_ok = dt == t && ((sb != 0 && sb == lli_const_nonptr_bits(dt)) || (st.kind == .Ptr && st == dt))
-            if bc_ok { return v }
+            if dt == t && lli_const_bitcast_ok(st, dt) { return v }
         }
         return lli_cv_int(v.lo, v.hi)
     }
@@ -495,6 +560,9 @@ priv fn lli_eval_const_scalar(mut ctx: ImportState, m: backend.ir.Module, tid: u
     }
     if (b0 == 'd' && lli_tok_eq(ctx.lex, tok, "dso_local_equivalent")) ||
        (b0 == 'n' && lli_tok_eq(ctx.lex, tok, "no_cfi")) {
+        if t.kind != .Ptr {
+            fail lli_malformed(ctx.lex, "global symbol constant requires pointer type")
+        }
         ctx.lex.pos += 1
         let nt = lli_tok(ctx.lex, 0)
         if (nt.meta & LLI_TOK_KIND_MASK) != LLI_TAG_GLOBAL {
