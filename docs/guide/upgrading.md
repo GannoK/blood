@@ -22,7 +22,7 @@ Archives (and release assets) ship migrations and skill:
 | POSIX | `~/.blood/toolchains/v<X.Y.Z>/` | `share/migrations/` | `share/skill/` |
 | Windows | `%LOCALAPPDATA%\Programs\Blood\` | `share/blood/migrations/` | `share/blood/skill/` |
 
-Migrations hold `UPGRADE.md`, `api-diff.txt`, `to-*.blood`; read notes, refresh skill copies. POSIX refuses group/world-writable (`0775`) manual extracts: run `chmod -R go-w <dir>`.
+Migrations hold `UPGRADE.md`, `api-diff.txt`, `to-*.blood`; read notes first and refresh local skill copies. POSIX refuses group/world-writable (`0775`) manual extracts: run `chmod -R go-w <dir>`.
 
 ## 3. Packages
 
@@ -31,7 +31,7 @@ blood pkg update [NAME] # package.lock only
 blood pkg fetch # fetch/verify package.lock
 ```
 
-- `source: .Blood` locks to `refs/tags/v<X.Y.Z>` (no `@ref`/`--tag`/`--branch`/`--rev`). Run `blood pkg update` (`--dry-run`, `--offline`; no `--frozen`) before `rewrite --to` (stale refs fail preview too); on older pins, prefix `BLOOD_TOOLCHAIN=local` (or `X.Y.Z`).
+- `source: .Blood` locks to `refs/tags/v<X.Y.Z>` (no `@ref`/`--tag`/`--branch`/`--rev`). Run `blood pkg update` (`--dry-run`, `--offline`; no `--frozen`) before `rewrite --to` (stale lock refs fail preview too); on older pins, prefix `BLOOD_TOOLCHAIN=local` (or `X.Y.Z`).
 - `blood pkg fetch` (`--offline`) keeps `package.lock`; `--frozen` checks cache offline.
 
 ## 4. `blood rewrite`
@@ -44,16 +44,16 @@ blood rewrite RULES.blood [--from A.B.C] [--apply] # Migration file
 ```
 
 - `--to`/`--pass`/`RULES.blood`: POSIX live fs (Windows exits 2); repeatable rel `--in DIR`; `--json` ok. `--list` rejects other flags.
-- `--to` composes bundled `to-*.blood` in `(from, to]`, stops at a `bridge`, bumps root-manifest `toolchain:` unless `--in`. Reads only `toolchain:`: pass `--from` if unpinned/pre-bumped (also `RULES.blood` with `from_before`). Trusted pins <`0.0.30`, prefix `BLOOD_TOOLCHAIN=local`.
-- Syntax-only `--pass`/`RULES.blood` commit per file; planned runs (`leading-dot`, manifest passes), `--to` commit as 1 batch.
-- `--apply` needs clean Git tree (incl. `package.lock`, untracked; commit or pass `--allow-dirty`; 1 untracked `RULES.blood` ok).
+- `--to` composes all bundled `to-*.blood` in `(from, to]`, stops at a `bridge`, and bumps root-manifest `toolchain:` unless `--in`. It reads only `toolchain:`: pass `--from` if unpinned or pre-bumped (also `RULES.blood` with `from_before`). For trusted pins below `0.0.30`, prefix `BLOOD_TOOLCHAIN=local`.
+- Syntax-only `--pass`/`RULES.blood` commit per file; planned runs (`leading-dot`, manifest passes) and `--to` commit as one batch.
+- `--apply` needs a clean Git tree (incl. `package.lock`, untracked; commit it or pass `--allow-dirty`; 1 untracked `RULES.blood` ok).
 
 Idempotent passes:
 
 | Pass | Rewrites |
 |---|---|
 | `namespace-semicolon` | Strips trailing `;` on `namespace` |
-| `explicit-visibility` | Adds `pub` to bare top-level items (not `test`/`impl`) and struct fields |
+| `explicit-visibility` | Adds `pub` to bare top-level items (not `test`/`impl`) and bare struct fields |
 | `bare-match-variant` | Drops empty `{}`/`{ .. }` on `.V` in `match`, `is`, `let ... else` |
 | `leading-dot` | `E.V` to `.V` where type-check stays clean (batch) |
 | `callable-type` | Pipe closure types to `A -> R`; drops extra 1-param parens |
@@ -62,7 +62,7 @@ Idempotent passes:
 | `ffi-links` | `Ffi` OS keys to `links` (batch) |
 | `default-ffi-symbol` | Drops matching FFI `= "sym"`/`("sym")` |
 
-`strip-priv` disabled (reserved, idempotent; not in `--list`, exits 2).
+`strip-priv` is disabled (reserved, idempotent; not in `--list`, exits 2).
 
 `Migration` (`schema_version: 1`; opt `to`, `bridge`, `from_before`, `old_sig`; `origin`: `.Std`/`.Blood`/`.Workspace`/`.Git`, req in `to-*`):
 
