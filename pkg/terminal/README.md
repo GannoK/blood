@@ -58,8 +58,11 @@ Note that `cell_text`, `cell_width`, and `cell_style` carry `requires col < g.co
   `XTGETTCAP RGB` and `Tc`). Ongoing `Host.read`, `Host.write`, `Host.show`, `Host.apply`, and
   `Host.close` need `HostSys`, `std.os.Libc`, and `std.os.ExitCleanup`.
 - **Options:** `HostOptions` defaults to `mouse: true`, `kitty: true`, `probes: true`, and
-  `inline: 0` (non-zero reserves an inline region of that many rows; resize with
-  `Host.set_inline_rows`).
+  `inline: 0` (non-zero reserves an inline region of that many rows). `Host.set_inline_rows` only
+  updates the teardown snapshot (and POSIX `SIGCONT` resume reservation), clamped to
+  `[1, opts.inline]`, without writing to the terminal; `Screen` callers resize via `Screen.fit` (or
+  `Event.Resize`), call `Screen.present`, and flush through `Host.show`, which updates
+  `set_inline_rows` before growing and after a full-frame shrink.
 - **Wait and resize:** `Host.read(deadline, mut dest)` returns on input, resize, or the nanosecond
   deadline. Both DEC mode 2048 reports (`CSI 48 ; ... t`) and host-synthesized resize reports
   (`CSI = 48 ; ... t`) decode to `Event.Resize`. Pass `u.wait_deadline(deadline)` so pending
@@ -71,8 +74,10 @@ Note that `cell_text`, `cell_width`, and `cell_style` carry `requires col < g.co
 - **Cross-thread wake:** `HostSys` is not `shareable`. Open a `WakeChannel` on the UI thread
   (`TermWakeCtlSys`, `std.os.Libc`), hand `ch.waker()` (`Waker`, needing only the `shareable`
   `TermWakeSys`) to background workers, push work to a `std.sync.Channel` before calling
-  `Waker.wake()`, and drain after `WakeChannel.wait` or `WakeChannel.wait_host` returns. Close
-  with `WakeChannel.close(move ch)`. Unsupported targets such as Wasm return `-ENOSYS`.
+  `Waker.wake()`, and drain after `WakeChannel.wait` or `WakeChannel.wait_host` returns. When
+  `wait_host` returns `WAIT_RESIZE`, the resize notification has already been drained, so query
+  `h.size()` directly rather than expecting `Host.read` to rediscover it. Close with
+  `WakeChannel.close(move ch)`. Unsupported targets such as Wasm return `-ENOSYS`.
 
 ## Input decoding and untrusted text
 
@@ -84,9 +89,13 @@ Note that `cell_text`, `cell_width`, and `cell_style` carry `requires col < g.co
   `Decoder.Options.preserve_kitty_code`, `Event.Key.code` holds the raw Kitty codepoint instead of
   associated text.
 - **Capability replies:** `Screen` applies incoming probe replies automatically. Standalone
-  `Decoder` callers can feed replies via `Caps.apply_event`, `Caps.apply_decoded`, or
-  `Caps.apply_reply_raw` (covering XTVERSION, DECRPM, XTGETTCAP, OSC 99/1337/7501, DA1,
-  XTSMGRAPHICS, Kitty keyboard flags, CPR, and Kitty graphics APC via `parse_kitty_apc_reply`).
+  `Decoder` / `InputStream` callers should prefer `Caps.apply_decoded` (before compacting the input
+  buffer) for full framed-reply coverage (XTVERSION, DECRPM, XTGETTCAP, OSC 99/1337/7501,
+  DA1/Sixel, XTSMGRAPHICS, Kitty keyboard flags, CPR, and Kitty graphics APC; see also
+  `parse_kitty_apc_reply`). `Caps.apply_event` handles only the decoded-event subset (XTVERSION,
+  DECRPM, KittyFlags, Truecolor, and DA1, without raw build strings, raw OSC/APC replies, or DA1
+  Sixel parameters), while `Caps.apply_reply_raw` expects one complete, already framed and
+  caller-gated `ESC`-prefixed reply.
 - **Sanitizing untrusted text:** Check `has_term_hazard(s)` on hot paths to stay borrowed. Use
   `sanitize` (keeps newlines) or `push_sanitized(mut out, s, allow_newlines)` to strip complete
   CSI/OSC/DCS/SOS/PM/APC and two-byte ESC sequences, drop CR and other `is_term_hazard` scalars
@@ -104,9 +113,9 @@ identity while keeping explicit overrides; `caps_from_remote_env()` (and
 
 | Variable | Effect |
 |---|---|
-| `TERM`, `COLORTERM` | Base color depth (`dumb` selects `Mono`; `truecolor`/`24bit` or `-direct` selects `Truecolor`; `256color` selects `C256`; otherwise `C16`) and terminal hints |
+| `TERM`, `COLORTERM` | Base color depth (`dumb` selects `Mono`; `truecolor`/`24bit`, `-direct`, or local `WT_SESSION` selects `Truecolor`; `256color` selects `C256`; otherwise `C16`) and terminal hints |
 | `NO_COLOR` | Non-empty selects `std.sys.ColorDepth.Mono` (empty does not disable color) |
-| `BLOOD_TERM_TRUECOLOR`, `OPENTUI_FORCE_TRUECOLOR` | Forces `Truecolor` (including inside GNU screen, where `in_screen` otherwise caps at `C256`), still yielding to `NO_COLOR` and `TERM=dumb` |
+| `BLOOD_TERM_TRUECOLOR`, `OPENTUI_FORCE_TRUECOLOR` | When set to `1` or case-insensitive `true` (not `0`), forces `Truecolor` (including inside GNU screen, where `in_screen` otherwise caps at `C256`), still yielding to `NO_COLOR` and `TERM=dumb` |
 | `BLOOD_TERM_GLYPHS` | Overrides `Glyphs` (`octant`, `block`, or `ascii`, case-insensitive); otherwise `Ascii` for `TERM=dumb`, `Octant` for Ghostty, libghostty, Kitty, and WezTerm, else `Block` |
 | `BLOOD_TERM_{NOZWJ,UNICODE,WCWIDTH}`, `OPENTUI_FORCE_{NOZWJ,UNICODE,WCWIDTH}` | Presence forces `ui.tokens.WidthMethod` (checked in order: `NoZwj`, `Unicode`, `Wcwidth`) |
 | `FORCE_HYPERLINK`, `OPENTUI_FORCE_EXPLICIT_WIDTH` | Overrides OSC 8 hyperlink and explicit-width support |
