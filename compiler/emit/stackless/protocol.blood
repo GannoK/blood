@@ -1,0 +1,1006 @@
+/// Parts 4a, 5, 6, 7, cert-vs-liveness checks, and tail-park elision rules (a)-(g) of the
+/// independent post-split `SplitCert` verifier: active-loan lenders, call-site ownership and
+/// zero-scratch invariants, exact exit/abort sequencing, and `ForkProtocol` with post-`Publish`
+/// `TaskBox` alias ban.
+namespace blood.emit
+
+/// Independently enforces tail-park elision rules (a)-(g), including rule (g) forbidding elision of
+/// a direct call to `std.rt.task_suspend_now` (and verifying non-elided leaf sites allocate).
+priv fn verify_tail_elision_rules(
+    orig_m: compiler.BirModule, mut memo: compiler.AbiMemo, orig: compiler.UnitInput,
+    start: compiler.BirFunction, orig_id_to_idx: Map<u32, u64>,
+    refs: [Option<blood.link.DefRef>], plan: StacklessPlan, frame_plan: FramePlan,
+    cert: SplitCert, start_alloc_def: Option<u32>,
+) fails { compiler.BodyGap } {
+    let f = orig.function
+    let wired: Vec<u32> = []
+    for sc in cert.sites {
+        if sc.is_bounce { continue }
+        let obi = orig_id_to_idx.get_cloned(sc.orig_bb) ?? fail compiler.BodyGap {
+            reason: "unknown orig_bb ${sc.orig_bb} in SplitCert site ${sc.state_id}",
+        }
+        let blk = f.blocks[obi]
+        let ii = sc.orig_ii.to_u64()
+        if ii >= blk.insts.len() {
+            fail compiler.BodyGap { reason: "orig_ii out of range in site ${sc.state_id}" }
+        }
+        let is_leaf = if blk.insts[ii].op is .Call { callee, .. } {
+            collect_wired_targets(build_wired_index(f), callee, mut wired)
+            for tr in wired {
+                if resolve_ref_unit_id(refs, tr) is .Some(cid) && is_suspend_leaf_unit(cid, plan) {
+                    break true
+                }
+            } else { false }
+        } else { false }
+        if sc.is_tail_elided {
+            if cert.is_eager {
+                fail compiler.BodyGap { reason: "tail-park elision forbidden in EagerFrame" }
+            }
+            if is_leaf {
+                fail compiler.BodyGap {
+                    reason: "tail-park elision rule (g): cannot elide std.rt.task_suspend_now",
+                }
+            }
+            let .Call { dst, .. } = blk.insts[ii].op else {
+                fail compiler.BodyGap { reason: "tail-park elision requires a direct Call" }
+            }
+            for k in (ii + 1)..blk.insts.len() {
+                if !compiler.ownership_row_storage_end(orig_m, mut memo, f, blk.insts[k]) {
+                    fail compiler.BodyGap { reason: "tail-park elision has trailing ops" }
+                }
+            }
+            let .Return { value, .. } = blk.term else {
+                fail compiler.BodyGap { reason: "tail-park elision must immediately Return" }
+            }
+            if value != dst || sc.callee_ret_ty != f.return_type
+                || !compiler.ret_abi_matches(
+                    orig_m, compiler.return_abi(orig_m, mut memo, sc.callee_ret_ty),
+                    compiler.return_abi(orig_m, mut memo, f.return_type),
+                )
+            { fail compiler.BodyGap { reason: "tail-park elision return type/ABI mismatch" } }
+            if f.fork_role is .Worker || frame_plan.cap_head_fields.len() > 0 {
+                fail compiler.BodyGap { reason: "tail-park elision forbidden with Worker/cap_hd" }
+            }
+            for r in sc.live_regs {
+                if !compiler.reg_is_borrowed(f, r)
+                    && compiler.owns_buf_or_linear(orig_m, f.reg_types[r.to_u64()], mut memo)
+                { fail compiler.BodyGap { reason: "tail-park elision with live owning reg $r" } }
+            }
+            for s in sc.live_slots {
+                if !slot_is_borrowed(f, s)
+                    && compiler.owns_buf_or_linear(orig_m, f.slots[s.to_u64()].ty, mut memo)
+                { fail compiler.BodyGap { reason: "tail-park elision with live owning slot $s" } }
+            }
+        } else if is_leaf && !cert.is_eager && sc.start_park_bb is .Some(pk) {
+            if pk.to_u64() >= start.blocks.len()
+                || !(start_alloc_def is .Some(ad) && block_calls_def(start, pk, ad))
+            {
+                fail compiler.BodyGap {
+                    reason: "task_suspend_now park block skipped frame_alloc (rule g)",
+                }
+            }
+        }
+    }
+}
+
+priv fn check_loan_list_pinned(
+    orig: compiler.BirFunction, plan: FramePlan, is_eager: bool, loans: [(u32, LocalRoot)],
+) fails { compiler.BodyGap } {
+    for (_, lender) in loans {
+        match lender {
+            .Slot { slot } => {
+                let ok = is_eager && slot.to_u64() < plan.slot_placements.len()
+                    && plan.slot_placements[slot.to_u64()] is .Pinned
+                if !ok {
+                    fail compiler.BodyGap {
+                        reason: "missing pinned FrameStruct lender for slot $slot",
+                    }
+                }
+            }
+            .EphemeralParam { param } => {
+                let ok = is_eager && param.to_u64() < orig.params.len() && {
+                    let sl = orig.params[param.to_u64()].slot.to_u64()
+                    sl < plan.slot_placements.len() && plan.slot_placements[sl] is .Pinned
+                }
+                if !ok {
+                    fail compiler.BodyGap {
+                        reason: "missing pinned FrameStruct lender for ephemeral param $param",
+                    }
+                }
+            }
+            .ParamBorrow | .ParamInout | .HeapOrStatic => ()
+        }
+    }
+}
+
+/// Part 4a: checks both certificate and recomputed liveness loans (including `RegCell` loans).
+priv fn verify_active_loan_lenders(
+    orig: compiler.BirFunction, live: SuspendLiveness, plan: FramePlan, cert: SplitCert,
+) fails { compiler.BodyGap } {
+    for sc in cert.sites {
+        if sc.is_bounce || sc.is_tail_elided { continue }
+        check_loan_list_pinned(orig, plan, cert.is_eager, sc.active_loans.view_of())?
+    }
+    for si in 0..live.sites.len() {
+        let st = live.sites[si]
+        if st.is_pinned() || plan.sites[si].tail_elide_eligible { continue }
+        check_loan_list_pinned(orig, plan, cert.is_eager, st.active_loans.view_of())?
+        for (_, owner_r) in st.active_reg_loans {
+            if !cert.is_eager || lookup_reg_cell_field(plan, owner_r) is .None {
+                fail compiler.BodyGap {
+                    reason: "missing pinned FrameStruct RegCell lender for reg $owner_r",
+                }
+            }
+        }
+    }
+}
+
+/// Exhaustively compares `cert.sites` against recomputed `live.sites`, `frame_plan.sites`,
+/// `compute_site_field_init`, and `fork_phases` (never trusting certificate facts blindly).
+priv fn verify_cert_sites_match_liveness(
+    orig_m: compiler.BirModule, orig_memo: compiler.AbiMemo, orig: compiler.BirFunction,
+    live: SuspendLiveness, plan: FramePlan, site_states: [Vec<compiler.SlotState>],
+    fork_phases: [ForkPhaseCert], cert: SplitCert,
+) fails { compiler.BodyGap } {
+    let want_eager = plan.mode is .EagerFrame || (plan.needs_entry_shim && plan.needs_frame)
+    if cert.is_eager != want_eager {
+        fail compiler.BodyGap { reason: "SplitCert is_eager disagrees with FramePlan" }
+    }
+    if cert.recoverable_unwind != plan.recoverable_unwind {
+        fail compiler.BodyGap { reason: "SplitCert recoverable_unwind disagrees with FramePlan" }
+    }
+    if (cert.frame_struct_def is .Some) != plan.needs_frame {
+        fail compiler.BodyGap { reason: "SplitCert frame_struct_def disagrees with needs_frame" }
+    }
+    let by_state = Map.new<u32, u64>()
+    let bounces: u64 = 0
+    for ci in 0..cert.sites.len() {
+        let sc = cert.sites[ci]
+        if sc.is_bounce {
+            bounces += 1
+            if sc.state_id != 0 {
+                fail compiler.BodyGap { reason: "bounce site must use state_id 0" }
+            }
+            continue
+        }
+        if by_state.contains(sc.state_id) {
+            fail compiler.BodyGap { reason: "duplicate SplitCert site state_id ${sc.state_id}" }
+        }
+        by_state.insert(sc.state_id, ci)
+    }
+    let want_bounce: u64 = if plan.is_recursive_scc && !plan.exceeds_pinned_depth { 1 } else { 0 }
+    if bounces != want_bounce {
+        fail compiler.BodyGap { reason: "SplitCert bounce site count mismatch" }
+    }
+    let non_pinned: u64 = 0
+    for si in 0..live.sites.len() {
+        let st = live.sites[si]
+        if st.is_pinned() { continue }
+        non_pinned += 1
+        let ci = by_state.get_cloned(st.state_id) ?? fail compiler.BodyGap {
+            reason: "SplitCert missing non-pinned suspend site ${st.state_id}",
+        }
+        let sc = cert.sites[ci]
+        let sp = plan.sites[si]
+        if sc.orig_bb != st.bb_id || sc.orig_ii != st.inst_idx
+            || sc.callee_ret_ty != st.ret_ty || sc.ret_off != sp.ret_off
+            || sc.is_tail_elided != sp.tail_elide_eligible
+        {
+            fail compiler.BodyGap { reason: "SplitCert site ${st.state_id} metadata mismatch" }
+        }
+        if sc.live_regs != st.live_regs || sc.live_slots != st.live_slots {
+            fail compiler.BodyGap { reason: "SplitCert site ${st.state_id} live set mismatch" }
+        }
+        if sc.active_loans != st.active_loans {
+            fail compiler.BodyGap { reason: "SplitCert site ${st.state_id} active_loans mismatch" }
+        }
+        if sc.fork_phase != fork_phases[si] {
+            fail compiler.BodyGap { reason: "SplitCert site ${st.state_id} fork_phase mismatch" }
+        }
+        let want_fi = compute_site_field_init(
+            orig_m, orig_memo, orig, plan, st, sp, site_states[si].view_of(), cert.is_eager,
+        )
+        if sc.field_init.len() != plan.fields.len() || sc.field_init != want_fi {
+            fail compiler.BodyGap { reason: "SplitCert site ${st.state_id} field_init mismatch" }
+        }
+    }
+    if by_state.len() != non_pinned {
+        fail compiler.BodyGap { reason: "SplitCert contains unexpected extra suspend site" }
+    }
+}
+
+/// Part 5a & 5c: zero stale `dead_uses` / owning `unused_def` / remaining `CallStage` on mapped
+/// `MayPark` calls, zero stack scratch on escaping `MakeStackFn`, and zero owning `ByValue`
+/// captures left in backend `fe.stack_caps` when the unit can suspend or run as `step_uin`.
+priv fn verify_call_sites_and_captures(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, fn_index: Map<u32, u64>,
+    f: compiler.BirFunction, cfg: CfgGraph, own: compiler.FnOwnership,
+    orig_f: compiler.BirFunction, orig_refs: [Option<blood.link.DefRef>], plan: StacklessPlan,
+    orig_id_to_idx: Map<u32, u64>, ops: Map<u64, (u32, u32)>,
+    live: SuspendLiveness, cert: SplitCert, self_addr_escape: [blood.link.EscapeKind],
+    is_step: bool, traps_depth: bool, label: str,
+) fails { compiler.BodyGap } {
+    let (_, params, p_of_s) = classify_function_params(
+        m, mut memo, f, .Some(false), .None, self_addr_escape,
+    )
+    if is_step || !traps_depth {
+        for sc in cert.sites {
+            if sc.is_bounce { continue }
+            let obi = orig_id_to_idx.get_cloned(sc.orig_bb) ?? fail compiler.BodyGap {
+                reason: "$label unknown orig_bb ${sc.orig_bb}",
+            }
+            let .Some((gbb, gii)) = ops.get_cloned((obi << 32) | sc.orig_ii.to_u64()) else {
+                if !is_step {
+                    fail compiler.BodyGap { reason: "$label missing mapped site ${sc.state_id}" }
+                }
+                continue
+            }
+            let inst = f.blocks[gbb.to_u64()].insts[gii.to_u64()]
+            let io = own.blocks[gbb.to_u64()].insts[gii.to_u64()]
+            if io.unused_def is .Some(ud)
+                && compiler.owns_buf_or_linear(m, f.reg_types[ud.to_u64()], mut memo)
+            {
+                fail compiler.BodyGap { reason: "$label MayPark call retains owning unused_def" }
+            }
+            let (cdef, creg, args) = match inst.op {
+                .Call { callee, args, .. } => (Option.Some(callee), Option<u32>.None, args.clone())
+                .CallFn { callee, args, .. } =>
+                    (Option<u32>.None, Option.Some(callee), args.clone())
+                _ => fail compiler.BodyGap { reason: "$label mapped site is not Call/CallFn" }
+            }
+            for d in io.dead_uses {
+                if d.to_u64() >= own.regs.len() {
+                    fail compiler.BodyGap { reason: "$label dead_uses reg $d out of range" }
+                }
+                if own.regs[d.to_u64()].borrowed { continue }
+                if !compiler.owns_buf_or_linear(m, f.reg_types[d.to_u64()], mut memo) { continue }
+                if creg == .Some(d) || !io.single_use_dead.contains(d)
+                    || compiler.only_lent_by_value(args, d)
+                {
+                    fail compiler.BodyGap {
+                        reason: "$label stale lent dead_uses reg $d on MayPark call",
+                    }
+                }
+            }
+            let cidx: Option<u64> = match cdef {
+                .Some(cd) => fn_index.get_cloned(cd), .None => .None,
+            }
+            let orig_cdef: Option<u32> = match orig_f.blocks[obi].insts[sc.orig_ii.to_u64()].op {
+                .Call { callee, .. } => .Some(callee)
+                _ => .None
+            }
+            let wired: Vec<u32> = []
+            for ai in 0..args.len() {
+                let want = match creg {
+                    .Some(cr) => indirect_param_sig(m, f, cr, ai)
+                    .None => direct_param_sig(m, cidx, ai)
+                }
+                let addr_no_esc = match (orig_cdef, cidx) {
+                    (.Some(ocd), .Some(ci)) => wired_callee_copies_plain_ref(
+                        m, mut memo, orig_f, fn_index, orig_refs, plan, ocd, ai,
+                        m.functions[ci].function.params.len(), mut wired,
+                    )
+                    _ => false
+                }
+                if classify_call_arg_stage(
+                    m, mut memo, f, ai.to_u32(), args[ai], want, false,
+                    params.view_of(), p_of_s.view_of(), addr_no_esc,
+                ) is .Some {
+                    fail compiler.BodyGap {
+                        reason: "$label unstaged CallStage arg $ai on MayPark call",
+                    }
+                }
+            }
+        }
+    }
+    if is_step || live.non_pinned_count > 0 {
+        for bi in 0..f.blocks.len() {
+            if !cfg.reachable[bi] { continue }
+            for inst in f.blocks[bi].insts {
+                if inst.op is .MakeStackFn { captures, .. }
+                    && stack_fn_has_owning_byval(m, mut memo, f, captures.view_of())
+                {
+                    fail compiler.BodyGap {
+                        reason: "$label retains unnormalized owning ByValue MakeStackFn capture",
+                    }
+                }
+            }
+        }
+    }
+    if !is_step { return }
+    for sf in live.stack_fns {
+        let .Some((gbb, gii)) = ops.get_cloned((sf.bb_idx.to_u64() << 32) | sf.inst_idx.to_u64())
+            else { continue }
+        let .MakeStackFn { code, captures, .. } = f.blocks[gbb.to_u64()].insts[gii.to_u64()].op
+            else { fail compiler.BodyGap { reason: "step_uin mapped stack_fn is not MakeStackFn" } }
+        for ci in 0..captures.len() {
+            let wt = stack_fn_formal_ty(m, fn_index, code, captures.len(), ci)
+            if capture_triggers_stack_scratch(m, mut memo, f, captures[ci], wt) {
+                fail compiler.BodyGap {
+                    reason: "step_uin MakeStackFn capture $ci triggers OS-stack scratch",
+                }
+            }
+        }
+    }
+}
+
+priv fn verify_block_no_live_local_owners(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo,
+    step: compiler.BirFunction, own: compiler.FnOwnership, bb: u32,
+) fails { compiler.BodyGap } {
+    let bi = bb.to_u64()
+    let st = own.blocks[bi].entry.clone()
+    for io in own.blocks[bi].insts {
+        for ch in io.changes {
+            if ch.slot.to_u64() < st.len() { st[ch.slot.to_u64()] = ch.state }
+        }
+    }
+    for s in 0..step.slots.len() {
+        let sl = step.slots[s]
+        if own.slots[s].borrowed || !compiler.dropped_at_return(sl) { continue }
+        if st[s] is .Uninit { continue }
+        if compiler.owns_buf_or_unknown(m, sl.ty, mut memo) {
+            fail compiler.BodyGap {
+                reason: "step exit leaves owning local slot $s live past cleanup at bb $bb",
+            }
+        }
+    }
+}
+
+priv fn verify_ret_slot_zeroed(
+    step: compiler.BirFunction, facts: UnitVerifyFacts, wr_bb: u32, rs: u32, ret_size: u64,
+) -> u32 fails { compiler.BodyGap } {
+    let covered = Vec.filled(if ret_size <= 128 { ret_size } else { 0 }, false)
+    let cur = wr_bb
+    let loop_end: u64 = 0
+    if ret_size <= 128 {
+        for inst in step.blocks[cur.to_u64()].insts {
+            match inst.op {
+                .RtStoreU64 { base, off, val } if base == rs
+                    && facts.consts[val.to_u64()] == .Some(0u64) =>
+                {
+                    if facts.consts[off.to_u64()] is .Some(o) {
+                        for k in 0..8u64 { if o + k < covered.len() { covered[o + k] = true } }
+                    }
+                }
+                .RtStoreU8 { base, off, val } if base == rs
+                    && facts.consts[val.to_u64()] == .Some(0u64) =>
+                {
+                    if facts.consts[off.to_u64()] is .Some(o) && o < covered.len() {
+                        covered[o] = true
+                    }
+                }
+                _ => ()
+            }
+        }
+        for i in 0..ret_size {
+            if !covered[i] {
+                fail compiler.BodyGap { reason: "StepReturnIrq must zero non-ZST ret_slot" }
+            }
+        }
+        return cur
+    }
+    // > 128 B uses builder_zero_bytes loop: wr_bb -> hdr -> (body -> hdr, done) + optional tail.
+    let .Jump { target: hdr } = step.blocks[cur.to_u64()].term else {
+        fail compiler.BodyGap { reason: "StepReturnIrq must zero non-ZST ret_slot" }
+    }
+    let .Branch { cond, then_bb: body, else_bb: done, .. } = step.blocks[hdr.to_u64()].term else {
+        fail compiler.BodyGap { reason: "StepReturnIrq must zero non-ZST ret_slot" }
+    }
+    if facts.defs[cond.to_u64()] is .Some((db, di))
+        && step.blocks[db].insts[di].op is .Binary { op: .Lt, rhs, .. }
+        && facts.consts[rhs.to_u64()] is .Some(lim)
+    { loop_end = lim }
+    let body_zero = for inst in step.blocks[body.to_u64()].insts {
+        match inst.op {
+            .RtStoreU64 { base, val, .. } | .RtStoreU8 { base, val, .. }
+                if base == rs && facts.consts[val.to_u64()] == .Some(0u64) => break true
+            _ => ()
+        }
+    } else { false }
+    if !body_zero || loop_end == 0 || loop_end > ret_size || ret_size - loop_end >= 8 {
+        fail compiler.BodyGap { reason: "StepReturnIrq must zero non-ZST ret_slot" }
+    }
+    let tail_n = ret_size - loop_end
+    if tail_n > 0 {
+        let tail_ok = Vec.filled(tail_n, false)
+        for inst in step.blocks[done.to_u64()].insts {
+            if inst.op is .RtStoreU8 { base, off, val } && base == rs
+                && facts.consts[val.to_u64()] == .Some(0u64)
+                && facts.consts[off.to_u64()] is .Some(o) && o >= loop_end && o < ret_size
+            { tail_ok[o - loop_end] = true }
+        }
+        for ok in tail_ok {
+            if !ok { fail compiler.BodyGap { reason: "StepReturnIrq must zero non-ZST ret_slot" } }
+        }
+    }
+    done
+}
+
+/// Part 6: exact path-specific `StepReturnOk`/`StepReturnIrq` sequencing (all `cap_hd` drained and
+/// all `.Local`/bridge owners dropped before `ret_slot` write, `frame_free(F)` strictly before
+/// `TLS_CONT_FRAME = parent`, exact `ret_slot` zeroing) and bit-specific `FRAME_STATE_ABORT`.
+priv fn verify_exit_discipline(
+    step_m: compiler.BirModule, mut step_memo: compiler.AbiMemo,
+    step: compiler.BirFunction, step_own: compiler.FnOwnership,
+    step_types: [compiler.BirTypeNode], facts: UnitVerifyFacts,
+    orig: compiler.BirFunction, orig_m: compiler.BirModule, mut orig_memo: compiler.AbiMemo,
+    live: SuspendLiveness, plan: FramePlan, cert: SplitCert,
+    ret_size: u64, abort_bbs: [u32], owned_by_off: Map<u64, u64>,
+) fails { compiler.BodyGap } {
+    if cert.frame_struct_def is .None { return }
+    for ce in cert.edge_map {
+        if !(ce.unit is .Step) || !(ce.label is .Return | .Interrupt) { continue }
+        let drained = Set.new<u64>()
+        for inst in step.blocks[ce.gen_bb.to_u64()].insts {
+            if inst.op is .Call { callee, args, .. } && facts.rt.cap_drain == .Some(callee)
+                && args.len() == 1 && args[0] is .ByValue { reg, .. }
+                && facts.fp_offs[reg.to_u64()] is .Some(off)
+            { let _ = drained.insert(off) }
+        }
+        for fi in plan.cap_head_fields {
+            if !drained.contains(plan.fields[fi.to_u64()].offset) {
+                fail compiler.BodyGap { reason: "step exit missing frame_cap_drain for head $fi" }
+            }
+        }
+        verify_block_no_live_local_owners(step_m, mut step_memo, step, step_own, ce.gen_bb)?
+        let done_bb = if ret_size > 0 {
+            let .Branch { cond, then_bb: wr_bb, else_bb: skip_bb, .. } =
+                step.blocks[ce.gen_bb.to_u64()].term
+                else { fail compiler.BodyGap { reason: "step exit missing ret_slot branch" } }
+            let rs = extract_ret_slot_ne_zero(step, facts, cond) ?? fail compiler.BodyGap {
+                reason: "step exit branch does not test F.ret_slot != 0",
+            }
+            let wr_end = if ce.label is .Interrupt {
+                verify_ret_slot_zeroed(step, facts, wr_bb, rs, ret_size)?
+            } else { wr_bb }
+            let .Jump { target: d1 } = step.blocks[wr_end.to_u64()].term else {
+                fail compiler.BodyGap { reason: "step exit wr_bb must jump to done_bb" }
+            }
+            let .Jump { target: d2 } = step.blocks[skip_bb.to_u64()].term else {
+                fail compiler.BodyGap { reason: "step exit skip_bb must jump to done_bb" }
+            }
+            if d1 != d2 { fail compiler.BodyGap { reason: "step exit arms disagree on done_bb" } }
+            d1
+        } else { ce.gen_bb }
+        let chain: Vec<u32> = [ce.gen_bb]
+        for vb in ce.via_bbs { chain.push(vb) }
+        if ce.label is .Return {
+            for u in chain {
+                for inst in step.blocks[u.to_u64()].insts {
+                    if inst.op is .RtStoreU64 { base, off, .. }
+                        && register_is_tls_base(facts, base)
+                    {
+                        let co = facts.consts[off.to_u64()]
+                        if co == .Some(STACKLESS_TLS_CONT_STATE) {
+                            fail compiler.BodyGap {
+                                reason: "StepReturnOk must not overwrite TLS_CONT_STATE",
+                            }
+                        }
+                        if co == .Some(STACKLESS_TLS_CONT_CHILD) {
+                            fail compiler.BodyGap {
+                                reason: "StepReturnOk must not overwrite TLS_CONT_CHILD",
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let par_reg: Option<u32> = .None
+        let hdr_fl_reg: Option<u32> = .None
+        let free_pos: Option<u64> = .None
+        let restore_pos: Option<u64> = .None
+        let saw_irq = false
+        let dins = step.blocks[done_bb.to_u64()].insts
+        for ii in 0..dins.len() {
+            match dins[ii].op {
+                .RtLoadU64 { dst, base, off }
+                    if facts.fp_offs[base.to_u64()] == .Some(0u64) && free_pos is .None
+                        && facts.consts[off.to_u64()] == .Some(FRAME_HDR_PARENT_OFF) =>
+                { par_reg = .Some(dst) }
+                .Frame { step: .Load { dst, addr, take: false } } if free_pos is .None => {
+                    if facts.fp_offs[addr.to_u64()] == .Some(FRAME_HDR_FLAGS_OFF) {
+                        hdr_fl_reg = .Some(dst)
+                    }
+                }
+                .Call { callee, args, .. } if facts.rt.frame_free == .Some(callee) => {
+                    let ok = args.len() == 1 && args[0] is .ByValue { reg, .. }
+                        && facts.fp_offs[reg.to_u64()] == .Some(0u64)
+                    if !ok { fail compiler.BodyGap { reason: "step exit frame_free wrong arg" } }
+                    free_pos = .Some(ii)
+                }
+                .RtStoreU64 { base, off, val } if register_is_tls_base(facts, base) => {
+                    let co = facts.consts[off.to_u64()]
+                    if co == .Some(STACKLESS_TLS_CONT_FRAME) && par_reg == .Some(val) {
+                        restore_pos = .Some(ii)
+                    }
+                    if co == .Some(STACKLESS_TLS_CONT_STATE)
+                        && facts.consts[val.to_u64()] == .Some(STACKLESS_CONT_INTERRUPTED)
+                    { saw_irq = true }
+                    if co == .Some(STACKLESS_TLS_CONT_CHILD) {
+                        fail compiler.BodyGap {
+                            reason: "step exit done_bb must not write TLS_CONT_CHILD",
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        let (.Some(fp_i), .Some(rp_i)) = (free_pos, restore_pos) else {
+            fail compiler.BodyGap {
+                reason: "step exit missing frame_free or TLS_CONT_FRAME restore",
+            }
+        }
+        if fp_i >= rp_i {
+            fail compiler.BodyGap {
+                reason: "step exit must call frame_free before restoring TLS_CONT_FRAME",
+            }
+        }
+        if ce.label is .Interrupt && !saw_irq {
+            fail compiler.BodyGap { reason: "StepReturnIrq must set TLS_CONT_STATE = -1" }
+        }
+        let ret_bb = if ce.label is .Interrupt && cert.is_eager {
+            verify_eager_irq_tag_branch(step, facts, done_bb, hdr_fl_reg)?
+        } else { done_bb }
+        if !(step.blocks[ret_bb.to_u64()].term is .Return) {
+            fail compiler.BodyGap { reason: "step exit done_bb must end in Return" }
+        }
+        verify_block_no_live_local_owners(step_m, mut step_memo, step, step_own, ret_bb)?
+    }
+    if cert.abort_bb is .Some(ab) && abort_bbs.len() > 0 {
+        verify_abort_arm_discipline(
+            step, step_types, facts, orig, orig_m, mut orig_memo,
+            live, plan, ab, abort_bbs, owned_by_off,
+        )?
+    }
+}
+
+priv fn extract_cleared_init_bit(
+    step: compiler.BirFunction, facts: UnitVerifyFacts,
+    mask_off: u64, nbits: u64, word_off: u64, val: u32,
+) -> Option<u64> {
+    if word_off < mask_off || (word_off - mask_off) % 8 != 0 { return .None }
+    let wi = (word_off - mask_off) / 8
+    let .Some((db, di)) = facts.defs[val.to_u64()] else { return .None }
+    let .Binary { op: .BitAnd, lhs, rhs, .. } = step.blocks[db].insts[di].op else { return .None }
+    let cm: Option<u64> = if register_is_fp_load(step, facts, lhs, word_off) {
+        facts.consts[rhs.to_u64()]
+    } else if register_is_fp_load(step, facts, rhs, word_off) {
+        facts.consts[lhs.to_u64()]
+    } else { .None }
+    let .Some(mask) = cm else { return .None }
+    let inv = mask ^ std.u64.MAX
+    if inv == 0 || (inv & (inv - 1)) != 0 { return .None }
+    for k in 0..64u64 {
+        if inv == (1u64 << k) {
+            let bit = wi * 64 + k
+            return if bit < nbits { .Some(bit) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn verify_abort_arm_discipline(
+    step: compiler.BirFunction, step_types: [compiler.BirTypeNode], facts: UnitVerifyFacts,
+    orig: compiler.BirFunction, orig_m: compiler.BirModule, mut orig_memo: compiler.AbiMemo,
+    live: SuspendLiveness, plan: FramePlan, abort_root: u32,
+    abort_bbs: [u32], owned_by_off: Map<u64, u64>,
+) fails { compiler.BodyGap } {
+    let drained = Set.new<u64>()
+    for inst in step.blocks[abort_root.to_u64()].insts {
+        if inst.op is .Call { dst, callee, args } && facts.rt.cap_drain_abort == .Some(callee) {
+            if !(step_types[step.reg_types[dst.to_u64()].to_u64()] is .Scalar { scalar: .U8 }) {
+                fail compiler.BodyGap { reason: "frame_cap_drain_abort must return u8" }
+            }
+            if args.len() == 1 && args[0] is .ByValue { reg, .. }
+                && facts.fp_offs[reg.to_u64()] is .Some(off)
+            { let _ = drained.insert(off) }
+        }
+    }
+    for fi in plan.cap_head_fields {
+        if !drained.contains(plan.fields[fi.to_u64()].offset) {
+            fail compiler.BodyGap {
+                reason: "FRAME_STATE_ABORT missing frame_cap_drain_abort call for head $fi",
+            }
+        }
+    }
+    let nbits = plan.owned_field_count.to_u64()
+    let in_clr = Map.new<u32, Vec<bool>>()
+    in_clr.insert(abort_root, Vec.filled(nbits, false))
+    let work: Vec<u32> = [abort_root]
+    let succs: Vec<u32> = []
+    let dropped_bits = Vec.filled(nbits, false)
+    let dropped_ret_tys = Set.new<u32>()
+    while work.len() > 0 {
+        let u = work.pop() ?? break
+        let cur = in_clr.get_cloned(u) ?? Vec.filled(nbits, false)
+        for inst in step.blocks[u.to_u64()].insts {
+            match inst.op {
+                .Call { callee, .. } if facts.rt.frame_free == .Some(callee) =>
+                    fail compiler.BodyGap { reason: "FRAME_STATE_ABORT must not call frame_free" }
+                .RtStoreU64 { base, off, val } if facts.fp_offs[base.to_u64()] == .Some(0u64) => {
+                    if plan.init_mask_offset is .Some(mo)
+                        && facts.consts[off.to_u64()] is .Some(co)
+                        && co >= mo && co < mo + plan.init_mask_words.to_u64() * 8
+                        && extract_cleared_init_bit(step, facts, mo, nbits, co, val) is .Some(bit)
+                    { cur[bit] = true }
+                }
+                .Frame { step: .Load { dst, addr, take: true } } => {
+                    let off = facts.fp_offs[addr.to_u64()] ?? fail compiler.BodyGap {
+                        reason: "FRAME_STATE_ABORT Frame.Load outside FrameStruct",
+                    }
+                    let fi = owned_by_off.get_cloned(off) ?? fail compiler.BodyGap {
+                        reason: "FRAME_STATE_ABORT Frame.Load targets non-owned offset $off",
+                    }
+                    let bit = plan.fields[fi].init_bit ?? fail compiler.BodyGap {
+                        reason: "FRAME_STATE_ABORT field $fi lacks init_bit",
+                    }
+                    if !cur[bit.to_u64()] {
+                        fail compiler.BodyGap {
+                            reason: "FRAME_STATE_ABORT must clear init_mask bit $bit before drop",
+                        }
+                    }
+                    dropped_bits[bit.to_u64()] = true
+                    if plan.fields[fi].kind is .RetArea {
+                        let _ = dropped_ret_tys.insert(step.reg_types[dst.to_u64()])
+                    }
+                }
+                _ => ()
+            }
+        }
+        succs.clear()
+        compiler.term_push_succs(step.blocks[u.to_u64()].term, mut succs)
+        for v in succs {
+            if !slice_contains_u32(abort_bbs, v) { continue }
+            match in_clr.get_cloned(v) {
+                .None => {
+                    in_clr.insert(v, cur.clone())
+                    work.push(v)
+                }
+                .Some(prev) => {
+                    let next = prev.clone()
+                    let shrank = false
+                    for i in 0..nbits {
+                        if next[i] && !cur[i] {
+                            next[i] = false
+                            shrank = true
+                        }
+                    }
+                    if shrank {
+                        in_clr.insert(v, next)
+                        work.push(v)
+                    }
+                }
+            }
+        }
+    }
+    for fld in plan.fields {
+        let .Some(bit) = fld.init_bit else { continue }
+        if fld.kind is .RetArea {
+            for si in 0..live.sites.len() {
+                let st = live.sites[si]
+                let sp = plan.sites[si]
+                if st.is_pinned() || sp.tail_elide_eligible || sp.ret_off is .None { continue }
+                if !st.ret_owns_or_linear || compiler.reg_is_borrowed(orig, st.dst) { continue }
+                if !compiler.owns_buf_or_linear(orig_m, st.ret_ty, mut orig_memo) { continue }
+                if !dropped_ret_tys.contains(st.ret_ty) {
+                    fail compiler.BodyGap {
+                        reason: "FRAME_STATE_ABORT missing RetArea drop for type ${st.ret_ty}",
+                    }
+                }
+            }
+            if plan.recoverable_unwind
+                && compiler.owns_buf_or_linear(orig_m, orig.return_type, mut orig_memo)
+                && compiler.type_size_align(orig_m, mut orig_memo, orig.return_type).size > 0
+                && !dropped_ret_tys.contains(orig.return_type)
+            {
+                fail compiler.BodyGap {
+                    reason: "FRAME_STATE_ABORT missing RetArea drop for exit return type",
+                }
+            }
+        } else if (fld.owns_buf || fld.linear) && fld.size > 0 && !dropped_bits[bit.to_u64()] {
+            fail compiler.BodyGap {
+                reason: "FRAME_STATE_ABORT missing drop for init_mask bit $bit",
+            }
+        }
+    }
+}
+
+priv fn collect_const_u64_regs(f: compiler.BirFunction) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = Vec.filled(f.reg_types.len(), .None)
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst.op is .Const { dst, value: .Scalar { bits, .. } }
+                && dst.to_u64() < out.len()
+            { out[dst.to_u64()] = .Some(bits) }
+        }
+    }
+    out
+}
+
+priv fn collect_def_sites(f: compiler.BirFunction) -> Vec<Option<(u64, u64)>> {
+    let out: Vec<Option<(u64, u64)>> = Vec.filled(f.reg_types.len(), .None)
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            let (d0, d1) = compiler.op_defs(f.blocks[bi].insts[ii].op)
+            if d0 is .Some(d) && d.to_u64() < out.len() { out[d.to_u64()] = .Some((bi, ii)) }
+            if d1 is .Some(d) && d.to_u64() < out.len() { out[d.to_u64()] = .Some((bi, ii)) }
+        }
+    }
+    out
+}
+
+priv fn expected_resume_target(
+    orig: compiler.BirFunction, nest: LoopNest, bmap: Map<u32, u32>,
+    res_by_state: Map<u64, u32>, obi_by_state: Map<u64, u64>,
+    at_header: Option<u64>, state_id: u64,
+) -> Option<u32> {
+    let rb = res_by_state.get_cloned(state_id) ?? return .None
+    let obi = obi_by_state.get_cloned(state_id) ?? return .None
+    let enc = nest.enclosing[obi]
+    match at_header {
+        .None => if enc.len() > 0 { bmap.get_cloned(orig.blocks[enc[0]].id) } else { .Some(rb) }
+        .Some(h) => {
+            for j in 0..enc.len() {
+                if enc[j] == h {
+                    return if j + 1 < enc.len() {
+                        bmap.get_cloned(orig.blocks[enc[j + 1]].id)
+                    } else { .Some(rb) }
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn field_init_from_swap_peer(
+    fld: FrameField, peer: compiler.BirPlace, sl_cur: [compiler.SlotState],
+) -> FieldInit {
+    if peer.projections.len() == 0 && peer.root.to_u64() < sl_cur.len() {
+        match sl_cur[peer.root.to_u64()] {
+            .Uninit => return if fld.maybe_init { .Zeroed } else { .Uninit }
+            .Maybe => return .MaybeZeroed
+            .Init => ()
+        }
+    }
+    if fld.linear { .InitLinear } else { .InitOwned }
+}
+
+priv fn collect_partial_uninit_ops(
+    orig: compiler.BirFunction, plan: FramePlan, step_ops: Map<u64, (u32, u32)>,
+) -> Map<u64, u64> {
+    let out = Map.new<u64, u64>()
+    let .Some(own) = orig.counted else { return out }
+    for bi in 0..orig.blocks.len() {
+        if bi >= own.blocks.len() { break }
+        for ii in 0..orig.blocks[bi].insts.len() {
+            let inst = orig.blocks[bi].insts[ii]
+            let is_proj_take = (inst.op is .LoadPlace { place, .. }
+                    && place.projections.len() > 0 && inst.ownership is .Some(.Take))
+                || (inst.op is .DropSlot && drop_is_partial(inst.ownership))
+            if !is_proj_take { continue }
+            let .Some((gbb, gii)) = step_ops.get_cloned((bi << 32) | ii) else { continue }
+            for ch in own.blocks[bi].insts[ii].changes {
+                if ch.state is .Uninit && plan.slot_field(ch.slot) is .Some(fi) {
+                    out.insert((gbb.to_u64() << 32) | gii.to_u64(), fi.to_u64())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn instruction_reads_reg_cell_arg(op: compiler.BirOp, plan: FramePlan) -> bool {
+    match op {
+        .Call { args, .. } | .CallFn { args, .. } | .CCall { args, .. } => for a in args {
+            if a is .ByValue { reg, convention: .Read }
+                && lookup_reg_cell_field(plan, reg) is .Some
+            { break true }
+        } else { false }
+        _ => false
+    }
+}
+
+priv fn compute_unit_tls_analysis(
+    uin: compiler.UnitInput, m: compiler.BirModule, mut memo: compiler.AbiMemo,
+    cfg: CfgGraph, fn_index: Map<u32, u64>, plan: StacklessPlan,
+    self_addr_escape: [blood.link.EscapeKind],
+) -> (TlsAnalysis, Vec<Option<u64>>) {
+    let refs = derive_module_refs(m)
+    for (def, sym) in uin.sym_hashes {
+        if def.to_u64() < refs.len() {
+            refs[def.to_u64()] = .Some(.Unit { id: blood.link.unit_id_symbol(sym) })
+        }
+    }
+    let (_, params, p_of_s) = classify_function_params(
+        m, mut memo, uin.function, .Some(false), .None, self_addr_escape,
+    )
+    let facts = collect_slot_facts(
+        m, mut memo, uin.function, cfg, fn_index, params.view_of(), p_of_s.view_of(),
+    )
+    let ps = compute_provenance(
+        m, mut memo, uin.function, cfg, fn_index, refs.view_of(), plan,
+        params.view_of(), p_of_s.view_of(), facts.tracked.view_of(), facts.tracked_reg.view_of(),
+        facts.has_sync_adapter,
+    )
+    compute_tls_remat(m, uin.function, cfg, ps, refs.view_of(), plan, LivenessContext {})
+}
+
+priv fn compute_frame_ptr_offsets(
+    f: compiler.BirFunction, consts: [Option<u64>], tls: [TlsRemat],
+    alloc_def: Option<u32>, is_step: bool,
+) -> Vec<Option<u64>> {
+    let offs: Vec<Option<u64>> = Vec.filled(f.reg_types.len(), .None)
+    let changed = true
+    while changed {
+        changed = false
+        for blk in f.blocks {
+            for inst in blk.insts {
+                match inst.op {
+                    .Call { dst, callee, .. }
+                        if !is_step && alloc_def == .Some(callee) && offs[dst.to_u64()] is .None =>
+                    {
+                        offs[dst.to_u64()] = .Some(0u64)
+                        changed = true
+                    }
+                    .RtLoadU64 { dst, base, off }
+                        if is_step && tls[base.to_u64()] is .BasePlusOffset { offset: 0, .. }
+                            && consts[off.to_u64()] == .Some(STACKLESS_TLS_CONT_FRAME)
+                            && offs[dst.to_u64()] is .None =>
+                    {
+                        offs[dst.to_u64()] = .Some(0u64)
+                        changed = true
+                    }
+                    .Binary { dst, op: .IntAddWrap, lhs, rhs, .. }
+                        if offs[dst.to_u64()] is .None =>
+                    {
+                        if offs[lhs.to_u64()] is .Some(bo) && consts[rhs.to_u64()] is .Some(co) {
+                            offs[dst.to_u64()] = .Some(bo.wrapping_add(co))
+                            changed = true
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    offs
+}
+
+@inline
+priv fn ranges_overlap(at: u64, sz: u64, lo: u64, hi: u64) -> bool {
+    sz > 0 && at < hi && at.saturating_add(sz) > lo
+}
+
+/// Part 1c: range-overlap check on `FrameHdr+24..32`: `state` (`24..28`) is strictly `u32`,
+/// `size_cls` (`28..30`) is never written (and read only as `u16`), `flags` (`30..32`) is `u16`.
+priv fn verify_frame_header_widths(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    cfg: CfgGraph, facts: UnitVerifyFacts, label: str,
+) fails { compiler.BodyGap } {
+    for bi in 0..f.blocks.len() {
+        if !cfg.reachable[bi] { continue }
+        for inst in f.blocks[bi].insts {
+            match inst.op {
+                .RtLoadU64 { base, off, .. } | .RtStoreU64 { base, off, .. } => {
+                    if facts.fp_offs[base.to_u64()] is .Some(bo)
+                        && facts.consts[off.to_u64()] is .Some(co)
+                        && ranges_overlap(bo.wrapping_add(co), 8, 24, 32)
+                    {
+                        fail compiler.BodyGap {
+                            reason: "$label accesses FrameHdr+24..31 as u64 (must be u32/u16)",
+                        }
+                    }
+                }
+                .RtStoreU8 { base, off, .. } => {
+                    if facts.fp_offs[base.to_u64()] is .Some(bo)
+                        && facts.consts[off.to_u64()] is .Some(co)
+                        && ranges_overlap(bo.wrapping_add(co), 1, 24, 32)
+                    {
+                        fail compiler.BodyGap {
+                            reason: "$label writes FrameHdr+24..31 as u8",
+                        }
+                    }
+                }
+                .RtMemcpy { dst, doff, len, .. } => {
+                    if facts.fp_offs[dst.to_u64()] is .Some(bo)
+                        && facts.consts[doff.to_u64()] is .Some(co)
+                    {
+                        let sz = facts.consts[len.to_u64()] ?? 32u64
+                        if ranges_overlap(bo.wrapping_add(co), sz, 24, 32) {
+                            fail compiler.BodyGap {
+                                reason: "$label RtMemcpy overlaps FrameHdr+24..31",
+                            }
+                        }
+                    }
+                }
+                .Frame { step: .Load { dst: r, addr, .. } }
+                | .Frame { step: .Store { val: r, addr, .. } } => {
+                    let .Some(at) = facts.fp_offs[addr.to_u64()] else { continue }
+                    let rty = f.reg_types[r.to_u64()]
+                    let sz = compiler.type_size_align(m, mut memo, rty).size
+                    if !ranges_overlap(at, sz, 24, 32) { continue }
+                    let ty = m.types[rty.to_u64()]
+                    let is_store = inst.op is .Frame { step: .Store }
+                    if ranges_overlap(at, sz, 24, 28)
+                        && !(at == 24 && sz == 4 && ty is .Scalar { scalar: .U32 })
+                    {
+                        fail compiler.BodyGap {
+                            reason: "$label overlaps FrameHdr.state (24..28) with non-u32 access",
+                        }
+                    }
+                    if ranges_overlap(at, sz, 28, 30) {
+                        if is_store || !(at == 28 && sz == 2 && ty is .Scalar { scalar: .U16 }) {
+                            fail compiler.BodyGap {
+                                reason: "$label invalid access to FrameHdr.size_cls (28..30)",
+                            }
+                        }
+                    }
+                    if ranges_overlap(at, sz, 30, 32)
+                        && !(at == 30 && sz == 2 && ty is .Scalar { scalar: .U16 })
+                    {
+                        fail compiler.BodyGap {
+                            reason: "$label overlaps FrameHdr.flags (30..32) with non-u16 access",
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn verify_step_exit_chain_edges(
+    step: compiler.BirFunction, facts: UnitVerifyFacts, orig_term: compiler.BirTerminator,
+    ce: SplitEdgeEntry, val_map: Map<u32, u32>, ret_size: u64, mut accounted: EdgeSet,
+) fails { compiler.BodyGap } {
+    let chain: Vec<u32> = [ce.gen_bb]
+    for vb in ce.via_bbs { chain.push(vb) }
+    let saw_ret = false
+    for u in chain {
+        if u.to_u64() >= step.blocks.len() {
+            fail compiler.BodyGap { reason: "step exit via_bb out of range" }
+        }
+        let term = step.blocks[u.to_u64()].term
+        if term is .Return { saw_ret = true }
+        for e in collect_terminator_edges(u, term) {
+            if e.target is .Some(v) && !ce.via_bbs.contains(v) {
+                fail compiler.BodyGap { reason: "step exit chain escapes to block $v" }
+            }
+            insert_accounted_edge(mut accounted, e)
+        }
+    }
+    if !saw_ret { fail compiler.BodyGap { reason: "step exit chain missing Return ()" } }
+    if orig_term is .Return { value: ov, .. } && ret_size > 0 {
+        let .Branch { cond, then_bb: wr_bb, .. } = step.blocks[ce.gen_bb.to_u64()].term else {
+            fail compiler.BodyGap { reason: "step Return exit missing ret_slot != 0 branch" }
+        }
+        let rs = extract_ret_slot_ne_zero(step, facts, cond) ?? fail compiler.BodyGap {
+            reason: "step Return exit branch does not test F.ret_slot != 0",
+        }
+        let ok = for inst in step.blocks[wr_bb.to_u64()].insts {
+            if inst.op is .Frame { step: .Store { addr, val, .. } } && addr == rs {
+                if register_matches_orig(val_map, val, ov) { break true }
+                if facts.defs[val.to_u64()] is .Some((db, di))
+                    && step.blocks[db].insts[di].op is .Copy { src, .. }
+                    && register_matches_orig(val_map, src, ov)
+                { break true }
+            }
+        } else { false }
+        if !ok { fail compiler.BodyGap { reason: "step Return exit stores wrong return value" } }
+    }
+}
+
+priv fn extract_ret_slot_ne_zero(
+    step: compiler.BirFunction, facts: UnitVerifyFacts, cond: u32,
+) -> Option<u32> {
+    let .Some((db, di)) = facts.defs[cond.to_u64()] else { return .None }
+    let .Binary { op: .Ne, lhs, rhs, .. } = step.blocks[db].insts[di].op else { return .None }
+    if register_is_fp_load(step, facts, lhs, FRAME_HDR_RET_SLOT_OFF)
+        && facts.consts[rhs.to_u64()] == .Some(0u64)
+    { return .Some(lhs) }
+    if register_is_fp_load(step, facts, rhs, FRAME_HDR_RET_SLOT_OFF)
+        && facts.consts[lhs.to_u64()] == .Some(0u64)
+    { return .Some(rhs) }
+    .None
+}

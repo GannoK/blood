@@ -2104,6 +2104,7 @@ fn cohort_ensure_dev_rows<R: blood_core.Reads + FrontReads>(
 /// Whether a bound `target.runtime` root requires host execution when called directly by a
 /// taped test. Reuses `is_vm_safe_boundary`, which covers only the VM-safe entries of
 /// `RT_PROCESS_BOUNDARIES` (excluding fiber-only boundaries such as `park_u32_timeout`,
+/// `park_u32_timeout_raw`,
 /// `pool_scope_link`, and `scope_unlink_linked`), so only VM-intercepted runtime helpers (such as
 /// `std.rt.rt_alloc` and `std.rt.rt_free` among `RT_HELPERS`) pass; normal Blood syntax lowers
 /// to BIR ops rather than direct helper calls, so every other explicit `target.runtime` edge
@@ -2645,6 +2646,108 @@ fn cohort_step_cone_masked(
         continue
     }
     (counted, indirect_expanded)
+}
+
+/// Mandatory trusted `std.rt` helpers conditionally rooted when `std.rt.task_suspend_now` is
+/// reached, matching `blood.link.StacklessRtSyms` so Phase 2 splitting never hits a tree-shaken
+/// helper. Kept out of `cone.bindings` / `prog.runtime` so `rt_attach_named` and pure `Sync`
+/// `shared_rt` digests stay unchanged; attached as concrete summary edges on `task_suspend_now`
+/// so `slice_cohort_link` and `conduct_close_full` retain them with zero extra `.Candidate` reads.
+priv const STACKLESS_RT_REQUIRED_HELPERS: [str; 11] = [
+    "std.rt.cap_free",
+    "std.rt.frame_alloc",
+    "std.rt.frame_cap_drain",
+    "std.rt.frame_cap_mark_init",
+    "std.rt.frame_cap_push",
+    "std.rt.frame_free",
+    "std.rt.stackless_compiler_cap",
+    "std.rt.task_bounce_now",
+    "std.rt.task_pin_enter",
+    "std.rt.task_pin_leave",
+    "std.rt.task_resume_entry",
+]
+
+/// Optional trusted `std.rt` stackless helper used only by `recoverable_unwind` abort arms.
+priv const STACKLESS_RT_OPTIONAL_HELPERS: [str; 1] = [
+    "std.rt.frame_cap_drain_abort",
+]
+
+/// Resolves the conditionally rooted stackless `std.rt` helpers from trusted `std`. Returns empty
+/// when `std` is untrusted or any mandatory helper is absent (so minimal `std` fixtures stay
+/// unaffected; native emission fails closed if a nonzero `cap_mask` lacks a helper).
+priv fn resolve_stackless_runtime<R: blood_core.Reads + FrontReads>(
+    mut ctx: R, target: CloseTarget,
+) -> Vec<blood_core.DefId> fails { blood_core.ReadFault } {
+    let req = resolve_std_rt_helpers(
+        mut ctx, target.runtime.view_of(), STACKLESS_RT_REQUIRED_HELPERS,
+    )?
+    let has_bound = target.runtime.any({ (rt: RuntimeRoot) -> bool =>
+        rt.name == "std.rt.frame_alloc"
+    })
+    if req.len() == 0 && !has_bound { return [] }
+    let opt = resolve_std_rt_helpers(
+        mut ctx, target.runtime.view_of(), STACKLESS_RT_OPTIONAL_HELPERS,
+    )?
+    let ids: Vec<blood_core.DefId> = Vec.with_capacity(req.len() + opt.len())
+    for rt in req { ids.push(rt.id) }
+    for rt in opt { ids.push(rt.id) }
+    close_sort_ids(ids)
+}
+
+/// Returns the `DefId` of `std.rt.task_suspend_now` when present in `cached` for `reqs`.
+priv fn find_reached_suspend_leaf(
+    cached: Map<(u64, bool), UnitRecord>, reqs: [(u64, bool)],
+) -> Option<blood_core.DefId> {
+    for key in reqs {
+        let .Some(rec) = cached.get_view(key) else { continue }
+        if rec.row.key.specialization is .Some(_) { continue }
+        if rec.row.name.pkg == "std" && rec.row.name.ns == "std.rt"
+            && rec.row.name.label == "task_suspend_now"
+            && rec.row.id is .Symbol { sym }
+            && compiler.bir_is_builtin_suspend_sym(sym)
+        {
+            return .Some(rec.row.key.id)
+        }
+    }
+    .None
+}
+
+/// Extends `reach` once with [[STACKLESS_RT_REQUIRED_HELPERS]] (plus optional abort drain) when
+/// `std.rt.task_suspend_now` first appears in `cached`. Returns `true` when `reach` was extended.
+priv fn attach_stackless_runtime<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut reach: Reach,
+    cached: Map<(u64, bool), UnitRecord>,
+    reqs: [(u64, bool)],
+    target: CloseTarget,
+    track_steps: bool,
+    mut leaf: Option<blood_core.DefId>,
+    mut helper_ids: Vec<blood_core.DefId>,
+) -> bool fails { blood_core.ReadFault } {
+    if leaf is .Some(_) { return false }
+    let .Some(leaf_id) = find_reached_suspend_leaf(cached, reqs) else { return false }
+    leaf = .Some(leaf_id)
+    let ids = resolve_stackless_runtime(mut ctx, target)?
+    if ids.len() == 0 { return false }
+    let before = reach.units.len()
+    reach_extend(mut ctx, mut reach, ids.clone(), track_steps)?
+    helper_ids = move ids
+    reach.units.len() > before || reach.overflow is .Some(_)
+}
+
+/// Attaches concrete `task_suspend_now -> helper` edges on `summaries` so `close_graph` and
+/// `slice_cohort_link` keep the conditionally rooted stackless helpers iff the leaf is reached.
+priv fn close_apply_stackless_summary(
+    mut summaries: Map<CloseNode, UnitSummary>,
+    leaf: Option<blood_core.DefId>,
+    helper_ids: Vec<blood_core.DefId>,
+) {
+    if helper_ids.len() == 0 { return }
+    let .Some(leaf_id) = leaf else { return }
+    let node = CloseNode.Member { def: as_lineage(leaf_id) }
+    if summaries.contains(node) {
+        summary_add_concrete(mut summaries, node, helper_ids)
+    }
 }
 
 /// Lazily resolves the five `RT_PROP_HELPERS` from trusted `std` when a test link contains at
@@ -3437,6 +3540,8 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
     let eff_target = target.clone()
     let prop_runtime: Vec<RuntimeRoot> = []
     let prop_checked = false
+    let stackless_leaf: Option<blood_core.DefId> = .None
+    let stackless_ids: Vec<blood_core.DefId> = []
     let rt_scope: Option<RuntimeRootScope> = .None
     let cached = Map.with_capacity<(u64, bool), UnitRecord>(reach.units.len())
     let root_groups: Vec<Vec<blood_core.DefId>> = [[id] for id in roster]
@@ -3458,6 +3563,14 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
                 if reach.overflow is .Some(limit) { return close_limit_refused(mut ctx, limit)? }
                 continue
             }
+        }
+        // cache-key: order-independent: canonical sorted stackless runtime helper DefIds
+        if attach_stackless_runtime(
+            mut ctx, mut reach, cached, reqs.view_of(), eff_target, true,
+            mut stackless_leaf, mut stackless_ids,
+        )? {
+            if reach.overflow is .Some(limit) { return close_limit_refused(mut ctx, limit)? }
+            continue
         }
         match close_c_symbol_step(
             mut ctx, mut reach, cached, eff_target, root_groups, mut rt_extra, mut test_extra,
@@ -3493,6 +3606,7 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
             units.push(move row)
         }
         close_apply_rt_summaries(mut summaries, eff_target, rt_extra)
+        close_apply_stackless_summary(mut summaries, stackless_leaf, stackless_ids)
         for ti in 0..n {
             if test_extra[ti].len() != 0 {
                 summary_add_concrete(mut summaries, .Member { def: lins[ti] }, test_extra[ti])
@@ -3555,6 +3669,16 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
         let split_ids: Vec<Vec<blood_core.DefId>> = [[pair.1 for pair in split_rt_extra[ti]] for ti in 0..n]
         close_add_adj_edges(idx_by_memo, mut fwd, mut rev, eff_target, rt_extra, root_groups, test_extra)
         close_add_adj_edges(idx_by_memo, mut fwd, mut rev, eff_target, [], root_groups, split_ids)
+        if stackless_leaf is .Some(leaf_id) && stackless_ids.len() != 0 {
+            if idx_by_memo.get_cloned(close_identity(leaf_id)) is .Some(lu) {
+                for hid in stackless_ids {
+                    if idx_by_memo.get_cloned(close_identity(hid)) is .Some(hu) {
+                        fwd[lu].push(hu)
+                        rev[hu].push(lu)
+                    }
+                }
+            }
+        }
         let rt_seeds: Vec<u64> = Vec.with_capacity(target.runtime.len())
         for rt in target.runtime {
             rt_seeds.push(idx_by_memo.get_cloned(close_identity(rt.id)) ?? fail blood_core.ReadFault.Inconsistent)
@@ -3655,6 +3779,15 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
             if need_ct[u] { reqs.push((u, true)) }
         }
         let _ = cohort_ensure_dev_rows(mut ctx, reach, mut cached, reqs)?
+        let had_sl_leaf = stackless_leaf is .Some(_)
+        // cache-key: order-independent: canonical sorted stackless runtime helper DefIds
+        if attach_stackless_runtime(
+            mut ctx, mut reach, cached, reqs.view_of(), eff_target, true,
+            mut stackless_leaf, mut stackless_ids,
+        )? || (!had_sl_leaf && stackless_ids.len() != 0) {
+            if reach.overflow is .Some(limit) { return close_limit_refused(mut ctx, limit)? }
+            continue
+        }
         if csym_done { break }
         match close_c_symbol_step(
             mut ctx, mut reach, cached, eff_target, root_groups, mut rt_extra, mut test_extra,
@@ -3715,6 +3848,7 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
         } else {
             close_apply_rt_summaries(mut g_summaries, target, [rt_extra[ri].clone() for ri in 0..base_rt_len])
         }
+        close_apply_stackless_summary(mut g_summaries, stackless_leaf, stackless_ids)
         for k in 0..g_lins.len() {
             if g_extra[k].len() != 0 {
                 summary_add_concrete(mut g_summaries, .Member { def: g_lins[k] }, g_extra[k])
@@ -3829,6 +3963,8 @@ fn stage_link_with_budget<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     let eff_target = target.clone()
     let prop_runtime: Vec<RuntimeRoot> = []
     let prop_checked = false
+    let stackless_leaf: Option<blood_core.DefId> = .None
+    let stackless_ids: Vec<blood_core.DefId> = []
     let cached = Map.with_capacity<(u64, bool), UnitRecord>(reach.units.len())
     let rt_extra: Vec<Vec<blood_core.DefId>> = [Vec.new<blood_core.DefId>() for _ in 0..target.runtime.len()]
     let group_extra: Vec<Vec<blood_core.DefId>> = [Vec.new<blood_core.DefId>()]
@@ -3856,6 +3992,14 @@ fn stage_link_with_budget<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
                 if reach.overflow is .Some(limit) { return close_limit_refused(mut ctx, limit)? }
                 continue
             }
+        }
+        // cache-key: order-independent: canonical sorted stackless runtime helper DefIds
+        if attach_stackless_runtime(
+            mut ctx, mut reach, cached, reqs.view_of(), eff_target,
+            close_track_steps(target, roots), mut stackless_leaf, mut stackless_ids,
+        )? {
+            if reach.overflow is .Some(limit) { return close_limit_refused(mut ctx, limit)? }
+            continue
         }
         match close_c_symbol_step(
             mut ctx, mut reach, cached, eff_target, root_groups, mut rt_extra, mut group_extra,
@@ -3891,6 +4035,7 @@ fn stage_link_with_budget<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         units.push(move row)
     }
     close_apply_rt_summaries(mut summaries, eff_target, rt_extra)
+    close_apply_stackless_summary(mut summaries, stackless_leaf, stackless_ids)
     if user_extra.len() != 0 {
         if primary_member is .Some(m) {
             summary_add_concrete(mut summaries, .Member { def: as_lineage(m) }, user_extra)

@@ -1,0 +1,761 @@
+/// Interprocedural `ParamEscape` SCC closure (value, storage-cell address, and address-identity
+/// observation), call-argument ABI address-escape helpers, representation-changing `T -> view T`
+/// checks, and canonical wired-target escape digests for stackless lowering.
+namespace blood.emit
+
+/// Returns `true` when `place` stays inside `place.root`'s own storage (no `Deref`, and every
+/// `Index` is on a fixed-size `Array`).
+priv fn place_is_direct_in_slot(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], place: compiler.BirPlace,
+) -> bool {
+    let ru = place.root.to_u64()
+    if ru >= f.slots.len() { return false }
+    let cur_ty = f.slots[ru].ty
+    for proj in place.projections {
+        match proj {
+            .Deref => return false
+            .Index { elem_ty, .. } => {
+                let tu = cur_ty.to_u64()
+                if tu >= types.len() || !(types[tu] is .Array) { return false }
+                cur_ty = elem_ty
+            }
+            .Field { field_ty, .. } | .Variant { field_ty, .. } | .UnionField { field_ty, .. } => {
+                cur_ty = field_ty
+            }
+        }
+    }
+    true
+}
+
+@inline
+priv fn reg_is_str_type(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], reg: u32,
+) -> bool {
+    let ru = reg.to_u64()
+    if ru >= f.reg_types.len() { return false }
+    let tu = f.reg_types[ru].to_u64()
+    tu < types.len() && types[tu] is .Str
+}
+
+@inline
+priv fn slot_is_borrowed(f: compiler.BirFunction, slot: u32) -> bool {
+    let su = slot.to_u64()
+    if su >= f.slots.len() { return false }
+    if f.slots[su].kind is .ParamBorrow | .ParamInout { return true }
+    f.counted is .Some(own) && su < own.slots.len() && own.slots[su].borrowed
+}
+
+priv fn load_is_borrowed_inline_str(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    inst: compiler.BirInst, dst: u32,
+) -> bool {
+    let du = dst.to_u64()
+    if du >= f.reg_types.len() { return false }
+    if !compiler.holds_inline_str_or_unknown(m, f.reg_types[du], mut memo) { return false }
+    if inst.ownership is .Some(.Take) { return false }
+    if inst.ownership is .Some(.Read) { return true }
+    match f.counted {
+        .Some(own) => du < own.regs.len() && own.regs[du].borrowed
+        .None => true
+    }
+}
+
+/// Returns `true` when `p` is a `Read` formal parameter whose ABI value can receive a caller
+/// argument's own storage-cell address (e.g. `T -> view T`, `view^k T -> view^(k+1) T`,
+/// `str -> view str`, `mut T`, `[T]`, or an out-of-range type index).
+@inline
+priv fn formal_may_bind_caller_cell_as_value(
+    types: [compiler.BirTypeNode], p: compiler.BirParam,
+) -> bool {
+    if !(p.convention is .Read) { return false }
+    let tu = p.ty.to_u64()
+    tu >= types.len() || types[tu] is .View | .Mut | .Slice
+}
+
+@inline
+priv fn ref_pointee_depth_of(m: compiler.BirModule, via: compiler.RefVia, wt: u32) -> u64 {
+    let d = compiler.thin_depth(m, wt)
+    if via is .ThinView && d > 0 { d - 1 } else { d }
+}
+
+priv fn direct_param_sig(
+    m: compiler.BirModule, callee_idx: Option<u64>, arg_idx: u64,
+) -> Option<(u32, compiler.ParamConvention)> {
+    let ci = callee_idx ?? return .None
+    let cf = m.functions[ci].function
+    if arg_idx < cf.params.len() {
+        .Some((cf.params[arg_idx].ty, cf.params[arg_idx].convention))
+    } else { .None }
+}
+
+priv fn indirect_param_sig(
+    m: compiler.BirModule, f: compiler.BirFunction, callee_reg: u32, arg_idx: u64,
+) -> Option<(u32, compiler.ParamConvention)> {
+    let cu = callee_reg.to_u64()
+    if cu >= f.reg_types.len() { return .None }
+    let (base_ty, _) = compiler.thin_base(m, f.reg_types[cu]) ?? return .None
+    if base_ty.to_u64() >= m.types.len() { return .None }
+    match m.types[base_ty.to_u64()] {
+        .Fn { params, .. } | .Closure { params, .. } =>
+            if arg_idx < params.len() {
+                .Some((params[arg_idx].ty, params[arg_idx].convention))
+            } else { .None }
+        _ => .None
+    }
+}
+
+priv fn arg_takes_place_addr_for_param(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    want: Option<(u32, compiler.ParamConvention)>, arg: compiler.BirCallArg,
+    params: [ParamStorageInfo], param_of_slot: [Option<u32>],
+) -> bool {
+    let .ByPlace { place, convention } = arg else { return false }
+    if convention is .Inout { return true }
+    let cty = compiler.place_cell_ty(m, f, place, compiler.place_type(f, place))
+    let .Some((wt, wconv)) = want else { return true }
+    match compiler.param_abi(m, mut memo, wt, wconv) {
+        .RefPtr { via, .. } => {
+            if place.projections.len() == 0 && slot_is_ssa_view(params, param_of_slot, place.root) {
+                return ref_pointee_depth_of(m, via, wt) >= compiler.thin_depth(m, cty)
+            }
+            true
+        }
+        .AggregateByMovePtr => true
+        .Scalar | .Coerced | .UnpackedSlice =>
+            convention is .Read && compiler.holds_inline_str_or_unknown(m, cty, mut memo)
+    }
+}
+
+/// Returns `true` when passing `ByValue` `arg` passes a pointer to `reg`'s cell (`%areg_`) or a
+/// materialized scratch slot (`SpillValue`, `ViewStrAsStr`, `str -> view str`, or
+/// `AggregateByMovePtr`).
+priv fn arg_takes_reg_addr_for_param(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    want: Option<(u32, compiler.ParamConvention)>, arg: compiler.BirCallArg,
+) -> bool {
+    let .ByValue { reg, convention } = arg else { return false }
+    let ru = reg.to_u64()
+    if ru >= f.reg_types.len() { return false }
+    let ty = f.reg_types[ru]
+    let .Some((wt, wconv)) = want else {
+        return compiler.uses_reg_cell(m, mut memo, ty) || convention is .Read | .Inout
+    }
+    if wt.to_u64() < m.types.len() && m.types[wt.to_u64()] is .Str
+        && compiler.peels_to_view_str(m, ty)
+    {
+        return true
+    }
+    match compiler.param_abi(m, mut memo, wt, wconv) {
+        .RefPtr { via, .. } => compiler.thin_depth(m, ty) <= ref_pointee_depth_of(m, via, wt)
+        .AggregateByMovePtr => compiler.uses_reg_cell(m, mut memo, ty)
+        // `calls.blood:785-790` runs `str_ptr_len_at` on the cell, returning it for SSO bytes.
+        .UnpackedSlice => (ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is .Str)
+            || compiler.holds_inline_str_or_unknown(m, ty, mut memo)
+        .Scalar | .Coerced => false
+    }
+}
+
+/// ORs [[arg_takes_place_addr_for_param]] across every wired target of `callee`, failing closed to
+/// `true` for `ByPlace` arguments when any target has no signature in `fn_index`.
+priv fn call_arg_takes_place_addr(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    fn_index: Map<u32, u64>, callee: u32, arg_idx: u64, arg: compiler.BirCallArg,
+    params: [ParamStorageInfo], param_of_slot: [Option<u32>],
+) -> bool {
+    if !(arg is .ByPlace) { return false }
+    if f.wired.len() == 0 {
+        let want = direct_param_sig(m, fn_index.get_cloned(callee), arg_idx)
+        return want is .None
+            || arg_takes_place_addr_for_param(m, mut memo, f, want, arg, params, param_of_slot)
+    }
+    let wired: Vec<u32> = []
+    collect_wired_targets(build_wired_index(f), callee, mut wired)
+    if wired.len() == 0 { return true }
+    for tref in wired {
+        let want = direct_param_sig(m, fn_index.get_cloned(tref), arg_idx)
+        if want is .None
+            || arg_takes_place_addr_for_param(m, mut memo, f, want, arg, params, param_of_slot)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn indirect_arg_takes_place_addr(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    callee_reg: u32, arg_idx: u64, arg: compiler.BirCallArg,
+    params: [ParamStorageInfo], param_of_slot: [Option<u32>],
+) -> bool {
+    let want = indirect_param_sig(m, f, callee_reg, arg_idx)
+    arg_takes_place_addr_for_param(m, mut memo, f, want, arg, params, param_of_slot)
+}
+
+/// ORs [[arg_takes_reg_addr_for_param]] across every wired target of `callee`, failing closed to
+/// `true` for `ByValue` arguments when any target has no signature in `fn_index`.
+priv fn call_arg_takes_reg_addr(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    fn_index: Map<u32, u64>, callee: u32, arg_idx: u64, arg: compiler.BirCallArg,
+) -> bool {
+    if !(arg is .ByValue) { return false }
+    if f.wired.len() == 0 {
+        let want = direct_param_sig(m, fn_index.get_cloned(callee), arg_idx)
+        return want is .None || arg_takes_reg_addr_for_param(m, mut memo, f, want, arg)
+    }
+    let wired: Vec<u32> = []
+    collect_wired_targets(build_wired_index(f), callee, mut wired)
+    if wired.len() == 0 { return true }
+    for tref in wired {
+        let want = direct_param_sig(m, fn_index.get_cloned(tref), arg_idx)
+        if want is .None || arg_takes_reg_addr_for_param(m, mut memo, f, want, arg) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn indirect_arg_takes_reg_addr(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    callee_reg: u32, arg_idx: u64, arg: compiler.BirCallArg,
+) -> bool {
+    arg_takes_reg_addr_for_param(m, mut memo, f, indirect_param_sig(m, f, callee_reg, arg_idx), arg)
+}
+
+/// Returns `true` when `arg`'s type may contain an inline SSO `str`, failing closed to `true`
+/// when a type or nominal row is missing (`ValueReach.Unknown`).
+priv fn arg_holds_inline_str(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    arg: compiler.BirCallArg,
+) -> bool {
+    match arg {
+        .ByValue { reg, .. } => {
+            let ru = reg.to_u64()
+            if ru >= f.reg_types.len() { return true }
+            compiler.holds_inline_str_or_unknown(m, f.reg_types[ru], mut memo)
+        }
+        .ByPlace { place, .. } => {
+            let cty = compiler.place_cell_ty(m, f, place, compiler.place_type(f, place))
+            compiler.holds_inline_str_or_unknown(m, cty, mut memo)
+        }
+    }
+}
+
+/// True when passing `arg` to `want` can turn `arg`'s own storage-cell address into the formal
+/// parameter's value (e.g. `T -> view T`, `view^k T -> view^(k+1) T`, `str -> view str`, `mut T`,
+/// `[T]`). Fails closed to `true` on unknown/unresolved formals or invalid/cyclic `View` chains.
+priv fn arg_addr_becomes_formal_value(
+    m: compiler.BirModule, f: compiler.BirFunction,
+    arg: compiler.BirCallArg, want: Option<(u32, compiler.ParamConvention)>,
+) -> bool {
+    let .Some((wt, wconv)) = want else { return true }
+    let (actual, aconv) = match arg {
+        .ByValue { reg, convention } => {
+            let ru = reg.to_u64()
+            if ru >= f.reg_types.len() { return true }
+            (f.reg_types[ru], convention)
+        }
+        .ByPlace { place, convention } => {
+            let cty = compiler.place_cell_ty(m, f, place, compiler.place_type(f, place))
+            (cty, convention)
+        }
+    }
+    if actual.to_u64() >= m.types.len() || wt.to_u64() >= m.types.len() { return true }
+    if !(wconv is .Read) && !(aconv is .Read) {
+        return !compiler.same_bir_ty(m, actual, wt)
+    }
+    if compiler.same_bir_ty(m, actual, wt) { return false }
+    let .Some((_, have)) = compiler.thin_base(m, actual) else { return true }
+    let .Some((dst, need)) = compiler.thin_base(m, wt) else { return true }
+    if need > have { return true }
+    if dst.to_u64() >= m.types.len() { return true }
+    if have == 0 && need == 0 {
+        return m.types[dst.to_u64()] is .View | .Mut | .Slice
+    }
+    false
+}
+
+/// Checks [[arg_addr_becomes_formal_value]] across every wired target of `callee`, failing closed
+/// if any wired target has no signature in `fn_index`.
+priv fn call_arg_addr_becomes_formal_value(
+    m: compiler.BirModule, f: compiler.BirFunction, fn_index: Map<u32, u64>,
+    callee: u32, arg_idx: u64, arg: compiler.BirCallArg, mut wired: Vec<u32>,
+) -> bool {
+    collect_wired_targets(build_wired_index(f), callee, mut wired)
+    if wired.len() == 0 { return true }
+    for tref in wired {
+        let want = direct_param_sig(m, fn_index.get_cloned(tref), arg_idx)
+        if arg_addr_becomes_formal_value(m, f, arg, want) { return true }
+    }
+    false
+}
+
+/// Returns `self_id`'s validated `param_addr_escape` vector, or `[]` when absent or
+/// length-mismatched against `param_escape_by_id` (fail closed).
+priv fn self_param_addr_escape(
+    plan: StacklessPlan, self_id: Option<blood.link.UnitId>,
+) -> Vec<blood.link.EscapeKind> {
+    let .Some(sid) = self_id else { return [] }
+    let .Some(ae) = plan.param_addr_escape_by_id.get_view(sid) else { return [] }
+    if plan.param_escape_by_id.get_view(sid) is .Some(pe) && ae.len() != pe.len() {
+        return []
+    }
+    ae.to_owned()
+}
+
+priv fn joined_callee_param_escape(
+    f: compiler.BirFunction, refs: [Option<blood.link.DefRef>], plan: StacklessPlan,
+    callee: u32, arg_idx: u64, mut wired: Vec<u32>,
+) -> blood.link.EscapeKind {
+    collect_wired_targets(build_wired_index(f), callee, mut wired)
+    if wired.len() == 0 { return .ToGlobal }
+    let acc = blood.link.EscapeKind.NoEscape
+    for tref in wired {
+        let .Some(cid) = resolve_ref_unit_id(refs, tref) else { return .ToGlobal }
+        let k = match plan.param_escape_by_id.get_view(cid) {
+            .Some(pe) => blood.link.EscapeKind.at_or_global(pe.view_of(), arg_idx)
+            .None => blood.link.EscapeKind.ToGlobal
+        }
+        acc = blood.link.EscapeKind.join(acc, k)
+        if acc is .ToGlobal { return .ToGlobal }
+    }
+    acc
+}
+
+/// Joins per-target `param_addr_escape` for `callee`'s `arg_idx`. Fails closed to `ToGlobal` when
+/// any wired target is unresolved, lacks a `param_addr_escape_by_id` entry, or has a vector whose
+/// length disagrees with `param_escape_by_id` (never substitutes `param_escape`).
+priv fn joined_callee_param_addr_escape(
+    f: compiler.BirFunction, refs: [Option<blood.link.DefRef>], plan: StacklessPlan,
+    callee: u32, arg_idx: u64, mut wired: Vec<u32>,
+) -> blood.link.EscapeKind {
+    collect_wired_targets(build_wired_index(f), callee, mut wired)
+    if wired.len() == 0 { return .ToGlobal }
+    let acc = blood.link.EscapeKind.NoEscape
+    for tref in wired {
+        let .Some(cid) = resolve_ref_unit_id(refs, tref) else { return .ToGlobal }
+        let k = match plan.param_addr_escape_by_id.get_view(cid) {
+            .Some(ae) => match plan.param_escape_by_id.get_view(cid) {
+                .Some(pe) if ae.len() != pe.len() => blood.link.EscapeKind.ToGlobal
+                _ => blood.link.EscapeKind.at_or_global(ae.view_of(), arg_idx)
+            }
+            .None => blood.link.EscapeKind.ToGlobal
+        }
+        acc = blood.link.EscapeKind.join(acc, k)
+        if acc is .ToGlobal { return .ToGlobal }
+    }
+    acc
+}
+
+/// True iff every wired target of `callee` has an explicit, arity-matching
+/// `param_addr_escape_by_id` entry proving `arg_idx`'s storage-cell address is `NoEscape` (and
+/// address-insensitive). Fails closed to `false` on missing, unresolved, or mismatched summaries.
+priv fn callee_param_addr_no_escape_known(
+    f: compiler.BirFunction, refs: [Option<blood.link.DefRef>], plan: StacklessPlan,
+    callee: u32, arg_idx: u64, expected_arity: u64, mut wired: Vec<u32>,
+) -> bool {
+    if arg_idx >= expected_arity { return false }
+    collect_wired_targets(build_wired_index(f), callee, mut wired)
+    if wired.len() == 0 { return false }
+    for tref in wired {
+        let .Some(cid) = resolve_ref_unit_id(refs, tref) else { return false }
+        let .Some(ae) = plan.param_addr_escape_by_id.get_view(cid) else { return false }
+        if ae.len() != expected_arity { return false }
+        if plan.param_escape_by_id.get_view(cid) is .Some(pe) && pe.len() != expected_arity {
+            return false
+        }
+        if !(blood.link.EscapeKind.at_or_global(ae.view_of(), arg_idx) is .NoEscape) {
+            return false
+        }
+    }
+    true
+}
+
+/// True iff every wired target of `callee` has a resolved, arity-matching signature whose
+/// `arg_idx` formal satisfies `is_callee_copied_plain_ref` and an explicit `NoEscape`
+/// `param_addr_escape` entry. Fails closed to `false` on missing, unresolved, or mismatched ABIs.
+priv fn wired_callee_copies_plain_ref(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    fn_index: Map<u32, u64>, refs: [Option<blood.link.DefRef>], plan: StacklessPlan,
+    callee: u32, arg_idx: u64, expected_arity: u64, mut wired: Vec<u32>,
+) -> bool {
+    if !callee_param_addr_no_escape_known(
+        f, refs, plan, callee, arg_idx, expected_arity, mut wired,
+    ) { return false }
+    for tref in wired {
+        let .Some(ti) = fn_index.get_cloned(tref) else { return false }
+        if m.functions[ti].function.params.len() != expected_arity { return false }
+        let .Some((wt, wc)) = direct_param_sig(m, .Some(ti), arg_idx) else { return false }
+        let pa = compiler.param_abi(m, mut memo, wt, wc)
+        if !is_callee_copied_plain_ref(m, mut memo, wt, pa) { return false }
+    }
+    true
+}
+
+/// True when every wired target of a direct `MayPark` call takes over storage of `arg` (all
+/// ephemeral `AggregateByMovePtr` or all callee-copied plain `RefPtr`), so the caller skips
+/// pinning `arg`'s own storage cell across the suspend.
+priv fn direct_call_arg_callee_copies(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    fn_index: Map<u32, u64>, refs: [Option<blood.link.DefRef>], plan: StacklessPlan,
+    callee: u32, arg_idx: u64, arg: compiler.BirCallArg, mut wired: Vec<u32>,
+) -> bool {
+    let .Some(ci) = fn_index.get_cloned(callee) else { return false }
+    let arity = m.functions[ci].function.params.len()
+    if arg_holds_inline_str(m, mut memo, f, arg) { return false }
+    if !callee_param_addr_no_escape_known(f, refs, plan, callee, arg_idx, arity, mut wired) {
+        return false
+    }
+    let .Some((nwt, nwc)) = direct_param_sig(m, .Some(ci), arg_idx) else { return false }
+    let nom_move = compiler.param_abi(m, mut memo, nwt, nwc) is .AggregateByMovePtr
+    for tref in wired {
+        let .Some(ti) = fn_index.get_cloned(tref) else { return false }
+        if m.functions[ti].function.params.len() != arity { return false }
+        let .Some((wt, wc)) = direct_param_sig(m, .Some(ti), arg_idx) else { return false }
+        let pa = compiler.param_abi(m, mut memo, wt, wc)
+        let is_move = pa is .AggregateByMovePtr
+        if is_move != nom_move { return false }
+        if !is_move && !is_callee_copied_plain_ref(m, mut memo, wt, pa) { return false }
+        if arg_addr_becomes_formal_value(m, f, arg, .Some((wt, wc))) { return false }
+    }
+    true
+}
+
+/// Effective storage-cell address escape of `arg` at a direct `Call`, independent of whether
+/// `val_esc` is `NoEscape`. Joins `val_esc` for `holds_inline_str` (or unknown) arguments and for
+/// representation-changing ABI edges where the actual's address becomes the formal's value.
+priv fn effective_call_arg_addr_escape(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    fn_index: Map<u32, u64>, refs: [Option<blood.link.DefRef>], plan: StacklessPlan,
+    callee: u32, arg_idx: u64, arg: compiler.BirCallArg,
+    val_esc: blood.link.EscapeKind, mut wired: Vec<u32>,
+) -> blood.link.EscapeKind {
+    let addr_esc = joined_callee_param_addr_escape(f, refs, plan, callee, arg_idx, mut wired)
+    if addr_esc is .ToGlobal { return .ToGlobal }
+    if !(val_esc is .NoEscape)
+        && (arg_holds_inline_str(m, mut memo, f, arg)
+            || call_arg_addr_becomes_formal_value(m, f, fn_index, callee, arg_idx, arg, mut wired))
+    {
+        return blood.link.EscapeKind.join(addr_esc, val_esc)
+    }
+    addr_esc
+}
+
+/// Packs an optional `EscapeKind` vector with an explicit presence tag (0 = absent, 1 = present).
+priv fn pack_opt_escape_vec(
+    opt: Option<view Vec<blood.link.EscapeKind>>, mut out: Vec<u8>,
+) {
+    match opt {
+        .Some(xs) => {
+            out.push(1u8)
+            bind.Pack.pack(param_escape_digest(xs.view_of()), mut out.items)
+        }
+        .None => out.push(0u8)
+    }
+}
+
+
+priv fn provenance_load_arg(
+    ps: ProvenanceState, f: compiler.BirFunction, types: [compiler.BirTypeNode],
+    arg: compiler.BirCallArg, takes_place_addr: bool, takes_reg_addr: bool, mut scratch: BitTable,
+) {
+    bitset_clear_row(mut scratch, 0)
+    match arg {
+        .ByValue { reg, .. } => {
+            let ru = reg.to_u64()
+            let _ = bitset_union_from(mut scratch, 0, ps.reg_prov, ru)
+            if takes_reg_addr && ru < ps.root_of_reg.len() && ps.root_of_reg[ru] is .Some(ri) {
+                let _ = bitset_set(mut scratch, 0, ri.to_u64())
+            }
+        }
+        .ByPlace { place, .. } => {
+            let su = place.root.to_u64()
+            let _ = bitset_union_from(mut scratch, 0, ps.slot_prov, su)
+            if takes_place_addr && place_is_direct_in_slot(f, types, place)
+                && su < ps.root_of_slot.len() && ps.root_of_slot[su] is .Some(ri)
+            {
+                let _ = bitset_set(mut scratch, 0, ri.to_u64())
+            }
+        }
+    }
+}
+
+priv fn provenance_load_arg_addr_only(
+    ps: ProvenanceState, f: compiler.BirFunction, types: [compiler.BirTypeNode],
+    arg: compiler.BirCallArg, takes_place_addr: bool, takes_reg_addr: bool, mut scratch: BitTable,
+) {
+    bitset_clear_row(mut scratch, 0)
+    match arg {
+        .ByValue { reg, .. } => {
+            let ru = reg.to_u64()
+            if takes_reg_addr && ru < ps.root_of_reg.len() && ps.root_of_reg[ru] is .Some(ri) {
+                let _ = bitset_set(mut scratch, 0, ri.to_u64())
+            }
+        }
+        .ByPlace { place, .. } => {
+            let su = place.root.to_u64()
+            if takes_place_addr && place_is_direct_in_slot(f, types, place)
+                && su < ps.root_of_slot.len() && ps.root_of_slot[su] is .Some(ri)
+            {
+                let _ = bitset_set(mut scratch, 0, ri.to_u64())
+            }
+        }
+    }
+}
+
+/// Transfers provenance across a direct `BirOp.Call`, evaluating the value channel and the
+/// storage-cell address channel independently so absent/mismatched `param_addr_escape` fails
+/// closed even when `param_escape` is `NoEscape`.
+priv fn provenance_step_direct_call(
+    mut ps: ProvenanceState, m: compiler.BirModule, mut memo: compiler.AbiMemo,
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], fn_index: Map<u32, u64>,
+    refs: [Option<blood.link.DefRef>], plan: StacklessPlan,
+    params: [ParamStorageInfo], param_of_slot: [Option<u32>],
+    dst: u32, callee: u32, args: [compiler.BirCallArg],
+    mut esc: BitTable, mut scratch: BitTable, mut wired: Vec<u32>,
+) -> bool {
+    let cidx = fn_index.get_cloned(callee)
+    let ch = false
+    for ai in 0..args.len() {
+        let want = direct_param_sig(m, cidx, ai)
+        let adapter_root: Option<u32> = if ps.sync_adapter_root is .Some(ari)
+            && arg_needs_place_str_adapter(m, f, want, args[ai])
+        { .Some(ari) } else { .None }
+        let esc_kind = joined_callee_param_escape(f, refs, plan, callee, ai, mut wired)
+        if !(esc_kind is .NoEscape) {
+            provenance_load_arg(ps, f, types, args[ai], false, false, mut scratch)
+            if adapter_root is .Some(ari) { let _ = bitset_set(mut scratch, 0, ari.to_u64()) }
+            if esc_kind is .ToGlobal {
+                let _ = bitset_union_from(mut esc, 0, scratch, 0)
+            }
+            if bitset_union_from(mut ps.reg_prov, dst.to_u64(), scratch, 0) { ch = true }
+        }
+        let addr_esc = effective_call_arg_addr_escape(
+            m, mut memo, f, fn_index, refs, plan, callee, ai, args[ai], esc_kind, mut wired,
+        )
+        if addr_esc is .NoEscape { continue }
+        let takes_place = call_arg_takes_place_addr(
+            m, mut memo, f, fn_index, callee, ai, args[ai], params, param_of_slot,
+        )
+        let takes_reg = call_arg_takes_reg_addr(m, mut memo, f, fn_index, callee, ai, args[ai])
+        if !takes_place && !takes_reg && adapter_root is .None { continue }
+        provenance_load_arg_addr_only(
+            ps, f, types, args[ai], takes_place, takes_reg, mut scratch,
+        )
+        if adapter_root is .Some(ari) { let _ = bitset_set(mut scratch, 0, ari.to_u64()) }
+        if addr_esc is .ToGlobal {
+            let _ = bitset_union_from(mut esc, 0, scratch, 0)
+        }
+        if bitset_union_from(mut ps.reg_prov, dst.to_u64(), scratch, 0) { ch = true }
+    }
+    ch
+}
+
+/// Closes one unit's `param_esc`, `param_addr_esc`, `param_val_obs`, `ret_esc`, and `ret_obs`
+/// against current whole-program summaries. Returns `true` iff any parameter summary moved up.
+priv fn step_unit_param_escape(
+    scan: ParkScan,
+    ui: u64,
+    idx_by_id: Map<blood.link.UnitId, u64>,
+    mut param_esc: Vec<Vec<blood.link.EscapeKind>>,
+    mut param_addr_esc: Vec<Vec<blood.link.EscapeKind>>,
+    mut param_val_obs: Vec<Vec<bool>>,
+    mut ret_esc: Vec<blood.link.EscapeKind>,
+    mut ret_obs: Vec<bool>,
+) -> bool {
+    if scan.escape_edges.len() == 0 { return false }
+    let nc = scan.escape_calls.len()
+    let np = param_esc[ui].len()
+    let nap = param_addr_esc[ui].len()
+    let nop = param_val_obs[ui].len()
+    let param_changed = false
+    let local_changed = true
+    while local_changed {
+        local_changed = false
+        for edge in scan.escape_edges {
+            let ci = edge.call_idx.to_u64()
+            let (contrib, obs_contrib) = if ci >= nc {
+                (blood.link.EscapeKind.ToGlobal, true)
+            } else {
+                let callee = scan.escape_calls[ci].callee
+                let (callee_pe, callee_obs) = match idx_by_id.get_cloned(callee) {
+                    .Some(k) => {
+                        let cp = edge.callee_param.to_u64()
+                        let ae = blood.link.EscapeKind.at_or_global(
+                            param_addr_esc[k].view_of(), cp,
+                        )
+                        if edge.is_addr {
+                            (ae, ae is .ToGlobal)
+                        } else {
+                            let pe = blood.link.EscapeKind.at_or_global(
+                                param_esc[k].view_of(), cp,
+                            )
+                            let vo = if cp < param_val_obs[k].len() {
+                                param_val_obs[k][cp]
+                            } else { true }
+                            // `view T -> T` passes a caller value as the callee's cell, so a
+                            // callee observing its cell (`ae is .ToGlobal`) also observes `v`.
+                            (pe, vo || ae is .ToGlobal)
+                        }
+                    }
+                    .None => (blood.link.EscapeKind.ToGlobal, true)
+                }
+                let c = blood.link.EscapeKind.compose(callee_pe, ret_esc[ci])
+                let o = callee_obs || (callee_pe is .ToReturn && ret_obs[ci])
+                (c, o)
+            }
+            if contrib is .NoEscape && !obs_contrib { continue }
+            match edge.src {
+                .Param { idx } => {
+                    let pi = idx.to_u64()
+                    if pi < np {
+                        let prev = param_esc[ui][pi]
+                        let next = blood.link.EscapeKind.join(prev, contrib)
+                        if next != prev {
+                            param_esc[ui][pi] = next
+                            param_changed = true
+                        }
+                    }
+                    if obs_contrib && pi < nop && !param_val_obs[ui][pi] {
+                        param_val_obs[ui][pi] = true
+                        param_changed = true
+                    }
+                }
+                .ParamAddr { idx } => {
+                    let pi = idx.to_u64()
+                    if pi < nap {
+                        let prev = param_addr_esc[ui][pi]
+                        let eff = if obs_contrib {
+                            blood.link.EscapeKind.ToGlobal
+                        } else { contrib }
+                        let next = blood.link.EscapeKind.join(prev, eff)
+                        if next != prev {
+                            param_addr_esc[ui][pi] = next
+                            param_changed = true
+                        }
+                    }
+                }
+                .CallRet { call_idx } => {
+                    let ri = call_idx.to_u64()
+                    if ri < nc {
+                        let prev = ret_esc[ri]
+                        let next = blood.link.EscapeKind.join(prev, contrib)
+                        if next != prev {
+                            ret_esc[ri] = next
+                            local_changed = true
+                        }
+                        if obs_contrib && !ret_obs[ri] {
+                            ret_obs[ri] = true
+                            local_changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    param_changed
+}
+
+/// Computes the interprocedural `ParamEscape` least fixed point over `entries` (excluding
+/// `dead_units`) using bottom-up iterative Tarjan SCCs (`compiler.csr_sccs`).
+///
+/// Missing, external, or short-summary callees fail closed to `EscapeKind.ToGlobal`.
+priv fn solve_param_escape(
+    entries: [ParkScanEntry],
+    dead_units: Set<blood.link.UnitId> = Set.new(),
+) -> Map<blood.link.UnitId, Vec<blood.link.EscapeKind>> {
+    let live_rows = collect_sorted_live_rows(entries, dead_units)
+    solve_param_escape_sorted(entries, live_rows.view_of()).0
+}
+
+/// Shared `ParamEscape` SCC solver over pre-filtered, canonically sorted indices into `entries`,
+/// returning `(value_escape_by_id, addr_escape_by_id)`.
+///
+/// Missing or length-mismatched `param_addr_escape` vectors fail closed to `ToGlobal` during SCC
+/// closure and are omitted from `addr_escape_by_id` so synthesized entries are never mistaken for
+/// explicit proof. Missing or mismatched `param_addr_obs` vectors fail closed to `true`.
+priv fn solve_param_escape_sorted(
+    entries: [ParkScanEntry],
+    live_rows: [u64],
+) -> (
+    Map<blood.link.UnitId, Vec<blood.link.EscapeKind>>,
+    Map<blood.link.UnitId, Vec<blood.link.EscapeKind>>,
+) {
+    let n = live_rows.len()
+    let out = Map.with_capacity<blood.link.UnitId, Vec<blood.link.EscapeKind>>(n)
+    let out_addr = Map.with_capacity<blood.link.UnitId, Vec<blood.link.EscapeKind>>(n)
+    if n == 0 { return (out, out_addr) }
+    let idx_by_id = Map.with_capacity<blood.link.UnitId, u64>(n)
+    for i in 0..n {
+        idx_by_id.insert(entries[live_rows[i]].id, i)
+    }
+    let edge_start: Vec<u64> = Vec.with_capacity(n + 1)
+    let edge_targets: Vec<u64> = []
+    let param_esc: Vec<Vec<blood.link.EscapeKind>> = Vec.with_capacity(n)
+    let param_addr_esc: Vec<Vec<blood.link.EscapeKind>> = Vec.with_capacity(n)
+    let param_val_obs: Vec<Vec<bool>> = Vec.with_capacity(n)
+    let has_addr: Vec<bool> = Vec.with_capacity(n)
+    let ret_esc: Vec<Vec<blood.link.EscapeKind>> = Vec.with_capacity(n)
+    let ret_obs: Vec<Vec<bool>> = Vec.with_capacity(n)
+    let seen_edge: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    edge_start.push(0)
+    for i in 0..n {
+        let scan = entries[live_rows[i]].scan
+        let np = scan.param_escape.len()
+        param_esc.push(scan.param_escape.clone())
+        let addr_ok = scan.param_addr_escape.len() == np
+        has_addr.push(addr_ok)
+        let ae = if addr_ok {
+            scan.param_addr_escape.clone()
+        } else {
+            Vec.filled(np, blood.link.EscapeKind.ToGlobal)
+        }
+        param_addr_esc.push(move ae)
+        let vo = if scan.param_addr_obs.len() == np {
+            scan.param_addr_obs.clone()
+        } else {
+            Vec.filled(np, true)
+        }
+        param_val_obs.push(move vo)
+        let rets: Vec<blood.link.EscapeKind> = Vec.with_capacity(scan.escape_calls.len())
+        let robs: Vec<bool> = Vec.with_capacity(scan.escape_calls.len())
+        for ec in scan.escape_calls {
+            rets.push(ec.ret_escape)
+            robs.push(ec.ret_addr_obs)
+            if idx_by_id.get_cloned(ec.callee) is .Some(ci) && seen_edge[ci] != i {
+                seen_edge[ci] = i
+                edge_targets.push(ci)
+            }
+        }
+        ret_esc.push(move rets)
+        ret_obs.push(move robs)
+        edge_start.push(edge_targets.len())
+    }
+    let sccs = compiler.csr_sccs(edge_start.view_of(), edge_targets.view_of())
+    let num_sccs = if sccs.at.len() > 0 { sccs.at.len() - 1 } else { 0 }
+    for sc in 0..num_sccs {
+        let lo = sccs.at[sc]
+        let hi = sccs.at[sc + 1]
+        let changed = true
+        while changed {
+            changed = false
+            for pos in lo..hi {
+                let ui = sccs.members[pos]
+                let scan = entries[live_rows[ui]].scan
+                if step_unit_param_escape(
+                    scan, ui, idx_by_id, mut param_esc, mut param_addr_esc,
+                    mut param_val_obs, mut ret_esc[ui], mut ret_obs[ui],
+                ) {
+                    changed = true
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        let id = entries[live_rows[i]].id
+        out.insert(id, std.mem.take(mut param_esc[i]))
+        if has_addr[i] {
+            out_addr.insert(id, std.mem.take(mut param_addr_esc[i]))
+        }
+    }
+    (out, out_addr)
+}

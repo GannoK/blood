@@ -1,0 +1,614 @@
+/// Linear-time graph indexes for stackless scanning and solving:
+/// - [[compute_recursive_may_park]]: iterative Tarjan SCC with signature intermediary nodes so
+///   indirect `CallFn` edges scale as `O(callers + targets)` instead of `O(callers * targets)`.
+/// - [[StackFnUseIndex]]: lazily built, epoch-stamped CSR def-use index shared across all
+///   `MakeStackFn` confinement queries within one function.
+namespace blood.emit
+
+/// Stamps `seen[bni] = epoch` for every SCC-node callee in `scan.cb_forwards` receiving at least
+/// one non-parking callback forward from this caller, in `O(cb_forwards)` with no `Set.clear`.
+priv fn stamp_sync_forward_callees(
+    st: MayParkState,
+    scan: ParkScan,
+    caller_is_res: bool,
+    node_idx: Map<blood.link.UnitId, u64>,
+    epoch: u64,
+    mut seen: Vec<u64>,
+) {
+    for fwd in scan.cb_forwards {
+        if !solver_arg_may_park(st, fwd.arg, caller_is_res)
+            && node_idx.get_cloned(fwd.callee) is .Some(bni)
+        {
+            seen[bni] = epoch
+        }
+    }
+}
+
+@inline
+priv fn push_scc_edge(
+    src: u64,
+    dst: u64,
+    mut seen: Vec<u64>,
+    mut edge_targets: Vec<u64>,
+) {
+    if seen[dst] != src {
+        seen[dst] = src
+        edge_targets.push(dst)
+    }
+}
+
+priv fn push_sig_scc_edges(
+    st: MayParkState,
+    sig_hash: u64,
+    ni: u64,
+    sig_base: u64,
+    all_at_node: u64,
+    unk_sig_node: u64,
+    has_unk_sig: bool,
+    mut seen: Vec<u64>,
+    mut edge_targets: Vec<u64>,
+) {
+    if sig_hash != UNKNOWN_FN_SIG_HASH {
+        if st.sig_index.bucket_by_sig.get_cloned(sig_hash) is .Some(sb) {
+            push_scc_edge(ni, sig_base + sb, mut seen, mut edge_targets)
+        }
+    } else {
+        push_scc_edge(ni, all_at_node, mut seen, mut edge_targets)
+    }
+    if has_unk_sig {
+        push_scc_edge(ni, unk_sig_node, mut seen, mut edge_targets)
+    }
+}
+
+/// Computes `recursive_may_park_ids` via iterative Tarjan SCC over all `may_park_ids` (including
+/// planned `TwinKind.Res` twins and `MayPark` indirect `CallFn` edges routed through per-signature
+/// intermediary nodes `caller -> sig_node -> target`).
+///
+/// Intermediary nodes only connect units to units and never carry self-loops, so a unit `u < m` is
+/// recursive iff its SCC contains at least two nodes (including `{u, sig_node}` for an indirect
+/// self-call) or `has_self[u]` is set.
+priv fn compute_recursive_may_park(
+    st: MayParkState,
+    entries: [ParkScanEntry],
+    live_rows: [u64],
+    plan: StacklessPlan,
+    res_base_by_twin: Map<blood.link.UnitId, u64>,
+) -> Set<blood.link.UnitId> {
+    let nodes = sorted_unit_ids(plan.may_park_ids)
+    let m = nodes.len()
+    let out = Set.new<blood.link.UnitId>()
+    if m == 0 { return out }
+    let node_idx = Map.with_capacity<blood.link.UnitId, u64>(m)
+    for i in 0..m { node_idx.insert(nodes[i], i) }
+    let sorted_at = sorted_unit_ids(st.addr_taken_ids)
+
+    let num_sigs = st.sig_index.sigs.len()
+    let all_at_node = m + num_sigs
+    let unk_sig_node = all_at_node + 1
+    let total = unk_sig_node + 1
+    let has_unk_sig = st.unknown_sig_targets.len() > 0
+
+    let edge_start: Vec<u64> = Vec.with_capacity(total + 1)
+    let edge_targets: Vec<u64> = []
+    let sig_indexed_ids = Set.new<blood.link.UnitId>()
+    for sb in 0..num_sigs {
+        for tid in st.sig_index.targets[sb] { let _ = sig_indexed_ids.insert(tid) }
+    }
+    let sync_fwd_seen: Vec<u64> = Vec.filled(m, std.u64.MAX)
+    let has_self: Vec<bool> = Vec.filled(m, false)
+    let seen: Vec<u64> = Vec.filled(total, std.u64.MAX)
+    edge_start.push(0)
+
+    for ni in 0..m {
+        let uid = nodes[ni]
+        let u_is_res = plan.res_cb_ids.contains(uid)
+        let scan_idx_opt: Option<u64> = match st.idx_by_id.get_cloned(uid) {
+            .Some(i) => .Some(i)
+            .None => res_base_by_twin.get_cloned(uid)
+        }
+        if scan_idx_opt is .Some(si) {
+            let scan = entries[live_rows[si]].scan
+            if !scan.is_leaf && !scan.is_sched_root {
+                if plan.res_twin_by_base.len() > 0 {
+                    stamp_sync_forward_callees(
+                        st, scan, u_is_res, node_idx, ni, mut sync_fwd_seen,
+                    )
+                }
+                for cid in scan.direct_callees {
+                    let target_id: Option<blood.link.UnitId> =
+                        if plan.res_twin_by_base.get_cloned(cid) is .Some(rid)
+                        && st.idx_by_id.get_cloned(cid) is .Some(ci)
+                        && solver_hof_edge_may_park(st, si, ci, u_is_res)
+                    {
+                        if node_idx.get_cloned(cid) is .Some(bni)
+                            && sync_fwd_seen[bni] == ni
+                        {
+                            if bni == ni { has_self[ni] = true }
+                            push_scc_edge(ni, bni, mut seen, mut edge_targets)
+                        }
+                        .Some(rid)
+                    } else if plan.sync_twin_by_base.contains(cid)
+                        && st.idx_by_id.get_cloned(cid) is .Some(ci)
+                        && !solver_hof_edge_may_park(st, si, ci, u_is_res)
+                    {
+                        .None
+                    } else {
+                        .Some(cid)
+                    }
+                    if target_id is .Some(tid) && node_idx.get_cloned(tid) is .Some(tni) {
+                        if tni == ni { has_self[ni] = true }
+                        push_scc_edge(ni, tni, mut seen, mut edge_targets)
+                    }
+                }
+                for site in scan.indirect_sites {
+                    match site.callee_flow {
+                        .Target { id } => {
+                            if node_idx.get_cloned(id) is .Some(tni) {
+                                if tni == ni { has_self[ni] = true }
+                                push_scc_edge(ni, tni, mut seen, mut edge_targets)
+                            }
+                        }
+                        .Param => if u_is_res {
+                            push_sig_scc_edges(
+                                st, site.sig_hash, ni, m, all_at_node, unk_sig_node, has_unk_sig,
+                                mut seen, mut edge_targets,
+                            )
+                        }
+                        .AnySig { sig_hash } => push_sig_scc_edges(
+                            st, sig_hash, ni, m, all_at_node, unk_sig_node, has_unk_sig,
+                            mut seen, mut edge_targets,
+                        )
+                        .Unknown => {
+                            push_sig_scc_edges(
+                                st, site.sig_hash, ni, m, all_at_node, unk_sig_node, has_unk_sig,
+                                mut seen, mut edge_targets,
+                            )
+                            // Known-signature calls already route `u -> sig_node -> u` when `u` is
+                            // indexed; keep self-loop fallback for unindexed/export/unknown-sig.
+                            if st.addr_taken_ids.contains(uid)
+                                && (site.sig_hash == UNKNOWN_FN_SIG_HASH
+                                    || !sig_indexed_ids.contains(uid))
+                            {
+                                has_self[ni] = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        edge_start.push(edge_targets.len())
+    }
+
+    for sb in 0..num_sigs {
+        let snode = m + sb
+        for tid in st.sig_index.targets[sb] {
+            if node_idx.get_cloned(tid) is .Some(tni) {
+                push_scc_edge(snode, tni, mut seen, mut edge_targets)
+            }
+        }
+        edge_start.push(edge_targets.len())
+    }
+    for tid in sorted_at {
+        if node_idx.get_cloned(tid) is .Some(tni) {
+            push_scc_edge(all_at_node, tni, mut seen, mut edge_targets)
+        }
+    }
+    edge_start.push(edge_targets.len())
+    for tid in st.unknown_sig_targets {
+        if node_idx.get_cloned(tid) is .Some(tni) {
+            push_scc_edge(unk_sig_node, tni, mut seen, mut edge_targets)
+        }
+    }
+    edge_start.push(edge_targets.len())
+
+    let sccs = compiler.csr_sccs(edge_start.view_of(), edge_targets.view_of())
+    let num_sccs = if sccs.at.len() > 0 { sccs.at.len() - 1 } else { 0 }
+    let rec: Vec<blood.link.UnitId> = []
+    for sc in 0..num_sccs {
+        let lo = sccs.at[sc]
+        let hi = sccs.at[sc + 1]
+        if hi - lo >= 2 {
+            for pos in lo..hi {
+                let member = sccs.members[pos]
+                if member < m { rec.push(nodes[member]) }
+            }
+        } else if hi - lo == 1 {
+            let only = sccs.members[lo]
+            if only < m && has_self[only] { rec.push(nodes[only]) }
+        }
+    }
+    rec.sort_by(|a: blood.link.UnitId, b: blood.link.UnitId| -> Ordering {
+        emit_unit_id_cmp(a, b)
+    })
+    for id in rec { let _ = out.insert(id) }
+    out
+}
+
+@derive(Copy)
+priv struct StackFnUseLink {
+    priv inst_id: u32,
+    priv next: u32,
+}
+
+/// Shared, lazily constructed def-use index and epoch-stamped scratch space for checking
+/// `MakeStackFn` confinement across a function without per-closure full-function scans.
+priv struct StackFnUseIndex {
+    priv insts: Vec<(u32, u32)>,
+    priv reg_head: Vec<u32>,
+    priv slot_head: Vec<u32>,
+    priv links: Vec<StackFnUseLink>,
+    priv term_reg: Vec<bool>,
+    priv reg_stamp: Vec<u32>,
+    priv slot_stamp: Vec<u32>,
+    priv inst_stamp: Vec<u32>,
+    priv epoch: u32,
+    priv budget: u64,
+    priv overflow: bool,
+}
+
+priv fn push_stack_fn_use_link(
+    mut heads: Vec<u32>,
+    mut links: Vec<StackFnUseLink>,
+    key: u64,
+    inst_id: u32,
+) -> bool {
+    let head = heads[key]
+    if head != std.u32.MAX && links[head.to_u64()].inst_id == inst_id { return true }
+    if links.len() >= std.u32.MAX.to_u64() { return false }
+    let at = links.len().to_u32()
+    links.push(StackFnUseLink { inst_id, next: head })
+    heads[key] = at
+    true
+}
+
+priv fn build_stack_fn_use_index(
+    f: compiler.BirFunction,
+    live: Option<Vec<bool>>,
+) -> StackFnUseIndex {
+    let nr = f.reg_types.len()
+    let ns = f.slots.len()
+    let insts: Vec<(u32, u32)> = []
+    let reg_head: Vec<u32> = Vec.filled(nr, std.u32.MAX)
+    let slot_head: Vec<u32> = Vec.filled(ns, std.u32.MAX)
+    let links: Vec<StackFnUseLink> = []
+    let term_reg: Vec<bool> = Vec.filled(nr, false)
+    let reads: Vec<u32> = []
+    let slots: Vec<u32> = []
+    let overflow = false
+    let max_u32 = std.u32.MAX.to_u64()
+
+    for bi in 0..f.blocks.len() {
+        if !is_block_target_live(live, bi) { continue }
+        if bi >= max_u32 {
+            overflow = true
+            break
+        }
+        let blk = f.blocks[bi]
+        for ii in 0..blk.insts.len() {
+            if ii >= max_u32 || insts.len() >= max_u32 {
+                overflow = true
+                break
+            }
+            let iid = insts.len().to_u32()
+            insts.push((bi.to_u32(), ii.to_u32()))
+            let op = blk.insts[ii].op
+            reads.clear()
+            compiler.op_push_reads(op, mut reads)
+            for r in reads {
+                let ru = r.to_u64()
+                if ru < nr && !push_stack_fn_use_link(mut reg_head, mut links, ru, iid) {
+                    overflow = true
+                    break
+                }
+            }
+            if overflow { break }
+            slots.clear()
+            compiler.for_each_op_place(op, |pl, _| { slots.push(pl.root) })
+            let _ = compiler.any_op_bare_slot(op, |s| {
+                slots.push(s)
+                false
+            })
+            for s in slots {
+                let su = s.to_u64()
+                if su < ns && !push_stack_fn_use_link(mut slot_head, mut links, su, iid) {
+                    overflow = true
+                    break
+                }
+            }
+            if overflow { break }
+        }
+        if overflow { break }
+        let tr: Option<u32> = match blk.term {
+            .Return { value, .. } => .Some(value)
+            .Branch { cond, .. } => .Some(cond)
+            .Switch { discr, .. } => .Some(discr)
+            .Jump | .Trap | .Interrupt | .Suspend => .None
+        }
+        if tr is .Some(r) && r.to_u64() < nr { term_reg[r.to_u64()] = true }
+    }
+    let ni = insts.len()
+    StackFnUseIndex {
+        insts, reg_head, slot_head, links, term_reg,
+        reg_stamp: Vec.filled(nr, 0u32),
+        slot_stamp: Vec.filled(ns, 0u32),
+        inst_stamp: Vec.filled(ni, 0u32),
+        epoch: 0u32,
+        budget: CALLBACK_FLOW_MAX_STEPS,
+        overflow,
+    }
+}
+
+/// Sink-independent check of whether a `MakeStackFn` result `root_reg` (with code target `tid`) is
+/// passed exclusively as a direct, unprojected `Read` callable argument of resolved direct `Call`s
+/// whose `CallbackFlow` is strictly `Target(tid)` (so every use appears in `ParkScan.cb_forwards`
+/// and `solve_may_park` can resolve true `is_sink_only` against queueing `ForkRole` sinks).
+priv fn is_stack_fn_call_confined(
+    mut idx: StackFnUseIndex,
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    refs: [Option<blood.link.DefRef>],
+    cf: CallbackFlow,
+    wired: WiredIndex,
+    root_reg: u32,
+    tid: blood.link.UnitId,
+    mut memo: TypeSigMemo,
+) -> bool {
+    let nr = idx.reg_stamp.len()
+    let ns = idx.slot_stamp.len()
+    if idx.overflow || idx.epoch == std.u32.MAX || root_reg.to_u64() >= nr { return false }
+    idx.epoch += 1
+    let ep = idx.epoch
+    idx.reg_stamp[root_reg.to_u64()] = ep
+    let q_regs: Vec<u32> = [root_reg]
+    let q_slots: Vec<u32> = []
+    let touched: Vec<u32> = []
+    let hr: u64 = 0
+    let hs: u64 = 0
+
+    while hr < q_regs.len() || hs < q_slots.len() {
+        while hr < q_regs.len() {
+            let r = q_regs[hr]
+            hr += 1
+            let ru = r.to_u64()
+            if idx.term_reg[ru] { return false }
+            let cur = idx.reg_head[ru]
+            while cur != std.u32.MAX {
+                if idx.budget == 0 { return false }
+                idx.budget -= 1
+                let link = idx.links[cur.to_u64()]
+                cur = link.next
+                let iu = link.inst_id.to_u64()
+                if idx.inst_stamp[iu] != ep {
+                    idx.inst_stamp[iu] = ep
+                    touched.push(link.inst_id)
+                }
+                let (bi, ii) = idx.insts[iu]
+                match f.blocks[bi.to_u64()].insts[ii.to_u64()].op {
+                    .Copy { dst, src } if src == r => {
+                        let du = dst.to_u64()
+                        if du < nr && idx.reg_stamp[du] != ep {
+                            idx.reg_stamp[du] = ep
+                            q_regs.push(dst)
+                        }
+                    }
+                    .StorePlace { place, src } if place.projections.len() == 0 && src == r => {
+                        let su = place.root.to_u64()
+                        if su >= ns || !(f.slots[su].kind is .Local | .Temp) { return false }
+                        if idx.slot_stamp[su] != ep {
+                            idx.slot_stamp[su] = ep
+                            q_slots.push(place.root)
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        while hs < q_slots.len() {
+            let s = q_slots[hs]
+            hs += 1
+            let cur = idx.slot_head[s.to_u64()]
+            while cur != std.u32.MAX {
+                if idx.budget == 0 { return false }
+                idx.budget -= 1
+                let link = idx.links[cur.to_u64()]
+                cur = link.next
+                let iu = link.inst_id.to_u64()
+                if idx.inst_stamp[iu] != ep {
+                    idx.inst_stamp[iu] = ep
+                    touched.push(link.inst_id)
+                }
+                let (bi, ii) = idx.insts[iu]
+                match f.blocks[bi.to_u64()].insts[ii.to_u64()].op {
+                    .LoadPlace { dst, place }
+                        if place.projections.len() == 0 && place.root == s =>
+                    {
+                        let du = dst.to_u64()
+                        if du < nr && idx.reg_stamp[du] != ep {
+                            idx.reg_stamp[du] = ep
+                            q_regs.push(dst)
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+
+    let call_uses: u64 = 0
+    let wired_buf: Vec<u32> = []
+    for iid in touched {
+        if idx.budget == 0 { return false }
+        idx.budget -= 1
+        let (bi, ii) = idx.insts[iid.to_u64()]
+        match f.blocks[bi.to_u64()].insts[ii.to_u64()].op {
+            .Copy { dst, .. } if dst.to_u64() < nr && idx.reg_stamp[dst.to_u64()] == ep => ()
+            .StorePlace { place, src }
+                if place.projections.len() == 0
+                    && place.root.to_u64() < ns && idx.slot_stamp[place.root.to_u64()] == ep
+                    && src.to_u64() < nr && idx.reg_stamp[src.to_u64()] == ep => ()
+            .LoadPlace { dst, place }
+                if place.projections.len() == 0
+                    && dst.to_u64() < nr && idx.reg_stamp[dst.to_u64()] == ep => ()
+            .DropSlot { slot } if slot.to_u64() < ns && idx.slot_stamp[slot.to_u64()] == ep => ()
+            .Call { callee, args, .. } => {
+                if idx.budget < args.len() {
+                    idx.budget = 0
+                    return false
+                }
+                idx.budget -= args.len()
+                collect_wired_targets(wired, callee, mut wired_buf)
+                if wired_buf.len() == 0 { return false }
+                if idx.budget < wired_buf.len() {
+                    idx.budget = 0
+                    return false
+                }
+                idx.budget -= wired_buf.len()
+                for tref in wired_buf {
+                    if resolve_ref_unit_id(refs, tref) is .None { return false }
+                }
+                for ai in 0..args.len() {
+                    let hit = match args[ai] {
+                        .ByValue { reg, convention } => {
+                            if reg.to_u64() < nr && idx.reg_stamp[reg.to_u64()] == ep {
+                                if !(convention is .Read) { return false }
+                                true
+                            } else { false }
+                        }
+                        .ByPlace { place, convention } => {
+                            if place.root.to_u64() < ns
+                                && idx.slot_stamp[place.root.to_u64()] == ep
+                            {
+                                if !(convention is .Read) || place.projections.len() != 0 {
+                                    return false
+                                }
+                                true
+                            } else { false }
+                        }
+                    }
+                    if hit {
+                        let .Some(aty) = call_arg_type(f, args[ai]) else { return false }
+                        if !(classify_callable_actual(types, aty) is .Direct) { return false }
+                        let flow = callback_flow_arg(cf, f, types, refs, args[ai], mut memo)
+                        if !(flow is .Target { id } && id == tid) { return false }
+                        call_uses += 1
+                    }
+                }
+            }
+            _ => return false
+        }
+    }
+    call_uses > 0
+}
+
+/// Bounded structural check for whether `ty` may transitively hold a `Fn` or `Closure`.
+/// Nominal `Struct`/`Enum` nodes fail closed to `true` (per-unit scan has no `nominals`), as do
+/// out-of-range indices, cycles, and deep type DAGs once `budget` runs out.
+priv fn type_may_carry_callable_rec(
+    types: [compiler.BirTypeNode],
+    ty: u32,
+    mut budget: u32,
+) -> bool {
+    if budget == 0 { return true }
+    budget -= 1
+    let tu = ty.to_u64()
+    if tu >= types.len() { return true }
+    match types[tu] {
+        .Unit | .Bool | .Str | .Scalar | .Simd => false
+        .Fn | .Closure | .Struct | .Enum => true
+        .Tuple { items } => {
+            for it in items {
+                if type_may_carry_callable_rec(types, it, mut budget) { return true }
+            }
+            false
+        }
+        .Array { elem, .. } | .Slice { elem } | .Buf { elem }
+        | .View { elem } | .Mut { elem } | .RuntimeCell { elem, .. } =>
+            type_may_carry_callable_rec(types, elem, mut budget)
+    }
+}
+
+@inline
+priv fn reg_may_carry_callable(
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    reg: u32,
+) -> bool {
+    let ru = reg.to_u64()
+    ru >= f.reg_types.len() || type_may_carry_callable(types, f.reg_types[ru])
+}
+
+@inline
+priv fn place_has_deref(place: compiler.BirPlace) -> bool {
+    for proj in place.projections {
+        if proj is .Deref { return true }
+    }
+    false
+}
+
+priv fn invalidate_all_carrier_slots(
+    mut cf: CallbackFlow,
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+) -> bool {
+    let changed = false
+    let ns = if cf.slots.len() < f.slots.len() { cf.slots.len() } else { f.slots.len() }
+    for si in 0..ns {
+        if invalidate_carrier_slot(mut cf, f, types, si.to_u32()) { changed = true }
+    }
+    changed
+}
+
+/// Invalidates `place.root` on direct raw-address exposure, or every callable-carrier slot in `f`
+/// when `place` traverses a `Deref` (a shared `View` may alias any local carrier slot).
+priv fn invalidate_raw_place(
+    mut cf: CallbackFlow,
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    place: compiler.BirPlace,
+) -> bool {
+    if !place_has_deref(place) {
+        return invalidate_carrier_slot(mut cf, f, types, place.root)
+    }
+    if cf.has_deref_raw_addr { return false }
+    cf.has_deref_raw_addr = true
+    invalidate_all_carrier_slots(mut cf, f, types)
+}
+
+/// Bounded check for whether `ty` may transitively contain a nominal (`Struct`/`Enum`) or
+/// `RuntimeCell` that could carry `@interior_mut` (per-unit scan has no `nominals`). Bare `Fn`,
+/// `Closure`, scalars, and pure tuples/arrays of them return `false` so shared loans stay precise.
+priv fn type_may_contain_nominal_rec(
+    types: [compiler.BirTypeNode],
+    ty: u32,
+    mut budget: u32,
+) -> bool {
+    if budget == 0 { return true }
+    budget -= 1
+    let tu = ty.to_u64()
+    if tu >= types.len() { return true }
+    match types[tu] {
+        .Unit | .Bool | .Str | .Scalar | .Simd | .Fn | .Closure => false
+        .Struct | .Enum | .RuntimeCell => true
+        .Tuple { items } => {
+            for it in items {
+                if type_may_contain_nominal_rec(types, it, mut budget) { return true }
+            }
+            false
+        }
+        .Array { elem, .. } | .Slice { elem } | .Buf { elem }
+        | .View { elem } | .Mut { elem } =>
+            type_may_contain_nominal_rec(types, elem, mut budget)
+    }
+}
+
+@inline
+priv fn slot_may_contain_nominal(
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    slot: u32,
+) -> bool {
+    let su = slot.to_u64()
+    if su >= f.slots.len() { return true }
+    let budget: u32 = 64
+    type_may_contain_nominal_rec(types, f.slots[su].ty, mut budget)
+}

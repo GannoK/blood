@@ -1,0 +1,1344 @@
+/// Regression tests for recoverable exit-return tracking, conservative `NoEscape` early
+/// `CapNode` drains, bounded immediately-invoked `ByPtr` task-packet loops, and the 256 B
+/// recursive entry-shim budget.
+namespace blood.emit
+
+priv fn cap_node_shim_ir(prefix: str, with_abort: bool) -> str {
+    let s = """
+    declare void @c_cpush(i64, i64, i64, i64, ptr)
+    declare void @c_cmark(i64)
+    declare void @c_cdrain_real(i64)
+    declare void @c_bf(i64, i64, i64)
+    define fastcc { i64, i64 } @qfn_${prefix}_cpush(i64 %h, i64 %sz, i64 %al, i64 %dc) {
+      %o = alloca [2 x i64], align 8
+      call void @c_cpush(i64 %h, i64 %sz, i64 %al, i64 %dc, ptr %o)
+      %r = load { i64, i64 }, ptr %o, align 8
+      ret { i64, i64 } %r
+    }
+    define fastcc i8 @qfn_${prefix}_cmark(i64 %n) { call void @c_cmark(i64 %n) ret i8 0 }
+    define fastcc i8 @qfn_${prefix}_bf(i64 %d, i64 %c, i64 %e) {
+      call void @c_bf(i64 %d, i64 %c, i64 %e)
+      ret i8 0
+    }
+    define void @call_drop_code(i64 %code, i64 %val) noinline {
+      %fp = inttoptr i64 %code to ptr
+      %vp = inttoptr i64 %val to ptr
+      %r = call fastcc i8 %fp(ptr %vp)
+      ret void
+    }
+    """
+    s.push("\n")
+    if with_abort { s.push("    declare i8 @c_cdabort_real(i64)\n") }
+    s
+}
+
+/// Shared C `CapNode` list harness matching the runtime's unlink-one, catch-drop, free-node, and
+/// retrap-on-normal-drain semantics (with live/peak/push counters).
+priv fn cap_node_c_runtime() -> str {
+    """
+    extern void call_drop_code(uint64_t, uint64_t);
+    static int g_cap_pushes = 0, g_cap_live = 0, g_cap_peak = 0;
+    static jmp_buf g_jb;
+    static jmp_buf *g_active_jb = NULL;
+    void c_cpush(uint64_t hd, uint64_t sz, uint64_t al, uint64_t dc, uint64_t *out) {
+        (void)al;
+        uint8_t *n = (uint8_t *)calloc(1, 32 + (size_t)sz);
+        wr_u64(n, 0, rd_u64((const void *)(uintptr_t)hd, 0));
+        wr_u64(n, 8, dc);
+        wr_u64((void *)(uintptr_t)hd, 0, (uint64_t)(uintptr_t)n);
+        out[0] = (uint64_t)(uintptr_t)n;
+        out[1] = (uint64_t)(uintptr_t)(n + 32);
+        g_cap_pushes++; g_cap_live++;
+        if (g_cap_live > g_cap_peak) g_cap_peak = g_cap_live;
+    }
+    void c_cmark(uint64_t n) { wr_u64((void *)(uintptr_t)n, 16, 1); }
+    static int drain_cap_list(uint64_t hd, int retrap) {
+        int trapped = 0;
+        for (;;) {
+            uint64_t volatile cur = rd_u64((const void *)(uintptr_t)hd, 0);
+            if (!cur) break;
+            wr_u64((void *)(uintptr_t)hd, 0, rd_u64((const void *)(uintptr_t)cur, 0));
+            uint64_t dc = rd_u64((const void *)(uintptr_t)cur, 8);
+            uint64_t init = rd_u64((const void *)(uintptr_t)cur, 16);
+            wr_u64((void *)(uintptr_t)cur, 16, 0);
+            int code = 0;
+            if (init && dc) {
+                jmp_buf ljb;
+                jmp_buf *volatile prev = g_active_jb;
+                g_active_jb = &ljb;
+                switch (setjmp(ljb)) {
+                    case 0: call_drop_code(dc, cur + 32); break;
+                    case 1: code = 1; break;
+                    default: code = 2; break;
+                }
+                g_active_jb = prev;
+            }
+            free((void *)(uintptr_t)cur);
+            g_cap_live--;
+            if (code != 0) { trapped = code; if (retrap) longjmp(*g_active_jb, code); }
+        }
+        return trapped;
+    }
+    void c_cdrain_real(uint64_t hd) { (void)drain_cap_list(hd, 1); }
+    uint8_t c_cdabort_real(uint64_t hd) { return drain_cap_list(hd, 0) ? 1 : 0; }
+
+    """
+}
+
+test "exec: Library exit cleanup keeps owned return tracked on trapping drop and cap drain" {
+    let h = create_test_rt_env("er")?
+    let m = build_vec_str_module(0xC600)
+    // 10 = Closure() -> u64
+    m.types.push(.Closure { params: [], ret: 1 })
+    let (rt_cals, rtn) = build_vec_str_rt("er")?
+    let tr = spk_triple()
+    let ms_sym = compiler.tsym(0xC602)
+    let cb_sym = compiler.tsym(0xC607)
+    let _ = h.env.may_park_ids.insert(blood.link.unit_id_symbol(ms_sym))
+    let _ = h.env.may_park_ids.insert(blood.link.unit_id_symbol(cb_sym))
+    // str-returning suspend site forces multi-type RetArea abort dispatch (str vs VecU8 exit ret).
+    let c_ms = spk_cal(2, spk_syms("er_ms")?, [probe_fn_param(1, .Read)], 3)
+    c_ms.may_park = true
+    let c_cb = spk_cal(9, spk_syms("er_cb")?, [probe_fn_param(6, .Read)], 1)
+    c_cb.may_park = true
+    let cals: Vec<compiler.UnitCallee> = [c_ms, c_cb]
+    for c in rt_cals { cals.push(c.clone()) }
+
+    // ex_ret(p_loc, p_cap, p_ret, p_str) -> VecU8:
+    // stores vec(p_loc) in frame-live slot 4, creates aliased MakeStackFn(er_cb, [vec(p_cap)]) so
+    // its CapNode drains at exit, calls er_ms(p_str) -> str (drops it), returns vec(p_ret).
+    let f = spk_fn(
+        0,
+        [spk_pm(0, 1, .Read), spk_pm(1, 1, .Read), spk_pm(2, 1, .Read), spk_pm(3, 1, .Read)],
+        6,
+        [
+            spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .ParamValue),
+            spk_sl(2, 1, .ParamValue), spk_sl(3, 1, .ParamValue),
+            spk_sl(4, 6, .Local), spk_sl(5, 10, .Local), spk_sl(6, 3, .Local),
+        ],
+        [1, 1, 1, 5, 6, 1, 5, 6, 10, 1, 3, 1, 5, 6],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_u(1, 4), spk_u(2, 16),
+            build_u8_buf_inst(3, 0, 1, 2),
+            spk_i(.MakeStruct { dst: 4, struct_hash: 7, fields: [3] }),
+            spk_fill(spk_r(4), 4, .Consume { reg: 4 }),
+            spk_ld(5, 1),
+            build_u8_buf_inst(6, 5, 1, 2),
+            spk_i(.MakeStruct { dst: 7, struct_hash: 7, fields: [6] }),
+            spk_i(.MakeStackFn { dst: 8, code: 9, captures: [
+                .ByValue { reg: 7, convention: .Read },
+            ] }),
+            spk_st(5, 8),
+            spk_ld(9, 3),
+            spk_i(.Call { dst: 10, callee: 2, args: [.ByValue { reg: 9, convention: .Read }] }),
+            spk_fill(spk_r(6), 10, .Consume { reg: 10 }),
+            probe_drop_slot(6),
+            spk_ld(11, 2),
+            build_u8_buf_inst(12, 11, 1, 2),
+            spk_i(.MakeStruct { dst: 13, struct_hash: 7, fields: [12] }),
+        ], .Return { value: 13, origin: .None })],
+        [.Init, .Init, .Init, .Init, .Uninit, .Uninit, .Uninit],
+    )
+    let own = spk_own(f, [.Init, .Init, .Init, .Init, .Uninit, .Uninit, .Uninit])
+    probe_mark_dead(mut own, 0, 4, 3)
+    probe_mark_dead(mut own, 0, 5, 4)
+    own.blocks[0].insts[5].changes = [probe_slot_change(4, .Init)]
+    probe_mark_dead(mut own, 0, 8, 6)
+    probe_mark_dead(mut own, 0, 9, 7)
+    own.blocks[0].insts[10].changes = [probe_slot_change(5, .Init)]
+    probe_mark_dead(mut own, 0, 13, 10)
+    own.blocks[0].insts[13].changes = [probe_slot_change(6, .Init)]
+    own.blocks[0].insts[14].changes = [probe_slot_change(6, .Uninit)]
+    probe_mark_dead(mut own, 0, 17, 12)
+    f.counted = .Some(own)
+    let uin = spk_unit(m, f, spk_syms("er_f")?, tr, .Library, cals, rtn)?
+    stamp_unit_hash(mut uin, 2, ms_sym)
+    stamp_unit_hash(mut uin, 9, cb_sym)
+    let out = split_checked(move uin, .MayParkResCb, h.env, default_split_options(h))?
+    assert out.helpers.len() == 1
+    let mask_off = out.frame_plan.init_mask_offset ?? return assert false
+    if !spk_is_posix() {
+        assert !probe_env_required("BLOOD_TEST_REQUIRE_POSIX_EXEC")
+        return
+    }
+    let ir = probe_shard("er-exit", [out.start, out.step, out.helpers[0].clone()], tr)?
+    let shim = common_rt_shim_ir(
+        "er", ["@.fn_er_f"], "c_ffree", "c_cdrain_real", "c_cdabort_real",
+    )
+    shim.push(probe_tls_shim_llvm())
+    shim.push(cap_node_shim_ir("er", true))
+    shim.push("""
+    declare void @c_sf(i64, i64)
+    declare void @c_ms_fill(ptr, i64)
+    declare fastcc void @qfn_er_f(ptr sret({ { ptr, i64, i64 } }) align 8, i64, i64, i64, i64)
+    define fastcc i8 @qfn_er_sf(i64 %d, i64 %c) {
+      call void @c_sf(i64 %d, i64 %c)
+      ret i8 0
+    }
+    define fastcc { ptr, i64, i64 } @qfn_er_ms(i64 %ps) {
+      %t = alloca [3 x i64], align 8
+      call void @c_ms_fill(ptr %t, i64 %ps)
+      %r = load { ptr, i64, i64 }, ptr %t, align 8
+      ret { ptr, i64, i64 } %r
+    }
+    define fastcc i64 @qfnthunk_er_cb(ptr %env) { ret i64 0 }
+    define fastcc i64 @qfn_er_cb(ptr %vp) { ret i64 0 }
+    define void @call_er(ptr %out, i64 %a, i64 %b, i64 %c, i64 %d) noinline {
+      call fastcc void @qfn_er_f(
+        ptr sret({ { ptr, i64, i64 } }) align 8 %out, i64 %a, i64 %b, i64 %c, i64 %d)
+      ret void
+    }
+    """)
+    let drv = common_c_runtime()
+    drv.push(cap_node_c_runtime())
+    drv.push("""
+    extern void call_er(void *, uint64_t, uint64_t, uint64_t, uint64_t);
+    static uint64_t g_pl = 0, g_pc = 0, g_pr = 0, g_ps = 0;
+    static int g_dl = 0, g_dc = 0, g_dr = 0, g_ds = 0, g_trap_loc = 0, g_trap_cap = 0;
+    void c_ms_fill(void *out, uint64_t ps) {
+        wr_u64(out, 0, ps); wr_u64(out, 8, 32); wr_u64(out, 16, 40);
+    }
+    void c_bf(uint64_t d, uint64_t c, uint64_t e) {
+        if (!d || !c) return;
+        assert(c == 16 && e == 1);
+        if (d == g_pl) {
+            g_dl++;
+            free((void *)(uintptr_t)d);
+            g_pl = 0;
+            if (g_trap_loc) {
+                g_trap_loc = 0;
+                longjmp(*g_active_jb, 1);
+            }
+        } else if (d == g_pc) {
+            g_dc++;
+            free((void *)(uintptr_t)d);
+            g_pc = 0;
+            if (g_trap_cap) {
+                g_trap_cap = 0;
+                longjmp(*g_active_jb, 2);
+            }
+        } else if (d == g_pr) {
+            g_dr++;
+            free((void *)(uintptr_t)d);
+            g_pr = 0;
+        } else {
+            abort();
+        }
+    }
+    void c_sf(uint64_t d, uint64_t c) {
+        if (!d || (int64_t)c <= 0) return;
+        assert(d == g_ps && c == 40);
+        g_ds++;
+        free((void *)(uintptr_t)d);
+        g_ps = 0;
+    }
+    static void abort_frame(uint64_t fp) {
+        uint32_t prev = 0;
+        uint32_t ab = 0xFFFFFFFFU;
+        memcpy(&prev, (const uint8_t *)(uintptr_t)fp + 24, 4);
+        assert(prev == 0xFFFFFFFEU);
+        wr_u64((void *)(uintptr_t)fp, 16, (uint64_t)prev);
+        memcpy((uint8_t *)(uintptr_t)fp + 24, &ab, 4);
+        probe_tls_wr(O_FR, fp);
+        probe_tls_wr(O_ST, 0);
+        call_step_code(rd_u64((const void *)(uintptr_t)fp, 0));
+        assert(rd_u64((const void *)(uintptr_t)fp, ${mask_off}) == 0ULL);
+        c_ffree(fp);
+    }
+    static void run_mode(int mode) {
+        reset_tls();
+        g_dl = 0;
+        g_dc = 0;
+        g_dr = 0;
+        g_ds = 0;
+        g_pl = (uint64_t)(uintptr_t)malloc(16);
+        g_pc = (uint64_t)(uintptr_t)malloc(16);
+        g_pr = (uint64_t)(uintptr_t)malloc(16);
+        g_ps = (uint64_t)(uintptr_t)malloc(40);
+        g_trap_loc = (mode == 1);
+        g_trap_cap = (mode == 2);
+        uint64_t out[3] = {0, 0, 0};
+        g_active_jb = &g_jb;
+        if (mode == 0) {
+            call_er(out, g_pl, g_pc, g_pr, g_ps);
+            assert(out[0] == g_pr && g_dl == 1 && g_dc == 1 && g_dr == 0 && g_ds == 1);
+            free((void *)(uintptr_t)g_pr);
+            g_pr = 0;
+        } else {
+            if (setjmp(g_jb) == 0) {
+                call_er(out, g_pl, g_pc, g_pr, g_ps);
+                abort();
+            }
+            uint64_t fp = probe_rd_frame();
+            assert(fp != 0 && g_dr == 0);
+            abort_frame(fp);
+            assert(g_dl == 1 && g_dc == 1 && g_dr == 1 && g_ds == 1);
+        }
+        g_active_jb = NULL;
+        assert(g_cap_live == 0 && g_pl == 0 && g_pc == 0 && g_pr == 0 && g_ps == 0);
+        assert(g_falloc == g_ffree);
+    }
+    int main(void) {
+        run_mode(0);
+        run_mode(1);
+        run_mode(2);
+        assert(g_falloc == 3 && g_ffree == 3);
+        printf("ER_OK\\n");
+        return 0;
+    }
+    """)
+    provide { std.os.Libc } {
+        let cc = compiler.ir_judge_cc()
+        assert cc != ""
+        let got = spk_run_ir(cc, "er-exit-o3", ir, shim, drv)?
+        assert got.contains("ER_OK")
+    }
+}
+
+test "exec: CapNode early drain needs NoEscape, ByPtr packet loop bounded, 256B entry shim" {
+    let h = create_test_rt_env("cp")?
+    let m = build_vec_str_module(0xC700)
+    // 10=Closure()->u64, 11=Closure()->() (task packet), 12=Closure(10)->10,
+    // 13=[u64; 33] (264 B), 14=[u64; 1024] (8 KiB)
+    m.refs.push(compiler.tcallee(0xC708))
+    m.refs.push(compiler.tcallee(0xC709))
+    m.types.push(.Closure { params: [], ret: 1 })
+    m.types.push(.Closure { params: [], ret: 0 })
+    m.types.push(.Closure { params: [probe_fn_param(10, .Read)], ret: 10 })
+    m.types.push(.Array { elem: 1, len: 33 })
+    m.types.push(.Array { elem: 1, len: 1024 })
+    let (rt_cals, rtn) = build_vec_str_rt("cp")?
+    let tr = spk_triple()
+    let cb_sym = compiler.tsym(0xC702)
+    let id_sym = compiler.tsym(0xC707)
+    let bp_sym = compiler.tsym(0xC708)
+    let ne_sym = compiler.tsym(0xC709)
+    let _ = h.env.may_park_ids.insert(blood.link.unit_id_symbol(cb_sym))
+    let _ = h.env.may_park_ids.insert(blood.link.unit_id_symbol(bp_sym))
+    let c_cb = spk_cal(2, spk_syms("cp_cb")?, [probe_fn_param(6, .Read)], 1)
+    c_cb.may_park = true
+    let c_id = spk_cal(9, spk_syms("cp_id")?, [probe_fn_param(10, .Read)], 10)
+    let c_bp = spk_cal(10, spk_syms("cp_bp")?, [probe_fn_param(6, .Read)], 0)
+    c_bp.may_park = true
+    let c_ne = spk_cal(11, spk_syms("cp_ne")?, [probe_fn_param(10, .Read)], 1)
+    let cals: Vec<compiler.UnitCallee> = [suspend_leaf_callee(h, 1)?, c_cb, c_id, c_bp, c_ne]
+    for c in rt_cals { cals.push(c.clone()) }
+
+    // 1. c = MakeStackFn(cp_cb, [vec(p)]); alias = cp_id(c); alias()
+    // Tested with missing summary AND .ToReturn summary: must NOT early-drain after cp_id!
+    let f_id = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 1, [spk_sl(0, 1, .ParamValue)],
+        [1, 1, 1, 5, 6, 10, 10, 1],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_u(1, 4), spk_u(2, 16),
+            build_u8_buf_inst(3, 0, 1, 2),
+            spk_i(.MakeStruct { dst: 4, struct_hash: 7, fields: [3] }),
+            spk_i(.MakeStackFn { dst: 5, code: 2, captures: [
+                .ByValue { reg: 4, convention: .Read },
+            ] }),
+            spk_i(.Call { dst: 6, callee: 9, args: [.ByValue { reg: 5, convention: .Read }] }),
+            spk_i(.CallFn { dst: 7, callee: 6, args: [] }),
+        ], .Return { value: 7, origin: .None })],
+        [.Init],
+    )
+    let oid = spk_own(f_id, [.Init])
+    probe_mark_dead(mut oid, 0, 4, 3)
+    probe_mark_dead(mut oid, 0, 5, 4)
+    f_id.counted = .Some(oid)
+    let u_id = spk_unit(m, f_id, spk_syms("cp_al")?, tr, .Program, cals.clone(), rtn.clone())?
+    stamp_unit_hash(mut u_id, 2, cb_sym)
+    stamp_unit_hash(mut u_id, 9, id_sym)
+    // Missing summary -> only the single exit drain (no early drain after cp_id).
+    let out_miss = split_checked(u_id.clone(), .MayParkResCb, h.env, default_split_options(h))?
+    assert count_calls_sym(out_miss.step, "@qfn_cp_cdrain") == 1
+    // .ToReturn summary -> still only the single exit drain.
+    h.env.param_escape_by_id.insert(blood.link.unit_id_symbol(id_sym), [.ToReturn])
+    h.env.param_addr_escape_by_id.insert(blood.link.unit_id_symbol(id_sym), [.ToReturn])
+    let out_tr = split_checked(u_id.clone(), .MayParkResCb, h.env, default_split_options(h))?
+    assert count_calls_sym(out_tr.step, "@qfn_cp_cdrain") == 1
+
+    // 1b. Indirect CallFn Read arg: alias = hof(c); alias() -> must NOT early-drain after hof!
+    let f_ind = spk_fn(
+        0, [spk_pm(0, 1, .Read), spk_pm(1, 12, .Read)], 1,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 12, .ParamValue)],
+        [1, 1, 1, 5, 6, 10, 12, 10, 1],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_u(1, 4), spk_u(2, 16),
+            build_u8_buf_inst(3, 0, 1, 2),
+            spk_i(.MakeStruct { dst: 4, struct_hash: 7, fields: [3] }),
+            spk_i(.MakeStackFn { dst: 5, code: 2, captures: [
+                .ByValue { reg: 4, convention: .Read },
+            ] }),
+            spk_ld(6, 1),
+            spk_i(.CallFn { dst: 7, callee: 6, args: [.ByValue { reg: 5, convention: .Read }] }),
+            spk_i(.CallFn { dst: 8, callee: 7, args: [] }),
+        ], .Return { value: 8, origin: .None })],
+        [.Init, .Init],
+    )
+    let oind = spk_own(f_ind, [.Init, .Init])
+    probe_mark_dead(mut oind, 0, 4, 3)
+    probe_mark_dead(mut oind, 0, 5, 4)
+    f_ind.counted = .Some(oind)
+    let u_ind = spk_unit(m, f_ind, spk_syms("cp_ind")?, tr, .Program, cals.clone(), rtn.clone())?
+    stamp_unit_hash(mut u_ind, 2, cb_sym)
+    let out_ind = split_checked(move u_ind, .MayParkResCb, h.env, default_split_options(h))?
+    assert count_calls_sym(out_ind.step, "@qfn_cp_cdrain") == 1
+
+    // 1c. Proven .NoEscape direct call DOES emit an early drain (2 drains: after call + exit).
+    h.env.param_escape_by_id.insert(blood.link.unit_id_symbol(ne_sym), [.NoEscape])
+    h.env.param_addr_escape_by_id.insert(blood.link.unit_id_symbol(ne_sym), [.NoEscape])
+    let f_ne = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 1, [spk_sl(0, 1, .ParamValue)],
+        [1, 1, 1, 5, 6, 10, 1, 0],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_u(1, 4), spk_u(2, 16),
+            build_u8_buf_inst(3, 0, 1, 2),
+            spk_i(.MakeStruct { dst: 4, struct_hash: 7, fields: [3] }),
+            spk_i(.MakeStackFn { dst: 5, code: 2, captures: [
+                .ByValue { reg: 4, convention: .Read },
+            ] }),
+            spk_i(.Call { dst: 6, callee: 11, args: [.ByValue { reg: 5, convention: .Read }] }),
+            spk_i(.Call { dst: 7, callee: 1, args: [] }),
+        ], .Return { value: 6, origin: .None })],
+        [.Init],
+    )
+    let one = spk_own(f_ne, [.Init])
+    probe_mark_dead(mut one, 0, 4, 3)
+    probe_mark_dead(mut one, 0, 5, 4)
+    f_ne.counted = .Some(one)
+    let u_ne = spk_unit(m, f_ne, spk_syms("cp_nef")?, tr, .Program, cals.clone(), rtn.clone())?
+    stamp_unit_hash(mut u_ne, 1, h.leaf_sym)
+    stamp_unit_hash(mut u_ne, 2, cb_sym)
+    stamp_unit_hash(mut u_ne, 11, ne_sym)
+    let out_ne = split_checked(move u_ne, .MayParkResCb, h.env, default_split_options(h))?
+    assert count_calls_sym(out_ne.step, "@qfn_cp_cdrain") == 2
+
+    // 2. Recursive weight > 1 EntryShim rejects 264 B sret return AND 264 B param slot.
+    let rsym = compiler.tsym(0xC70A)
+    let rid = blood.link.unit_id_symbol(rsym)
+    let _ = h.env.may_park_ids.insert(rid)
+    let _ = h.env.recursive_may_park_ids.insert(rid)
+    let f_sr = spk_fn(
+        0, [], 13, [spk_sl(0, 14, .Local)], [0, 1, 13],
+        [spk_b(0, [
+            spk_i(.Call { dst: 0, callee: 1, args: [] }),
+            spk_u(1, 0),
+            spk_i(.MakeArrayRepeat { dst: 2, elem_ty: 1, len: 33, elem: 1 }),
+        ], .Return { value: 2, origin: .None })],
+        [.Uninit],
+    )
+    let u_sr = spk_unit(
+        m, f_sr, spk_syms("cp_sr")?, tr, .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut u_sr, 0, rsym)
+    stamp_unit_hash(mut u_sr, 1, h.leaf_sym)
+    let sr_rej = try {
+        let _ = split_may_park_unit_full(move u_sr, .MayPark, h.env, default_split_options(h))?
+        false
+    } catch { compiler.BodyGap { reason } => reason.contains("sret return > 256 B") }
+    assert sr_rej
+    let f_pr = spk_fn(
+        0, [spk_pm(0, 13, .Read)], 0,
+        [spk_sl(0, 13, .ParamValue), spk_sl(1, 14, .Local)], [0, 0],
+        [spk_b(0, [
+            spk_i(.Call { dst: 0, callee: 1, args: [] }),
+            spk_i(.Const { dst: 1, value: .Unit }),
+        ], .Return { value: 1, origin: .None })],
+        [.Init, .Uninit],
+    )
+    let u_pr = spk_unit(
+        m, f_pr, spk_syms("cp_pr")?, tr, .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut u_pr, 0, rsym)
+    stamp_unit_hash(mut u_pr, 1, h.leaf_sym)
+    let pr_rej = try {
+        let _ = split_may_park_unit_full(move u_pr, .MayPark, h.env, default_split_options(h))?
+        false
+    } catch { compiler.BodyGap { reason } => reason.contains("entry shim > 256 B") }
+    assert pr_rej
+
+    // 3. Immediately-invoked ByPtr task-packet loop: peak live CapNodes stays 1 across 8 parks!
+    h.env.param_escape_by_id.insert(blood.link.unit_id_symbol(bp_sym), [.NoEscape])
+    h.env.param_addr_escape_by_id.insert(blood.link.unit_id_symbol(bp_sym), [.NoEscape])
+    let f_lp = spk_fn(
+        0, [spk_pm(0, 6, .Read), spk_pm(1, 1, .Read)], 0,
+        [spk_sl(0, 6, .ParamBorrow), spk_sl(1, 1, .ParamValue), spk_sl(2, 1, .Local)],
+        [1, 1, 1, 7, 6, 11, 0, 1, 1, 1, 0],
+        [
+            spk_b(0, [spk_u(0, 0), spk_st(2, 0)], .Jump { target: 1 }),
+            spk_b(1, [spk_ld(1, 2), spk_ld(2, 1), spk_bin(3, .Lt, 1, 2)], probe_branch(3, 2, 3)),
+            spk_b(2, [
+                spk_rd(4, 0),
+                spk_i(.MakeStackFn { dst: 5, code: 10, captures: [
+                    .ByValue { reg: 4, convention: .Read },
+                ] }),
+                spk_i(.CallFn { dst: 6, callee: 5, args: [] }),
+                spk_ld(7, 2), spk_u(8, 1), spk_bin(9, .IntAddWrap, 7, 8), spk_st(2, 9),
+            ], .Jump { target: 1 }),
+            spk_b(3, [spk_i(.Const { dst: 10, value: .Unit })],
+                .Return { value: 10, origin: .None }),
+        ],
+        [.Init, .Init, .Init],
+    )
+    let olp = spk_own(f_lp, [.Init, .Init, .Init])
+    olp.slots[0].borrowed = true
+    olp.regs[4].borrowed = true
+    olp.blocks[0].entry = [.Init, .Init, .Uninit]
+    olp.blocks[0].insts[1].changes = [probe_slot_change(2, .Init)]
+    f_lp.counted = .Some(olp)
+    let u_lp = spk_unit(m, f_lp, spk_syms("cp_lp")?, tr, .Program, cals, rtn)?
+    stamp_unit_hash(mut u_lp, 10, bp_sym)
+    let out_lp = split_checked(move u_lp, .MayParkResCb, h.env, default_split_options(h))?
+    if !spk_is_posix() {
+        assert !probe_env_required("BLOOD_TEST_REQUIRE_POSIX_EXEC")
+        return
+    }
+    let ir = probe_shard("cp-lp", [out_lp.start, out_lp.step], tr)?
+    let shim = common_rt_shim_ir("cp", ["@.fn_cp_lp"], "c_ffree", "c_cdrain_real")
+    shim.push(probe_tls_shim_llvm())
+    shim.push("""
+    declare void @c_cpush(i64, i64, i64, i64, ptr)
+    declare void @c_cmark(i64)
+    declare void @c_cdrain_real(i64)
+    declare void @c_bp_step(ptr)
+    declare fastcc i8 @qfn_cp_lp(ptr, i64)
+    define fastcc { i64, i64 } @qfn_cp_cpush(i64 %h, i64 %sz, i64 %al, i64 %dc) {
+      %o = alloca [2 x i64], align 8
+      call void @c_cpush(i64 %h, i64 %sz, i64 %al, i64 %dc, ptr %o)
+      %r = load { i64, i64 }, ptr %o, align 8
+      ret { i64, i64 } %r
+    }
+    define fastcc i8 @qfn_cp_cmark(i64 %n) {
+      call void @c_cmark(i64 %n)
+      ret i8 0
+    }
+    define fastcc i8 @qfnthunk_cp_bp(ptr %env) {
+      %vp = load ptr, ptr %env, align 8
+      call void @c_bp_step(ptr %vp)
+      ret i8 0
+    }
+    define fastcc i8 @qfn_cp_bp(ptr %vp) {
+      call void @c_bp_step(ptr %vp)
+      ret i8 0
+    }
+    define void @call_lp(ptr %v, i64 %n) noinline {
+      %r = call fastcc i8 @qfn_cp_lp(ptr %v, i64 %n)
+      ret void
+    }
+    """)
+    let drv = common_c_runtime()
+    drv.push("""
+    extern void call_lp(void *, uint64_t);
+    static int g_pushes = 0, g_live = 0, g_peak = 0, g_calls = 0;
+    void c_cpush(uint64_t hd, uint64_t sz, uint64_t al, uint64_t dc, uint64_t *out) {
+        (void)al;
+        (void)dc;
+        uint8_t *n = (uint8_t *)calloc(1, 32 + (size_t)sz);
+        wr_u64(n, 0, rd_u64((const void *)(uintptr_t)hd, 0));
+        wr_u64((void *)(uintptr_t)hd, 0, (uint64_t)(uintptr_t)n);
+        out[0] = (uint64_t)(uintptr_t)n;
+        out[1] = (uint64_t)(uintptr_t)(n + 32);
+        g_pushes++;
+        g_live++;
+        if (g_live > g_peak) g_peak = g_live;
+    }
+    void c_cmark(uint64_t n) {
+        (void)n;
+    }
+    void c_cdrain_real(uint64_t hd) {
+        uint64_t cur = rd_u64((const void *)(uintptr_t)hd, 0);
+        wr_u64((void *)(uintptr_t)hd, 0, 0);
+        while (cur) {
+            uint64_t nxt = rd_u64((const void *)(uintptr_t)cur, 0);
+            free((void *)(uintptr_t)cur);
+            g_live--;
+            cur = nxt;
+        }
+    }
+    void c_bp_step(void *vp) {
+        assert(rd_u64(vp, 8) == 7ULL);
+        g_calls++;
+        if (g_should_park) probe_tls_wr(O_ST, K_PARK);
+    }
+    int main(void) {
+        uint64_t vec[3] = {0x1234ULL, 7ULL, 16ULL};
+        reset_tls();
+        g_should_park = 1;
+        call_lp(vec, 8);
+        assert(probe_rd_state() == K_PARK);
+        uint64_t fp = probe_rd_leaf();
+        int parks = 1;
+        for (;;) {
+            clobber_stack();
+            uint64_t st = pump_once(fp);
+            if (st != K_PARK) {
+                assert(st == 0);
+                break;
+            }
+            parks++;
+        }
+        assert(parks == 8 && g_calls == 8);
+        assert(g_pushes == 8 && g_peak == 1 && g_live == 0);
+        assert(g_falloc == 1 && g_ffree == 1);
+        printf("CP_OK\\n");
+        return 0;
+    }
+    """)
+    provide { std.os.Libc } {
+        let cc = compiler.ir_judge_cc()
+        assert cc != ""
+        let got = spk_run_ir(cc, "cp-lp-o3", ir, shim, drv)?
+        assert got.contains("CP_OK")
+    }
+}
+
+priv fn parse_u64_dec_or_hex(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    let bs = std.bytes.of_str(s)
+    if bs.len() == 0 { return .None }
+    let is_hex = bs.len() > 2 && bs[0] == '0' && (bs[1] == 'x' || bs[1] == 'X')
+    let i: u64 = if is_hex { 2 } else { 0 }
+    let val: u64 = 0
+    let any = false
+    while i < bs.len() {
+        let c = bs[i]
+        let d: Option<u64> = if c >= '0' && c <= '9' { .Some((c - '0').to_u64()) }
+            else if is_hex && c >= 'a' && c <= 'f' { .Some((c - 'a' + 10u8).to_u64()) }
+            else if is_hex && c >= 'A' && c <= 'F' { .Some((c - 'A' + 10u8).to_u64()) }
+            else { .None }
+        let .Some(dv) = d else { break }
+        val = val * (if is_hex { 16u64 } else { 10u64 }) + dv
+        any = true
+        i += 1
+    }
+    if any { .Some(val) } else { .None }
+}
+
+test "entry shim physical 256B boundary and pinned view (view str) BodyGap" {
+    let h = create_test_rt_env("sb")?
+    let m = build_vec_str_module(0xC800)
+    // 10=[u64; 4] (32 B, exact boundary incl. 16 B call staging: 176 + 32 + 48 = 256),
+    // 11=[u64; 6] (48 B, native 272 B), 12=[u64; 32] (256 B), 13=[u64; 1024], 14=view (view str)
+    m.types.push(.Array { elem: 1, len: 4 })
+    m.types.push(.Array { elem: 1, len: 6 })
+    m.types.push(.Array { elem: 1, len: 32 })
+    m.types.push(.Array { elem: 1, len: 1024 })
+    m.types.push(.View { elem: 4 })
+    let tr = spk_triple()
+    let rsym = compiler.tsym(0xC80A)
+    let rid = blood.link.unit_id_symbol(rsym)
+    let _ = h.env.may_park_ids.insert(rid)
+    let _ = h.env.recursive_may_park_ids.insert(rid)
+
+    // 1. [u64; 32] (256 B) and [u64; 6] (48 B, 272 B incl. staging) exceed 256 B physical budget.
+    for (rty, rlen, tag) in [(12u32, 32u32, "sb_32"), (11u32, 6u32, "sb_6")] {
+        let fr = spk_fn(
+            0, [], rty, [spk_sl(0, 13, .Local)], [0, 1, rty],
+            [spk_b(0, [
+                spk_i(.Call { dst: 0, callee: 1, args: [] }),
+                spk_u(1, 0),
+                spk_i(.MakeArrayRepeat { dst: 2, elem_ty: 1, len: rlen, elem: 1 }),
+            ], .Return { value: 2, origin: .None })],
+            [.Uninit],
+        )
+        let ur = spk_unit(
+            m, fr, spk_syms(tag)?, tr, .Program, [suspend_leaf_callee(h, 1)?], [],
+        )?
+        stamp_unit_hash(mut ur, 0, rsym)
+        stamp_unit_hash(mut ur, 1, h.leaf_sym)
+        let rej = try {
+            let _ = split_may_park_unit_full(move ur, .MayPark, h.env, default_split_options(h))?
+            false
+        } catch { compiler.BodyGap { reason } => reason.contains("entry shim > 256 B") }
+        assert rej
+    }
+
+    // 2. Accepted boundary [u64; 4] (32 B return, 0 params): verify LLVM & native frame <= 256 B.
+    let f_ok = spk_fn(
+        0, [], 10, [spk_sl(0, 13, .Local)], [0, 1, 10],
+        [spk_b(0, [
+            spk_i(.Call { dst: 0, callee: 1, args: [] }),
+            spk_u(1, 0),
+            spk_i(.MakeArrayRepeat { dst: 2, elem_ty: 1, len: 4, elem: 1 }),
+        ], .Return { value: 2, origin: .None })],
+        [.Uninit],
+    )
+    let u_ok = spk_unit(
+        m, f_ok, spk_syms("sb_ok")?, tr, .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut u_ok, 0, rsym)
+    stamp_unit_hash(mut u_ok, 1, h.leaf_sym)
+    let out_ok = split_checked(move u_ok, .MayPark, h.env, default_split_options(h))?
+    assert out_ok.frame_plan.needs_entry_shim
+    let ir = probe_shard("sb-ok", [out_ok.start.clone()], tr)?
+    let fn_ir = spk_fn_ir(ir, "@qfn_sb_ok")
+    let alloca_bytes: u64 = 0
+    for line in fn_ir.split("\n") {
+        if !line.contains(" = alloca ") { continue }
+        if line.contains("alloca [4 x i64]") { alloca_bytes += 32u64 }
+        else if line.contains("alloca { i64, i64, i64 }") { alloca_bytes += 24u64 }
+        else if line.contains("alloca { ptr, ptr }") || line.contains("alloca { i64, i64 }")
+            || line.contains("alloca { ptr, i64 }") || line.contains("alloca [2 x i64]")
+        { alloca_bytes += 16u64 }
+        else if line.contains("alloca i64,") || line.contains("alloca ptr,") { alloca_bytes += 8 }
+        else if line.contains("alloca i32,") { alloca_bytes += 4u64 }
+        else if line.contains("alloca i16,") { alloca_bytes += 2u64 }
+        else if line.contains("alloca i1,") || line.contains("alloca i8,") { alloca_bytes += 1u64 }
+        else {
+            let _ = dbg("sb_ok unexpected alloca: $line")
+            alloca_bytes += 257u64
+        }
+    }
+    assert alloca_bytes <= 256u64
+    if spk_is_posix() {
+        provide { std.os.Libc } {
+            let cc = compiler.ir_judge_cc()
+            assert cc != ""
+            let dir = std.os.temp_dir(probe_temp_root(), "blood-sb-ok")?
+            defer { std.os.remove_all(dir) ?? () }
+            compiler.shard_test_write("$dir/u.ll", ir)?
+            let _ = spk_cmd(cc, [
+                "--target=$tr", "-x", "ir", "-Wno-override-module", "-O3",
+                "-Wframe-larger-than=256", "-Werror=frame-larger-than",
+                "-S", "$dir/u.ll", "-o", "$dir/u.s",
+            ], "sb-ok-llvm-frame")?
+            let u = out_ok.start
+            let um = compiler.unit_input_module(u, u.function)
+            let step_bare = strip_at_prefix(compiler.unit_sym_text(out_ok.step.self_sym.fn_sym))
+            let syms: Vec<compiler.AsmSymbol> = [compiler.AsmSymbol {
+                def: u.function.def,
+                symbol: strip_at_prefix(compiler.unit_sym_text(u.self_sym.fn_sym)),
+            }]
+            let prog = compiler.NativeProgram { owner: "sb_ok" }
+            for c in u.callees {
+                let bare = strip_at_prefix(compiler.unit_sym_text(c.syms.fn_sym))
+                syms.push(compiler.AsmSymbol { def: c.def, symbol: bare.clone() })
+                if bare == step_bare {
+                    if spk_is_macos_arm64() {
+                        prog.thunks.insert(c.def, .Tail("_$bare"))
+                    } else {
+                        prog.thunks.insert(c.def, .Adapter(bare.clone()))
+                    }
+                }
+            }
+            if spk_is_macos_arm64() {
+                let img = compiler.lower_dev_arm64(um, u.function.def, syms, prog)?
+                let bytes = compiler.macho64_object_bytes(img)?
+                std.os.replace_file("$dir/s.o", bytes.view_of(), std.os.Durability.RenameOnly)?
+                let dis = spk_cmd("objdump", ["-d", "$dir/s.o"], "sb-ok-a64")?
+                let sub = parse_native_peak_stack(dis, true) ?? 9999u64
+                if sub + 16u64 > 256u64 {
+                    let _ = dbg("sb_ok arm64 frame sub=$sub (total=${sub + 16u64})\n$dis")
+                }
+                assert sub + 16u64 <= 256u64
+            } else if probe_is_linux_x64() {
+                let img = compiler.lower_dev_x64(
+                    move um, u.function.def, move syms, move prog, .X86_64Linux,
+                )?
+                let bytes = compiler.elf64_object_bytes(img)?
+                std.os.replace_file("$dir/s.o", bytes.view_of(), std.os.Durability.RenameOnly)?
+                let dis = spk_cmd("objdump", ["-d", "$dir/s.o"], "sb-ok-x64")?
+                let sub = parse_native_peak_stack(dis, false) ?? 9999u64
+                if sub + 16u64 > 256u64 {
+                    let _ = dbg("sb_ok x64 frame sub=$sub (total=${sub + 16u64})\n$dis")
+                }
+                assert sub + 16u64 <= 256u64
+            }
+        }
+    }
+
+    // 3. Pinned thin-wrapped `view (view str)` passed to sync `str` param fails closed (BodyGap).
+    let esc_sym = compiler.tsym(0xC802)
+    let esc_id = blood.link.unit_id_symbol(esc_sym)
+    h.env.param_escape_by_id.insert(esc_id, [.ToGlobal])
+    let known = Set.new<blood.link.UnitId>()
+    let _ = known.insert(esc_id)
+    let c_esc = spk_cal(2, spk_syms("sb_esc")?, [probe_fn_param(3, .Read)], 0)
+    let f_vv = spk_fn(
+        0, [spk_pm(0, 14, .Read)], 0, [spk_sl(0, 14, .ParamBorrow)], [14, 0, 0, 0],
+        [spk_b(0, [
+            spk_rd(0, 0),
+            spk_i(.Call { dst: 1, callee: 2, args: [.ByValue { reg: 0, convention: .Read }] }),
+            spk_i(.Call { dst: 2, callee: 1, args: [] }),
+            spk_i(.Const { dst: 3, value: .Unit }),
+        ], .Return { value: 3, origin: .None })],
+        [.Init],
+    )
+    let ovv = spk_own(f_vv, [.Init])
+    ovv.slots[0].borrowed = true
+    ovv.regs[0].borrowed = true
+    f_vv.counted = .Some(ovv)
+    let u_vv = spk_unit(
+        m, f_vv, spk_syms("sb_vv")?, tr, .Program, [suspend_leaf_callee(h, 1)?, c_esc], [],
+    )?
+    stamp_unit_hash(mut u_vv, 1, h.leaf_sym)
+    stamp_unit_hash(mut u_vv, 2, esc_sym)
+    let vv_opts = SplitOptions {
+        liveness: LivenessContext { known_ids: known }, rt_fn_syms: h.rt_fn_syms.clone(),
+    }
+    let vv_rej = try {
+        let _ = split_may_park_unit_full(move u_vv, .MayPark, h.env, vv_opts)?
+        false
+    } catch {
+        compiler.BodyGap { reason } =>
+            reason.contains("pinned thin-wrapped view str cannot overwrite RegCell in place")
+    }
+    assert vv_rej
+}
+
+test "exec: CallFn early CapNode drain rejects borrowed results, Inout args, and escaping caps" {
+    let h = create_test_rt_env("br")?
+    let m = build_vec_str_module(0xC900)
+    // 10=view u64, 11=Closure()->view u64, 12=Closure()->u64, 13=Closure(inout u64)->u64
+    m.refs.push(compiler.tcallee(0xC908))
+    m.refs.push(compiler.tcallee(0xC909))
+    m.types.push(.View { elem: 1 })
+    m.types.push(.Closure { params: [], ret: 10 })
+    m.types.push(.Closure { params: [], ret: 1 })
+    m.types.push(.Closure { params: [probe_fn_param(1, .Inout)], ret: 1 })
+    let (rt_cals, rtn) = build_vec_str_rt("br")?
+    let tr = spk_triple()
+    let gv_sym = compiler.tsym(0xC902)
+    let rd_sym = compiler.tsym(0xC907)
+    let sc_sym = compiler.tsym(0xC908)
+    let io_sym = compiler.tsym(0xC909)
+    let _ = h.env.may_park_ids.insert(blood.link.unit_id_symbol(gv_sym))
+    let _ = h.env.may_park_ids.insert(blood.link.unit_id_symbol(sc_sym))
+    let _ = h.env.may_park_ids.insert(blood.link.unit_id_symbol(io_sym))
+    let known = Set.new<blood.link.UnitId>()
+    let _ = known.insert(blood.link.unit_id_symbol(rd_sym))
+    let opts = SplitOptions {
+        liveness: LivenessContext { known_ids: known }, rt_fn_syms: h.rt_fn_syms.clone(),
+    }
+    let c_gv = spk_cal(2, spk_syms("br_gv")?, [probe_fn_param(6, .Read)], 10)
+    c_gv.may_park = true
+    let c_rd = spk_cal(9, spk_syms("br_rd")?, [probe_fn_param(10, .Read)], 1)
+    let c_sc = spk_cal(10, spk_syms("br_cbsc")?, [probe_fn_param(6, .Read)], 1)
+    c_sc.may_park = true
+    let c_io = spk_cal(
+        11, spk_syms("br_io")?, [probe_fn_param(1, .Inout), probe_fn_param(6, .Read)], 1,
+    )
+    c_io.may_park = true
+    let cals: Vec<compiler.UnitCallee> = [c_gv, c_rd, c_sc, c_io]
+    for c in rt_cals { cals.push(c.clone()) }
+
+    // 1. Scalar CallFn: missing / .ToReturn / .ToGlobal -> 1 drain; .NoEscape -> 2 drains.
+    let f_sc = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 1, [spk_sl(0, 1, .ParamValue)],
+        [1, 1, 1, 5, 6, 12, 1],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_u(1, 8), spk_u(2, 16),
+            build_u8_buf_inst(3, 0, 1, 2),
+            spk_i(.MakeStruct { dst: 4, struct_hash: 7, fields: [3] }),
+            spk_i(.MakeStackFn { dst: 5, code: 10, captures: [
+                .ByValue { reg: 4, convention: .Read },
+            ] }),
+            spk_i(.CallFn { dst: 6, callee: 5, args: [] }),
+        ], .Return { value: 6, origin: .None })],
+        [.Init],
+    )
+    let osc = spk_own(f_sc, [.Init])
+    probe_mark_dead(mut osc, 0, 4, 3)
+    probe_mark_dead(mut osc, 0, 5, 4)
+    f_sc.counted = .Some(osc)
+    let u_sc = spk_unit(m, f_sc, spk_syms("br_scf")?, tr, .Program, cals.clone(), rtn.clone())?
+    stamp_unit_hash(mut u_sc, 10, sc_sym)
+    let sc_id = blood.link.unit_id_symbol(sc_sym)
+    assert count_calls_sym(
+        split_checked(u_sc.clone(), .MayParkResCb, h.env, opts)?.step, "@qfn_br_cdrain",
+    ) == 1
+    for ek in [blood.link.EscapeKind.ToReturn, blood.link.EscapeKind.ToGlobal] {
+        h.env.param_escape_by_id.insert(sc_id, [ek])
+        h.env.param_addr_escape_by_id.insert(sc_id, [ek])
+        assert count_calls_sym(
+            split_checked(u_sc.clone(), .MayParkResCb, h.env, opts)?.step, "@qfn_br_cdrain",
+        ) == 1
+    }
+    h.env.param_escape_by_id.insert(sc_id, [.NoEscape])
+    h.env.param_addr_escape_by_id.insert(sc_id, [.NoEscape])
+    assert count_calls_sym(
+        split_checked(u_sc.clone(), .MayParkResCb, h.env, opts)?.step, "@qfn_br_cdrain",
+    ) == 2
+
+    // 2. .NoEscape capture summary with an .Inout arg -> still 1 drain (exit only).
+    h.env.param_escape_by_id.insert(blood.link.unit_id_symbol(io_sym), [.NoEscape, .NoEscape])
+    h.env.param_addr_escape_by_id.insert(blood.link.unit_id_symbol(io_sym), [.NoEscape, .NoEscape])
+    let f_io = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 1, [spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .Local)],
+        [1, 1, 1, 5, 6, 13, 1],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_u(1, 8), spk_u(2, 16),
+            spk_st(1, 1),
+            build_u8_buf_inst(3, 0, 1, 2),
+            spk_i(.MakeStruct { dst: 4, struct_hash: 7, fields: [3] }),
+            spk_i(.MakeStackFn { dst: 5, code: 11, captures: [
+                .ByValue { reg: 4, convention: .Read },
+            ] }),
+            spk_i(.CallFn { dst: 6, callee: 5, args: [
+                .ByPlace { place: spk_r(1), convention: .Inout },
+            ] }),
+        ], .Return { value: 6, origin: .None })],
+        [.Init, .Uninit],
+    )
+    let oio = spk_own(f_io, [.Init, .Uninit])
+    oio.blocks[0].insts[3].changes = [probe_slot_change(1, .Init)]
+    probe_mark_dead(mut oio, 0, 5, 3)
+    probe_mark_dead(mut oio, 0, 6, 4)
+    f_io.counted = .Some(oio)
+    let u_io = spk_unit(m, f_io, spk_syms("br_iof")?, tr, .Program, cals.clone(), rtn.clone())?
+    stamp_unit_hash(mut u_io, 11, io_sym)
+    assert count_calls_sym(
+        split_checked(move u_io, .MayParkResCb, h.env, opts)?.step, "@qfn_br_cdrain",
+    ) == 1
+
+    // 3. Borrowed-result CallFn: c = MakeStackFn(br_gv, [vec(p)]); v = c(); r = br_rd(v); r.
+    // Even if br_gv were marked .NoEscape, returning `view u64` blocks early drain; also test
+    // .ToReturn live-exec on BOTH ready and parked+resumed paths!
+    let f_gv = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 1, [spk_sl(0, 1, .ParamValue)],
+        [1, 1, 1, 5, 6, 11, 10, 1],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_u(1, 8), spk_u(2, 16),
+            build_u8_buf_inst(3, 0, 1, 2),
+            spk_i(.MakeStruct { dst: 4, struct_hash: 7, fields: [3] }),
+            spk_i(.MakeStackFn { dst: 5, code: 2, captures: [
+                .ByValue { reg: 4, convention: .Read },
+            ] }),
+            spk_i(.CallFn { dst: 6, callee: 5, args: [] }),
+            spk_i(.Call { dst: 7, callee: 9, args: [.ByValue { reg: 6, convention: .Read }] }),
+        ], .Return { value: 7, origin: .None })],
+        [.Init],
+    )
+    let ogv = spk_own(f_gv, [.Init])
+    ogv.regs[6].borrowed = true
+    probe_mark_dead(mut ogv, 0, 4, 3)
+    probe_mark_dead(mut ogv, 0, 5, 4)
+    f_gv.counted = .Some(ogv)
+    let u_gv = spk_unit(m, f_gv, spk_syms("br_f")?, tr, .Program, cals, rtn)?
+    stamp_unit_hash(mut u_gv, 2, gv_sym)
+    stamp_unit_hash(mut u_gv, 9, rd_sym)
+    let gv_id = blood.link.unit_id_symbol(gv_sym)
+    h.env.param_escape_by_id.insert(gv_id, [.NoEscape])
+    h.env.param_addr_escape_by_id.insert(gv_id, [.NoEscape])
+    assert count_calls_sym(
+        split_checked(u_gv.clone(), .MayParkResCb, h.env, opts)?.step, "@qfn_br_cdrain",
+    ) == 1
+    h.env.param_escape_by_id.insert(gv_id, [.ToReturn])
+    h.env.param_addr_escape_by_id.insert(gv_id, [.ToReturn])
+    let out_gv = split_checked(move u_gv, .MayParkResCb, h.env, opts)?
+    assert count_calls_sym(out_gv.step, "@qfn_br_cdrain") == 1
+    assert out_gv.helpers.len() == 1
+    let ret_off = out_gv.frame_plan.ret_area_offset ?? return assert false
+    if !spk_is_posix() {
+        assert !probe_env_required("BLOOD_TEST_REQUIRE_POSIX_EXEC")
+        return
+    }
+    let ir = probe_shard("br-gv", [out_gv.start, out_gv.step, out_gv.helpers[0].clone()], tr)?
+    let shim = common_rt_shim_ir("br", ["@.fn_br_f"], "c_ffree", "c_cdrain_real")
+    shim.push(probe_tls_shim_llvm())
+    shim.push(cap_node_shim_ir("br", false))
+    shim.push("""
+    declare ptr @c_gv(ptr)
+    declare i64 @c_rd(ptr)
+    declare fastcc i64 @qfn_br_f(i64)
+    define fastcc ptr @qfnthunk_br_gv(ptr %env) {
+      %vp = load ptr, ptr %env, align 8
+      %r = call ptr @c_gv(ptr %vp)
+      ret ptr %r
+    }
+    define fastcc ptr @qfn_br_gv(ptr %vp) { %r = call ptr @c_gv(ptr %vp) ret ptr %r }
+    define fastcc i64 @qfn_br_rd(ptr %p) { %r = call i64 @c_rd(ptr %p) ret i64 %r }
+    define i64 @call_br(i64 %p) noinline { %r = call fastcc i64 @qfn_br_f(i64 %p) ret i64 %r }
+    """)
+    let drv = common_c_runtime()
+    drv.push(cap_node_c_runtime())
+    drv.push("""
+    extern uint64_t call_br(uint64_t);
+    static uint64_t g_p = 0;
+    static int g_drops = 0;
+    void c_bf(uint64_t d, uint64_t c, uint64_t e) {
+        if (!d || !c) return;
+        assert(d == g_p && c == 16 && e == 1);
+        memset((void *)(uintptr_t)d, 0xEE, 16);
+        free((void *)(uintptr_t)d);
+        g_p = 0;
+        g_drops++;
+    }
+    void *c_gv(const void *vp) {
+        uint64_t d = rd_u64(vp, 0);
+        assert(d == g_p && g_drops == 0);
+        if (g_should_park) { probe_tls_wr(O_ST, K_PARK); return NULL; }
+        return (void *)(uintptr_t)d;
+    }
+    uint64_t c_rd(const void *p) {
+        assert(g_drops == 0 && g_cap_live == 1 && (uint64_t)(uintptr_t)p == g_p);
+        return rd_u64(p, 0);
+    }
+    int main(void) {
+        // Ready path: borrowed view stays alive across c_rd, freed at exit.
+        reset_tls(); g_should_park = 0; g_drops = 0;
+        g_p = (uint64_t)(uintptr_t)malloc(16);
+        wr_u64((void *)(uintptr_t)g_p, 0, 0xCAFEBABE11ULL);
+        assert(call_br(g_p) == 0xCAFEBABE11ULL && g_drops == 1 && g_cap_live == 0);
+        // Resumed path: parked at c(), resumed with borrowed view in RetArea, freed at exit.
+        reset_tls(); g_should_park = 1; g_drops = 0;
+        g_p = (uint64_t)(uintptr_t)malloc(16);
+        wr_u64((void *)(uintptr_t)g_p, 0, 0xCAFEBABE22ULL);
+        assert(call_br(g_p) == 0 && probe_rd_state() == K_PARK && g_drops == 0);
+        uint64_t fp = probe_rd_leaf();
+        uint64_t ret = 0;
+        wr_u64((void *)(uintptr_t)fp, 16, (uint64_t)(uintptr_t)&ret);
+        wr_u64((void *)(uintptr_t)fp, ${ret_off}, g_p);
+        clobber_stack();
+        assert(pump_once(fp) == 0 && ret == 0xCAFEBABE22ULL && g_drops == 1 && g_cap_live == 0);
+        assert(g_falloc == 2 && g_ffree == 2);
+        printf("BR_OK\\n");
+        return 0;
+    }
+    """)
+    provide { std.os.Libc } {
+        let cc = compiler.ir_judge_cc()
+        assert cc != ""
+        assert spk_run_ir(cc, "br-gv-o3", ir, shim, drv)?.contains("BR_OK")
+    }
+}
+
+test "exec: Library post-park owning locals reclaimed on trapping normal and IRQ exit drops" {
+    let h = create_test_rt_env("pp")?
+    let m = build_vec_str_module(0xCA00)
+    m.types.push(.Closure { params: [], ret: 1 })
+    let (rt_cals, rtn) = build_vec_str_rt("pp")?
+    let tr = spk_triple()
+    let cb_sym = compiler.tsym(0xCA02)
+    let _ = h.env.may_park_ids.insert(blood.link.unit_id_symbol(cb_sym))
+    let c_cb = spk_cal(2, spk_syms("pp_cb")?, [probe_fn_param(6, .Read)], 1)
+    c_cb.may_park = true
+    let cals: Vec<compiler.UnitCallee> = [suspend_leaf_callee(h, 1)?, c_cb]
+    for c in rt_cals { cals.push(c.clone()) }
+
+    // pp_f(p1, p2, p_cap, p_ret, do_irq) -> VecU8:
+    // park() FIRST; then init two owning locals (slots 5, 6) + aliased CapNode (slot 7);
+    // branch on do_irq to either .Interrupt or .Return(vec(p_ret)).
+    let f = spk_fn(
+        0,
+        [spk_pm(0, 1, .Read), spk_pm(1, 1, .Read), spk_pm(2, 1, .Read),
+         spk_pm(3, 1, .Read), spk_pm(4, 1, .Read)],
+        6,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .ParamValue), spk_sl(2, 1, .ParamValue),
+         spk_sl(3, 1, .ParamValue), spk_sl(4, 1, .ParamValue),
+         spk_sl(5, 6, .Local), spk_sl(6, 6, .Local), spk_sl(7, 10, .Local)],
+        [0, 1, 1, 1, 5, 6, 1, 5, 6, 1, 5, 6, 10, 1, 1, 7, 1, 5, 6],
+        [
+            spk_b(0, [
+                spk_i(.Call { dst: 0, callee: 1, args: [] }),
+                spk_u(1, 4), spk_u(2, 16),
+                spk_ld(3, 0), build_u8_buf_inst(4, 3, 1, 2),
+                spk_i(.MakeStruct { dst: 5, struct_hash: 7, fields: [4] }),
+                spk_fill(spk_r(5), 5, .Consume { reg: 5 }),
+                spk_ld(6, 1), build_u8_buf_inst(7, 6, 1, 2),
+                spk_i(.MakeStruct { dst: 8, struct_hash: 7, fields: [7] }),
+                spk_fill(spk_r(6), 8, .Consume { reg: 8 }),
+                spk_ld(9, 2), build_u8_buf_inst(10, 9, 1, 2),
+                spk_i(.MakeStruct { dst: 11, struct_hash: 7, fields: [10] }),
+                spk_i(.MakeStackFn { dst: 12, code: 2, captures: [
+                    .ByValue { reg: 11, convention: .Read },
+                ] }),
+                spk_st(7, 12),
+                spk_ld(13, 4), spk_u(14, 0), spk_bin(15, .Ne, 13, 14),
+            ], probe_branch(15, 1, 2)),
+            spk_b(1, [], .Interrupt { origin: .None }),
+            spk_b(2, [
+                spk_ld(16, 3), build_u8_buf_inst(17, 16, 1, 2),
+                spk_i(.MakeStruct { dst: 18, struct_hash: 7, fields: [17] }),
+            ], .Return { value: 18, origin: .None }),
+        ],
+        [.Init, .Init, .Init, .Init, .Init, .Init, .Init, .Init],
+    )
+    let own = spk_own(f, [.Init, .Init, .Init, .Init, .Init, .Init, .Init, .Init])
+    own.blocks[0].entry = [.Init, .Init, .Init, .Init, .Init, .Uninit, .Uninit, .Uninit]
+    probe_mark_dead(mut own, 0, 5, 4)
+    probe_mark_dead(mut own, 0, 6, 5)
+    own.blocks[0].insts[6].changes = [probe_slot_change(5, .Init)]
+    probe_mark_dead(mut own, 0, 9, 7)
+    probe_mark_dead(mut own, 0, 10, 8)
+    own.blocks[0].insts[10].changes = [probe_slot_change(6, .Init)]
+    probe_mark_dead(mut own, 0, 13, 10)
+    probe_mark_dead(mut own, 0, 14, 11)
+    own.blocks[0].insts[15].changes = [probe_slot_change(7, .Init)]
+    probe_mark_dead(mut own, 2, 2, 17)
+    f.counted = .Some(own)
+
+    // Zero cost in RtMode.Program: both post-park locals stay StackOnly.
+    let u_prog = spk_unit(
+        m, f.clone(), spk_syms("pp_p")?, tr, .Program, cals.clone(), rtn.clone(),
+    )?
+    stamp_unit_hash(mut u_prog, 1, h.leaf_sym)
+    stamp_unit_hash(mut u_prog, 2, cb_sym)
+    let out_prog = split_checked(move u_prog, .MayParkResCb, h.env, default_split_options(h))?
+    assert out_prog.frame_plan.slot_field(5) is .None && out_prog.frame_plan.slot_field(6) is .None
+
+    let u_lib = spk_unit(m, f, spk_syms("pp_f")?, tr, .Library, cals, rtn)?
+    stamp_unit_hash(mut u_lib, 1, h.leaf_sym)
+    stamp_unit_hash(mut u_lib, 2, cb_sym)
+    let out = split_checked(move u_lib, .MayParkResCb, h.env, default_split_options(h))?
+    assert out.frame_plan.slot_field(5) is .Some && out.frame_plan.slot_field(6) is .Some
+    assert out.helpers.len() == 1
+    let mask_off = out.frame_plan.init_mask_offset ?? return assert false
+    if !spk_is_posix() {
+        assert !probe_env_required("BLOOD_TEST_REQUIRE_POSIX_EXEC")
+        return
+    }
+    let ir = probe_shard("pp-exit", [out.start, out.step, out.helpers[0].clone()], tr)?
+    let shim = common_rt_shim_ir(
+        "pp", ["@.fn_pp_f"], "c_ffree", "c_cdrain_real", "c_cdabort_real",
+    )
+    shim.push(probe_tls_shim_llvm())
+    shim.push(cap_node_shim_ir("pp", true))
+    shim.push("""
+    declare fastcc void @qfn_pp_f(
+      ptr sret({ { ptr, i64, i64 } }) align 8, i64, i64, i64, i64, i64)
+    define fastcc i64 @qfnthunk_pp_cb(ptr %env) { ret i64 0 }
+    define fastcc i64 @qfn_pp_cb(ptr %vp) { ret i64 0 }
+    define void @call_pp(ptr %o, i64 %a, i64 %b, i64 %c, i64 %d, i64 %e) noinline {
+      call fastcc void @qfn_pp_f(
+        ptr sret({ { ptr, i64, i64 } }) align 8 %o, i64 %a, i64 %b, i64 %c, i64 %d, i64 %e)
+      ret void
+    }
+    """)
+    let drv = common_c_runtime()
+    drv.push(cap_node_c_runtime())
+    drv.push("""
+    extern void call_pp(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    static uint64_t g_p1 = 0, g_p2 = 0, g_pc = 0, g_pr = 0;
+    static int g_d1 = 0, g_d2 = 0, g_dc = 0, g_dr = 0, g_trap1 = 0;
+    void c_bf(uint64_t d, uint64_t c, uint64_t e) {
+        if (!d || !c) return;
+        assert(c == 16 && e == 1);
+        if (d == g_p1) {
+            g_d1++; free((void *)(uintptr_t)d); g_p1 = 0;
+            if (g_trap1) { g_trap1 = 0; longjmp(*g_active_jb, 1); }
+        } else if (d == g_p2) { g_d2++; free((void *)(uintptr_t)d); g_p2 = 0; }
+        else if (d == g_pc) { g_dc++; free((void *)(uintptr_t)d); g_pc = 0; }
+        else if (d == g_pr) { g_dr++; free((void *)(uintptr_t)d); g_pr = 0; }
+        else { abort(); }
+    }
+    static void abort_frame(uint64_t fp) {
+        uint32_t prev = 0, ab = 0xFFFFFFFFU;
+        memcpy(&prev, (const uint8_t *)(uintptr_t)fp + 24, 4);
+        wr_u64((void *)(uintptr_t)fp, 16, (uint64_t)prev);
+        memcpy((uint8_t *)(uintptr_t)fp + 24, &ab, 4);
+        probe_tls_wr(O_FR, fp);
+        probe_tls_wr(O_ST, 0);
+        call_step_code(rd_u64((const void *)(uintptr_t)fp, 0));
+        assert(rd_u64((const void *)(uintptr_t)fp, ${mask_off}) == 0ULL);
+        c_ffree(fp);
+    }
+    static void run_case(int do_park, int do_irq, int trap1) {
+        reset_tls();
+        g_d1 = g_d2 = g_dc = g_dr = 0;
+        g_p1 = (uint64_t)(uintptr_t)malloc(16);
+        g_p2 = (uint64_t)(uintptr_t)malloc(16);
+        g_pc = (uint64_t)(uintptr_t)malloc(16);
+        g_pr = do_irq ? 0 : (uint64_t)(uintptr_t)malloc(16);
+        g_should_park = do_park;
+        g_trap1 = trap1;
+        g_active_jb = &g_jb;
+        uint64_t out[3] = {0, 0, 0};
+        if (do_park) {
+            call_pp(out, g_p1, g_p2, g_pc, g_pr, (uint64_t)do_irq);
+            assert(probe_rd_state() == K_PARK);
+            uint64_t fp = probe_rd_leaf();
+            wr_u64((void *)(uintptr_t)fp, 16, (uint64_t)(uintptr_t)out);
+            if (setjmp(g_jb) == 0) {
+                clobber_stack();
+                (void)pump_once(fp);
+                assert(!trap1);
+            } else {
+                assert(trap1 && g_d1 == 1 && g_d2 == 0);
+                abort_frame(probe_rd_frame());
+            }
+        } else {
+            if (setjmp(g_jb) == 0) {
+                call_pp(out, g_p1, g_p2, g_pc, g_pr, (uint64_t)do_irq);
+                assert(!trap1);
+            } else {
+                assert(trap1 && g_d1 == 1 && g_d2 == 0);
+                abort_frame(probe_rd_frame());
+            }
+        }
+        if (!trap1 && !do_irq) {
+            assert(out[0] == g_pr && g_dr == 0);
+            free((void *)(uintptr_t)g_pr); g_pr = 0;
+        } else if (!do_irq) {
+            assert(g_dr == 1);
+        }
+        assert(g_d1 == 1 && g_d2 == 1 && g_dc == 1 && g_cap_live == 0);
+        assert(g_p1 == 0 && g_p2 == 0 && g_pc == 0 && g_pr == 0 && g_falloc == g_ffree);
+        g_active_jb = NULL;
+    }
+    int main(void) {
+        run_case(1, 0, 0);
+        run_case(1, 0, 1);
+        run_case(1, 1, 1);
+        run_case(0, 0, 1);
+        run_case(0, 1, 1);
+        printf("PP_OK\\n");
+        return 0;
+    }
+    """)
+    provide { std.os.Libc } {
+        let cc = compiler.ir_judge_cc()
+        assert cc != ""
+        assert spk_run_ir(cc, "pp-exit-o3", ir, shim, drv)?.contains("PP_OK")
+    }
+}
+
+test "exec: owning ByPtr task-packet loop gets dedicated head and bounded peak CapNodes" {
+    let h = create_test_rt_env("op")?
+    let m = build_vec_str_module(0xCB00)
+    // 10 = Closure() -> () (task packet)
+    m.types.push(.Closure { params: [], ret: 0 })
+    let (rt_cals, rtn) = build_vec_str_rt("op")?
+    let tr = spk_triple()
+    let bp_sym = compiler.tsym(0xCB02)
+    let mk_sym = compiler.tsym(0xCB07)
+    let _ = h.env.may_park_ids.insert(blood.link.unit_id_symbol(bp_sym))
+    let known = Set.new<blood.link.UnitId>()
+    let _ = known.insert(blood.link.unit_id_symbol(mk_sym))
+    let opts = SplitOptions {
+        liveness: LivenessContext { known_ids: known }, rt_fn_syms: h.rt_fn_syms.clone(),
+    }
+    let c_bp = spk_cal(2, spk_syms("op_bp")?, [probe_fn_param(6, .Read)], 0)
+    c_bp.may_park = true
+    let c_mk = spk_cal(9, spk_syms("op_mk")?, [], 1)
+    let cals: Vec<compiler.UnitCallee> = [c_bp, c_mk]
+    for c in rt_cals { cals.push(c.clone()) }
+
+    // op_lp(n, p_keep): keeps one aliased owning packet on the shared .Function fallback head,
+    // then loops n times capturing a fresh owned VecU8 in an immediately-invoked ByPtr packet.
+    let f = spk_fn(
+        0, [spk_pm(0, 1, .Read), spk_pm(1, 1, .Read)], 0,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .ParamValue),
+         spk_sl(2, 1, .Local), spk_sl(3, 10, .Local)],
+        [1, 1, 1, 5, 6, 10, 1, 1, 1, 7, 1, 1, 1, 5, 6, 10, 0, 1, 1, 1, 10, 0],
+        [
+            spk_b(0, [
+                spk_ld(0, 1), spk_u(1, 4), spk_u(2, 16),
+                build_u8_buf_inst(3, 0, 1, 2),
+                spk_i(.MakeStruct { dst: 4, struct_hash: 7, fields: [3] }),
+                spk_i(.MakeStackFn { dst: 5, code: 2, captures: [
+                    .ByValue { reg: 4, convention: .Read },
+                ] }),
+                spk_st(3, 5),
+                spk_u(6, 0), spk_st(2, 6),
+            ], .Jump { target: 1 }),
+            spk_b(1, [spk_ld(7, 2), spk_ld(8, 0), spk_bin(9, .Lt, 7, 8)], probe_branch(9, 2, 3)),
+            spk_b(2, [
+                spk_i(.Call { dst: 10, callee: 9, args: [] }),
+                spk_u(11, 4), spk_u(12, 16),
+                build_u8_buf_inst(13, 10, 11, 12),
+                spk_i(.MakeStruct { dst: 14, struct_hash: 7, fields: [13] }),
+                spk_i(.MakeStackFn { dst: 15, code: 2, captures: [
+                    .ByValue { reg: 14, convention: .Read },
+                ] }),
+                spk_i(.CallFn { dst: 16, callee: 15, args: [] }),
+                spk_ld(17, 2), spk_u(18, 1), spk_bin(19, .IntAddWrap, 17, 18), spk_st(2, 19),
+            ], .Jump { target: 1 }),
+            spk_b(3, [
+                spk_ld(20, 3),
+                spk_i(.CallFn { dst: 21, callee: 20, args: [] }),
+            ], .Return { value: 21, origin: .None }),
+        ],
+        [.Init, .Init, .Init, .Init],
+    )
+    let own = spk_own(f, [.Init, .Init, .Init, .Init])
+    own.blocks[0].entry = [.Init, .Init, .Uninit, .Uninit]
+    probe_mark_dead(mut own, 0, 4, 3)
+    probe_mark_dead(mut own, 0, 5, 4)
+    own.blocks[0].insts[6].changes = [probe_slot_change(3, .Init)]
+    own.blocks[0].insts[8].changes = [probe_slot_change(2, .Init)]
+    probe_mark_dead(mut own, 2, 4, 13)
+    probe_mark_dead(mut own, 2, 5, 14)
+    f.counted = .Some(own)
+    let u = spk_unit(m, f, spk_syms("op_lp")?, tr, .Program, cals, rtn)?
+    stamp_unit_hash(mut u, 2, bp_sym)
+    stamp_unit_hash(mut u, 9, mk_sym)
+    // Missing summary -> no dedicated early-drain head (single shared .Function exit drain).
+    let out_miss = split_checked(u.clone(), .MayParkResCb, h.env, opts)?
+    assert count_calls_sym(out_miss.step, "@qfn_op_cdrain") == 1
+    // Proven .NoEscape -> dedicated head drained after CallFn (shared fallback stays alive!).
+    h.env.param_escape_by_id.insert(blood.link.unit_id_symbol(bp_sym), [.NoEscape])
+    h.env.param_addr_escape_by_id.insert(blood.link.unit_id_symbol(bp_sym), [.NoEscape])
+    let out = split_checked(move u, .MayParkResCb, h.env, opts)?
+    assert out.helpers.len() == 1
+    if !spk_is_posix() {
+        assert !probe_env_required("BLOOD_TEST_REQUIRE_POSIX_EXEC")
+        return
+    }
+    let ir = probe_shard("op-lp", [out.start, out.step, out.helpers[0].clone()], tr)?
+    let shim = common_rt_shim_ir("op", ["@.fn_op_lp"], "c_ffree", "c_cdrain_real")
+    shim.push(probe_tls_shim_llvm())
+    shim.push(cap_node_shim_ir("op", false))
+    shim.push("""
+    declare i64 @c_mk()
+    declare void @c_bp(ptr)
+    declare fastcc i8 @qfn_op_lp(i64, i64)
+    define fastcc i64 @qfn_op_mk() { %r = call i64 @c_mk() ret i64 %r }
+    define fastcc i8 @qfnthunk_op_bp(ptr %env) {
+      %vp = load ptr, ptr %env, align 8
+      call void @c_bp(ptr %vp)
+      ret i8 0
+    }
+    define fastcc i8 @qfn_op_bp(ptr %vp) { call void @c_bp(ptr %vp) ret i8 0 }
+    define void @call_op(i64 %n, i64 %k) noinline {
+      %r = call fastcc i8 @qfn_op_lp(i64 %n, i64 %k)
+      ret void
+    }
+    """)
+    let drv = common_c_runtime()
+    drv.push(cap_node_c_runtime())
+    drv.push("""
+    extern void call_op(uint64_t, uint64_t);
+    static uint64_t g_keep = 0;
+    static int g_keep_dropped = 0, g_allocs = 0, g_frees = 0, g_calls = 0;
+    uint64_t c_mk(void) { g_allocs++; return (uint64_t)(uintptr_t)malloc(16); }
+    void c_bf(uint64_t d, uint64_t c, uint64_t e) {
+        if (!d || !c) return;
+        assert(c == 16 && e == 1);
+        if (d == g_keep) { g_keep_dropped++; g_keep = 0; } else { g_frees++; }
+        free((void *)(uintptr_t)d);
+    }
+    void c_bp(const void *vp) {
+        assert(rd_u64(vp, 8) == 4ULL && g_keep_dropped == 0);
+        g_calls++;
+        if (g_calls == 9) assert(rd_u64(vp, 0) == g_keep);
+        if (g_calls <= 8 && g_should_park) probe_tls_wr(O_ST, K_PARK);
+    }
+    int main(void) {
+        reset_tls(); g_should_park = 1;
+        g_keep = (uint64_t)(uintptr_t)malloc(16);
+        call_op(8, g_keep);
+        assert(probe_rd_state() == K_PARK);
+        uint64_t fp = probe_rd_leaf();
+        int parks = 1;
+        for (;;) {
+            clobber_stack();
+            uint64_t st = pump_once(fp);
+            if (st != K_PARK) { assert(st == 0); break; }
+            parks++;
+        }
+        // 1 kept fallback node + 8 loop nodes; peak is 2 (kept + 1 active loop node), never 9!
+        assert(parks == 8 && g_calls == 9 && g_cap_pushes == 9);
+        assert(g_cap_peak == 2 && g_cap_live == 0);
+        assert(g_allocs == 8 && g_frees == 8 && g_keep_dropped == 1 && g_keep == 0);
+        assert(g_falloc == 1 && g_ffree == 1);
+        printf("OP_OK\\n");
+        return 0;
+    }
+    """)
+    provide { std.os.Libc } {
+        let cc = compiler.ir_judge_cc()
+        assert cc != ""
+        assert spk_run_ir(cc, "op-lp-o3", ir, shim, drv)?.contains("OP_OK")
+    }
+}

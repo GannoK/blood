@@ -1,0 +1,899 @@
+/// Intraprocedural parameter-escape constraint extraction for stackless frame-pinning analysis
+/// (bottom-up SCC closure lives in `addr_escape.blood`).
+///
+/// Classifies every parameter of every unit, including `ByValue` integer scalars (`u64`/`i64`,
+/// such as `atomic_addr(local)` passed into `pool_scope_link`), aggregates, tuples, enums, and
+/// borrowed inline `str` carriers, into `NoEscape`, `ToReturn`, or `ToGlobal`. Unknown, indirect,
+/// foreign (`CCall`), and signature-stub callees fail closed to `ToGlobal`.
+namespace blood.emit
+
+/// Maximum forward-BFS node/edge visits per unit before failing closed to `ToGlobal`.
+priv const ESCAPE_BFS_BUDGET: u64 = 262_144
+
+/// Maximum cached `EscapeEdge` rows per unit before failing closed to `ToGlobal` (bounds scan-table
+/// growth on giant functions).
+priv const ESCAPE_MAX_EDGES: u64 = 8_192
+
+@derive(Copy)
+priv struct EscapeLink {
+    priv target: u32,
+    priv next: u32,
+}
+
+@derive(Copy)
+priv struct EscapeArgLink {
+    priv call_idx: u32,
+    priv callee_param: u32,
+    priv is_addr: bool,
+    priv next: u32,
+}
+
+@derive(Copy)
+priv struct RawEscapeCall {
+    priv callee: blood.link.UnitId,
+    priv dst_reg: u32,
+}
+
+/// Dense intrusive flow graph over a unit's slots (`0..num_slots`) and SSA registers
+/// (`num_slots..num_slots + num_regs`).
+priv struct EscapeGraph {
+    priv num_slots: u64,
+    priv num_regs: u64,
+    priv fwd_head: Vec<u32>,
+    priv fwd_links: Vec<EscapeLink>,
+    priv rev_head: Vec<u32>,
+    priv rev_links: Vec<EscapeLink>,
+    priv arg_head: Vec<u32>,
+    priv arg_links: Vec<EscapeArgLink>,
+    priv direct: Vec<blood.link.EscapeKind>,
+    priv obs: Vec<bool>,
+    priv calls: Vec<RawEscapeCall>,
+    priv force_all_global: bool,
+}
+
+priv fn EscapeGraph.new(num_slots: u64, num_regs: u64) -> EscapeGraph {
+    // First half holds value nodes (slots then regs). Second half holds storage-cell address nodes
+    // so reading a scalar field out of a `RefPtr` parameter never marks `&param` as escaped.
+    let total = (num_slots + num_regs) * 2
+    EscapeGraph {
+        num_slots,
+        num_regs,
+        fwd_head: Vec.filled(total, std.u32.MAX),
+        fwd_links: [],
+        rev_head: Vec.filled(total, std.u32.MAX),
+        rev_links: [],
+        arg_head: Vec.filled(total, std.u32.MAX),
+        arg_links: [],
+        direct: Vec.filled(total, blood.link.EscapeKind.NoEscape),
+        obs: Vec.filled(total, false),
+        calls: [],
+        force_all_global: false,
+    }
+}
+
+@inline
+priv fn EscapeGraph.slot_node(g: EscapeGraph, slot: u32) -> Option<u32> {
+    if slot.to_u64() < g.num_slots { .Some(slot) } else { .None }
+}
+
+@inline
+priv fn EscapeGraph.reg_node(g: EscapeGraph, reg: u32) -> Option<u32> {
+    let ru = reg.to_u64()
+    if ru < g.num_regs { .Some((g.num_slots + ru).to_u32()) } else { .None }
+}
+
+@inline
+priv fn EscapeGraph.slot_cell_node(g: EscapeGraph, slot: u32) -> Option<u32> {
+    let su = slot.to_u64()
+    if su < g.num_slots { .Some((g.num_slots + g.num_regs + su).to_u32()) } else { .None }
+}
+
+@inline
+priv fn EscapeGraph.reg_cell_node(g: EscapeGraph, reg: u32) -> Option<u32> {
+    let ru = reg.to_u64()
+    if ru < g.num_regs { .Some((g.num_slots * 2 + g.num_regs + ru).to_u32()) } else { .None }
+}
+
+@inline
+priv fn EscapeGraph.arg_node(g: EscapeGraph, arg: compiler.BirCallArg) -> Option<u32> {
+    match arg {
+        .ByValue { reg, .. } => g.reg_node(reg)
+        .ByPlace { place, .. } => g.slot_node(place.root)
+    }
+}
+
+@inline
+priv fn EscapeGraph.arg_cell_node(g: EscapeGraph, arg: compiler.BirCallArg) -> Option<u32> {
+    match arg {
+        .ByValue { reg, .. } => g.reg_cell_node(reg)
+        .ByPlace { place, .. } => g.slot_cell_node(place.root)
+    }
+}
+
+@inline
+priv fn escape_reg_may_alias_cell(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], reg: u32,
+) -> bool {
+    let ru = reg.to_u64()
+    if ru >= f.reg_types.len() { return true }
+    let tu = f.reg_types[ru].to_u64()
+    if tu >= types.len() { return true }
+    !(types[tu] is .Unit | .Bool | .Scalar)
+}
+
+priv fn EscapeGraph.add_edge(mut g: EscapeGraph, src: Option<u32>, dst: Option<u32>) {
+    let .Some(u) = src else {
+        g.force_all_global = true
+        return
+    }
+    let .Some(v) = dst else {
+        g.force_all_global = true
+        return
+    }
+    if u == v { return }
+    let fi = g.fwd_links.len().to_u32()
+    g.fwd_links.push(EscapeLink { target: v, next: g.fwd_head[u.to_u64()] })
+    g.fwd_head[u.to_u64()] = fi
+    let ri = g.rev_links.len().to_u32()
+    g.rev_links.push(EscapeLink { target: u, next: g.rev_head[v.to_u64()] })
+    g.rev_head[v.to_u64()] = ri
+}
+
+priv fn EscapeGraph.mark(mut g: EscapeGraph, node: Option<u32>, kind: blood.link.EscapeKind) {
+    let .Some(u) = node else {
+        g.force_all_global = true
+        return
+    }
+    let ui = u.to_u64()
+    g.direct[ui] = blood.link.EscapeKind.join(g.direct[ui], kind)
+}
+
+priv fn EscapeGraph.mark_obs(mut g: EscapeGraph, node: Option<u32>) {
+    let .Some(u) = node else {
+        g.force_all_global = true
+        return
+    }
+    g.obs[u.to_u64()] = true
+}
+
+@inline
+priv fn EscapeGraph.flow_reg(mut g: EscapeGraph, src: u32, dst: u32) {
+    let sn = g.reg_node(src)
+    let dn = g.reg_node(dst)
+    g.add_edge(sn, dn)
+}
+
+@inline
+priv fn EscapeGraph.flow_slot_to_reg(mut g: EscapeGraph, slot: u32, dst: u32) {
+    let sn = g.slot_node(slot)
+    let dn = g.reg_node(dst)
+    g.add_edge(sn, dn)
+}
+
+@inline
+priv fn EscapeGraph.global_reg(mut g: EscapeGraph, reg: u32) {
+    let rn = g.reg_node(reg)
+    g.mark(rn, .ToGlobal)
+}
+
+priv fn EscapeGraph.global_args(mut g: EscapeGraph, args: [compiler.BirCallArg]) {
+    for arg in args {
+        let an = g.arg_node(arg)
+        g.mark(an, .ToGlobal)
+        let cn = g.arg_cell_node(arg)
+        g.mark(cn, .ToGlobal)
+        if arg is .ByPlace { place, .. } {
+            for proj in place.projections {
+                if proj is .Index { index, .. } { g.global_reg(index) }
+            }
+        }
+    }
+}
+
+priv fn EscapeGraph.flow_place_addr(mut g: EscapeGraph, place: compiler.BirPlace, dst: u32) {
+    g.flow_slot_to_reg(place.root, dst)
+    let cn = g.slot_cell_node(place.root)
+    let dn = g.reg_node(dst)
+    g.add_edge(cn, dn)
+    for proj in place.projections {
+        if proj is .Index { index, .. } { g.flow_reg(index, dst) }
+    }
+}
+
+priv fn EscapeGraph.flow_atom_target(mut g: EscapeGraph, target: compiler.AtomTarget, dst: u32) {
+    match target {
+        .Place { place } => g.flow_slot_to_reg(place.root, dst)
+        .Addr { addr } => g.flow_reg(addr, dst)
+    }
+}
+
+/// Returns `true` when writing through `place` can mutate caller-visible or external memory
+/// (`ParamInout`, `ParamBorrow`, `Deref`, or indexing through a non-array slice/buffer/view).
+priv fn place_writes_external(
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    place: compiler.BirPlace,
+    through_pointee: bool = false,
+) -> bool {
+    let ru = place.root.to_u64()
+    if ru >= f.slots.len() { return true }
+    let slot = f.slots[ru]
+    if slot.kind is .ParamInout | .ParamBorrow { return true }
+    let cur_ty = slot.ty
+    for proj in place.projections {
+        match proj {
+            .Deref => return true
+            .Index { elem_ty, .. } => {
+                let tu = cur_ty.to_u64()
+                if tu >= types.len() || !(types[tu] is .Array) { return true }
+                cur_ty = elem_ty
+            }
+            .Field { field_ty, .. }
+            | .Variant { field_ty, .. }
+            | .UnionField { field_ty, .. } => {
+                cur_ty = field_ty
+            }
+        }
+    }
+    if through_pointee {
+        let tu = cur_ty.to_u64()
+        if tu >= types.len() || types[tu] is .Slice | .Mut | .View | .RuntimeCell { return true }
+    }
+    false
+}
+
+priv fn EscapeGraph.write_place_node(
+    mut g: EscapeGraph,
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    place: compiler.BirPlace,
+    src: Option<u32>,
+    through_pointee: bool = false,
+) {
+    if place_writes_external(f, types, place, through_pointee) {
+        g.mark(src, .ToGlobal)
+    } else {
+        let dn = g.slot_node(place.root)
+        g.add_edge(src, dn)
+    }
+}
+
+@inline
+priv fn EscapeGraph.write_place_reg(
+    mut g: EscapeGraph,
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    place: compiler.BirPlace,
+    src: u32,
+    through_pointee: bool = false,
+) {
+    let sn = g.reg_node(src)
+    g.write_place_node(f, types, place, sn, through_pointee)
+}
+
+priv fn EscapeGraph.push_arg_link(
+    mut g: EscapeGraph, node: Option<u32>, ci: u32, param: u32, is_addr: bool = false,
+) {
+    let .Some(an) = node else {
+        g.force_all_global = true
+        return
+    }
+    let li = g.arg_links.len().to_u32()
+    g.arg_links.push(EscapeArgLink {
+        call_idx: ci,
+        callee_param: param,
+        is_addr,
+        next: g.arg_head[an.to_u64()],
+    })
+    g.arg_head[an.to_u64()] = li
+}
+
+priv fn EscapeGraph.record_direct_call(
+    mut g: EscapeGraph,
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    callee: blood.link.UnitId,
+    dst: u32,
+    args: [compiler.BirCallArg],
+) {
+    let ci = g.calls.len().to_u32()
+    g.calls.push(RawEscapeCall { callee, dst_reg: dst })
+    for ai in 0..args.len() {
+        let param = ai.to_u32()
+        let an = g.arg_node(args[ai])
+        g.push_arg_link(an, ci, param, false)
+        match args[ai] {
+            .ByPlace { place, .. } => {
+                let cn = g.slot_cell_node(place.root)
+                g.push_arg_link(cn, ci, param, true)
+                for proj in place.projections {
+                    if proj is .Index { index, .. } {
+                        let index_node = g.reg_node(index)
+                        g.push_arg_link(index_node, ci, param, false)
+                    }
+                }
+            }
+            .ByValue { reg, .. } => if escape_reg_may_alias_cell(f, types, reg) {
+                let cn = g.reg_cell_node(reg)
+                g.push_arg_link(cn, ci, param, true)
+            }
+        }
+    }
+}
+
+@inline
+priv fn binop_is_comparison(op: compiler.BirBinOp) -> bool {
+    op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+}
+
+/// Exhaustively records value-flow and escape sinks for one target-live `BirOp`.
+/// Length reads (`StrLen`, `SliceLen`, `BufLen`) and `Crc32Ieee` `data` do not enter value flow;
+/// instead, length/capacity writers (`Rt*FromParts`, `BufIntoStr`, `BufFilled`, `BufTruncate`,
+/// `BufGrowU8`, `BufCopyBytes`, `ArenaAllocSlice`, `StrSlice`, `SliceSub`, `BufSlice`,
+/// `BufStrView`) escape their integer operands directly so raw `u64` addresses cannot be smuggled
+/// through `*Len`. `BufDropFrom` frees the buffer and leaves `place` uninitialized, and also
+/// escapes `start` conservatively. Byte-content and raw-load ops stay conservative because
+/// serialized bytes can be reassembled into a `u64`.
+priv fn EscapeGraph.record_op(
+    mut g: EscapeGraph,
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    refs: [Option<blood.link.DefRef>],
+    op: compiler.BirOp,
+    wired: WiredIndex,
+    mut wired_buf: Vec<u32>,
+) {
+    match op {
+        .Copy { dst, src }
+        | .ExtractEnumField { dst, src, .. } => {
+            g.flow_reg(src, dst)
+            if escape_reg_may_alias_cell(f, types, dst) {
+                let sc = g.reg_cell_node(src)
+                let dc = g.reg_cell_node(dst)
+                g.add_edge(sc, dc)
+            }
+        }
+        .RtStrParts { dst, src }
+        | .RtJobParts { dst, src }
+        | .RtSlicePtr { dst, src } => {
+            g.flow_reg(src, dst)
+            let sn = g.reg_node(src)
+            let sc = g.reg_cell_node(src)
+            let dn = g.reg_node(dst)
+            g.add_edge(sc, dn)
+            // These ops expose raw pointer bits (`ptrtoint`), observing address identity even if
+            // the integer is only compared locally and never escapes.
+            g.mark_obs(sn)
+            g.mark_obs(sc)
+        }
+        .Cast { dst, src, .. }
+        | .MathUnary { dst, src, .. }
+        | .BlackBox { dst, src, .. }
+        | .LaneSplat { dst, src, .. }
+        | .LaneGet { dst, src, .. }
+        | .StrByte { dst, src, .. }
+        | .StrFromChar { dst, src }
+        | .StrFromUtf8Unchecked { dst, src }
+        | .LoadLe { dst, src, .. } => g.flow_reg(src, dst)
+        .StrSlice { dst, src, start, end, .. }
+        | .SliceSub { dst, src, start, end, .. } => {
+            g.global_reg(start)
+            g.global_reg(end)
+            g.flow_reg(src, dst)
+            g.flow_reg(start, dst)
+            g.flow_reg(end, dst)
+            if escape_reg_may_alias_cell(f, types, src) {
+                let sc = g.reg_cell_node(src)
+                let dn = g.reg_node(dst)
+                g.add_edge(sc, dn)
+            }
+        }
+        .BufIntoStr { dst, src, len, .. } => {
+            g.flow_reg(src, dst)
+            g.global_reg(len)
+        }
+        .Unary { dst, op: uop, src, .. } => {
+            if !(uop is .BoolNot) { g.flow_reg(src, dst) }
+        }
+        .Binary { dst, op: bop, lhs, rhs, .. } => {
+            if !binop_is_comparison(bop) {
+                g.flow_reg(lhs, dst)
+                g.flow_reg(rhs, dst)
+            }
+        }
+        .CarryArith { dst, lhs, rhs, carry, .. } => {
+            g.flow_reg(lhs, dst)
+            g.flow_reg(rhs, dst)
+            g.flow_reg(carry, dst)
+        }
+        .LaneBinary { dst, lhs, rhs, .. }
+        | .StrConcat { dst, lhs, rhs } => {
+            g.flow_reg(lhs, dst)
+            g.flow_reg(rhs, dst)
+        }
+        // `crc32(crc, [])` returns `crc`, so keep `crc` flow. CRC-32 over `<= 4` B is invertible;
+        // `data` is cut under the same non-adversarial model as comparisons and index lookups.
+        .Crc32Ieee { dst, crc, .. } => g.flow_reg(crc, dst)
+        .MakeStruct { dst, fields, .. }
+        | .MakeEnum { dst, fields, .. }
+        | .ConstructRec { dst, fields, .. } => {
+            for r in fields { g.flow_reg(r, dst) }
+        }
+        .MakeTuple { dst, elems, .. } => {
+            for r in elems { g.flow_reg(r, dst) }
+        }
+        .MakeArrayRepeat { dst, elem, .. } => g.flow_reg(elem, dst)
+        .BufFilled { dst, count, elem, .. } => {
+            g.global_reg(count)
+            g.flow_reg(elem, dst)
+        }
+        .ExtractField { dst, base, .. } => {
+            g.flow_reg(base, dst)
+            if escape_reg_may_alias_cell(f, types, dst) {
+                let sc = g.reg_cell_node(base)
+                let dc = g.reg_cell_node(dst)
+                g.add_edge(sc, dc)
+            }
+        }
+        .TakeRec { dst, owner, .. } => g.flow_slot_to_reg(owner, dst)
+        .TakeSlot { dst, slot } => {
+            g.flow_slot_to_reg(slot, dst)
+            if escape_reg_may_alias_cell(f, types, dst) {
+                let sc = g.slot_cell_node(slot)
+                let dc = g.reg_cell_node(dst)
+                g.add_edge(sc, dc)
+            }
+        }
+        // Covers borrowed loads of `holds_inline_str` types (callers fall back to `param_escape`
+        // for `holds_inline_str` args) and `RegHome.BorrowPlace` aliasing of non-scalar cells.
+        .LoadPlace { dst, place } => {
+            g.flow_slot_to_reg(place.root, dst)
+            if escape_reg_may_alias_cell(f, types, dst) {
+                let sc = g.slot_cell_node(place.root)
+                let dc = g.reg_cell_node(dst)
+                g.add_edge(sc, dc)
+            }
+        }
+        .BufPop { dst, place, .. } => g.flow_slot_to_reg(place.root, dst)
+        .LendPlace { dst, place } => g.flow_place_addr(place, dst)
+        .AtomicAddr { dst, place } => {
+            g.flow_place_addr(place, dst)
+            // Record address-identity observation separately from `direct` so `param_escape`
+            // keeps `NoEscape`/`ToReturn` precision while `param_addr_escape` forbids copying
+            // (e.g. `f(x, x)` comparing `AtomicAddr(a) == AtomicAddr(b)` after a park).
+            if place_is_direct_in_slot(f, types, place) {
+                let cn = g.slot_cell_node(place.root)
+                g.mark_obs(cn)
+            } else {
+                let sn = g.slot_node(place.root)
+                g.mark_obs(sn)
+            }
+        }
+        .BufSlice { dst, place, start, end, .. } => {
+            g.global_reg(start)
+            g.global_reg(end)
+            g.flow_place_addr(place, dst)
+            g.flow_reg(start, dst)
+            g.flow_reg(end, dst)
+        }
+        .BufStrView { dst, place, from, to, .. } => {
+            g.global_reg(from)
+            g.global_reg(to)
+            g.flow_place_addr(place, dst)
+            g.flow_reg(from, dst)
+            g.flow_reg(to, dst)
+        }
+        .BufGet { dst, source, .. } => {
+            if source is .Place { place } { g.flow_slot_to_reg(place.root, dst) }
+        }
+        .BufTruncate { len, .. } => g.global_reg(len)
+        .BufDropFrom { start, .. } => g.global_reg(start)
+        .ArenaRestore { watermark } => g.global_reg(watermark)
+        .BufGrowU8 { used, new_cap, .. } => {
+            g.global_reg(used)
+            g.global_reg(new_cap)
+        }
+        .RtStrFromParts { dst, data, len, owner } => {
+            g.global_reg(len)
+            g.flow_reg(data, dst)
+            g.flow_reg(len, dst)
+            g.flow_reg(owner, dst)
+        }
+        .RtSliceFromParts { dst, place, data, len, .. } => {
+            g.global_reg(len)
+            g.flow_place_addr(place, dst)
+            g.flow_reg(data, dst)
+            g.flow_reg(len, dst)
+        }
+        .RtBindBorrow { dst, place, src } => {
+            g.flow_place_addr(place, dst)
+            g.flow_reg(src, dst)
+        }
+        .RtBufFromParts { dst, data, len, cap, .. } => {
+            g.global_reg(len)
+            g.global_reg(cap)
+            g.flow_reg(data, dst)
+            g.flow_reg(len, dst)
+            g.flow_reg(cap, dst)
+        }
+        .RtLoadU8 { dst, base, off }
+        | .RtLoadU64 { dst, base, off }
+        | .RtAtomicLoadU64 { dst, base, off } => {
+            g.flow_reg(base, dst)
+            g.flow_reg(off, dst)
+        }
+        .CellLoad { dst, addr }
+        | .VolatileLoad { dst, addr, .. } => g.flow_reg(addr, dst)
+        .AtomicLoad { dst, target, .. } => g.flow_atom_target(target, dst)
+        .MakeFn { dst, captures, .. } => {
+            for r in captures { g.flow_reg(r, dst) }
+        }
+        .MakeStackFn { dst, captures, .. } => {
+            for cap in captures {
+                match cap {
+                    .ByValue { reg, .. } => {
+                        g.flow_reg(reg, dst)
+                        if escape_reg_may_alias_cell(f, types, reg) {
+                            let sc = g.reg_cell_node(reg)
+                            let dn = g.reg_node(dst)
+                            g.add_edge(sc, dn)
+                        }
+                    }
+                    .ByPlace { place, .. } => g.flow_place_addr(place, dst)
+                }
+            }
+        }
+        .StorePlace { place, src } => {
+            g.write_place_reg(f, types, place, src)
+            // LLVM H4 (`RegHome.BorrowPlace` / `SlotHome.BorrowPtr`) stores the source place
+            // pointer into a `Local`/`Temp` slot, so propagate possible cell aliases across it.
+            if escape_reg_may_alias_cell(f, types, src) && !place_writes_external(f, types, place) {
+                let sc = g.reg_cell_node(src)
+                let dc = g.slot_cell_node(place.root)
+                g.add_edge(sc, dc)
+            }
+        }
+        .StrPush { place, src } => g.write_place_reg(f, types, place, src)
+        .StoreLe { place, value, .. } => g.write_place_reg(f, types, place, value, true)
+        .BufSet { place, elem, .. }
+        | .BufPush { place, elem } => g.write_place_reg(f, types, place, elem, true)
+        .BufPushWithinCap { dst, place, elem, .. } => {
+            g.write_place_reg(f, types, place, elem, true)
+            g.flow_reg(elem, dst)
+        }
+        .BufCopyBytes { place, at, src, count, .. } => {
+            g.global_reg(at)
+            g.global_reg(count)
+            if src is .Some(s) { g.write_place_reg(f, types, place, s, true) }
+        }
+        .SwapPlaces { a, b } => {
+            let an = g.slot_node(a.root)
+            let bn = g.slot_node(b.root)
+            g.write_place_node(f, types, a, bn)
+            g.write_place_node(f, types, b, an)
+        }
+        .LaneOp { dst, args, place, .. } => {
+            if dst is .Some(d) {
+                for a in args { g.flow_reg(a, d) }
+            }
+            if place is .Some(p) {
+                for a in args { g.write_place_reg(f, types, p, a, true) }
+            }
+        }
+        .CryptoAesCtrXor { dst, rk, iv_ctr, src, .. } => {
+            g.write_place_reg(f, types, dst, rk, true)
+            g.write_place_reg(f, types, dst, iv_ctr, true)
+            g.write_place_reg(f, types, dst, src, true)
+        }
+        .CryptoGhashBlocks { tag, h, blocks, .. } => {
+            g.write_place_reg(f, types, tag, h, true)
+            g.write_place_reg(f, types, tag, blocks, true)
+        }
+        .CryptoSha256Blocks { state, blocks, .. }
+        | .CryptoSha512Blocks { state, blocks, .. }
+        | .CryptoSha1Blocks { state, blocks, .. } => {
+            g.write_place_reg(f, types, state, blocks, true)
+        }
+        .ArenaAllocSlice { dst, len, init, .. } => {
+            g.global_reg(init)
+            g.global_reg(len)
+            g.flow_reg(len, dst)
+        }
+        .RtStoreU8 { val, .. }
+        | .RtStoreU64 { val, .. }
+        | .RtAtomicStoreU64 { val, .. }
+        | .RtStateSet { val, .. }
+        | .CellStore { val, .. }
+        | .VolatileStore { val, .. }
+        | .AtomicStore { val, .. } => g.global_reg(val)
+        .RtAtomicAddI64 { dst, base, delta, .. } => {
+            g.global_reg(delta)
+            g.flow_reg(base, dst)
+        }
+        .AtomicRmw { dst, target, val, .. } => {
+            g.global_reg(val)
+            g.flow_atom_target(target, dst)
+        }
+        .AtomicCmpXchg { dst, target, desired, .. } => {
+            g.global_reg(desired)
+            g.flow_atom_target(target, dst)
+        }
+        .RtMemcpy { src, .. }
+        | .RtMemmove { src, .. } => g.global_reg(src)
+        .UnwindEnd { prev } => g.global_reg(prev)
+        .HostIo { args, .. } => {
+            for a in args { g.global_reg(a) }
+        }
+        .Fork { step } => match step {
+            .Open { token, .. } => g.global_reg(token)
+            .Seal { dst, raw_task, ticket, .. } => {
+                g.flow_reg(raw_task, dst)
+                g.flow_reg(ticket, dst)
+            }
+            .ReadToken { dst, cell } => g.flow_reg(cell, dst)
+            .Publish { outcome, .. } => {
+                if outcome is .Value { reg } { g.global_reg(reg) }
+            }
+            .DropBox => ()
+        }
+        .Frame { step } => match step {
+            .AddrAsMut { dst, addr } | .Load { dst, addr, .. } => g.flow_reg(addr, dst)
+            .Store { val, .. } => g.global_reg(val)
+        }
+        .Call { dst, callee, args } => {
+            collect_wired_targets(wired, callee, mut wired_buf)
+            let aview = args.view_of()
+            for target_ref in wired_buf {
+                match resolve_ref_unit_id(refs, target_ref) {
+                    .Some(cid) => g.record_direct_call(f, types, cid, dst, aview)
+                    .None => g.global_args(aview)
+                }
+            }
+        }
+        .CallFn { callee, args, .. } => {
+            g.global_reg(callee)
+            g.global_args(args.view_of())
+        }
+        .CCall { args, .. } => g.global_args(args.view_of())
+        .Const | .LoadConstDef | .QuoteDef | .ContractBegin | .ContractEnd | .UnwindBegin
+        | .TraceFail | .MonotonicNs | .WallNs | .PerfCounter | .TestCheck | .TargetLinux
+        | .SiteHere | .ExtractEnumTag | .ReadRecTag | .DropSlot | .CheckBounds | .StrConst
+        | .StrLen | .StrEq | .BufNew | .BufLen | .SliceLen | .ArenaSave | .ArenaEmptySlice
+        | .RtMemcmp | .RtAlloc | .RtFree | .RtFreeGuarded | .RtStateGet | .RtTrap | .AtomicFence
+        | .Park | .VolatileZero | .TypeSize | .RtCellAddr | .CurrentTid | .TargetOs
+        | .InterruptTake | .CpuHas => ()
+    }
+}
+
+/// Propagates `kind` backward from all nodes already at `kind` across `rev_links`.
+priv fn EscapeGraph.propagate_reverse(mut g: EscapeGraph, kind: blood.link.EscapeKind) {
+    let total = g.direct.len()
+    let queue: Vec<u32> = []
+    for i in 0..total {
+        if g.direct[i] == kind { queue.push(i.to_u32()) }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let v = queue[head]
+        head += 1
+        let cur = g.rev_head[v.to_u64()]
+        while cur != std.u32.MAX {
+            let link = g.rev_links[cur.to_u64()]
+            let ui = link.target.to_u64()
+            let joined = blood.link.EscapeKind.join(g.direct[ui], kind)
+            if joined != g.direct[ui] {
+                g.direct[ui] = joined
+                queue.push(link.target)
+            }
+            cur = link.next
+        }
+    }
+}
+
+/// Propagates address-identity observation backward across `rev_links`.
+priv fn EscapeGraph.propagate_reverse_obs(mut g: EscapeGraph) {
+    let total = g.obs.len()
+    let queue: Vec<u32> = []
+    for i in 0..total {
+        if g.obs[i] { queue.push(i.to_u32()) }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let v = queue[head]
+        head += 1
+        let cur = g.rev_head[v.to_u64()]
+        while cur != std.u32.MAX {
+            let link = g.rev_links[cur.to_u64()]
+            let ui = link.target.to_u64()
+            if !g.obs[ui] {
+                g.obs[ui] = true
+                queue.push(link.target)
+            }
+            cur = link.next
+        }
+    }
+}
+
+/// Cached intraprocedural escape and address-observation summary produced by
+/// [[extract_param_escape]].
+priv struct ExtractedEscape {
+    priv param_escape: Vec<blood.link.EscapeKind>,
+    priv param_addr_escape: Vec<blood.link.EscapeKind>,
+    priv param_addr_obs: Vec<bool>,
+    priv escape_calls: Vec<EscapeCall>,
+    priv escape_edges: Vec<EscapeEdge>,
+}
+
+@inline
+priv fn escape_all_global(np: u64) -> ExtractedEscape {
+    ExtractedEscape {
+        param_escape: Vec.filled(np, blood.link.EscapeKind.ToGlobal),
+        param_addr_escape: Vec.filled(np, blood.link.EscapeKind.ToGlobal),
+        param_addr_obs: Vec.filled(np, true),
+        escape_calls: [],
+        escape_edges: [],
+    }
+}
+
+/// Extracts cached `ExtractedEscape` (value escape, storage-cell address escape, value-side
+/// address-identity observation, call sites, and flow edges) for `f` over target-live blocks.
+priv fn extract_param_escape(
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    refs: [Option<blood.link.DefRef>],
+    live: Option<Vec<bool>>,
+    wired: WiredIndex,
+) -> ExtractedEscape {
+    let np = f.params.len()
+    if np == 0 {
+        return ExtractedEscape {
+            param_escape: [], param_addr_escape: [], param_addr_obs: [],
+            escape_calls: [], escape_edges: [],
+        }
+    }
+    if is_signature_stub_fn(f) { return escape_all_global(np) }
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    let half = ns + nr
+    let g = EscapeGraph.new(ns, nr)
+    // Representation-changing ABI edges (e.g. `T -> view T`, `view^k T -> view^(k+1) T`,
+    // `str -> view str`) bind the caller's storage-cell address as this formal's value, so wire
+    // `slot_cell -> slot_val` for every `Read` view/mut/slice (or unresolved-type) formal.
+    for p in f.params {
+        if formal_may_bind_caller_cell_as_value(types, p) {
+            let cn = g.slot_cell_node(p.slot)
+            let sn = g.slot_node(p.slot)
+            g.add_edge(cn, sn)
+        }
+    }
+    let wired_buf: Vec<u32> = []
+    for bi in 0..f.blocks.len() {
+        if !is_block_target_live(live, bi) { continue }
+        let blk = f.blocks[bi]
+        for inst in blk.insts {
+            g.record_op(f, types, refs, inst.op, wired, mut wired_buf)
+            if inst.ownership is .Some(.LendValue { src, .. })
+                && escape_reg_may_alias_cell(f, types, src)
+            {
+                let sc = g.reg_cell_node(src)
+                g.mark(sc, .ToGlobal)
+            }
+        }
+        if blk.term is .Return { value, .. } {
+            let rn = g.reg_node(value)
+            g.mark(rn, .ToReturn)
+        }
+    }
+    if g.force_all_global { return escape_all_global(np) }
+    g.propagate_reverse(.ToGlobal)
+    g.propagate_reverse(.ToReturn)
+    g.propagate_reverse_obs()
+
+    let param_escape: Vec<blood.link.EscapeKind> = Vec.with_capacity(np)
+    let param_addr_escape: Vec<blood.link.EscapeKind> = Vec.with_capacity(np)
+    let param_addr_obs: Vec<bool> = Vec.with_capacity(np)
+    let any_open = false
+    for p in f.params {
+        let su = p.slot.to_u64()
+        let kind = if su < ns { g.direct[su] } else { blood.link.EscapeKind.ToGlobal }
+        let akind = if su < ns {
+            if g.obs[half + su] { blood.link.EscapeKind.ToGlobal } else { g.direct[half + su] }
+        } else { blood.link.EscapeKind.ToGlobal }
+        let vobs = if su < ns { g.obs[su] } else { true }
+        if !(kind is .ToGlobal) || !(akind is .ToGlobal) { any_open = true }
+        param_escape.push(kind)
+        param_addr_escape.push(akind)
+        param_addr_obs.push(vobs)
+    }
+    if !any_open || g.calls.len() == 0 {
+        return ExtractedEscape {
+            param_escape, param_addr_escape, param_addr_obs, escape_calls: [], escape_edges: [],
+        }
+    }
+
+    let total = half * 2
+    let seen: Vec<u32> = Vec.filled(total, 0u32)
+    let stamp: u32 = 0
+    let compact: Vec<u32> = Vec.filled(g.calls.len(), std.u32.MAX)
+    let escape_calls: Vec<EscapeCall> = []
+    let escape_edges: Vec<EscapeEdge> = []
+    let sources: Vec<(EscapeSrc, u32)> = []
+    for i in 0..np {
+        if !(param_escape[i] is .ToGlobal) {
+            sources.push((.Param { idx: i.to_u32() }, f.params[i].slot))
+        }
+        if !(param_addr_escape[i] is .ToGlobal) {
+            let cn = (half + f.params[i].slot.to_u64()).to_u32()
+            sources.push((.ParamAddr { idx: i.to_u32() }, cn))
+        }
+    }
+    let queue: Vec<u32> = []
+    let budget: u64 = ESCAPE_BFS_BUDGET
+    let si: u64 = 0
+    while si < sources.len() {
+        let (src, root) = sources[si]
+        si += 1
+        if stamp == std.u32.MAX {
+            for k in 0..total { seen[k] = 0u32 }
+            stamp = 0
+        }
+        stamp += 1
+        queue.clear()
+        seen[root.to_u64()] = stamp
+        queue.push(root)
+        let qh: u64 = 0
+        while qh < queue.len() {
+            if budget == 0 { return escape_all_global(np) }
+            budget -= 1
+            let v = queue[qh].to_u64()
+            qh += 1
+            let ac = g.arg_head[v]
+            while ac != std.u32.MAX {
+                if budget == 0 { return escape_all_global(np) }
+                budget -= 1
+                let al = g.arg_links[ac.to_u64()]
+                let rci = al.call_idx.to_u64()
+                let cci = if compact[rci] != std.u32.MAX {
+                    compact[rci]
+                } else {
+                    let next_id = escape_calls.len().to_u32()
+                    compact[rci] = next_id
+                    let rc = g.calls[rci]
+                    let du = rc.dst_reg.to_u64()
+                    let ret_escape = if du < nr {
+                        g.direct[ns + du]
+                    } else {
+                        blood.link.EscapeKind.ToGlobal
+                    }
+                    let ret_addr_obs = if du < nr { g.obs[ns + du] } else { true }
+                    escape_calls.push(EscapeCall { callee: rc.callee, ret_escape, ret_addr_obs })
+                    if !(ret_escape is .ToGlobal) && du < nr {
+                        sources.push((.CallRet { call_idx: next_id }, (ns + du).to_u32()))
+                    }
+                    next_id
+                }
+                if escape_edges.len() >= ESCAPE_MAX_EDGES { return escape_all_global(np) }
+                escape_edges.push(EscapeEdge {
+                    src,
+                    call_idx: cci,
+                    callee_param: al.callee_param,
+                    is_addr: al.is_addr,
+                })
+                ac = al.next
+            }
+            let fc = g.fwd_head[v]
+            while fc != std.u32.MAX {
+                if budget == 0 { return escape_all_global(np) }
+                budget -= 1
+                let fl = g.fwd_links[fc.to_u64()]
+                let tu = fl.target.to_u64()
+                if seen[tu] != stamp {
+                    seen[tu] = stamp
+                    queue.push(fl.target)
+                }
+                fc = fl.next
+            }
+        }
+    }
+    ExtractedEscape { param_escape, param_addr_escape, param_addr_obs, escape_calls, escape_edges }
+}

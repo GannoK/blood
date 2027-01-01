@@ -1,0 +1,954 @@
+/// Part 2 of the independent post-split `SplitCert` verifier: `val_map` injectivity, exact
+/// bidirectional `op_map` opcode/place/projection/convention/payload/`OwnershipOp` correspondence,
+/// segment-order verification, labeled `edge_map` completeness, `cap_drop_T` helper verification,
+/// and synthesized-op address-provenance checks.
+namespace blood.emit
+
+@derive(Copy, Eq)
+priv struct LabeledEdge {
+    priv from: u32,
+    priv label: SplitEdgeLabel,
+    priv target: Option<u32>,
+}
+
+priv fn collect_terminator_edges(from: u32, term: compiler.BirTerminator) -> Vec<LabeledEdge> {
+    let out: Vec<LabeledEdge> = []
+    match term {
+        .Jump { target } => out.push(LabeledEdge { from, label: .Goto, target: .Some(target) })
+        .Branch { then_bb, else_bb, .. } => {
+            out.push(LabeledEdge {
+                from, label: .Branch { taken: true }, target: .Some(then_bb),
+            })
+            out.push(LabeledEdge {
+                from, label: .Branch { taken: false }, target: .Some(else_bb),
+            })
+        }
+        .Switch { cases, default_bb, .. } => {
+            for c in cases {
+                out.push(LabeledEdge {
+                    from, label: .SwitchCase { value: c.case }, target: .Some(c.block),
+                })
+            }
+            out.push(LabeledEdge { from, label: .SwitchDefault, target: .Some(default_bb) })
+        }
+        .Return => out.push(LabeledEdge { from, label: .Return, target: .None })
+        .Interrupt => out.push(LabeledEdge { from, label: .Interrupt, target: .None })
+        .Trap => out.push(LabeledEdge { from, label: .Trap, target: .None })
+        .Suspend => ()
+    }
+    out
+}
+
+priv fn build_reverse_reg_id_map(nregs: u64, reg_to_orig: Map<u32, u32>) -> compiler.BirIdMap {
+    let regs = Vec.filled(nregs, std.u32.MAX)
+    for r in 0..nregs {
+        if reg_to_orig.get_cloned(r.to_u32()) is .Some(or_) { regs[r] = or_ }
+    }
+    compiler.BirIdMap { regs, slots: [], types: [], defs: [] }
+}
+
+@inline
+priv fn register_matches_orig(reg_to_orig: Map<u32, u32>, gen_r: u32, orig_r: u32) -> bool {
+    reg_to_orig.get_cloned(gen_r) == .Some(orig_r)
+}
+
+priv fn packed_equal<T: bind.Pack>(a: T, b: T) -> bool {
+    let ba: Vec<u8> = []
+    let bb: Vec<u8> = []
+    bind.Pack.pack(a, mut ba.items)
+    bind.Pack.pack(b, mut bb.items)
+    ba == bb
+}
+
+/// Independently tracks and enforces an injective `orig_slot <-> step_slot` home binding while
+/// checking exact `FrameStruct` field indices and `RefPtr`/`RefBox` reload offsets.
+priv struct StepHomeBinder {
+    priv ps_slot: u32,
+    priv frame_ty: u32,
+    priv homes: Vec<Option<StepSlotHome>>,
+    priv bound_homes: Vec<StepSlotHome>,
+    priv pkt_cap_slots: Set<u32>,
+    priv gen_to_orig: Map<u32, u32>,
+    priv local_slots: Set<u32>,
+    priv spilled_locals: Set<u32>,
+    priv ref_slot_off: Map<u32, u64>,
+    priv ptr_slot_frame_off: Map<u32, u64>,
+    priv ptr_slot_is_cap: Set<u32>,
+}
+
+priv fn create_step_home_binder(
+    orig_m: compiler.BirModule, orig: compiler.BirFunction,
+    step: compiler.UnitInput, step_facts: UnitVerifyFacts,
+    plan: FramePlan, cert: SplitCert,
+) -> StepHomeBinder {
+    let ns = orig.slots.len()
+    let ps = cert.frame_ptr_slot ?? std.u32.MAX
+    let fty: u32 = if ps.to_u64() < step.function.slots.len()
+        && step.types[step.function.slots[ps.to_u64()].ty.to_u64()] is .Mut { elem }
+    { elem } else { std.u32.MAX }
+    let homes: Vec<Option<StepSlotHome>> = Vec.filled(ns, .None)
+    let bound_homes = Vec.filled(ns, StepSlotHome.Local { slot: std.u32.MAX })
+    for s in 0..ns {
+        if plan.slot_field(s.to_u32()) is .Some(fi) {
+            let fld = plan.fields[fi.to_u64()]
+            if fld.carrier is .Typed { ty } && !fld.is_shared {
+                let fh = StepSlotHome.Frame {
+                    field_idx: fi, struct_field_idx: fld.struct_field_idx,
+                    offset: fld.offset, ty,
+                }
+                homes[s] = .Some(fh)
+                bound_homes[s] = fh
+            }
+        }
+    }
+    // Index synthesized pointer slots (RefPtr/RefBox/CapNode) by their backing frame offset or
+    // frame_cap_push node pointer.
+    let ref_slot_off = Map.new<u32, u64>()
+    let ptr_slot_frame_off = Map.new<u32, u64>()
+    let ptr_slot_is_cap = Set.new<u32>()
+    let sf = step.function
+    for blk in sf.blocks {
+        for inst in blk.insts {
+            let .StorePlace { place, src } = inst.op else { continue }
+            if place.projections.len() != 0 { continue }
+            let .Some((db, di)) = step_facts.defs[src.to_u64()] else { continue }
+            match sf.blocks[db].insts[di].op {
+                .Frame { step: .Load { addr, .. } } => {
+                    if step_facts.fp_offs[addr.to_u64()] is .Some(off) {
+                        ref_slot_off.insert(place.root, off)
+                    }
+                }
+                .Frame { step: .AddrAsMut { addr, .. } } => {
+                    if step_facts.fp_offs[addr.to_u64()] is .Some(off) {
+                        ptr_slot_frame_off.insert(place.root, off)
+                    } else if register_is_cap_push_field(sf, step_facts, addr, 0) {
+                        let _ = ptr_slot_is_cap.insert(place.root)
+                    } else if extract_fp_loaded_ptr_offset(sf, step_facts, addr) is .Some(off) {
+                        ref_slot_off.insert(place.root, off)
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    let _ = orig_m
+    StepHomeBinder {
+        ps_slot: ps, frame_ty: fty, homes, bound_homes, pkt_cap_slots: Set.new(),
+        gen_to_orig: Map.new(),
+        local_slots: Set.new(), spilled_locals: Set.new(),
+        ref_slot_off, ptr_slot_frame_off, ptr_slot_is_cap,
+    }
+}
+
+priv fn extract_fp_loaded_ptr_offset(
+    f: compiler.BirFunction, facts: UnitVerifyFacts, r: u32,
+) -> Option<u64> {
+    let .Some((db, di)) = facts.defs[r.to_u64()] else { return .None }
+    match f.blocks[db].insts[di].op {
+        .RtLoadU64 { base, off, .. } if facts.fp_offs[base.to_u64()] == .Some(0u64) =>
+            facts.consts[off.to_u64()]
+        .Cast { kind: .IntExtendUnsigned, src, .. } => {
+            let .Some((lb, li)) = facts.defs[src.to_u64()] else { return .None }
+            if f.blocks[lb].insts[li].op is .Frame { step: .Load { addr, .. } } {
+                facts.fp_offs[addr.to_u64()]
+            } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn record_step_local_slot(
+    mut hb: StepHomeBinder, orig: compiler.BirFunction, step: compiler.BirFunction,
+    plan: FramePlan, orig_slot: u32, gen_slot: u32,
+) fails { compiler.BodyGap } {
+    let ou = orig_slot.to_u64()
+    if gen_slot == hb.ps_slot || gen_slot.to_u64() >= step.slots.len()
+        || hb.pkt_cap_slots.contains(gen_slot)
+    {
+        fail compiler.BodyGap { reason: "mapped place uses invalid local slot $gen_slot" }
+    }
+    if step.slots[gen_slot.to_u64()].ty != orig.slots[ou].ty {
+        fail compiler.BodyGap { reason: "mapped slot $orig_slot type mismatch" }
+    }
+    if hb.gen_to_orig.get_cloned(gen_slot) is .Some(prev) && prev != orig_slot {
+        fail compiler.BodyGap { reason: "mapped slot mismatch: $gen_slot aliases $prev/$orig_slot" }
+    }
+    match hb.homes[ou] {
+        .Some(.Local { slot }) => if slot != gen_slot {
+            fail compiler.BodyGap { reason: "mapped slot mismatch for orig slot $orig_slot" }
+        }
+        .Some => fail compiler.BodyGap { reason: "mapped slot $orig_slot expected non-local home" }
+        .None => {
+            hb.homes[ou] = .Some(.Local { slot: gen_slot })
+            hb.bound_homes[ou] = .Local { slot: gen_slot }
+            hb.gen_to_orig.insert(gen_slot, orig_slot)
+            let _ = hb.local_slots.insert(gen_slot)
+            if plan.slot_field(orig_slot) is .Some {
+                let _ = hb.spilled_locals.insert(gen_slot)
+            }
+        }
+    }
+}
+
+priv fn verify_step_place_matches(
+    mut hb: StepHomeBinder, orig_m: compiler.BirModule, orig: compiler.BirFunction,
+    step: compiler.BirFunction, plan: FramePlan, rev_map: compiler.BirIdMap,
+    op_: compiler.BirPlace, gp: compiler.BirPlace,
+) fails { compiler.BodyGap } {
+    let ou = op_.root.to_u64()
+    if ou >= orig.slots.len() {
+        fail compiler.BodyGap { reason: "orig place root ${op_.root} out of range" }
+    }
+    let sl = orig.slots[ou]
+    let prefix_len: u64 = match plan.slot_field(op_.root) {
+        .Some(fi) => {
+            let fld = plan.fields[fi.to_u64()]
+            match fld.carrier {
+                .Typed { ty } if !fld.is_shared => {
+                    let ok = gp.root == hb.ps_slot && gp.projections.len() >= 2
+                        && gp.projections[0] is .Deref { elem_ty, mutable: true }
+                        && elem_ty == hb.frame_ty
+                        && gp.projections[1] is .Field { field_idx, field_ty }
+                        && field_idx == fld.struct_field_idx.to_u64() && field_ty == ty
+                    if !ok {
+                        fail compiler.BodyGap {
+                            reason: "mapped place slot mismatch for frame slot ${op_.root}",
+                        }
+                    }
+                    2u64
+                }
+                .U64Addr | .ThinPtr => {
+                    let is_box = sl.ty.to_u64() < orig_m.types.len()
+                        && compiler.view_is_pair(orig_m, sl.ty)
+                    if hb.ref_slot_off.get_cloned(gp.root) != .Some(fld.offset) {
+                        fail compiler.BodyGap {
+                            reason: "mapped place ref-slot mismatch for slot ${op_.root}",
+                        }
+                    }
+                    if hb.gen_to_orig.get_cloned(gp.root) is .Some(prev) && prev != op_.root {
+                        fail compiler.BodyGap { reason: "mapped ref-slot aliases two orig slots" }
+                    }
+                    hb.gen_to_orig.insert(gp.root, op_.root)
+                    if is_box {
+                        let ok = gp.projections.len() >= 2
+                            && gp.projections[0] is .Deref { mutable: true, .. }
+                            && gp.projections[1] is .Field { field_idx: 0, field_ty }
+                            && field_ty == sl.ty
+                        if !ok {
+                            fail compiler.BodyGap { reason: "mapped RefBox projection mismatch" }
+                        }
+                        if gp.projections[0] is .Deref { elem_ty: bty, .. } {
+                            let rh = StepSlotHome.RefBox {
+                                ref_slot: gp.root, box_ty: bty, elem_ty: sl.ty,
+                                field_idx: fi, offset: fld.offset, is_thin_b32: false,
+                            }
+                            hb.homes[ou] = .Some(rh)
+                            hb.bound_homes[ou] = rh
+                        }
+                        2u64
+                    } else {
+                        let want_mut = sl.kind is .ParamInout
+                        let ok = gp.projections.len() >= 1
+                            && gp.projections[0] is .Deref { elem_ty, mutable }
+                            && elem_ty == sl.ty && mutable == want_mut
+                        if !ok {
+                            fail compiler.BodyGap { reason: "mapped RefPtr projection mismatch" }
+                        }
+                        let rh = StepSlotHome.RefPtr {
+                            ref_slot: gp.root, elem_ty: sl.ty, mutable: want_mut,
+                            field_idx: fi, offset: fld.offset, is_thin_b32: false,
+                        }
+                        hb.homes[ou] = .Some(rh)
+                        hb.bound_homes[ou] = rh
+                        1u64
+                    }
+                }
+                _ => {
+                    record_step_local_slot(mut hb, orig, step, plan, op_.root, gp.root)?
+                    0u64
+                }
+            }
+        }
+        .None => {
+            record_step_local_slot(mut hb, orig, step, plan, op_.root, gp.root)?
+            0u64
+        }
+    }
+    if gp.projections.len() != prefix_len + op_.projections.len() {
+        fail compiler.BodyGap { reason: "mapped place projection mismatch for slot ${op_.root}" }
+    }
+    for k in 0..op_.projections.len() {
+        let gpr = compiler.BirIds.map_ids(gp.projections[prefix_len + k], rev_map)
+        if gpr != op_.projections[k] {
+            fail compiler.BodyGap {
+                reason: "mapped place projection mismatch for slot ${op_.root} at $k",
+            }
+        }
+    }
+}
+
+priv fn place_is_approved_staged_target(
+    hb: StepHomeBinder, plan: FramePlan, gp: compiler.BirPlace, allow_local_pkt: bool,
+) -> bool {
+    if gp.root == hb.ps_slot && gp.projections.len() == 2
+        && gp.projections[0] is .Deref { elem_ty, mutable: true } && elem_ty == hb.frame_ty
+        && gp.projections[1] is .Field { field_idx, .. }
+    {
+        for fld in plan.fields {
+            if fld.struct_field_idx.to_u64() == field_idx
+                && fld.kind is .StagedArg | .StagedCallee | .RegCell | .StackFnCapVal
+            { return true }
+        }
+        return false
+    }
+    if gp.projections.len() == 2 && gp.projections[0] is .Deref { mutable: true, .. }
+        && gp.projections[1] is .Field
+    {
+        if hb.ptr_slot_is_cap.contains(gp.root) { return true }
+        if hb.ptr_slot_frame_off.get_cloned(gp.root) is .Some(off) {
+            for fld in plan.fields {
+                if fld.offset == off
+                    && fld.kind is .StagedArg | .StagedCallee | .RegCell | .StackFnCapVal
+                { return true }
+            }
+        }
+        return false
+    }
+    allow_local_pkt && gp.projections.len() == 0 && gp.root != hb.ps_slot
+        && !hb.local_slots.contains(gp.root)
+}
+
+priv fn verify_step_call_args(
+    mut hb: StepHomeBinder, orig_m: compiler.BirModule, orig: compiler.BirFunction,
+    step: compiler.BirFunction, plan: FramePlan, rev_map: compiler.BirIdMap,
+    reg_to_orig: Map<u32, u32>, orig_args: [compiler.BirCallArg],
+    gen_args: [compiler.BirCallArg], allow_stage: bool, allow_local_pkt: bool,
+) fails { compiler.BodyGap } {
+    if orig_args.len() != gen_args.len() {
+        fail compiler.BodyGap { reason: "mapped call/closure argument count mismatch" }
+    }
+    for i in 0..orig_args.len() {
+        match (orig_args[i], gen_args[i]) {
+            (.ByValue { reg: or_, convention: oc }, .ByValue { reg: gr, convention: gc }) => {
+                if oc != gc || !register_matches_orig(reg_to_orig, gr, or_) {
+                    fail compiler.BodyGap { reason: "mapped call ByValue operand mismatch at $i" }
+                }
+            }
+            (.ByValue { convention: oc, .. }, .ByPlace { place: gp, convention: gc }) => {
+                if !allow_stage || oc is .Inout || !(gc is .Read)
+                    || !place_is_approved_staged_target(hb, plan, gp, allow_local_pkt)
+                {
+                    fail compiler.BodyGap { reason: "unapproved ByValue->ByPlace staging at $i" }
+                }
+                if gp.projections.len() == 0 { let _ = hb.pkt_cap_slots.insert(gp.root) }
+            }
+            (.ByPlace { place: op_, convention: oc }, .ByPlace { place: gp, convention: gc }) => {
+                let pkt_ad = allow_local_pkt && gp.projections.len() == 0
+                    && step.slots[gp.root.to_u64()].ty != compiler.place_type(orig, op_)
+                if allow_stage && !(oc is .Inout) && gc is .Read
+                    && place_is_approved_staged_target(hb, plan, gp, pkt_ad)
+                {
+                    if gp.projections.len() == 0 { let _ = hb.pkt_cap_slots.insert(gp.root) }
+                    continue
+                }
+                if oc != gc {
+                    fail compiler.BodyGap { reason: "mapped ByPlace convention mismatch at $i" }
+                }
+                verify_step_place_matches(mut hb, orig_m, orig, step, plan, rev_map, op_, gp)?
+            }
+            (.ByPlace, .ByValue) =>
+                fail compiler.BodyGap { reason: "mapped call changed ByPlace to ByValue at $i" }
+        }
+    }
+}
+
+priv fn verify_defs_and_reads_match(
+    orig_op: compiler.BirOp, gen_op: compiler.BirOp, reg_to_orig: Map<u32, u32>,
+) fails { compiler.BodyGap } {
+    let (od0, od1) = compiler.op_defs(orig_op)
+    let (gd0, gd1) = compiler.op_defs(gen_op)
+    for (oo, go) in [(od0, gd0), (od1, gd1)] {
+        match (oo, go) {
+            (.Some(o), .Some(g)) => if !register_matches_orig(reg_to_orig, g, o) {
+                fail compiler.BodyGap { reason: "mapped op def mismatch" }
+            }
+            (.None, .None) => ()
+            _ => fail compiler.BodyGap { reason: "mapped op def arity mismatch" }
+        }
+    }
+    let oreads: Vec<u32> = []
+    let greads: Vec<u32> = []
+    compiler.op_push_reads(orig_op, mut oreads)
+    compiler.op_push_reads(gen_op, mut greads)
+    if oreads.len() != greads.len() {
+        fail compiler.BodyGap { reason: "mapped op operand count mismatch" }
+    }
+    for p in 0..oreads.len() {
+        if !register_matches_orig(reg_to_orig, greads[p], oreads[p]) {
+            fail compiler.BodyGap { reason: "mapped op operand substitution at position $p" }
+        }
+    }
+}
+
+priv fn verify_cached_tls_copy(
+    orig_op: compiler.BirOp, gen_op: compiler.BirOp, gen_reg_types: [u32],
+    facts: UnitVerifyFacts, reg_to_orig: Map<u32, u32>,
+) -> bool fails { compiler.BodyGap } {
+    if orig_op is .RtCellAddr { dst: od, ty: ot, cell: .Tls }
+        && gen_op is .Copy { dst: gd, src: gs }
+    {
+        let ok = register_matches_orig(reg_to_orig, gd, od)
+            && gd.to_u64() < gen_reg_types.len() && gen_reg_types[gd.to_u64()] == ot
+            && register_is_tls_base(facts, gs)
+        if !ok { fail compiler.BodyGap { reason: "mapped RtCellAddr(Tls) copy mismatch" } }
+        return true
+    }
+    false
+}
+
+priv fn scratch_filled_from_frame_take(
+    step: compiler.BirFunction, facts: UnitVerifyFacts,
+    gbb: u32, gii: u32, scratch_slot: u32, want_off: u64,
+) -> bool {
+    if gii == 0 { return false }
+    let prev = step.blocks[gbb.to_u64()].insts[(gii - 1).to_u64()].op
+    let .StorePlace { place, src } = prev else { return false }
+    if place.root != scratch_slot || place.projections.len() != 0 { return false }
+    let .Some((db, di)) = facts.defs[src.to_u64()] else { return false }
+    step.blocks[db].insts[di].op is .Frame { step: .Load { addr, take: true, .. } }
+        && facts.fp_offs[addr.to_u64()] == .Some(want_off)
+}
+
+priv fn verify_step_mapped_inst(
+    mut hb: StepHomeBinder, orig_m: compiler.BirModule, orig: compiler.BirFunction,
+    step: compiler.UnitInput, facts: UnitVerifyFacts, plan: FramePlan,
+    rev_map: compiler.BirIdMap, reg_to_orig: Map<u32, u32>,
+    oinst: compiler.BirInst, gbb: u32, gii: u32, allow_stage: bool,
+) fails { compiler.BodyGap } {
+    let sf = step.function
+    let ginst = sf.blocks[gbb.to_u64()].insts[gii.to_u64()]
+    if verify_cached_tls_copy(oinst.op, ginst.op, sf.reg_types.view_of(), facts, reg_to_orig)? {
+        return
+    }
+    match (oinst.op, ginst.op) {
+        (.StorePlace { place, src }, .Frame { step: .Store { addr, val, consume } })
+            if place.projections.len() == 0 =>
+        {
+            let .Some(fi) = plan.slot_field(place.root) else {
+                fail compiler.BodyGap { reason: "frame-lowered StorePlace on non-frame slot" }
+            }
+            let fld = plan.fields[fi.to_u64()]
+            if facts.fp_offs[addr.to_u64()] != .Some(fld.offset) {
+                fail compiler.BodyGap { reason: "frame-lowered StorePlace slot offset mismatch" }
+            }
+            if !register_matches_orig(reg_to_orig, val, src) {
+                fail compiler.BodyGap { reason: "frame-lowered StorePlace operand mismatch" }
+            }
+            let want_cons = !fld.borrowed && (fld.owns_buf || fld.linear)
+            if consume != want_cons {
+                fail compiler.BodyGap { reason: "frame-lowered StorePlace consume mismatch" }
+            }
+            return
+        }
+        (.TakeSlot { dst, slot }, .Frame { step: .Load { dst: gdst, addr, .. } }) => {
+            let .Some(fi) = plan.slot_field(slot) else {
+                fail compiler.BodyGap { reason: "frame-lowered TakeSlot on non-frame slot" }
+            }
+            if facts.fp_offs[addr.to_u64()] != .Some(plan.fields[fi.to_u64()].offset) {
+                fail compiler.BodyGap { reason: "frame-lowered TakeSlot slot offset mismatch" }
+            }
+            if !register_matches_orig(reg_to_orig, gdst, dst) {
+                fail compiler.BodyGap { reason: "frame-lowered TakeSlot dst mismatch" }
+            }
+            return
+        }
+        (.TakeSlot { dst, slot }, .TakeSlot { dst: gdst, slot: gs }) => {
+            if !register_matches_orig(reg_to_orig, gdst, dst) {
+                fail compiler.BodyGap { reason: "mapped TakeSlot dst mismatch" }
+            }
+            record_step_local_slot(mut hb, orig, sf, plan, slot, gs)?
+            verify_step_ownership_row(hb, rev_map, oinst, ginst, false)?
+            return
+        }
+        (.DropSlot { slot }, .DropSlot { slot: gs }) => {
+            if plan.slot_field(slot) is .Some(fi) {
+                let fld = plan.fields[fi.to_u64()]
+                if fld.carrier is .Typed && !fld.is_shared {
+                    if drop_is_partial(oinst.ownership) {
+                        if oinst.ownership is .Some(.Drop { access: oa, .. })
+                            && ginst.ownership is .Some(.Drop { access: ga, .. })
+                        {
+                            verify_step_place_matches(
+                                mut hb, orig_m, orig, sf, plan, rev_map,
+                                compiler.access_place(oa), compiler.access_place(ga),
+                            )?
+                            return
+                        }
+                        fail compiler.BodyGap { reason: "mapped partial DropSlot row mismatch" }
+                    }
+                    let is_unit = step.types[sf.slots[gs.to_u64()].ty.to_u64()] is .Unit
+                    let ok = scratch_filled_from_frame_take(sf, facts, gbb, gii, gs, fld.offset)
+                        || is_unit
+                    if !ok {
+                        fail compiler.BodyGap { reason: "mapped DropSlot target slot mismatch" }
+                    }
+                    return
+                }
+                if fld.carrier is .U64Addr | .ThinPtr {
+                    if !(step.types[sf.slots[gs.to_u64()].ty.to_u64()] is .Unit) {
+                        fail compiler.BodyGap { reason: "mapped ref DropSlot must be unit no-op" }
+                    }
+                    return
+                }
+            }
+            record_step_local_slot(mut hb, orig, sf, plan, slot, gs)?
+            verify_step_ownership_row(hb, rev_map, oinst, ginst, false)?
+            return
+        }
+        (.TakeRec { dst, owner, enum_hash: ea, variant_idx: va, field_idx: fa },
+         .TakeRec { dst: gd, owner: go, enum_hash: eb, variant_idx: vb, field_idx: fb }) => {
+            if !register_matches_orig(reg_to_orig, gd, dst) || ea != eb || va != vb || fa != fb {
+                fail compiler.BodyGap { reason: "mapped TakeRec payload mismatch" }
+            }
+            if plan.slot_field(owner) is .Some(fi)
+                && plan.fields[fi.to_u64()].carrier is .Typed && !plan.fields[fi.to_u64()].is_shared
+            {
+                let off = plan.fields[fi.to_u64()].offset
+                if !scratch_filled_from_frame_take(sf, facts, gbb, gii, go, off) {
+                    fail compiler.BodyGap { reason: "mapped TakeRec owner slot mismatch" }
+                }
+            } else {
+                record_step_local_slot(mut hb, orig, sf, plan, owner, go)?
+            }
+            return
+        }
+        (.Call { dst: od, callee: ca, args: aa }, .Call { dst: gd, callee: cb, args: ab }) => {
+            if ca != cb || !register_matches_orig(reg_to_orig, gd, od) {
+                fail compiler.BodyGap { reason: "mapped Call callee/dst mismatch" }
+            }
+            verify_step_call_args(
+                mut hb, orig_m, orig, sf, plan, rev_map, reg_to_orig,
+                aa.view_of(), ab.view_of(), allow_stage, false,
+            )?
+            return
+        }
+        (.CallFn { dst: od, callee: ca, args: aa }, .CallFn { dst: gd, callee: cb, args: ab }) => {
+            if !register_matches_orig(reg_to_orig, gd, od)
+                || !register_matches_orig(reg_to_orig, cb, ca)
+            { fail compiler.BodyGap { reason: "mapped CallFn callee/dst mismatch" } }
+            verify_step_call_args(
+                mut hb, orig_m, orig, sf, plan, rev_map, reg_to_orig,
+                aa.view_of(), ab.view_of(), allow_stage, false,
+            )?
+            return
+        }
+        (.CCall { dst: od, errno: oe, sig: sa, args: aa },
+         .CCall { dst: gd, errno: ge, sig: sb, args: ab }) => {
+            let err_ok = match (oe, ge) {
+                (.Some(x), .Some(y)) => register_matches_orig(reg_to_orig, y, x)
+                (.None, .None) => true
+                _ => false
+            }
+            if !register_matches_orig(reg_to_orig, gd, od) || !err_ok || !packed_equal(sa, sb) {
+                fail compiler.BodyGap { reason: "mapped CCall signature/dst mismatch" }
+            }
+            verify_step_call_args(
+                mut hb, orig_m, orig, sf, plan, rev_map, reg_to_orig,
+                aa.view_of(), ab.view_of(), allow_stage, false,
+            )?
+            return
+        }
+        (.MakeStackFn { dst: od, code: ca, captures: aa },
+         .MakeStackFn { dst: gd, code: cb, captures: ab }) => {
+            if ca != cb || !register_matches_orig(reg_to_orig, gd, od) {
+                fail compiler.BodyGap { reason: "mapped MakeStackFn code/dst mismatch" }
+            }
+            let is_pkt = compiler.is_task_packet_dst(orig_m, orig.reg_types[od.to_u64()], aa.len())
+            verify_step_call_args(
+                mut hb, orig_m, orig, sf, plan, rev_map, reg_to_orig,
+                aa.view_of(), ab.view_of(), allow_stage, is_pkt,
+            )?
+            return
+        }
+        _ => ()
+    }
+    if compiler.bir_op_tag(oinst.op) != compiler.bir_op_tag(ginst.op) {
+        fail compiler.BodyGap { reason: "mapped op opcode mismatch in SplitCert" }
+    }
+    verify_defs_and_reads_match(oinst.op, ginst.op, reg_to_orig)?
+    let oplaces: Vec<compiler.BirPlace> = []
+    let gplaces: Vec<compiler.BirPlace> = []
+    compiler.for_each_op_place(oinst.op, |pl, _| { oplaces.push(pl.clone()) })
+    compiler.for_each_op_place(ginst.op, |pl, _| { gplaces.push(pl.clone()) })
+    if oplaces.len() != gplaces.len() {
+        fail compiler.BodyGap { reason: "mapped op place count mismatch" }
+    }
+    for pi in 0..oplaces.len() {
+        verify_step_place_matches(
+            mut hb, orig_m, orig, sf, plan, rev_map, oplaces[pi], gplaces[pi],
+        )?
+    }
+    let expected = rewrite_op_places(oinst.op, hb.bound_homes.view_of(), hb.ps_slot, hb.frame_ty)
+    let canon_gen = compiler.BirIds.map_ids(ginst.op, rev_map)
+    if !packed_equal(expected, canon_gen) {
+        fail compiler.BodyGap { reason: "mapped op payload mismatch in SplitCert" }
+    }
+    let is_frame_store = oinst.op is .StorePlace { place, .. }
+        && plan.slot_field(place.root) is .Some(fi)
+        && plan.fields[fi.to_u64()].carrier is .Typed && !plan.fields[fi.to_u64()].is_shared
+    verify_step_ownership_row(hb, rev_map, oinst, ginst, is_frame_store)?
+}
+
+priv fn verify_step_ownership_row(
+    hb: StepHomeBinder, rev_map: compiler.BirIdMap,
+    oinst: compiler.BirInst, ginst: compiler.BirInst, is_frame_store: bool,
+) fails { compiler.BodyGap } {
+    if is_frame_store && oinst.ownership is .None && ginst.ownership is .Some(.Fill | .Replace) {
+        return
+    }
+    let exp = rewrite_ownership_home(
+        oinst.ownership, hb.bound_homes.view_of(), hb.ps_slot, hb.frame_ty,
+    )
+    let got: Option<compiler.OwnershipOp> = match ginst.ownership {
+        .Some(row) => .Some(compiler.BirIds.map_ids(row, rev_map))
+        .None => .None
+    }
+    if packed_equal(exp, got) { return }
+    // Whole-field frame Replace with non-consuming src lowers to take-old + Fill(same access/src).
+    if is_frame_store && exp is .Some(.Replace { access: ea, src: es })
+        && got is .Some(.Fill { access: ga, src: gs })
+        && packed_equal(ea, ga) && packed_equal(es, gs)
+    { return }
+    // Whole-field non-owning frame store normalizes ownership row to Fill(Inspect).
+    if is_frame_store && oinst.op is .StorePlace { place, src } && place.projections.len() == 0
+        && got is .Some(.Fill { access: .Root { at }, src: .Inspect { reg } }) && reg == src
+        && at == rewrite_place_home(place, hb.bound_homes.view_of(), hb.ps_slot, hb.frame_ty)
+    { return }
+    // ScopeEnd may mention slots not yet referenced by any mapped op in step_uin.
+    if oinst.ownership is .Some(.ScopeEnd) && ginst.ownership is .Some(.ScopeEnd) { return }
+    fail compiler.BodyGap { reason: "mapped op ownership row mismatch in SplitCert" }
+}
+
+priv struct OpCorrResult {
+    priv start_ops: Map<u64, (u32, u32)>,
+    priv step_ops: Map<u64, (u32, u32)>,
+    priv start_gen: Set<u64>,
+    priv step_gen: Set<u64>,
+    priv step_locals: Set<u32>,
+    priv step_spilled_locals: Set<u32>,
+}
+
+priv fn verify_op_correspondence(
+    orig_m: compiler.BirModule, orig: compiler.BirFunction, orig_cfg: CfgGraph,
+    orig_id_to_idx: Map<u32, u64>, start: compiler.UnitInput, step: compiler.UnitInput,
+    start_facts: UnitVerifyFacts, step_facts: UnitVerifyFacts,
+    start_val: Map<u32, u32>, step_val: Map<u32, u32>,
+    step_reach: Option<StepReachability>, live: SuspendLiveness,
+    frame_plan: FramePlan, cap_plan: ExtraCapPlan, cert: SplitCert,
+) -> OpCorrResult fails { compiler.BodyGap } {
+    let start_ops = Map.new<u64, (u32, u32)>()
+    let step_ops = Map.new<u64, (u32, u32)>()
+    let start_gen = Set.new<u64>()
+    let step_gen = Set.new<u64>()
+    let staged_orig = Set.new<u64>()
+    let susp_at = Set.new<u64>()
+    for st in live.sites {
+        if st.is_pinned() { continue }
+        let k = (st.bb_idx.to_u64() << 32) | st.inst_idx.to_u64()
+        let _ = susp_at.insert(k)
+        if st.staged_args.len() > 0 { let _ = staged_orig.insert(k) }
+    }
+    for sf in live.stack_fns {
+        let _ = staged_orig.insert((sf.bb_idx.to_u64() << 32) | sf.inst_idx.to_u64())
+    }
+    let start_rev = build_reverse_reg_id_map(start.function.reg_types.len(), start_val)
+    let step_rev = build_reverse_reg_id_map(step.function.reg_types.len(), step_val)
+    let hb = create_step_home_binder(orig_m, orig, step, step_facts, frame_plan, cert)
+    for oe in cert.op_map {
+        let obi = orig_id_to_idx.get_cloned(oe.orig_bb) ?? fail compiler.BodyGap {
+            reason: "SplitCert op_map references unknown orig_bb",
+        }
+        if !orig_cfg.reachable[obi] || oe.orig_ii.to_u64() >= orig.blocks[obi].insts.len() {
+            fail compiler.BodyGap { reason: "SplitCert op_map orig_ii out of range/unreachable" }
+        }
+        let okey = (obi << 32) | oe.orig_ii.to_u64()
+        let gkey = (oe.gen_bb.to_u64() << 32) | oe.gen_ii.to_u64()
+        let oinst = orig.blocks[obi].insts[oe.orig_ii.to_u64()]
+        match oe.unit {
+            .Start => {
+                if cert.is_eager {
+                    fail compiler.BodyGap { reason: "EagerFrame start_uin must contain 0 orig ops" }
+                }
+                if oe.gen_bb.to_u64() >= start.function.blocks.len()
+                    || oe.gen_ii.to_u64() >= start.function.blocks[oe.gen_bb.to_u64()].insts.len()
+                { fail compiler.BodyGap { reason: "SplitCert start op_map target out of range" } }
+                if start_ops.contains(okey) || !start_gen.insert(gkey) {
+                    fail compiler.BodyGap { reason: "duplicate start op_map entry" }
+                }
+                start_ops.insert(okey, (oe.gen_bb, oe.gen_ii))
+                let ginst = start.function.blocks[oe.gen_bb.to_u64()].insts[oe.gen_ii.to_u64()]
+                if !verify_cached_tls_copy(
+                    oinst.op, ginst.op, start.function.reg_types.view_of(), start_facts, start_val,
+                )? {
+                    if compiler.bir_op_tag(oinst.op) != compiler.bir_op_tag(ginst.op) {
+                        fail compiler.BodyGap { reason: "mapped op opcode mismatch in SplitCert" }
+                    }
+                    verify_defs_and_reads_match(oinst.op, ginst.op, start_val)?
+                    let cg = compiler.BirIds.map_ids(ginst.op, start_rev)
+                    if !packed_equal(oinst.op, cg) {
+                        fail compiler.BodyGap { reason: "mapped start op payload/place mismatch" }
+                    }
+                    let go: Option<compiler.OwnershipOp> = match ginst.ownership {
+                        .Some(r) => .Some(compiler.BirIds.map_ids(r, start_rev))
+                        .None => .None
+                    }
+                    if !packed_equal(oinst.ownership, go) {
+                        fail compiler.BodyGap { reason: "mapped start ownership row mismatch" }
+                    }
+                }
+            }
+            .Step => {
+                if cert.frame_struct_def is .None {
+                    fail compiler.BodyGap { reason: "NoFrame step_uin must contain 0 orig ops" }
+                }
+                if oe.gen_bb.to_u64() >= step.function.blocks.len()
+                    || oe.gen_ii.to_u64() >= step.function.blocks[oe.gen_bb.to_u64()].insts.len()
+                { fail compiler.BodyGap { reason: "SplitCert step op_map target out of range" } }
+                if step_ops.contains(okey) || !step_gen.insert(gkey) {
+                    fail compiler.BodyGap { reason: "duplicate step op_map entry" }
+                }
+                step_ops.insert(okey, (oe.gen_bb, oe.gen_ii))
+                let allow_st = staged_orig.contains(okey) || cap_plan.sync_sf_scope.contains(okey)
+                    || instruction_reads_reg_cell_arg(oinst.op, frame_plan)
+                verify_step_mapped_inst(
+                    mut hb, orig_m, orig, step, step_facts, frame_plan,
+                    step_rev, step_val, oinst, oe.gen_bb, oe.gen_ii, allow_st,
+                )?
+            }
+        }
+    }
+    let traps_depth = frame_plan.is_recursive_scc && frame_plan.exceeds_pinned_depth
+    let want_start: u64 = 0
+    if !cert.is_eager && !traps_depth {
+        want_start = verify_segment_op_order(orig, orig_cfg, susp_at, start_ops, .None, "start")?
+    }
+    if start_ops.len() != want_start {
+        fail compiler.BodyGap { reason: "unexpected extra start op_map entry" }
+    }
+    let want_step: u64 = if step_reach is .Some {
+        verify_segment_op_order(orig, orig_cfg, susp_at, step_ops, step_reach, "step")?
+    } else { 0 }
+    if step_ops.len() != want_step {
+        fail compiler.BodyGap { reason: "unexpected extra step op_map entry" }
+    }
+    OpCorrResult {
+        start_ops, step_ops, start_gen, step_gen,
+        step_locals: hb.local_slots, step_spilled_locals: hb.spilled_locals,
+    }
+}
+
+priv fn verify_segment_op_order(
+    orig: compiler.BirFunction, orig_cfg: CfgGraph, susp_at: Set<u64>,
+    ops: Map<u64, (u32, u32)>, step_reach: Option<StepReachability>, label: str,
+) -> u64 fails { compiler.BodyGap } {
+    let count: u64 = 0
+    for bi in 0..orig.blocks.len() {
+        if !orig_cfg.reachable[bi] { continue }
+        let seg: u64 = 0
+        let prev: Option<(u32, u32)> = .None
+        for ii in 0..orig.blocks[bi].insts.len() {
+            let k = (bi << 32) | ii
+            let need = match step_reach { .Some(sr) => sr.seg_reach[bi][seg], .None => true }
+            if need {
+                let (gb, gi) = ops.get_cloned(k) ?? fail compiler.BodyGap {
+                    reason: "missing orig op ($bi, $ii) in $label op_map",
+                }
+                if prev is .Some((pb, pi)) && (gb != pb || gi <= pi) {
+                    fail compiler.BodyGap {
+                        reason: "mapped $label op ($bi, $ii) out of segment order",
+                    }
+                }
+                prev = .Some((gb, gi))
+                count += 1
+            }
+            if susp_at.contains(k) {
+                seg += 1
+                prev = .None
+            }
+        }
+    }
+    count
+}
+
+priv fn index_cert_edges_by_bb(cert: SplitCert, unit: SplitUnitKind) -> (Map<u32, Vec<u64>>, u64) {
+    let out = Map.new<u32, Vec<u64>>()
+    let total: u64 = 0
+    for ei in 0..cert.edge_map.len() {
+        let ce = cert.edge_map[ei]
+        if ce.unit != unit { continue }
+        total += 1
+        let list = out.get_cloned(ce.orig_bb) ?? []
+        list.push(ei)
+        out.insert(ce.orig_bb, list)
+    }
+    (out, total)
+}
+
+priv fn verify_unit_forward_edges(
+    unit: SplitUnitKind, orig: compiler.BirFunction, need_bb: [bool],
+    gen: compiler.BirFunction, facts: UnitVerifyFacts, bmap: Map<u32, u32>,
+    val_map: Map<u32, u32>, cert: SplitCert, edge_by_bb: Map<u32, Vec<u64>>,
+    total_unit_edges: u64, ret_size: u64, mut accounted: EdgeSet,
+) fails { compiler.BodyGap } {
+    let matched = Set.new<u64>()
+    for bi in 0..orig.blocks.len() {
+        if !need_bb[bi] { continue }
+        let oblk = orig.blocks[bi]
+        let cands = edge_by_bb.get_cloned(oblk.id) ?? []
+        for oe in collect_terminator_edges(oblk.id, oblk.term) {
+            let found: Option<u64> = .None
+            for ei in cands {
+                let ce = cert.edge_map[ei]
+                if ce.label == oe.label && ce.orig_target == oe.target {
+                    if found is .Some {
+                        fail compiler.BodyGap { reason: "duplicate edge_map entry for ${oblk.id}" }
+                    }
+                    found = .Some(ei)
+                }
+            }
+            let ei = found ?? fail compiler.BodyGap {
+                reason: "missing edge_map entry for orig bb ${oblk.id}",
+            }
+            let _ = matched.insert(ei)
+            let ce = cert.edge_map[ei]
+            if ce.gen_label != oe.label {
+                fail compiler.BodyGap { reason: "edge_map label/polarity mismatch at ${oblk.id}" }
+            }
+            if ce.gen_bb.to_u64() >= gen.blocks.len() {
+                fail compiler.BodyGap { reason: "edge_map gen_bb out of range" }
+            }
+            if unit is .Step && (oe.label is .Return | .Interrupt) {
+                verify_step_exit_chain_edges(
+                    gen, facts, oblk.term, ce, val_map, ret_size, mut accounted,
+                )?
+                continue
+            }
+            let gterm = gen.blocks[ce.gen_bb.to_u64()].term
+            let want = LabeledEdge { from: ce.gen_bb, label: oe.label, target: ce.gen_target }
+            let has_want = for ge in collect_terminator_edges(ce.gen_bb, gterm) {
+                if ge == want { break true }
+            } else { false }
+            if !has_want {
+                fail compiler.BodyGap {
+                    reason: "generated terminator edge mismatch at bb ${ce.gen_bb}",
+                }
+            }
+            if oe.target is .Some(ot) {
+                let expected = bmap.get_cloned(ot) ?? fail compiler.BodyGap {
+                    reason: "missing block_map target for orig bb $ot",
+                }
+                if ce.gen_target != .Some(expected) {
+                    fail compiler.BodyGap {
+                        reason: "edge_map target mismatch for orig bb ${oblk.id} -> $ot",
+                    }
+                }
+            }
+            match (oblk.term, gterm) {
+                (.Branch { cond: oc, .. }, .Branch { cond: gc, .. }) =>
+                    if !register_matches_orig(val_map, gc, oc) {
+                        fail compiler.BodyGap { reason: "Branch condition operand mismatch" }
+                    }
+                (.Switch { discr: od, discr_ty: ot, .. },
+                 .Switch { discr: gd, discr_ty: gt, .. }) =>
+                    if ot != gt || !register_matches_orig(val_map, gd, od) {
+                        fail compiler.BodyGap { reason: "Switch discr operand mismatch" }
+                    }
+                (.Return { value: ov, .. }, .Return { value: gv, .. }) =>
+                    if !register_matches_orig(val_map, gv, ov) {
+                        fail compiler.BodyGap { reason: "Return value operand mismatch" }
+                    }
+                (.Trap { kind: ok_, .. }, .Trap { kind: gk, .. }) =>
+                    if !packed_equal(ok_, gk) {
+                        fail compiler.BodyGap { reason: "Trap kind mismatch" }
+                    }
+                _ => ()
+            }
+            insert_accounted_edge(mut accounted, want)
+        }
+    }
+    if matched.len() != total_unit_edges {
+        fail compiler.BodyGap { reason: "unmatched extra edge_map entry in SplitCert" }
+    }
+}
+
+priv fn build_value_index(
+    orig: compiler.BirFunction, start: compiler.BirFunction, step: compiler.BirFunction,
+    start_facts: UnitVerifyFacts, step_facts: UnitVerifyFacts,
+    frame_plan: FramePlan, cert: SplitCert,
+) -> (Map<u32, u32>, Map<u32, u32>) fails { compiler.BodyGap } {
+    let start_map = Map.new<u32, u32>()
+    let step_map = Map.new<u32, u32>()
+    for ve in cert.val_map {
+        if ve.orig_reg.to_u64() >= orig.reg_types.len() {
+            fail compiler.BodyGap { reason: "SplitCert val_map orig_reg out of range" }
+        }
+        let (unit, reg, is_reload, is_remat) = match ve.target {
+            .Reg { unit, reg } => (unit, reg, false, false)
+            .Reload { unit, reg, .. } => (unit, reg, true, false)
+            .RematTls { unit, reg, .. } => (unit, reg, false, true)
+            .FrameField => continue
+        }
+        let is_start = unit is .Start
+        let nregs = if is_start { start.reg_types.len() } else { step.reg_types.len() }
+        if reg.to_u64() >= nregs {
+            fail compiler.BodyGap { reason: "SplitCert val_map generated reg out of range" }
+        }
+        let gty = if is_start { start.reg_types[reg.to_u64()] }
+            else { step.reg_types[reg.to_u64()] }
+        if gty != orig.reg_types[ve.orig_reg.to_u64()] {
+            fail compiler.BodyGap { reason: "SplitCert val_map type mismatch for reg $reg" }
+        }
+        if is_remat {
+            let tr = if is_start { start_facts.tls[reg.to_u64()] }
+                else { step_facts.tls[reg.to_u64()] }
+            if !(tr is .BasePlusOffset) {
+                fail compiler.BodyGap { reason: "SplitCert RematTls reg is not TLS-derived" }
+            }
+            if ve.orig_reg.to_u64() < frame_plan.reg_field.len()
+                && frame_plan.reg_field[ve.orig_reg.to_u64()] is .Some
+            {
+                fail compiler.BodyGap { reason: "TLS-rematerialized reg has a FrameStruct field" }
+            }
+        }
+        if is_reload {
+            let dsite = if is_start { start_facts.defs[reg.to_u64()] }
+                else { step_facts.defs[reg.to_u64()] }
+            let .Some((db, di)) = dsite else {
+                fail compiler.BodyGap { reason: "SplitCert Reload reg $reg has no definition" }
+            }
+            let ok = if is_start {
+                start.blocks[db].insts[di].op
+                    is .LoadPlace | .TakeSlot | .Frame { step: .Load } | .Const
+            } else {
+                step.blocks[db].insts[di].op
+                    is .LoadPlace | .TakeSlot | .Frame { step: .Load } | .Const
+            }
+            if !ok {
+                fail compiler.BodyGap { reason: "SplitCert Reload reg is not from a load" }
+            }
+        }
+        match unit {
+            .Start => if start_map.get_cloned(reg) is .Some(prev) {
+                if prev != ve.orig_reg {
+                    fail compiler.BodyGap { reason: "SplitCert val_map aliases two orig regs" }
+                }
+            } else { start_map.insert(reg, ve.orig_reg) }
+            .Step => if step_map.get_cloned(reg) is .Some(prev) {
+                if prev != ve.orig_reg {
+                    fail compiler.BodyGap { reason: "SplitCert val_map aliases two orig regs" }
+                }
+            } else { step_map.insert(reg, ve.orig_reg) }
+        }
+    }
+    (start_map, step_map)
+}

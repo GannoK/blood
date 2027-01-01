@@ -270,6 +270,12 @@ pub enum RetAbi {
     Sret { ty: u32, size: u64, align: u64 }
 }
 
+/// Whether a function's pointer parameters may emit LLVM `noalias`, `readonly`, and `nocapture`.
+/// Stackless and `MayPark` functions use `FrameAliasable` because frame-backed storage may also be
+/// accessed through an independently reconstructed `Frame` address; disjoint `sret` is preserved.
+@derive(Eq, Copy)
+pub enum AliasContract { Standard, FrameAliasable }
+
 pub struct FnAbi {
     ret: RetAbi
     params: Vec<ParamAbi>
@@ -280,6 +286,8 @@ pub struct FnAbi {
     /// Whether the function checks a `requires` clause and so takes its caller's name and call
     /// site as two trailing arguments, which a failed check blames.
     caller_site: bool
+    /// Physical pointer-parameter aliasing contract (lives in `caller_site`'s tail padding).
+    pub alias_contract: AliasContract = .Standard
 }
 
 
@@ -1392,8 +1400,14 @@ pub fn for_function(m: BirModule, mut memo: AbiMemo, f: BirFunction) -> FnAbi {
     let ret: RetAbi = return_abi(m, mut memo, f.return_type)
     let params: Vec<ParamAbi> = Vec.with_capacity(f.params.len())
     for p in f.params { params.push(param_abi(m, mut memo, p.ty, p.convention)) }
-    let escape = param_escapes(m, mut memo, f, params)
     let caller_site = checks_requires(f)
+    if memo.callee_may_park.contains(f.def)
+        || (f.blocks.len() > 0 && (fn_has_stackless_ops(f) || calls_may_park(f, memo)))
+    {
+        let escape = Vec.filled(params.len(), PtrEscape.May)
+        return FnAbi { ret, params, escape, caller_site, alias_contract: .FrameAliasable }
+    }
+    let escape = param_escapes(m, mut memo, f, params)
     FnAbi { ret, params, caller_site, escape }
 }
 
@@ -1498,6 +1512,12 @@ priv fn body_captures_walk(m: BirModule, mut memo: AbiMemo, f: BirFunction, cach
         return CaptureOutcome.Captures
     }
     let def = f.def
+    if memo.callee_may_park.contains(def) {
+        if root_empty && cached_row is Option.Some(row) {
+            capture_memo_set(mut memo, m.functions.len(), row, CAPTURE_YES)
+        }
+        return CaptureOutcome.Captures
+    }
     if !root_empty && has_index(clean, def) { return CaptureOutcome.Clean { height: 0u8 } }
     if stack.len() >= CAPTURE_MAX_DEPTH { return CaptureOutcome.Depth }
     if find_u32(stack, def) is Option.Some(si) { return CaptureOutcome.Cycle { min: si.to_u8() } }
@@ -1518,6 +1538,10 @@ priv fn body_captures_walk(m: BirModule, mut memo: AbiMemo, f: BirFunction, cach
     }
     if !root_empty {
         for b in f.blocks {
+            if b.term is .Suspend {
+                let _ = stack.pop() ?? 0u32
+                return CaptureOutcome.Captures
+            }
             for inst in b.insts {
                 if op_hands_pointer_on(m, mut memo, f, inst.op, mut stack, mut clean) {
                     let _ = stack.pop() ?? 0u32
@@ -1531,6 +1555,13 @@ priv fn body_captures_walk(m: BirModule, mut memo: AbiMemo, f: BirFunction, cach
     }
     let max_child: u8 = 0u8
     for b in f.blocks {
+        if b.term is .Suspend {
+            let _ = stack.pop() ?? 0u32
+            if cached_row is Option.Some(row) {
+                capture_memo_set(mut memo, m.functions.len(), row, CAPTURE_YES)
+            }
+            return CaptureOutcome.Captures
+        }
         for inst in b.insts {
             match op_capture_outcome(m, mut memo, f, inst.op, mut stack, mut clean, true) {
                 CaptureOutcome.Clean { height } => if height > max_child { max_child = height }
@@ -1671,6 +1702,7 @@ priv fn scalar_call_nocapture(m: BirModule, f: BirFunction, dst: u32, args: Vec<
 priv fn op_capture_outcome(m: BirModule, mut memo: AbiMemo, f: BirFunction, op: BirOp, mut stack: Vec<u32>, mut clean: Vec<u32>, root_empty: bool) -> CaptureOutcome {
     match op {
         BirOp.Call { dst, callee, args } => {
+            if memo.callee_may_park.contains(callee) { return CaptureOutcome.Captures }
             if scalar_call_nocapture(m, f, dst, args) { return CaptureOutcome.Clean { height: 0u8 } }
             let row = fn_row(memo.functions, callee) ?? return CaptureOutcome.Captures
             let callee_fn = m.functions[row].function
@@ -1693,7 +1725,7 @@ priv fn op_capture_outcome(m: BirModule, mut memo: AbiMemo, f: BirFunction, op: 
         BirOp.BufSet { elem, .. } | BirOp.BufPush { elem, .. } | BirOp.BufPushWithinCap { elem, .. } | BirOp.BufFilled { elem, .. } => bool_capture(reg_carries_pointer(m, mut memo, f, elem))
         BirOp.ArenaAllocSlice { init, .. } => bool_capture(reg_carries_pointer(m, mut memo, f, init))
         BirOp.BufCopyBytes { .. } | BirOp.RtMemcpy { .. } | BirOp.RtMemmove { .. }
-        | BirOp.Fork { .. } => CaptureOutcome.Captures
+        | BirOp.Fork { .. } | BirOp.Frame { .. } => CaptureOutcome.Captures
         BirOp.RtStoreU8 { val, .. } | BirOp.RtStoreU64 { val, .. } | BirOp.RtAtomicStoreU64 { val, .. } => bool_capture(reg_carries_pointer(m, mut memo, f, val))
         BirOp.RtStateSet { val, .. } | BirOp.CellStore { val, .. } | .VolatileStore { val, .. } | BirOp.AtomicStore { val, .. }
         | BirOp.AtomicRmw { val, .. } | BirOp.AtomicCmpXchg { desired: val, .. } | BirOp.StoreLe { value: val, .. } => bool_capture(reg_carries_pointer(m, mut memo, f, val))
@@ -1785,16 +1817,91 @@ priv fn ty_carries_ptr(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
 }
 
 
-/// `for_function` of the callee `key` names (`f`), worked out once per memo for all its call sites.
-pub fn callee_abi(m: BirModule, mut memo: AbiMemo, key: u32, f: BirFunction) -> FnAbi {
-    match memo.fn_abis.lookup(key) {
-        Option.Some(value) => value
-        Option.None => {
-            let abi = for_function(m, mut memo, f)
-            memo.fn_abis.insert(key, abi.clone())
-            abi
+/// Whether `f` contains any post-verify stackless `BirOp.Frame` or `BirTerminator.Suspend`.
+pub fn fn_has_stackless_ops(f: BirFunction) -> bool {
+    for b in f.blocks {
+        if b.term is .Suspend { return true }
+        for inst in b.insts {
+            if inst.op is .Frame { return true }
         }
     }
+    false
+}
+
+/// Whether `f` directly calls any callee already marked in `memo.callee_may_park`.
+/// Skips scanning when empty; callers (e.g. `llvm_unit.blood`) still check `fn_has_stackless_ops`.
+pub fn calls_may_park(f: BirFunction, memo: AbiMemo) -> bool {
+    if memo.callee_may_park.is_empty() { return false }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is .Call { callee, .. } && memo.callee_may_park.contains(callee) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn abi_has_nocapture(abi: FnAbi) -> bool {
+    for esc in abi.escape {
+        if esc is .Cannot { return true }
+    }
+    false
+}
+
+/// Evicts `def`'s cached `FnAbi`, `callee_nocapture` proof, and `body_captures` entry. When `def`
+/// previously held a clean capture proof, also clears `fn_abis`, `callee_nocapture`, and
+/// `body_captures` so transitive `A -> B -> C` cached proofs cannot survive the eviction boundary.
+pub fn evict_callee_nocapture(mut memo: AbiMemo, def: u32) {
+    let had_clean_abi = match memo.fn_abis.remove(def) {
+        .Some(abi) => abi_has_nocapture(abi)
+        .None => false
+    }
+    let had_nc = memo.callee_nocapture.remove(def)
+    let had_clean_body = false
+    if memo.body_captures.len() > 0 {
+        if fn_row(memo.functions, def) is .Some(row) && row < memo.body_captures.len() {
+            let tag = memo.body_captures.get(row)
+            if tag != 0u8 && tag != CAPTURE_YES {
+                had_clean_body = true
+            } else if tag != 0u8 {
+                memo.body_captures.set(row, 0u8)
+            }
+        }
+    }
+    if had_clean_abi || had_nc || had_clean_body {
+        memo.fn_abis = Map.new<u32, FnAbi>()
+        memo.callee_nocapture = Set.new<u32>()
+        if memo.body_captures.len() > 0 {
+            memo.body_captures = LazyBuf.new()
+        }
+    }
+}
+
+/// Marks `def` as stackless / `MayPark` and evicts any prior capture proof and its transitive
+/// dependents so `def` is never seeded `PtrEscape.Cannot` and renders as `FrameAliasable`.
+pub fn mark_callee_may_park(mut memo: AbiMemo, def: u32) {
+    let inserted = memo.callee_may_park.insert(def)
+    evict_callee_nocapture(mut memo, def)
+    if inserted {
+        // A cached caller of a scalar-only or previously uncached `def` may still hold
+        // `AliasContract.Standard` or a clean capture proof even when `def` had none.
+        if !memo.fn_abis.is_empty() { memo.fn_abis = Map.new<u32, FnAbi>() }
+        if !memo.callee_nocapture.is_empty() { memo.callee_nocapture = Set.new<u32>() }
+        if memo.body_captures.len() > 0 { memo.body_captures = LazyBuf.new() }
+    }
+}
+
+/// `for_function` of the callee `key` names (`f`), worked out once per memo for all its call sites.
+pub fn callee_abi(m: BirModule, mut memo: AbiMemo, key: u32, f: BirFunction) -> FnAbi {
+    if memo.fn_abis.lookup(key) is .Some(value) { return value }
+    let abi = for_function(m, mut memo, f)
+    if key != f.def && memo.callee_may_park.contains(key) {
+        abi.escape = Vec.filled(abi.params.len(), PtrEscape.May)
+        abi.alias_contract = .FrameAliasable
+    }
+    memo.fn_abis.insert(key, abi.clone())
+    abi
 }
 
 /// The ABI a stored `fn` value's explicit `params -> ret` signature is called with: each parameter

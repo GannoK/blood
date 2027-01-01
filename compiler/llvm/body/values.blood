@@ -1010,11 +1010,11 @@ pub fn is_task_packet_dst(m: BirModule, ty: u32, ncaps: u64) -> bool {
 /// payload size and wrapped-header overflow check lives here, used by [[task_packet_plan]] and
 /// closure validation alike.
 pub struct TaskPacketLayout {
-    pay_size: u64, align: u64, needs_freeze: bool, caps: Vec<TaskCapLayout>
+    pub pay_size: u64, pub align: u64, pub needs_freeze: bool, pub caps: Vec<TaskCapLayout>
 }
 
 pub struct TaskCapLayout {
-    at: u64, size: u64, kind: TaskCapLayoutKind
+    pub at: u64, pub size: u64, pub kind: TaskCapLayoutKind
 }
 
 pub enum TaskCapLayoutKind {
@@ -1025,6 +1025,98 @@ pub enum TaskCapLayoutKind {
     Str
     Plain { size: u64, align: u64, pkt_align: u64 }
     Ptr
+}
+
+/// Single source of truth classifying one `|| -> ()` task-packet capture parameter into all seven
+/// [[TaskCapLayoutKind]] modes (including `Str` -> [[TaskCapKind.ByValStr]] and over-aligned
+/// `Plain` -> [[TaskCapKind.ByValPlain]]). Shared by LLVM, direct `asm`, and stackless frame
+/// layout/splitting using only `AbiMemo`.
+pub fn task_packet_cap_kind(
+    m: BirModule,
+    mut abi: AbiMemo,
+    p: BirParam,
+    pa: ParamAbi,
+) -> TaskCapLayoutKind {
+    if p.convention is ParamConvention.Inout { return TaskCapLayoutKind.Ptr }
+    let is_b32 = abi.ptr is PtrWidth.B32
+    match pa {
+        ParamAbi.Scalar { value: av } => {
+            let sa = type_size_align(m, mut abi, p.ty)
+            let al = if sa.align > 0 { sa.align } else { 1u64 }
+            TaskCapLayoutKind.Scalar { lty: llvm_value_ty(av), ty: p.ty, align: al }
+        }
+        ParamAbi.Coerced => TaskCapLayoutKind.Coerced
+        ParamAbi.UnpackedSlice { .. } => TaskCapLayoutKind.Slice
+        ParamAbi.RefPtr { via: RefVia.ThinView, .. } => TaskCapLayoutKind.ThinPtr
+        ParamAbi.RefPtr { via: RefVia.Place, access: RefAccess.Read, .. } => {
+            let tu = p.ty.to_u64()
+            if tu < m.types.len() && m.types[tu] is BirTypeNode.Str {
+                TaskCapLayoutKind.Str
+            } else if !owns_buf(m, p.ty, mut abi) && !interior_mut(m, mut abi, p.ty) {
+                let sa = type_size_align(m, mut abi, p.ty)
+                // Any size & alignment: a pointer to the caller's slot would alias one stack
+                // slot every iteration of `for job in jobs { fork { ... } }` overwrites.
+                // Cap packet field alignment to what `malloc` guarantees (`16` B64, `8` B32)
+                // and copy wider types (`simd` 32/64, `@align(32+)`) in the thunk entry.
+                if sa.size > 0 && sa.align > 0 {
+                    let max_direct: u64 = if is_b32 { 8u64 } else { 16u64 }
+                    let pkt_align: u64 = if sa.align > max_direct { max_direct } else { sa.align }
+                    TaskCapLayoutKind.Plain { size: sa.size, align: sa.align, pkt_align }
+                } else {
+                    TaskCapLayoutKind.Ptr
+                }
+            } else {
+                TaskCapLayoutKind.Ptr
+            }
+        }
+        _ => TaskCapLayoutKind.Ptr
+    }
+}
+
+/// Whether the pointer handed to a task-packet closure body for `kind` / `pa` addresses ephemeral
+/// `JobEnv`/`heap_env` or thunk-entry `alloca` storage (`ByValStr`, `ByValPlain`, or `ByPtr` with
+/// `AggregateByMovePtr`), and therefore must never be retained across a stackless `Suspend`.
+@inline
+pub fn TaskCapLayoutKind.is_ephemeral(kind: TaskCapLayoutKind, pa: ParamAbi) -> bool {
+    match kind {
+        TaskCapLayoutKind.Str | TaskCapLayoutKind.Plain { .. } => true
+        TaskCapLayoutKind.Ptr => pa is ParamAbi.AggregateByMovePtr { .. }
+        TaskCapLayoutKind.Scalar { .. } | TaskCapLayoutKind.Coerced
+        | TaskCapLayoutKind.Slice | TaskCapLayoutKind.ThinPtr => false
+    }
+}
+
+/// Lowers a [[TaskCapLayoutKind]] to its LLVM [[TaskCapKind]] and payload-field IR type string.
+pub fn TaskCapLayoutKind.to_cap_kind(
+    move kind: TaskCapLayoutKind,
+    m: BirModule,
+    mut memo: EmitMemo,
+) -> (TaskCapKind, str) {
+    match move kind {
+        TaskCapLayoutKind.Scalar { lty, ty, align } => {
+            let mty = mem_ty(m, mut memo, ty)
+            let field_ty = mty.clone()
+            (TaskCapKind.ByValScalar { lty, mty, align }, field_ty)
+        }
+        TaskCapLayoutKind.Coerced => (TaskCapKind.ByValCoerced, "{ i64, i64 }")
+        TaskCapLayoutKind.Slice => (TaskCapKind.ByValSlice, "{ ptr, i64 }")
+        TaskCapLayoutKind.ThinPtr => (TaskCapKind.ByValThinPtr, "ptr")
+        TaskCapLayoutKind.Str => (TaskCapKind.ByValStr, str_handle_ty(memo.abi.ptr))
+        TaskCapLayoutKind.Plain { size, align, pkt_align } =>
+            (TaskCapKind.ByValPlain { size, align, pkt_align }, "[${size} x i8]")
+        TaskCapLayoutKind.Ptr => (TaskCapKind.ByPtr, "ptr")
+    }
+}
+
+/// [[TaskCapLayoutKind.is_ephemeral]] for an already-lowered [[TaskCapKind]].
+@inline
+pub fn TaskCapKind.is_ephemeral(kind: TaskCapKind, pa: ParamAbi) -> bool {
+    match kind {
+        TaskCapKind.ByValStr | TaskCapKind.ByValPlain { .. } => true
+        TaskCapKind.ByPtr => pa is ParamAbi.AggregateByMovePtr { .. }
+        TaskCapKind.ByValScalar { .. } | TaskCapKind.ByValCoerced
+        | TaskCapKind.ByValSlice | TaskCapKind.ByValThinPtr => false
+    }
 }
 
 /// Charges one thunk-entry scratch `alloca` (for over-aligned `ByValPlain` copies or
@@ -1058,55 +1150,52 @@ pub fn plan_task_packet_layout(m: BirModule, mut abi: AbiMemo, f: BirFunction, f
     for i in 0..ncaps {
         let p = f.params[np + i]
         let pa = f_abi.params[np + i]
-        let (kind, fsz, fal, field_pad): (TaskCapLayoutKind, u64, u64, bool) = if p.convention is ParamConvention.Inout {
-            (TaskCapLayoutKind.Ptr, pb, pb, false)
-        } else {
-            match pa {
-                ParamAbi.Scalar { value: av } => {
-                    let sa = type_size_align(m, mut abi, p.ty)
-                    let al = if sa.align > 0 { sa.align } else { 1u64 }
-                    let pad = ty_may_have_padding(m, mut abi, p.ty, 0) || ty_contains_union(m, abi, p.ty, 0)
-                    (TaskCapLayoutKind.Scalar { lty: llvm_value_ty(av), ty: p.ty, align: al }, sa.size, al, pad)
+        let kind = task_packet_cap_kind(m, mut abi, p, pa)
+        let (fsz, fal, field_pad): (u64, u64, bool) = match kind {
+            TaskCapLayoutKind.Scalar { align, .. } => {
+                let sa = type_size_align(m, mut abi, p.ty)
+                let pad = ty_may_have_padding(m, mut abi, p.ty, 0)
+                    || ty_contains_union(m, abi, p.ty, 0)
+                (sa.size, align, pad)
+            }
+            TaskCapLayoutKind.Coerced => {
+                let sa = type_size_align(m, mut abi, p.ty)
+                let pad = sa.size != 16u64
+                    || ty_may_have_padding(m, mut abi, p.ty, 0)
+                    || ty_contains_union(m, abi, p.ty, 0)
+                (16u64, 8u64, pad)
+            }
+            TaskCapLayoutKind.Slice => (16u64, 8u64, is_b32)
+            TaskCapLayoutKind.ThinPtr => (pb, pb, false)
+            TaskCapLayoutKind.Str => (24u64, 8u64, is_b32)
+            TaskCapLayoutKind.Plain { size, align, pkt_align } => {
+                if align > pkt_align {
+                    packet_charge_thunk(
+                        mut thunk_bytes, mut thunk_align,
+                        mut thunk_overflow, mut thunk_align_over, size, align,
+                    )
                 }
-                ParamAbi.Coerced => {
-                    let sa = type_size_align(m, mut abi, p.ty)
-                    let pad = sa.size != 16u64 || ty_may_have_padding(m, mut abi, p.ty, 0) || ty_contains_union(m, abi, p.ty, 0)
-                    (TaskCapLayoutKind.Coerced, 16u64, 8u64, pad)
-                }
-                ParamAbi.UnpackedSlice { .. } => (TaskCapLayoutKind.Slice, 16u64, 8u64, is_b32)
-                ParamAbi.RefPtr { via: RefVia.ThinView, .. } => (TaskCapLayoutKind.ThinPtr, pb, pb, false)
-                ParamAbi.RefPtr { via: RefVia.Place, access: RefAccess.Read, .. } => {
-                    if m.types[p.ty.to_u64()] is BirTypeNode.Str {
-                        (TaskCapLayoutKind.Str, 24u64, 8u64, is_b32)
-                    } else if !owns_buf(m, p.ty, mut abi) && !interior_mut(m, mut abi, p.ty) {
-                        let sa = type_size_align(m, mut abi, p.ty)
-                        // Any size & alignment: a pointer to the caller's slot would alias one stack
-                        // slot every iteration of `for job in jobs { fork { ... } }` overwrites.
-                        // Cap packet field alignment to what `malloc` guarantees (`16` B64, `8` B32)
-                        // and copy wider types (`simd` 32/64, `@align(32+)`) in the thunk entry.
-                        if sa.size > 0 && sa.align > 0 {
-                            let max_direct: u64 = if is_b32 { 8u64 } else { 16u64 }
-                            let pkt_align: u64 = if sa.align > max_direct { max_direct } else { sa.align }
-                            if sa.align > pkt_align {
-                                packet_charge_thunk(mut thunk_bytes, mut thunk_align, mut thunk_overflow, mut thunk_align_over, sa.size, sa.align)
-                            }
-                            let pad = ty_may_have_padding(m, mut abi, p.ty, 0) || ty_contains_union(m, abi, p.ty, 0)
-                            (TaskCapLayoutKind.Plain { size: sa.size, align: sa.align, pkt_align }, sa.size, pkt_align, pad)
-                        } else { (TaskCapLayoutKind.Ptr, pb, pb, false) }
-                    } else { (TaskCapLayoutKind.Ptr, pb, pb, false) }
-                }
-                ParamAbi.AggregateByMovePtr { size: pa_size, align: pa_align, .. } => {
+                let pad = ty_may_have_padding(m, mut abi, p.ty, 0)
+                    || ty_contains_union(m, abi, p.ty, 0)
+                (size, pkt_align, pad)
+            }
+            TaskCapLayoutKind.Ptr => {
+                if !(p.convention is ParamConvention.Inout)
+                    && pa is ParamAbi.AggregateByMovePtr { size: pa_size, align: pa_align, .. }
+                {
                     match type_layout(m, mut abi, p.ty) {
                         Option.Some(l) => {
                             let ts = if l.size > pa_size { l.size } else { pa_size }
                             let ta = if l.align > pa_align { l.align } else { pa_align }
-                            packet_charge_thunk(mut thunk_bytes, mut thunk_align, mut thunk_overflow, mut thunk_align_over, ts, ta)
+                            packet_charge_thunk(
+                                mut thunk_bytes, mut thunk_align,
+                                mut thunk_overflow, mut thunk_align_over, ts, ta,
+                            )
                         }
                         Option.None => { thunk_overflow = true }
                     }
-                    (TaskCapLayoutKind.Ptr, pb, pb, false)
                 }
-                _ => (TaskCapLayoutKind.Ptr, pb, pb, false)
+                (pb, pb, false)
             }
         }
         if field_pad { needs_freeze = true }
@@ -1167,18 +1256,8 @@ pub fn task_packet_plan(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: F
         let size = cap.size
         if at > last { inner.push("[${at - last} x i8]") }
         slots.push(inner.len())
-        let kind: TaskCapKind = match cap.kind {
-            TaskCapLayoutKind.Scalar { lty, ty, align } => {
-                inner.push(mem_ty(m, mut memo, ty))
-                TaskCapKind.ByValScalar { lty, mty: mem_ty(m, mut memo, ty), align }
-            }
-            TaskCapLayoutKind.Coerced => { inner.push("{ i64, i64 }"); TaskCapKind.ByValCoerced }
-            TaskCapLayoutKind.Slice => { inner.push("{ ptr, i64 }"); TaskCapKind.ByValSlice }
-            TaskCapLayoutKind.ThinPtr => { inner.push("ptr"); TaskCapKind.ByValThinPtr }
-            TaskCapLayoutKind.Str => { inner.push(str_handle_ty(memo.abi.ptr)); TaskCapKind.ByValStr }
-            TaskCapLayoutKind.Plain { size, align, pkt_align } => { inner.push("[${size} x i8]"); TaskCapKind.ByValPlain { size, align, pkt_align } }
-            TaskCapLayoutKind.Ptr => { inner.push("ptr"); TaskCapKind.ByPtr }
-        }
+        let (kind, field_ty) = TaskCapLayoutKind.to_cap_kind(move cap.kind, m, mut memo)
+        inner.push(field_ty)
         kinds.push(kind)
         last = at + size
     }

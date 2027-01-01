@@ -1,0 +1,997 @@
+/// Part 7 `ForkProtocol` state-machine verifier, post-`Publish` `TaskBox` alias ban,
+/// `cap_drop_T` helper unit verification, synthesized-op provenance checks, and `park_k`
+/// every-path save verification.
+namespace blood.emit
+
+@derive(Eq)
+priv struct ForkFlowState {
+    /// 3-bit set: 1 = phase 0 (entry), 2 = phase 1 (after ReadToken), 4 = phase 2 (after Publish).
+    priv phase_mask: u8,
+    priv span: ForkSpanPhase,
+    /// Sorted active unsealed `(orig_ticket_reg, state)` where `1 = Open`, `2 = SinkCalled`.
+    priv tickets: Vec<(u32, u8)>,
+}
+
+priv fn propagate_ticket_origins(
+    f: compiler.BirFunction, fp_offs: [Option<u64>], ps: Option<u32>,
+    val_map: Option<Map<u32, u32>>, orig_treg: [Option<u32>],
+) -> Vec<Option<u32>> {
+    let nr = f.reg_types.len()
+    let ns = f.slots.len()
+    let treg: Vec<Option<u32>> = Vec.filled(nr, .None)
+    let tslot: Vec<Option<u32>> = Vec.filled(ns, .None)
+    let toff = Map.new<u64, u32>()
+    let tsfi = Map.new<u64, u32>()
+    if val_map is .Some(vm) {
+        for r in 0..nr {
+            if vm.get_cloned(r.to_u32()) is .Some(or_) && or_.to_u64() < orig_treg.len() {
+                treg[r] = orig_treg[or_.to_u64()]
+            }
+        }
+    }
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst.op is .Fork { step: .Open { dst, .. } } {
+                let tid = match val_map { .Some(vm) => vm.get_cloned(dst) ?? dst, .None => dst }
+                treg[dst.to_u64()] = .Some(tid)
+            }
+        }
+    }
+    let grew = true
+    while grew {
+        grew = false
+        for blk in f.blocks {
+            for inst in blk.insts {
+                match inst.op {
+                    .Copy { dst, src }
+                        if treg[dst.to_u64()] is .None && treg[src.to_u64()] is .Some =>
+                    {
+                        treg[dst.to_u64()] = treg[src.to_u64()]
+                        grew = true
+                    }
+                    .StorePlace { place, src } => if treg[src.to_u64()] is .Some(tid) {
+                        if place.projections.len() == 0 && tslot[place.root.to_u64()] is .None {
+                            tslot[place.root.to_u64()] = .Some(tid)
+                            grew = true
+                        } else if ps == .Some(place.root) && place.projections.len() == 2
+                            && place.projections[1] is .Field { field_idx, .. }
+                            && !tsfi.contains(field_idx)
+                        {
+                            tsfi.insert(field_idx, tid)
+                            grew = true
+                        }
+                    }
+                    .LoadPlace { dst, place } if treg[dst.to_u64()] is .None => {
+                        let hit: Option<u32> = if place.projections.len() == 0 {
+                            tslot[place.root.to_u64()]
+                        } else if ps == .Some(place.root) && place.projections.len() == 2
+                            && place.projections[1] is .Field { field_idx, .. }
+                        { tsfi.get_cloned(field_idx) } else { .None }
+                        if hit is .Some {
+                            treg[dst.to_u64()] = hit
+                            grew = true
+                        }
+                    }
+                    .TakeSlot { dst, slot }
+                        if treg[dst.to_u64()] is .None && tslot[slot.to_u64()] is .Some =>
+                    {
+                        treg[dst.to_u64()] = tslot[slot.to_u64()]
+                        grew = true
+                    }
+                    .Frame { step: .Store { addr, val, .. } } => {
+                        if treg[val.to_u64()] is .Some(tid) && addr.to_u64() < fp_offs.len()
+                            && fp_offs[addr.to_u64()] is .Some(off) && !toff.contains(off)
+                        {
+                            toff.insert(off, tid)
+                            grew = true
+                        }
+                    }
+                    .Frame { step: .Load { dst, addr, .. } } => {
+                        if treg[dst.to_u64()] is .None && addr.to_u64() < fp_offs.len()
+                            && fp_offs[addr.to_u64()] is .Some(off)
+                            && toff.get_cloned(off) is .Some(tid)
+                        {
+                            treg[dst.to_u64()] = .Some(tid)
+                            grew = true
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    treg
+}
+
+priv fn advance_fork_flow_state(
+    m: compiler.BirModule, fn_index: Map<u32, u64>, f: compiler.BirFunction,
+    worker: bool, treg: [Option<u32>], mut st: ForkFlowState,
+    op: compiler.BirOp, label: str,
+) fails { compiler.BodyGap } {
+    match op {
+        .Fork { step: .ReadToken } => {
+            if !worker { fail compiler.BodyGap { reason: "$label Fork.ReadToken outside Worker" } }
+            if (st.phase_mask & 4u8) != 0 {
+                fail compiler.BodyGap { reason: "$label post-Publish Fork.ReadToken" }
+            }
+            if st.phase_mask != 1u8 {
+                fail compiler.BodyGap { reason: "$label duplicate Fork.ReadToken" }
+            }
+            st.phase_mask = 2u8
+        }
+        .Fork { step: .Publish } => {
+            if !worker { fail compiler.BodyGap { reason: "$label Fork.Publish outside Worker" } }
+            if (st.phase_mask & 4u8) != 0 {
+                fail compiler.BodyGap { reason: "$label duplicate Fork.Publish" }
+            }
+            if st.phase_mask != 2u8 {
+                fail compiler.BodyGap { reason: "$label Fork.Publish before Fork.ReadToken" }
+            }
+            st.phase_mask = 4u8
+        }
+        .Fork { step: .Open { dst, .. } } => {
+            let tid = treg[dst.to_u64()] ?? dst
+            for (et, _) in st.tickets {
+                if et == tid {
+                    fail compiler.BodyGap { reason: "$label unsealed Fork.Open ticket $tid reused" }
+                }
+            }
+            st.tickets.push((tid, 1u8))
+            st.tickets.sort_by(|a: (u32, u8), b: (u32, u8)| -> Ordering { a.0.cmp(b.0) })
+            st.span = .Open
+        }
+        .Call { callee, .. } if st.tickets.len() > 0
+            && callee_is_fork_sink(m, fn_index, f, callee) =>
+        {
+            for i in 0..st.tickets.len() {
+                if st.tickets[i].1 == 1u8 {
+                    st.tickets[i] = (st.tickets[i].0, 2u8)
+                    st.span = .SinkCalled
+                    break
+                }
+            }
+        }
+        .Fork { step: .Seal { ticket, .. } } => {
+            let tid = treg[ticket.to_u64()] ?? ticket
+            let pos: Option<u64> = for i in 0..st.tickets.len() {
+                if st.tickets[i].0 == tid { break .Some(i) }
+            } else { .None }
+            let pi = pos ?? fail compiler.BodyGap {
+                reason: "$label Fork.Seal without open ticket $tid",
+            }
+            if st.tickets[pi].1 != 2u8 {
+                fail compiler.BodyGap {
+                    reason: "$label Fork.Seal before sink call for ticket $tid",
+                }
+            }
+            let kept: Vec<(u32, u8)> = []
+            let any_open = false
+            for i in 0..st.tickets.len() {
+                if i == pi { continue }
+                if st.tickets[i].1 == 1u8 { any_open = true }
+                kept.push(st.tickets[i])
+            }
+            st.tickets = kept
+            st.span = if st.tickets.len() == 0 { .Sealed }
+                else if any_open { .Open } else { .SinkCalled }
+        }
+        _ => ()
+    }
+}
+
+priv fn propagate_cell_aliases(
+    orig: compiler.BirFunction, f: compiler.BirFunction, fp_offs: [Option<u64>],
+    plan: FramePlan, ps: Option<u32>, is_step: bool,
+) -> (Vec<bool>, Vec<bool>, Set<u64>, Set<u64>) {
+    let nr = f.reg_types.len()
+    let ns = f.slots.len()
+    let creg = Vec.filled(nr, false)
+    let cslot = Vec.filled(ns, false)
+    let coff = Set.new<u64>()
+    let csfi = Set.new<u64>()
+    if orig.fork_role is .Worker && orig.params.len() > 0 {
+        let s0 = orig.params[0].slot
+        if !is_step && s0.to_u64() < ns { cslot[s0.to_u64()] = true }
+        if plan.slot_field(s0) is .Some(fi) {
+            let fld = plan.fields[fi.to_u64()]
+            let _ = coff.insert(fld.offset)
+            let _ = csfi.insert(fld.struct_field_idx.to_u64())
+        }
+    }
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst.op is .Fork { step: .ReadToken { cell, .. } | .Publish { cell, .. } } {
+                creg[cell.to_u64()] = true
+            }
+        }
+    }
+    let grew = true
+    while grew {
+        grew = false
+        for blk in f.blocks {
+            for inst in blk.insts {
+                let mark_r: Option<u32> = match inst.op {
+                    .Copy { dst, src } | .Cast { dst, src, .. } | .BlackBox { dst, src, .. }
+                    | .ExtractField { dst, base: src, .. } | .ExtractEnumField { dst, src, .. }
+                    | .RtSlicePtr { dst, src } | .Frame { step: .AddrAsMut { dst, addr: src } } =>
+                        if creg[src.to_u64()] { .Some(dst) } else { .None }
+                    .Unary { dst, op, src, .. } =>
+                        if !(op is .BoolNot) && creg[src.to_u64()] { .Some(dst) } else { .None }
+                    .Binary { dst, op, lhs, rhs, .. } =>
+                        if !binop_is_comparison(op) && (creg[lhs.to_u64()] || creg[rhs.to_u64()]) {
+                            .Some(dst)
+                        } else { .None }
+                    .MakeStruct { dst, fields, .. } | .MakeEnum { dst, fields, .. }
+                    | .MakeTuple { dst, elems: fields, .. } =>
+                        if for x in fields { if creg[x.to_u64()] { break true } } else { false } {
+                            .Some(dst)
+                        } else { .None }
+                    .LoadPlace { dst, place } | .AtomicAddr { dst, place }
+                    | .LendPlace { dst, place } =>
+                        if place_touches_cell_set(place, cslot.view_of(), ps, csfi) {
+                            .Some(dst)
+                        } else { .None }
+                    .RtBindBorrow { dst, place, src } =>
+                        if creg[src.to_u64()]
+                            || place_touches_cell_set(place, cslot.view_of(), ps, csfi)
+                        { .Some(dst) } else { .None }
+                    .RtSliceFromParts { dst, data, .. } =>
+                        if creg[data.to_u64()] { .Some(dst) } else { .None }
+                    .TakeSlot { dst, slot } =>
+                        if cslot[slot.to_u64()] { .Some(dst) } else { .None }
+                    .Frame { step: .Load { dst, addr, .. } } =>
+                        if fp_offs[addr.to_u64()] is .Some(o) && coff.contains(o) {
+                            .Some(dst)
+                        } else { .None }
+                    .StorePlace { place, src } if creg[src.to_u64()] => {
+                        if ps == .Some(place.root) && place.projections.len() >= 2
+                            && place.projections[1] is .Field { field_idx, .. }
+                        {
+                            if csfi.insert(field_idx) { grew = true }
+                        } else if !cslot[place.root.to_u64()] {
+                            cslot[place.root.to_u64()] = true
+                            grew = true
+                        }
+                        .None
+                    }
+                    .Frame { step: .Store { addr, val, .. } } if creg[val.to_u64()] => {
+                        if fp_offs[addr.to_u64()] is .Some(o) && coff.insert(o) { grew = true }
+                        .None
+                    }
+                    _ => .None
+                }
+                if mark_r is .Some(d) && !creg[d.to_u64()] {
+                    creg[d.to_u64()] = true
+                    grew = true
+                }
+            }
+        }
+    }
+    (creg, cslot, coff, csfi)
+}
+
+@inline
+priv fn place_touches_cell_set(
+    place: compiler.BirPlace, cslot: [bool], ps: Option<u32>, csfi: Set<u64>,
+) -> bool {
+    (ps != .Some(place.root) && cslot[place.root.to_u64()])
+        || (ps == .Some(place.root) && place.projections.len() >= 2
+            && place.projections[1] is .Field { field_idx, .. } && csfi.contains(field_idx))
+}
+
+/// Computes exact bounded `ForkFlowState` at each `live.sites[si]` on `orig`.
+priv fn compute_orig_fork_flow(
+    m: compiler.BirModule, fn_index: Map<u32, u64>,
+    f: compiler.BirFunction, live: SuspendLiveness,
+) -> (Vec<ForkFlowState>, Vec<Option<u32>>) fails { compiler.BodyGap } {
+    let nb = f.blocks.len()
+    let worker = f.fork_role is .Worker
+    let treg = propagate_ticket_origins(f, [], .None, .None, [])
+    let init = ForkFlowState { phase_mask: 1u8, span: .None, tickets: [] }
+    let entry: Vec<Option<ForkFlowState>> = Vec.filled(nb, .None)
+    let id_to_idx = Map.with_capacity<u32, u64>(nb)
+    for bi in 0..nb { id_to_idx.insert(f.blocks[bi].id, bi) }
+    let work: Vec<u64> = []
+    if nb > 0 && live.reachable_blocks[0] {
+        entry[0] = .Some(init.clone())
+        work.push(0)
+    }
+    let succs: Vec<u32> = []
+    while work.len() > 0 {
+        let bi = work.pop() ?? break
+        let .Some(s0) = entry[bi] else { continue }
+        let st = s0.clone()
+        for inst in f.blocks[bi].insts {
+            advance_fork_flow_state(
+                m, fn_index, f, worker, treg.view_of(), mut st, inst.op, "orig",
+            )?
+        }
+        succs.clear()
+        compiler.term_push_succs(f.blocks[bi].term, mut succs)
+        for sid in succs {
+            let .Some(si) = id_to_idx.get_cloned(sid) else { continue }
+            if !live.reachable_blocks[si] { continue }
+            match entry[si] {
+                .None => {
+                    entry[si] = .Some(st.clone())
+                    work.push(si)
+                }
+                .Some(prev) => {
+                    if prev.tickets != st.tickets {
+                        fail compiler.BodyGap { reason: "orig incompatible Fork ticket join" }
+                    }
+                    let next = ForkFlowState {
+                        phase_mask: prev.phase_mask | st.phase_mask,
+                        span: merge_fork_span_phase(prev.span, st.span),
+                        tickets: prev.tickets.clone(),
+                    }
+                    if next != prev {
+                        entry[si] = .Some(next)
+                        work.push(si)
+                    }
+                }
+            }
+        }
+    }
+    let out = Vec.filled(live.sites.len(), init)
+    let by_bb: Vec<Vec<u64>> = Vec.filled(nb, [])
+    for si in 0..live.sites.len() {
+        let bi = live.sites[si].bb_idx.to_u64()
+        if bi < nb { by_bb[bi].push(si) }
+    }
+    for bi in 0..nb {
+        if by_bb[bi].len() == 0 { continue }
+        let .Some(s0) = entry[bi] else { continue }
+        let list = by_bb[bi].clone()
+        list.sort_by(|a: u64, b: u64| -> Ordering {
+            live.sites[a].inst_idx.cmp(live.sites[b].inst_idx)
+        })
+        let st = s0.clone()
+        let cur: u64 = 0
+        for ii in 0..f.blocks[bi].insts.len() {
+            while cur < list.len() && live.sites[list[cur]].inst_idx.to_u64() == ii {
+                out[list[cur]] = st.clone()
+                cur += 1
+            }
+            if cur >= list.len() { break }
+            advance_fork_flow_state(
+                m, fn_index, f, worker, treg.view_of(), mut st, f.blocks[bi].insts[ii].op, "orig",
+            )?
+        }
+    }
+    (out, treg)
+}
+
+/// Part 7: `ForkProtocol` state machine (worker `0 -> 1 -> 2`, `Open -> SinkCalled -> Seal` with
+/// ticket IDs, bounded exact-ticket join, suspend/resume equality) and post-`Publish` alias ban.
+priv fn verify_fork_protocol(
+    m: compiler.BirModule, facts: UnitVerifyFacts, orig: compiler.BirFunction,
+    f: compiler.BirFunction, cfg: CfgGraph, val_map: Map<u32, u32>,
+    plan: FramePlan, cert: SplitCert, site_flow: Map<u32, ForkFlowState>,
+    orig_treg: [Option<u32>], is_step: bool, loop_hdrs: Set<u32>,
+    abort_bbs: [u32], label: str,
+) fails { compiler.BodyGap } {
+    let worker = orig.fork_role is .Worker
+    let ps: Option<u32> = if is_step { cert.frame_ptr_slot } else { .None }
+    let (creg, cslot, coff, csfi) = propagate_cell_aliases(
+        orig, f, facts.fp_offs.view_of(), plan, ps, is_step,
+    )
+    let treg = propagate_ticket_origins(
+        f, facts.fp_offs.view_of(), ps, .Some(val_map.clone()), orig_treg,
+    )
+    let init = ForkFlowState { phase_mask: 1u8, span: .None, tickets: [] }
+    let nb = f.blocks.len()
+    let states: Vec<Option<ForkFlowState>> = Vec.filled(nb, .None)
+    let work: Vec<u64> = []
+    if !is_step {
+        if nb > 0 && cfg.reachable[0] {
+            states[0] = .Some(init)
+            work.push(0)
+        }
+    } else if cert.frame_struct_def is .Some {
+        if f.blocks[0].term is .Switch { cases, .. } {
+            for c in cases {
+                if c.case == 0 {
+                    states[c.block.to_u64()] = .Some(init.clone())
+                    work.push(c.block.to_u64())
+                }
+            }
+        }
+        for sc in cert.sites {
+            if !sc.is_bounce && !sc.is_tail_elided && sc.step_res_bb is .Some(rb) {
+                let seed = site_flow.get_cloned(sc.state_id) ?? fail compiler.BodyGap {
+                    reason: "$label missing recomputed ForkFlowState for site ${sc.state_id}",
+                }
+                states[rb.to_u64()] = .Some(seed)
+                work.push(rb.to_u64())
+            }
+        }
+    }
+    let reads: Vec<u32> = []
+    let succs: Vec<u32> = []
+    while work.len() > 0 {
+        let bi = work.pop() ?? break
+        if is_step && slice_contains_u32(abort_bbs, bi.to_u32()) { continue }
+        let .Some(st0) = states[bi] else { continue }
+        let st = st0.clone()
+        for inst in f.blocks[bi].insts {
+            if (st.phase_mask & 4u8) != 0 {
+                if inst.op is .Fork { step: .Publish } {
+                    fail compiler.BodyGap { reason: "$label duplicate Fork.Publish" }
+                }
+                reads.clear()
+                compiler.op_push_reads(inst.op, mut reads)
+                for r in reads {
+                    if creg[r.to_u64()] {
+                        fail compiler.BodyGap { reason: "$label post-Publish TaskBox cell read" }
+                    }
+                }
+                let hit = compiler.any_op_place(inst.op, |pl, _| {
+                    place_touches_cell_set(pl, cslot.view_of(), ps, csfi)
+                }) || compiler.any_op_bare_slot(inst.op, |s| cslot[s.to_u64()])
+                    || match inst.op {
+                        .Frame { step: .Load { addr, .. } | .Store { addr, .. }
+                            | .AddrAsMut { addr, .. } } =>
+                            facts.fp_offs[addr.to_u64()] is .Some(o) && coff.contains(o)
+                        _ => false
+                    }
+                if hit {
+                    fail compiler.BodyGap { reason: "$label post-Publish TaskBox cell access" }
+                }
+            }
+            advance_fork_flow_state(
+                m, facts.fn_index, f, worker, treg.view_of(), mut st, inst.op, label,
+            )?
+        }
+        let term = f.blocks[bi].term
+        if (term is .Return | .Interrupt) && st.tickets.len() != 0 {
+            fail compiler.BodyGap { reason: "$label exits with unsealed Fork.Open ticket" }
+        }
+        if worker && (term is .Return | .Interrupt) && st.phase_mask != 4u8 {
+            fail compiler.BodyGap {
+                reason: "$label Worker exits without Fork.Publish (phase != 2)",
+            }
+        }
+        succs.clear()
+        if is_step && loop_hdrs.contains(bi.to_u32()) && term is .Switch { cases, .. } {
+            for c in cases { if c.case == 0 { succs.push(c.block) } }
+        } else { compiler.term_push_succs(term, mut succs) }
+        for sid in succs {
+            let si = sid.to_u64()
+            if f.blocks[si].insts.len() == 0 && f.blocks[si].term is .Trap { continue }
+            match states[si] {
+                .None => {
+                    states[si] = .Some(st.clone())
+                    work.push(si)
+                }
+                .Some(prev) => {
+                    if prev.tickets != st.tickets {
+                        fail compiler.BodyGap { reason: "$label incompatible Fork ticket join" }
+                    }
+                    let next = ForkFlowState {
+                        phase_mask: prev.phase_mask | st.phase_mask,
+                        span: merge_fork_span_phase(prev.span, st.span),
+                        tickets: prev.tickets.clone(),
+                    }
+                    if next != prev {
+                        states[si] = .Some(next)
+                        work.push(si)
+                    }
+                }
+            }
+        }
+    }
+    // Verify suspend/resume ForkProtocol equality at every reachable park block.
+    for sc in cert.sites {
+        if sc.is_bounce || sc.is_tail_elided { continue }
+        let pk_opt = if is_step { sc.step_park_bb } else { sc.start_park_bb }
+        let .Some(pk) = pk_opt else { continue }
+        let .Some(got) = states[pk.to_u64()] else { continue }
+        let want = site_flow.get_cloned(sc.state_id) ?? continue
+        if got.phase_mask != want.phase_mask || got.tickets != want.tickets {
+            fail compiler.BodyGap {
+                reason: "$label park_${sc.state_id} ForkProtocol state differs from resume seed",
+            }
+        }
+    }
+}
+
+priv fn merge_fork_span_phase(a: ForkSpanPhase, b: ForkSpanPhase) -> ForkSpanPhase {
+    if a == b { return a }
+    match (a, b) {
+        (.None, .Sealed) | (.Sealed, .None) => .Sealed
+        (.Open, _) | (_, .Open) => .Open
+        (.SinkCalled, _) | (_, .SinkCalled) => .SinkCalled
+        _ => a
+    }
+}
+
+priv fn compute_orig_fork_phases(
+    m: compiler.BirModule, fn_index: Map<u32, u64>,
+    f: compiler.BirFunction, live: SuspendLiveness,
+) -> Vec<ForkPhaseCert> {
+    let flows = match try compute_orig_fork_flow(m, fn_index, f, live) {
+        .Ok((fs, _)) => fs
+        .Err => return Vec.filled(live.sites.len(), ForkPhaseCert {})
+    }
+    let out: Vec<ForkPhaseCert> = Vec.with_capacity(flows.len())
+    for fl in flows {
+        let wp: u8 = if (fl.phase_mask & 4u8) != 0 { 2u8 }
+            else if (fl.phase_mask & 2u8) != 0 { 1u8 } else { 0u8 }
+        out.push(ForkPhaseCert {
+            span: fl.span, worker_phase: wp, open_tickets: fl.tickets.len().to_u32(),
+        })
+    }
+    out
+}
+
+/// Independently verifies every synthesized `cap_drop_T` helper unit's signature, `may_park` flag,
+/// `UnitCallee` agreement with `step_uin`, and exact 5-instruction drop body.
+priv fn verify_cap_drop_helpers(
+    helpers: [compiler.UnitInput], step: compiler.UnitInput, plan: StacklessPlan,
+) -> Set<u32> fails { compiler.BodyGap } {
+    let defs = Set.new<u32>()
+    for h in helpers {
+        validate_clean_step_syms(h.self_sym)?
+        compiler.verify_unit_input(h)?
+        if !h.may_park {
+            fail compiler.BodyGap { reason: "cap_drop helper must set UnitInput.may_park = true" }
+        }
+        let f = h.function
+        if !defs.insert(f.def) {
+            fail compiler.BodyGap { reason: "duplicate cap_drop helper def ${f.def}" }
+        }
+        let (_, own) = verify_unit_ssa_and_cfg(f, "cap_drop_helper")?
+        if f.params.len() != 1 || !(f.params[0].convention is .Read) || f.params[0].slot != 0
+            || f.fails is .Some || !(f.fork_role is .Ordinary)
+            || !(h.types[f.return_type.to_u64()] is .Unit)
+        { fail compiler.BodyGap { reason: "cap_drop helper signature mismatch" } }
+        let pty = f.params[0].ty
+        let probe_ok = h.types[pty.to_u64()] is .Array { elem, len: 24 }
+            && h.types[elem.to_u64()] is .Scalar { scalar: .U8 }
+        if !probe_ok || !(f.slots[0].kind is .ParamBorrow) || !own.slots[0].borrowed {
+            fail compiler.BodyGap { reason: "cap_drop helper param must be borrowed [u8; 24]" }
+        }
+        if f.blocks.len() != 1 || f.blocks[0].insts.len() != 5 {
+            fail compiler.BodyGap { reason: "cap_drop helper must be a single 5-op block" }
+        }
+        let ins = f.blocks[0].insts
+        let .AtomicAddr { dst: addr, place: pp } = ins[0].op else {
+            fail compiler.BodyGap { reason: "cap_drop helper op 0 must be AtomicAddr(probe)" }
+        }
+        if pp.root != 0 || pp.projections.len() != 0 {
+            fail compiler.BodyGap { reason: "cap_drop helper op 0 must target probe slot 0" }
+        }
+        let .Frame { step: .Load { dst: val, addr: la, take: true } } = ins[1].op else {
+            fail compiler.BodyGap { reason: "cap_drop helper op 1 must be Frame.Load(take: true)" }
+        }
+        if la != addr || own.regs[val.to_u64()].borrowed {
+            fail compiler.BodyGap { reason: "cap_drop helper op 1 must take from probe addr" }
+        }
+        let hm = compiler.unit_input_module(h, f)
+        let hmemo = compiler.abi_memo_at(hm, plan.ptr_width)
+        if !compiler.owns_buf_or_linear(hm, f.reg_types[val.to_u64()], mut hmemo) {
+            fail compiler.BodyGap { reason: "cap_drop helper must drop an owning/linear type" }
+        }
+        let .StorePlace { place: sp, src: ss } = ins[2].op else {
+            fail compiler.BodyGap { reason: "cap_drop helper op 2 must fill drop scratch" }
+        }
+        let fill_ok = sp.root != 0 && sp.projections.len() == 0 && ss == val
+            && ins[2].ownership is .Some(.Fill { src: .Consume { reg }, .. }) && reg == val
+        if !fill_ok {
+            fail compiler.BodyGap { reason: "cap_drop helper op 2 must consume loaded value" }
+        }
+        let .DropSlot { slot: ds } = ins[3].op else {
+            fail compiler.BodyGap { reason: "cap_drop helper op 3 must be DropSlot" }
+        }
+        if ds != sp.root || !(ins[3].ownership is .Some(.Drop)) {
+            fail compiler.BodyGap { reason: "cap_drop helper op 3 must drop filled scratch slot" }
+        }
+        let .Const { dst: ur, value: .Unit } = ins[4].op else {
+            fail compiler.BodyGap { reason: "cap_drop helper op 4 must be Const Unit" }
+        }
+        if !(f.blocks[0].term is .Return { value, .. } && value == ur) {
+            fail compiler.BodyGap { reason: "cap_drop helper must return Unit" }
+        }
+        let want_sym = compiler.unit_sym_text(h.self_sym.fn_sym)
+        for c in step.callees {
+            if c.def == f.def {
+                if compiler.unit_sym_text(c.syms.fn_sym) != want_sym
+                    || c.signature_mismatch(f) is .Some
+                {
+                    fail compiler.BodyGap { reason: "cap_drop helper mismatches step callee" }
+                }
+            }
+        }
+    }
+    defs
+}
+
+priv fn register_is_cap_push_field(
+    f: compiler.BirFunction, facts: UnitVerifyFacts, r: u32, want_idx: u64,
+) -> bool {
+    let .Some((db, di)) = facts.defs[r.to_u64()] else { return false }
+    let .ExtractField { base, field_idx, .. } = f.blocks[db].insts[di].op else { return false }
+    if field_idx != want_idx { return false }
+    let .Some((cb, ci)) = facts.defs[base.to_u64()] else { return false }
+    f.blocks[cb].insts[ci].op is .Call { callee, .. } && facts.rt.cap_push == .Some(callee)
+}
+
+priv fn register_is_slot_addr(
+    f: compiler.BirFunction, facts: UnitVerifyFacts, r: u32,
+) -> Option<u32> {
+    let cur = r
+    for _ in 0..8 {
+        let .Some((db, di)) = facts.defs[cur.to_u64()] else { return .None }
+        match f.blocks[db].insts[di].op {
+            .AtomicAddr { place, .. } if place.projections.len() == 0 => return .Some(place.root)
+            .Binary { op: .IntAddWrap, lhs, rhs, .. } if facts.consts[rhs.to_u64()] is .Some =>
+                { cur = lhs }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+@inline
+priv fn approved_tls_offset(off: u64) -> bool {
+    off == STACKLESS_TLS_CONT_STATE || off == STACKLESS_TLS_CONT_FRAME
+        || off == STACKLESS_TLS_CONT_LEAF || off == STACKLESS_TLS_CONT_CHILD
+        || off == STACKLESS_TLS_CALL_DEPTH
+}
+
+/// Checks every unmapped reachable op in `uin` against the closed boilerplate whitelist AND exact
+/// destination/address provenance (plus at most one `RtCellAddr(Tls)` per activation, in `bb 0`).
+priv fn verify_synthesized_ops(
+    uin: compiler.UnitInput, cfg: CfgGraph, facts: UnitVerifyFacts,
+    mapped_gen: Set<u64>, orig_local_slots: Set<u32>, spilled_local_slots: Set<u32>,
+    allowed_calls: Set<u32>, step_def: Option<u32>, helper_defs: Set<u32>,
+    is_step: bool, label: str,
+) fails { compiler.BodyGap } {
+    let f = uin.function
+    let types = uin.types.view_of()
+    let tls_count: u64 = 0
+    for bi in 0..f.blocks.len() {
+        if !cfg.reachable[bi] { continue }
+        for ii in 0..f.blocks[bi].insts.len() {
+            if mapped_gen.contains((bi << 32) | ii) { continue }
+            let op = f.blocks[bi].insts[ii].op
+            if op is .RtCellAddr { cell: .Tls, .. } {
+                tls_count += 1
+                if bi != 0 || tls_count > 1 {
+                    fail compiler.BodyGap {
+                        reason: "$label must cache a single RtCellAddr(Tls) in entry bb 0",
+                    }
+                }
+            }
+            let ok = match op {
+                .Const | .Copy | .ExtractField | .LoadPlace | .TakeSlot | .DropSlot
+                | .AtomicAddr | .LendPlace | .RtJobParts => true
+                .RtCellAddr { cell: .Tls, .. } => bi == 0
+                .Cast { kind: .IntTrunc | .IntExtendUnsigned, .. } => true
+                .Binary { operand_ty, op: bop, .. } =>
+                    operand_ty.to_u64() < types.len()
+                        && types[operand_ty.to_u64()] is .Scalar { scalar: .U64 | .U32 | .U16 }
+                        && bop is .IntAddWrap | .IntSubWrap | .BitAnd | .BitOr | .BitXor
+                            | .ShlWrap | .ShrWrap | .Eq | .Ne | .Lt | .Ge
+                .StorePlace { place, .. } => place.projections.len() == 0
+                    && (!orig_local_slots.contains(place.root)
+                        || (is_step && spilled_local_slots.contains(place.root)))
+                .RtLoadU64 { base, off, .. } =>
+                    (register_is_tls_base(facts, base)
+                        && facts.consts[off.to_u64()] is .Some(co) && approved_tls_offset(co))
+                    || facts.fp_offs[base.to_u64()] is .Some
+                    || (register_is_slot_addr(f, facts, base) is .Some(sl)
+                        && !orig_local_slots.contains(sl))
+                .RtStoreU64 { base, off, .. } | .RtStoreU8 { base, off, .. } =>
+                    (register_is_tls_base(facts, base)
+                        && facts.consts[off.to_u64()] is .Some(co) && approved_tls_offset(co))
+                    || facts.fp_offs[base.to_u64()] is .Some
+                    || (register_is_tls_load(f, facts, base, STACKLESS_TLS_CONT_CHILD)
+                        && (facts.consts[off.to_u64()] == .Some(FRAME_HDR_PARENT_OFF)
+                            || facts.consts[off.to_u64()] == .Some(FRAME_HDR_RET_SLOT_OFF)))
+                    || (is_step && register_is_fp_load(f, facts, base, FRAME_HDR_RET_SLOT_OFF))
+                    || register_is_cap_push_field(f, facts, base, 1)
+                    || (register_is_slot_addr(f, facts, base) is .Some(sl)
+                        && !orig_local_slots.contains(sl))
+                .RtMemcpy { dst, .. } => facts.fp_offs[dst.to_u64()] is .Some
+                    || (is_step && register_is_slot_addr(f, facts, dst) is .Some(sl)
+                        && spilled_local_slots.contains(sl))
+                .Frame { step: .Store { addr, .. } } => facts.fp_offs[addr.to_u64()] is .Some
+                    || (is_step && register_is_fp_load(f, facts, addr, FRAME_HDR_RET_SLOT_OFF))
+                    || register_is_cap_push_field(f, facts, addr, 1)
+                    || (register_is_slot_addr(f, facts, addr) is .Some(sl)
+                        && !orig_local_slots.contains(sl))
+                .Frame { step: .Load { addr, .. } } => facts.fp_offs[addr.to_u64()] is .Some
+                    || (register_is_slot_addr(f, facts, addr) is .Some(sl)
+                        && !orig_local_slots.contains(sl))
+                .Frame { step: .AddrAsMut { addr, .. } } => facts.fp_offs[addr.to_u64()] is .Some
+                    || register_is_cap_push_field(f, facts, addr, 0)
+                    || (is_step && extract_fp_loaded_ptr_offset(f, facts, addr) is .Some)
+                .Call { callee, .. } => allowed_calls.contains(callee)
+                .MakeStackFn { code, captures, .. } =>
+                    (step_def == .Some(code) && captures.len() == 0)
+                    || (helper_defs.contains(code) && captures.len() == 1
+                        && captures[0] is .ByPlace { place, convention: .Read }
+                        && place.projections.len() == 0
+                        && !orig_local_slots.contains(place.root))
+                _ => false
+            }
+            if !ok {
+                fail compiler.BodyGap { reason: "unapproved synthesized op in $label ($bi, $ii)" }
+            }
+        }
+    }
+}
+
+/// Single-pass forward must-written & `FieldInit` check over a `start_uin` or `step_uin` park
+/// region (every path ending in `Suspend` must initialize every required live reg/slot).
+priv fn verify_park_region_saves(
+    f: compiler.BirFunction, facts: UnitVerifyFacts, val_map: Map<u32, u32>,
+    plan: FramePlan, owned_by_off: Map<u64, u64>, sc: SuspendSiteCert,
+    root: u32, check_slots: bool, label: str,
+) fails { compiler.BodyGap } {
+    let nf = plan.fields.len()
+    let live_reg_by_off = Map.new<u64, u32>()
+    if check_slots {
+        for r in sc.live_regs {
+            if plan.field_offset_of_reg(r) is .Some(ro) { live_reg_by_off.insert(ro, r) }
+        }
+    }
+    let in_st = Map.new<u32, Vec<FieldInit>>()
+    let in_wr = Map.new<u32, Vec<u64>>()
+    let out_st = Map.new<u32, Vec<FieldInit>>()
+    let out_wr = Map.new<u32, Vec<u64>>()
+    let suspends: Vec<u32> = []
+    in_st.insert(root, Vec.filled(nf, FieldInit.Uninit))
+    in_wr.insert(root, [])
+    let work: Vec<u32> = [root]
+    let succs: Vec<u32> = []
+    while work.len() > 0 {
+        let u = work.pop() ?? break
+        let cur = in_st.get_cloned(u) ?? Vec.filled(nf, FieldInit.Uninit)
+        let wr = in_wr.get_cloned(u) ?? []
+        for inst in f.blocks[u.to_u64()].insts {
+            match inst.op {
+                .Frame { step: .Store { addr, val, consume } } => {
+                    if facts.fp_offs[addr.to_u64()] is .Some(off) {
+                        if !wr.contains(off) { wr.push(off) }
+                        if consume && owned_by_off.get_cloned(off) is .Some(fi) {
+                            cur[fi] = if plan.fields[fi].linear { .InitLinear } else { .InitOwned }
+                        }
+                        if check_slots && live_reg_by_off.get_cloned(off) is .Some(r)
+                            && !register_matches_orig(val_map, val, r)
+                        {
+                            fail compiler.BodyGap {
+                                reason: "$label park_${sc.state_id} stored wrong reg for $r",
+                            }
+                        }
+                    }
+                }
+                .RtMemcpy { dst, doff, .. } => {
+                    if facts.fp_offs[dst.to_u64()] is .Some(bo)
+                        && facts.consts[doff.to_u64()] is .Some(co)
+                    {
+                        let off = bo.wrapping_add(co)
+                        if !wr.contains(off) { wr.push(off) }
+                    }
+                }
+                .RtStoreU64 { base, off, val } | .RtStoreU8 { base, off, val } => {
+                    if facts.fp_offs[base.to_u64()] is .Some(bo)
+                        && facts.consts[val.to_u64()] == .Some(0u64)
+                    {
+                        let at = match facts.consts[off.to_u64()] {
+                            .Some(co) => bo.wrapping_add(co)
+                            .None => bo
+                        }
+                        if owned_by_off.get_cloned(at) is .Some(fi) && cur[fi] is .Uninit {
+                            cur[fi] = .Zeroed
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        out_st.insert(u, cur.clone())
+        out_wr.insert(u, wr.clone())
+        let term = f.blocks[u.to_u64()].term
+        if term is .Suspend {
+            if !suspends.contains(u) { suspends.push(u) }
+            continue
+        }
+        // For a >128 B builder_zero_bytes loop header (lim > 0), mark the zeroed field on exit.
+        let zloop_done: Option<(u32, u64)> = if term is .Branch { cond, then_bb, else_bb, .. }
+            && facts.defs[cond.to_u64()] is .Some((db, di))
+            && f.blocks[db].insts[di].op is .Binary { op: .Lt, rhs, .. }
+            && facts.consts[rhs.to_u64()] is .Some(lim) && lim > 0
+        {
+            for bi_inst in f.blocks[then_bb.to_u64()].insts {
+                match bi_inst.op {
+                    .RtStoreU64 { base, val, .. } | .RtStoreU8 { base, val, .. } => {
+                        if facts.consts[val.to_u64()] == .Some(0u64)
+                            && facts.fp_offs[base.to_u64()] is .Some(bo)
+                            && owned_by_off.get_cloned(bo) is .Some(zfi)
+                        { break Option<(u32, u64)>.Some((else_bb, zfi)) }
+                    }
+                    _ => ()
+                }
+            } else { .None }
+        } else { .None }
+        succs.clear()
+        compiler.term_push_succs(term, mut succs)
+        for v in succs {
+            let edge_cur = if zloop_done is .Some((zd, zfi)) && v == zd && cur[zfi] is .Uninit {
+                let ec = cur.clone()
+                ec[zfi] = .Zeroed
+                ec
+            } else { cur.clone() }
+            let prev_st = in_st.get_cloned(v)
+            if prev_st is .None {
+                in_st.insert(v, edge_cur)
+                in_wr.insert(v, wr.clone())
+                work.push(v)
+            } else if prev_st is .Some(ns) {
+                let pw = in_wr.get_cloned(v) ?? []
+                let changed = false
+                for fi in 0..nf {
+                    let fld = plan.fields[fi]
+                    let is_own = !fld.borrowed && (fld.owns_buf || fld.linear)
+                    let j = merge_field_init(ns[fi], edge_cur[fi], is_own)
+                        ?? fail compiler.BodyGap {
+                        reason: "$label park_${sc.state_id} incompatible FieldInit join at $fi",
+                    }
+                    if j != ns[fi] {
+                        ns[fi] = j
+                        changed = true
+                    }
+                }
+                let nw: Vec<u64> = []
+                for o in pw { if wr.contains(o) { nw.push(o) } }
+                if nw.len() != pw.len() { changed = true }
+                if changed {
+                    in_st.insert(v, ns)
+                    in_wr.insert(v, nw)
+                    work.push(v)
+                }
+            }
+        }
+    }
+    for sb in suspends {
+        let st = out_st.get_cloned(sb) ?? []
+        let wr = out_wr.get_cloned(sb) ?? []
+        for r in sc.live_regs {
+            let .Some(fi) = plan.reg_field[r.to_u64()] else { continue }
+            let fld = plan.fields[fi.to_u64()]
+            if fld.size == 0 || (fld.kind is .RegCell && !check_slots) { continue }
+            if !wr.contains(fld.offset) {
+                fail compiler.BodyGap {
+                    reason: "$label park_${sc.state_id} missed live reg $r on path to Suspend",
+                }
+            }
+        }
+        if !check_slots { continue }
+        for s in sc.live_slots {
+            let .Some(fi) = plan.slot_field(s) else { continue }
+            let fld = plan.fields[fi.to_u64()]
+            if fld.size == 0 { continue }
+            let want = sc.field_init[fi.to_u64()]
+            if want is .InitBorrowed {
+                if !wr.contains(fld.offset) {
+                    fail compiler.BodyGap {
+                        reason: "$label park_${sc.state_id} missed live slot $s on path to Suspend",
+                    }
+                }
+            } else if !field_init_satisfies_resume(st[fi.to_u64()], want) {
+                fail compiler.BodyGap {
+                    reason: "$label park_${sc.state_id} slot $s FieldInit disagrees with resume",
+                }
+            }
+        }
+    }
+}
+
+priv fn verify_no_unaccounted_edges(
+    f: compiler.BirFunction, cfg: CfgGraph, accounted: EdgeSet, label: str,
+) fails { compiler.BodyGap } {
+    for bi in 0..f.blocks.len() {
+        if !cfg.reachable[bi] { continue }
+        let u = bi.to_u32()
+        let term = f.blocks[bi].term
+        if term is .Suspend {
+            if !accounted.suspend_bbs.contains(u) {
+                fail compiler.BodyGap {
+                    reason: "unaccounted CFG transition (Suspend) in $label from bb $bi",
+                }
+            }
+            continue
+        }
+        for e in collect_terminator_edges(u, term) {
+            if !contains_accounted_edge(accounted, e) {
+                fail compiler.BodyGap {
+                    reason: "unaccounted CFG transition in $label from bb $bi",
+                }
+            }
+        }
+    }
+}
+
+priv fn account_abort_region(
+    f: compiler.BirFunction, root: u32, forbidden: Set<u32>, mut accounted: EdgeSet,
+) -> Vec<u32> fails { compiler.BodyGap } {
+    let seen = Set.new<u32>()
+    let visited: Vec<u32> = []
+    let work: Vec<u32> = [root]
+    let _ = seen.insert(root)
+    while work.len() > 0 {
+        let u = work.pop() ?? break
+        if u.to_u64() >= f.blocks.len() {
+            fail compiler.BodyGap { reason: "abort block $u out of range" }
+        }
+        visited.push(u)
+        let term = f.blocks[u.to_u64()].term
+        match term {
+            .Return => insert_all_block_edges(mut accounted, f, u)
+            .Jump | .Branch | .Switch => {
+                for e in collect_terminator_edges(u, term) {
+                    if e.target is .Some(v) {
+                        if forbidden.contains(v) {
+                            fail compiler.BodyGap { reason: "abort arm jumps into mapped block $v" }
+                        }
+                        insert_accounted_edge(mut accounted, e)
+                        if seen.insert(v) { work.push(v) }
+                    }
+                }
+            }
+            _ => fail compiler.BodyGap { reason: "unexpected terminator inside FRAME_STATE_ABORT" }
+        }
+    }
+    visited
+}
+
+/// Verifies the synchronous `EagerFrame` `StepReturnIrq` handshake tail on `done_bb`: `flags` (u16)
+/// is loaded before `frame_free`, `done_bb` checks `(flags & FRAME_FLAG_EAGER) == FRAME_FLAG_EAGER`
+/// (independent of `F.state`), `tag_bb` writes only `TLS_CONT_CHILD = 1`, and `ret_bb` does not.
+priv fn verify_eager_irq_tag_branch(
+    step: compiler.BirFunction, facts: UnitVerifyFacts, done_bb: u32, fl_reg: Option<u32>,
+) -> u32 fails { compiler.BodyGap } {
+    let .Some(fl) = fl_reg else {
+        fail compiler.BodyGap { reason: "eager StepReturnIrq missing pre-free flags load" }
+    }
+    let .Branch { cond: fc, then_bb: tag_bb, else_bb: ret_bb, .. } =
+        step.blocks[done_bb.to_u64()].term
+        else { fail compiler.BodyGap { reason: "eager StepReturnIrq missing EAGER flag branch" } }
+    let ef = FRAME_FLAG_EAGER.to_u64()
+    let f_ok = facts.defs[fc.to_u64()] is .Some((fb, fi))
+        && step.blocks[fb].insts[fi].op is .Binary { op: .Eq, lhs: el, rhs: er, .. }
+        && facts.consts[er.to_u64()] == .Some(ef)
+        && facts.defs[el.to_u64()] is .Some((ab, ai))
+        && step.blocks[ab].insts[ai].op is .Binary { op: .BitAnd, lhs: al, rhs: ar, .. }
+        && al == fl && facts.consts[ar.to_u64()] == .Some(ef)
+    if !f_ok { fail compiler.BodyGap { reason: "eager StepReturnIrq EAGER predicate mismatch" } }
+    let tag_writes: u64 = 0
+    for inst in step.blocks[tag_bb.to_u64()].insts {
+        if inst.op is .RtStoreU64 { base, off, val }
+            && register_is_tls_base(facts, base)
+            && facts.consts[off.to_u64()] == .Some(STACKLESS_TLS_CONT_CHILD)
+        {
+            if facts.consts[val.to_u64()] != .Some(STACKLESS_EAGER_IRQ_CHILD) {
+                fail compiler.BodyGap { reason: "eager StepReturnIrq tag_bb bad TLS_CONT_CHILD" }
+            }
+            tag_writes += 1
+        }
+    }
+    if tag_writes != 1
+        || !(step.blocks[tag_bb.to_u64()].term is .Jump { target } && target == ret_bb)
+    {
+        fail compiler.BodyGap { reason: "eager StepReturnIrq tag_bb must set TLS_CONT_CHILD = 1" }
+    }
+    for inst in step.blocks[ret_bb.to_u64()].insts {
+        if inst.op is .RtStoreU64 { base, off, .. }
+            && register_is_tls_base(facts, base)
+            && facts.consts[off.to_u64()] == .Some(STACKLESS_TLS_CONT_CHILD)
+        {
+            fail compiler.BodyGap { reason: "eager StepReturnIrq ret_bb wrote TLS_CONT_CHILD" }
+        }
+    }
+    ret_bb
+}

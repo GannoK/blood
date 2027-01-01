@@ -1,0 +1,982 @@
+/// Dominator tree, reducibility check, natural-loop nest, segment reachability, and `step_uin`
+/// resume/park/exit/abort lowering (`LinkRepark`, `StepReturnOk`, `StepReturnIrq`, and
+/// `FRAME_STATE_ABORT` clearing each `init_mask` bit strictly before dropping its field).
+namespace blood.emit
+
+/// Immediate-dominator tree over a `CfgGraph` (Cooper-Harvey-Kennedy iterative RPO).
+priv struct DominatorTree {
+    priv idom: Vec<Option<u64>>,
+    priv rpo_num: Vec<u64>,
+    priv back_edges: Vec<(u64, u64)>,
+    priv reducible: bool,
+}
+
+priv fn intersect_dominators(idom: [Option<u64>], rpo_num: [u64], a: u64, b: u64) -> u64 {
+    let f1 = a
+    let f2 = b
+    while f1 != f2 {
+        while rpo_num[f1] > rpo_num[f2] { f1 = idom[f1] ?? f1 }
+        while rpo_num[f2] > rpo_num[f1] { f2 = idom[f2] ?? f2 }
+    }
+    f1
+}
+
+priv fn compute_dominators(cfg: CfgGraph) -> DominatorTree {
+    let nb = cfg.nb
+    let idom: Vec<Option<u64>> = Vec.filled(nb, .None)
+    let rpo_num = Vec.filled(nb, std.u64.MAX)
+    let back_edges: Vec<(u64, u64)> = []
+    if nb == 0 || !cfg.reachable[0] {
+        return DominatorTree { idom, rpo_num, back_edges, reducible: true }
+    }
+    // Iterative 3-color DFS (0=white, 1=gray, 2=black) collecting postorder and back-edges.
+    let color = Vec.filled(nb, 0u8)
+    let post: Vec<u64> = Vec.with_capacity(nb)
+    let stack: Vec<(u64, u64)> = [(0u64, 0u64)]
+    color[0] = 1u8
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let (u, ei) = stack[top]
+        if ei < cfg.succs[u].len() {
+            stack[top] = (u, ei + 1)
+            let v = cfg.succs[u][ei]
+            if color[v] == 0u8 {
+                color[v] = 1u8
+                stack.push((v, 0u64))
+            } else if color[v] == 1u8 {
+                back_edges.push((u, v))
+            }
+        } else {
+            color[u] = 2u8
+            post.push(u)
+            let _ = stack.pop() ?? (0u64, 0u64)
+        }
+    }
+    let nrpo = post.len()
+    let rpo: Vec<u64> = Vec.with_capacity(nrpo)
+    for i in 0..nrpo {
+        let b = post[nrpo - 1 - i]
+        rpo_num[b] = i
+        rpo.push(b)
+    }
+    idom[0] = .Some(0u64)
+    let changed = true
+    while changed {
+        changed = false
+        for ri in 1..nrpo {
+            let b = rpo[ri]
+            let new_idom: Option<u64> = .None
+            for p in cfg.preds[b] {
+                if idom[p] is .None { continue }
+                new_idom = match new_idom {
+                    .None => .Some(p)
+                    .Some(cur) => .Some(intersect_dominators(
+                        idom.view_of(), rpo_num.view_of(), p, cur,
+                    ))
+                }
+            }
+            if new_idom is .Some(ni) && idom[b] != .Some(ni) {
+                idom[b] = .Some(ni)
+                changed = true
+            }
+        }
+    }
+    let dom = DominatorTree { idom, rpo_num, back_edges, reducible: true }
+    let ok = for (u, h) in dom.back_edges {
+        if !dominates_block(dom, h, u) { break false }
+    } else { true }
+    dom.reducible = ok
+    dom
+}
+
+priv fn dominates_block(dom: DominatorTree, a: u64, b: u64) -> bool {
+    if a >= dom.idom.len() || b >= dom.idom.len() { return false }
+    if dom.idom[b] is .None { return false }
+    let cur = b
+    let limit = dom.idom.len() + 1
+    for _ in 0..limit {
+        if cur == a { return true }
+        let .Some(p) = dom.idom[cur] else { return false }
+        if p == cur { return false }
+        cur = p
+    }
+    false
+}
+
+/// Returns `true` iff every DFS back-edge `u -> h` in `f`'s reachable CFG satisfies `h dom u`.
+priv fn function_cfg_is_reducible(f: compiler.BirFunction) -> bool {
+    let cfg = build_cfg_graph(f, .None)
+    compute_dominators(cfg).reducible
+}
+
+/// Natural-loop nesting restricted to loops containing at least one resumable suspend site.
+priv struct LoopNest {
+    /// Suspending loop headers sorted outermost-first (descending body size, then header index).
+    priv headers: Vec<u64>,
+    /// For each original block `bi`, enclosing suspending loop headers outermost-to-innermost.
+    priv enclosing: Vec<Vec<u64>>,
+    priv is_header: Vec<bool>,
+}
+
+priv fn compute_loop_nest(
+    cfg: CfgGraph, dom: DominatorTree, has_resume_site: [bool],
+) -> LoopNest fails { compiler.BodyGap } {
+    if !dom.reducible {
+        fail compiler.BodyGap { reason: "cannot split irreducible CFG into reducible step_uin" }
+    }
+    let nb = cfg.nb
+    let raw_headers: Vec<u64> = []
+    for (_, h) in dom.back_edges {
+        if !raw_headers.contains(h) { raw_headers.push(h) }
+    }
+    let bodies = bitset_new(raw_headers.len(), nb)
+    let sizes = Vec.filled(raw_headers.len(), 0u64)
+    let susp = Vec.filled(raw_headers.len(), false)
+    for hi in 0..raw_headers.len() {
+        let h = raw_headers[hi]
+        let _ = bitset_set(mut bodies, hi, h)
+        let work: Vec<u64> = []
+        for (u, bh) in dom.back_edges {
+            if bh == h && bitset_set(mut bodies, hi, u) { work.push(u) }
+        }
+        while work.len() > 0 {
+            let x = work.pop() ?? break
+            for p in cfg.preds[x] {
+                if cfg.reachable[p] && bitset_set(mut bodies, hi, p) { work.push(p) }
+            }
+        }
+        let cnt: u64 = 0
+        for bi in 0..nb {
+            if bitset_get(bodies, hi, bi) {
+                cnt += 1
+                if has_resume_site[bi] { susp[hi] = true }
+            }
+        }
+        sizes[hi] = cnt
+    }
+    let order: Vec<u64> = []
+    for hi in 0..raw_headers.len() { if susp[hi] { order.push(hi) } }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        sizes[b].cmp(sizes[a]).then(raw_headers[a].cmp(raw_headers[b]))
+    })
+    let headers: Vec<u64> = Vec.with_capacity(order.len())
+    let is_header = Vec.filled(nb, false)
+    let enclosing: Vec<Vec<u64>> = Vec.filled(nb, [])
+    for hi in order {
+        let h = raw_headers[hi]
+        headers.push(h)
+        is_header[h] = true
+        for bi in 0..nb {
+            if bitset_get(bodies, hi, bi) { enclosing[bi].push(h) }
+        }
+    }
+    LoopNest { headers, enclosing, is_header }
+}
+
+/// Reachability of per-block segments inside `step_uin` (segment 0 is block entry; segment `j + 1`
+/// follows `block_sites[bi][j]`).
+priv struct StepReachability {
+    priv block_sites: Vec<Vec<u64>>,
+    priv seg_reach: Vec<Vec<bool>>,
+}
+
+priv fn compute_step_reachability(
+    cfg: CfgGraph, live: SuspendLiveness, plan: FramePlan, has_state_zero: bool,
+) -> StepReachability {
+    let nb = cfg.nb
+    let block_sites: Vec<Vec<u64>> = Vec.filled(nb, [])
+    for si in 0..live.sites.len() {
+        let st = live.sites[si]
+        if !st.is_pinned() && st.bb_idx.to_u64() < nb {
+            block_sites[st.bb_idx.to_u64()].push(si)
+        }
+    }
+    let seg_reach: Vec<Vec<bool>> = Vec.with_capacity(nb)
+    for bi in 0..nb { seg_reach.push(Vec.filled(block_sites[bi].len() + 1, false)) }
+    if has_state_zero && nb > 0 && cfg.reachable[0] { seg_reach[0][0] = true }
+    for bi in 0..nb {
+        for j in 0..block_sites[bi].len() {
+            let si = block_sites[bi][j]
+            if !plan.sites[si].tail_elide_eligible { seg_reach[bi][j + 1] = true }
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for bi in 0..nb {
+            if !cfg.reachable[bi] { continue }
+            let ns = block_sites[bi].len()
+            for j in 0..ns {
+                if seg_reach[bi][j] && !seg_reach[bi][j + 1] {
+                    seg_reach[bi][j + 1] = true
+                    changed = true
+                }
+            }
+            if seg_reach[bi][ns] {
+                for succ in cfg.succs[bi] {
+                    if !seg_reach[succ][0] {
+                        seg_reach[succ][0] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    StepReachability { block_sites, seg_reach }
+}
+
+/// Minimal unreachable `step_uin` emitted when `frame_plan.needs_frame == false` (all sites pinned
+/// or all sites tail-elided).
+priv fn build_empty_step_function(tbl: SharedUnitTables) -> compiler.BirFunction {
+    let b = builder_new()
+    let entry = builder_new_block(mut b, "step_unused")
+    builder_switch_block(mut b, entry)
+    builder_set_term(mut b, .Trap { kind: .AssertionFailed, origin: .None })
+    let own = builder_finalize_ownership(mut b, [])
+    compiler.BirFunction {
+        counted: .Some(own), def: tbl.step_def, always_inline: false, inline_never: true,
+        budget: .None, overflow: .None, params: [], return_type: tbl.unit_ty,
+        slots: b.slots, reg_types: b.reg_types, blocks: b.blocks,
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+}
+
+priv struct StepState {
+    priv fp: u32,
+    priv ps_slot: u32,
+    priv resume_tag_slot: u32,
+    priv trap_bb: u32,
+    priv homes: Vec<StepSlotHome>,
+    priv bridge_slot: Vec<Option<u32>>,
+    priv reg_owning: Vec<bool>,
+    priv reg_owns_buf: Vec<bool>,
+    priv reg_borrowed: Vec<bool>,
+    priv reg_zst: Vec<bool>,
+    priv direct_reg: Vec<Option<u32>>,
+    priv remat_reg: Vec<Option<u32>>,
+    priv head_bb: Vec<Option<u32>>,
+    priv dispatch_bb: Vec<Option<u32>>,
+    priv res_bb: Vec<Option<u32>>,
+    priv after_bb: Vec<Option<u32>>,
+    priv id_to_idx: Map<u32, u64>,
+    priv use_eager: bool,
+    priv depth_weight: Option<u64>,
+}
+
+@inline
+priv fn resolve_step_block_target(ss: StepState, bi: u64) -> u32 {
+    if ss.dispatch_bb[bi] is .Some(db) { db } else { ss.head_bb[bi] ?? ss.trap_bb }
+}
+
+priv fn reload_ref_slot(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, home: StepSlotHome, fp: u32,
+) {
+    match home {
+        .RefPtr { ref_slot, offset, .. } => {
+            let rty = b.slots[ref_slot.to_u64()].ty
+            let addr = builder_addr_offset(mut b, tbl, fp, offset)
+            let val = builder_frame_load(mut b, rty, addr, false, false)
+            builder_fill_slot(mut b, ref_slot, val, false)
+        }
+        .RefBox { ref_slot, offset, is_thin_b32, .. } => {
+            let raw = if is_thin_b32 {
+                let addr = builder_addr_offset(mut b, tbl, fp, offset)
+                let p32 = builder_frame_load(mut b, tbl.u32_ty, addr, false, false)
+                let p64 = builder_new_reg(mut b, tbl.u64_ty)
+                let _ = builder_push_op(mut b, .Cast {
+                    dst: p64, src_ty: tbl.u32_ty, dst_ty: tbl.u64_ty,
+                    kind: .IntExtendUnsigned, src: p32,
+                })
+                p64
+            } else { builder_rt_load_u64(mut b, tbl, fp, offset) }
+            let rty = b.slots[ref_slot.to_u64()].ty
+            let pr = builder_new_reg(mut b, rty)
+            let _ = builder_push_op(mut b, .Frame { step: .AddrAsMut { dst: pr, addr: raw } })
+            builder_fill_slot(mut b, ref_slot, pr, false)
+        }
+        .Local | .Frame => ()
+    }
+}
+
+priv fn materialize_read_reg(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, orig: compiler.BirFunction,
+    plan: FramePlan, ss: StepState, r: u32, consume: bool, mut cert: SplitCert,
+) -> u32 fails { compiler.BodyGap } {
+    let ru = r.to_u64()
+    if ss.remat_reg[ru] is .Some(rr) { return rr }
+    let ty = orig.reg_types[ru]
+    if lookup_reg_cell_field(plan, r) is .Some(fi) {
+        let fld = plan.fields[fi.to_u64()]
+        let out = if ss.reg_zst[ru] && ty == tbl.unit_ty {
+            builder_const_unit(mut b, tbl)
+        } else if ss.reg_owning[ru] && consume {
+            builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, false)
+            let addr = builder_addr_offset(mut b, tbl, ss.fp, fld.offset)
+            builder_frame_load(mut b, ty, addr, true, false)
+        } else {
+            // Borrowed Frame.Load triggers rehome_borrowed_strs so SSO str views point into fp.
+            let addr = builder_addr_offset(mut b, tbl, ss.fp, fld.offset)
+            let bor = ss.reg_owning[ru] || ss.reg_borrowed[ru]
+            builder_frame_load(mut b, ty, addr, false, bor)
+        }
+        cert.val_map.push(SplitValEntry {
+            orig_reg: r, target: .Reload { unit: .Step, bb: b.cur_bb, reg: out, field_idx: fi },
+        })
+        return out
+    }
+    if ss.bridge_slot[ru] is .Some(bs) {
+        let out = if ss.reg_zst[ru] && ty == tbl.unit_ty {
+            builder_const_unit(mut b, tbl)
+        } else if ss.reg_owning[ru] && consume {
+            builder_take_slot(mut b, bs, ty)
+        } else if ss.reg_owning[ru] {
+            builder_load_slot(mut b, bs, ty, true)
+        } else {
+            builder_load_bridge_slot(mut b, tbl, bs, ty, ss.reg_borrowed[ru])
+        }
+        let target: SplitValTarget = match plan.reg_field[ru] {
+            .Some(fi) => .Reload { unit: .Step, bb: b.cur_bb, reg: out, field_idx: fi }
+            .None => .Reg { unit: .Step, reg: out }
+        }
+        cert.val_map.push(SplitValEntry { orig_reg: r, target })
+        return out
+    }
+    if ss.direct_reg[ru] is .Some(dr) { return dr }
+    if ss.reg_zst[ru] && ty == tbl.unit_ty {
+        let u = builder_const_unit(mut b, tbl)
+        cert.val_map.push(SplitValEntry { orig_reg: r, target: .Reg { unit: .Step, reg: u } })
+        return u
+    }
+    fail compiler.BodyGap { reason: "step_uin missing definition or bridge for register $r" }
+}
+
+priv fn store_def_to_bridge(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, plan: FramePlan,
+    ss: StepState, orig_r: u32, gen_r: u32, unused: bool,
+) {
+    if unused { return }
+    let ru = orig_r.to_u64()
+    if ss.remat_reg[ru] is .Some { return }
+    if lookup_reg_cell_field(plan, orig_r) is .Some(fi) {
+        let fld = plan.fields[fi.to_u64()]
+        if ss.reg_zst[ru] || fld.size == 0 { return }
+        let addr = builder_addr_offset(mut b, tbl, ss.fp, fld.offset)
+        let consume = !fld.borrowed && (fld.owns_buf || fld.linear)
+        let _ = builder_frame_store(mut b, addr, gen_r, consume)
+        if consume { builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, true) }
+        return
+    }
+    let .Some(bs) = ss.bridge_slot[ru] else { return }
+    if ss.reg_zst[ru] { return }
+    builder_fill_slot(mut b, bs, gen_r, ss.reg_owning[ru])
+}
+
+/// Reusable epoch-stamped register remapper so per-instruction lowering is O(reads), not O(nr).
+priv struct RegMapScratch {
+    priv id_map: compiler.BirIdMap,
+    priv stamp: Vec<u32>,
+    priv epoch: u32,
+    priv reads: Vec<u32>,
+}
+
+priv fn create_reg_map_scratch(nr: u64) -> RegMapScratch {
+    RegMapScratch {
+        id_map: compiler.BirIdMap {
+            regs: Vec.filled(nr, 0u32), slots: [], types: [], defs: [],
+        },
+        stamp: Vec.filled(nr, 0u32), epoch: 0u32, reads: [],
+    }
+}
+
+priv fn populate_step_reg_map(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, m: compiler.BirModule, memo: compiler.AbiMemo,
+    orig: compiler.BirFunction, plan: FramePlan, ss: StepState, bi: u64, ii: u64,
+    inst: compiler.BirInst, io: compiler.InstOwnership,
+    mut scratch: RegMapScratch, mut deferred_rc: Vec<u32>, mut cert: SplitCert,
+) fails { compiler.BodyGap } {
+    let nr = orig.reg_types.len()
+    if scratch.epoch == std.u32.MAX {
+        for i in 0..nr { scratch.stamp[i] = 0u32 }
+        scratch.epoch = 1u32
+    } else { scratch.epoch += 1u32 }
+    let ep = scratch.epoch
+    deferred_rc.clear()
+    scratch.reads.clear()
+    compiler.op_push_reads(inst.op, mut scratch.reads)
+    if compiler.own_read_reg(inst.ownership) is .Some(or_) { scratch.reads.push(or_) }
+    for dr in io.dead_uses { scratch.reads.push(dr) }
+    let (d0, d1) = compiler.op_defs(inst.op)
+    for i in 0..scratch.reads.len() {
+        let r = scratch.reads[i]
+        let ru = r.to_u64()
+        if ru >= nr || scratch.stamp[ru] == ep { continue }
+        let lin_only = ss.reg_owning[ru] && !ss.reg_owns_buf[ru]
+        let extract_ok = extract_transfers_base(m, memo, orig, ss, bi, ii, inst, r, lin_only)
+        let transfers = match orig.counted {
+            .Some(own) => instruction_transfers_orig_reg(own, inst, io, r, lin_only, extract_ok)
+            .None => false
+        }
+        let raw_cons = transfers || io.dead_uses.contains(r)
+        // Keep every non-transferred last-use owning RegCell homed until after
+        // store_def_to_bridge so a trapping op or sibling drop cannot strand owners.
+        let keep_homed = raw_cons && !transfers && ss.reg_owning[ru]
+            && lookup_reg_cell_field(plan, r) is .Some
+        if keep_homed { deferred_rc.push(r) }
+        scratch.id_map.regs[ru] =
+            materialize_read_reg(mut b, tbl, orig, plan, ss, r, raw_cons && !keep_homed, mut cert)?
+        scratch.stamp[ru] = ep
+    }
+    for dopt in [d0, d1, compiler.own_def_reg(inst.ownership)] {
+        if dopt is .Some(d) && d.to_u64() < nr {
+            scratch.id_map.regs[d.to_u64()] = ss.direct_reg[d.to_u64()] ?? 0u32
+        }
+    }
+}
+
+priv fn remap_step_inst_ownership(
+    io: compiler.InstOwnership, reg_map: [u32], homes: [StepSlotHome],
+) -> compiler.InstOwnership {
+    let dead: Vec<u32> = []
+    for r in io.dead_uses {
+        if r.to_u64() < reg_map.len() { push_unique_u32(mut dead, reg_map[r.to_u64()]) }
+    }
+    let sud: Vec<u32> = []
+    for r in io.single_use_dead {
+        if r.to_u64() < reg_map.len() { push_unique_u32(mut sud, reg_map[r.to_u64()]) }
+    }
+    let unused: Option<u32> = match io.unused_def {
+        .Some(r) if r.to_u64() < reg_map.len() => .Some(reg_map[r.to_u64()])
+        _ => .None
+    }
+    let changes: Vec<compiler.SlotChange> = []
+    for ch in io.changes {
+        if ch.slot.to_u64() < homes.len() && homes[ch.slot.to_u64()] is .Local { slot } {
+            changes.push(compiler.SlotChange { slot, state: ch.state })
+        }
+    }
+    compiler.InstOwnership { dead_uses: dead, single_use_dead: sud, unused_def: unused, changes }
+}
+
+priv fn lower_frame_slot_store(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, m: compiler.BirModule,
+    mut memo: compiler.AbiMemo, plan: FramePlan, ss: StepState,
+    orig_place: compiler.BirPlace, orig_src: u32, mapped_src: u32,
+    mapped_own: Option<compiler.OwnershipOp>, move mapped_io: compiler.InstOwnership,
+    orig_state: compiler.SlotState, field_idx: u32, origin: Option<u32>,
+    mut cert: SplitCert,
+) -> u32 {
+    let fld = plan.fields[field_idx.to_u64()]
+    let rw_place = rewrite_place_home(orig_place, ss.homes.view_of(), ss.ps_slot, tbl.frame_ty)
+    let src_ty = b.reg_types[mapped_src.to_u64()]
+    if orig_place.projections.len() > 0 {
+        let solved: compiler.OwnershipOp = match mapped_own {
+            .Some(row) => row.clone()
+            .None => if !fld.borrowed && compiler.owns_buf_or_linear(m, src_ty, mut memo) {
+                let can_mv = !b.reg_flags[mapped_src.to_u64()].borrowed
+                    && (mapped_io.single_use_dead.contains(mapped_src)
+                        || !compiler.owns_buf_or_unknown(m, src_ty, mut memo))
+                let u: compiler.BirValueUse = if can_mv { .Consume { reg: mapped_src } }
+                    else { .Acquire { reg: mapped_src } }
+                .Replace { access: .Root { at: rw_place.clone() }, src: u }
+            } else {
+                .Fill { access: .Root { at: rw_place.clone() }, src: .Inspect { reg: mapped_src } }
+            }
+        }
+        return builder_push_full(
+            mut b,
+            compiler.BirInst {
+                ownership: .Some(solved), origin,
+                op: .StorePlace { place: rw_place, src: mapped_src }, body_start: 0, body_len: 0,
+            },
+            move mapped_io,
+        )
+    }
+    if fld.borrowed || (!fld.owns_buf && !fld.linear) {
+        let own = compiler.OwnershipOp.Fill {
+            access: .Root { at: rw_place.clone() }, src: .Inspect { reg: mapped_src },
+        }
+        return builder_push_full(
+            mut b,
+            compiler.BirInst {
+                ownership: .Some(own), origin,
+                op: .StorePlace { place: rw_place, src: mapped_src }, body_start: 0, body_len: 0,
+            },
+            move mapped_io,
+        )
+    }
+    let is_replace = match mapped_own {
+        .Some(.Replace) => true
+        .Some(.Fill) => false
+        _ => !(orig_state is .Uninit)
+    }
+    let is_consume = !b.reg_flags[mapped_src.to_u64()].borrowed && match mapped_own {
+        .Some(.Fill { src: .Consume, .. }) | .Some(.Replace { src: .Consume, .. }) => true
+        .Some(.Fill { src: .Acquire | .Inspect, .. })
+        | .Some(.Replace { src: .Acquire | .Inspect, .. }) => false
+        _ => mapped_io.dead_uses.contains(mapped_src) || (fld.linear && !fld.owns_buf)
+    }
+    let addr = builder_addr_offset(mut b, tbl, ss.fp, fld.offset)
+    let u: compiler.BirValueUse = match mapped_own {
+        .Some(.Fill { src, .. }) | .Some(.Replace { src, .. }) => src
+        _ => if b.reg_flags[mapped_src.to_u64()].borrowed && !ss.reg_owning[orig_src.to_u64()] {
+            .Inspect { reg: mapped_src }
+        } else { .Acquire { reg: mapped_src } }
+    }
+    // Clone/acquire BEFORE taking or dropping the old frame field (matching
+    // `compiler/llvm/glue/ownership.blood`), and install the new value with `init_mask` set before
+    // dropping `old` so a trapping clone or trapping drop never leaks or reads freed storage.
+    let (store_consume, store_reg, io_left) = if is_replace && !is_consume
+        && u is .Acquire && fld.owns_buf
+    {
+        let dup = builder_new_reg(mut b, src_ty, false)
+        let _ = builder_push_owned(
+            mut b, .Copy { dst: dup, src: mapped_src },
+            .CopyReg { dst: dup, src: .Acquire { reg: mapped_src } }, move mapped_io,
+        )
+        cert.val_map.push(SplitValEntry {
+            orig_reg: orig_src, target: .Reg { unit: .Step, reg: dup },
+        })
+        (true, dup, empty_inst_ownership())
+    } else { (is_consume, mapped_src, mapped_io) }
+    let old_val: Option<u32> = if is_replace && (fld.owns_buf || fld.linear) {
+        builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, false)
+        .Some(builder_frame_load(mut b, src_ty, addr, true, false))
+    } else { .None }
+    let gii = if store_consume {
+        builder_frame_store(mut b, addr, store_reg, true)
+    } else {
+        let own = compiler.OwnershipOp.Fill { access: .Root { at: rw_place.clone() }, src: u }
+        builder_push_full(
+            mut b,
+            compiler.BirInst {
+                ownership: .Some(own), origin,
+                op: .StorePlace { place: rw_place, src: store_reg }, body_start: 0, body_len: 0,
+            },
+            move io_left,
+        )
+    }
+    builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, true)
+    if old_val is .Some(ov) && fld.owns_buf {
+        let _ = builder_drop_reg(mut b, ov, src_ty)
+    }
+    gii
+}
+
+priv fn lower_step_resume_block(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, m: compiler.BirModule,
+    mut memo: compiler.AbiMemo, orig: compiler.BirFunction, plan: FramePlan,
+    ss: StepState, st: SuspendSiteInfo, sp: FrameSitePlan,
+    defer_owning: bool, site_states: [compiler.SlotState],
+    res_bb: u32, after_bb: u32,
+) {
+    builder_switch_block(mut b, res_bb)
+    // Clear resume_tag unconditionally on EVERY res_k so `park(); loop { park() }` never enters
+    // a later suspending loop header with a stale non-zero tag.
+    let z = builder_const_u32(mut b, tbl, 0)
+    builder_fill_slot(mut b, ss.resume_tag_slot, z, false)
+    if ss.depth_weight is .Some(w) { builder_adjust_call_depth(mut b, tbl, w, true) }
+    // Under recoverable_unwind with potentially trapping after_k cleanup, keep owning RetArea and
+    // owning live slots/regs in FrameStruct with init_mask bits SET until after_k finishes.
+    if sp.ret_off is .Some(roff) {
+        let ret_bor = compiler.reg_is_borrowed(orig, st.dst)
+        let ret_take = st.ret_owns_or_linear && !ret_bor
+        if defer_owning && ret_take {
+            builder_update_init_mask(mut b, tbl, plan, ss.fp, plan.ret_area_init_bit, true)
+        } else {
+            if ret_take {
+                builder_update_init_mask(mut b, tbl, plan, ss.fp, plan.ret_area_init_bit, false)
+            }
+            let addr = builder_addr_offset(mut b, tbl, ss.fp, roff)
+            let rv = builder_frame_load(
+                mut b, st.ret_ty, addr, ret_take, st.ret_owns_or_linear && ret_bor,
+            )
+            if sp.ret_drop_after_call {
+                if compiler.owns_buf_or_unknown(m, st.ret_ty, mut memo) && !ret_bor {
+                    let _ = builder_drop_reg(mut b, rv, st.ret_ty)
+                }
+            } else {
+                store_def_to_bridge(mut b, tbl, plan, ss, st.dst, rv, st.ret_discarded)
+            }
+        }
+    }
+    for s in 0..orig.slots.len() {
+        let su = s.to_u32()
+        let home = ss.homes[s]
+        let need_ref = (ss.use_eager && orig.slots[s].kind is .ParamInout)
+            || st.live_slots.contains(su)
+        match home {
+            .RefPtr | .RefBox => if need_ref { reload_ref_slot(mut b, tbl, home, ss.fp) }
+            .Local { slot } => if st.live_slots.contains(su)
+                && plan.slot_field(su) is .Some(fi)
+            {
+                let fld = plan.fields[fi.to_u64()]
+                if fld.size == 0 { continue }
+                let take = !fld.borrowed && (fld.owns_buf || fld.linear)
+                if take && s < site_states.len() && site_states[s] is .Uninit {
+                    transfer_uninit_slot_bytes(mut b, tbl, slot, ss.fp, fld.offset, fld.size, false)
+                } else if !(take && defer_owning) {
+                    let addr = builder_addr_offset(mut b, tbl, ss.fp, fld.offset)
+                    if take {
+                        builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, false)
+                    }
+                    let val = builder_frame_load(mut b, orig.slots[s].ty, addr, take, fld.borrowed)
+                    builder_fill_slot(mut b, slot, val, take)
+                }
+            }
+            .Frame => ()
+        }
+    }
+    for r in st.live_regs {
+        let ru = r.to_u64()
+        let .Some(fi) = plan.reg_field[ru] else { continue }
+        let .Some(bs) = ss.bridge_slot[ru] else { continue }
+        let fld = plan.fields[fi.to_u64()]
+        if fld.size == 0 { continue }
+        let take = !fld.borrowed && (fld.owns_buf || fld.linear)
+        if take && defer_owning { continue }
+        if take { builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, false) }
+        let addr = builder_addr_offset(mut b, tbl, ss.fp, fld.offset)
+        let val = builder_frame_load(
+            mut b, orig.reg_types[ru], addr, take, ss.reg_borrowed[ru],
+        )
+        builder_fill_slot(mut b, bs, val, take)
+    }
+    builder_set_term(mut b, .Jump { target: after_bb })
+}
+
+priv fn lower_step_park_block(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    orig: compiler.BirFunction, plan: FramePlan, ss: StepState,
+    st: SuspendSiteInfo, sp: FrameSitePlan, site_states: [compiler.SlotState],
+) fails { compiler.BodyGap } {
+    if sp.tail_elide_eligible && !ss.use_eager {
+        // LazyFrame tail-forward inside step_uin: F.ret_slot is never an OS-stack address, and
+        // rule (g) guarantees the callee is not task_suspend_now so CHILD != 0.
+        let ch = builder_tls_load(mut b, tbl, STACKLESS_TLS_CONT_CHILD)
+        let z0 = builder_const_u64(mut b, tbl, 0)
+        let bad = builder_binary(mut b, tbl.bool_ty, tbl.u64_ty, .Eq, ch, z0)
+        let fwd_bb = builder_new_block(mut b, "tail_fwd")
+        builder_set_term(mut b, .Branch {
+            cond: bad, then_bb: ss.trap_bb, else_bb: fwd_bb, weights: .Some(COLD_PARK_WEIGHTS),
+        })
+        builder_switch_block(mut b, fwd_bb)
+        let par = builder_rt_load_u64(mut b, tbl, ss.fp, FRAME_HDR_PARENT_OFF)
+        let rs = builder_rt_load_u64(mut b, tbl, ss.fp, FRAME_HDR_RET_SLOT_OFF)
+        builder_rt_store_u64(mut b, tbl, ch, FRAME_HDR_PARENT_OFF, par)
+        builder_rt_store_u64(mut b, tbl, ch, FRAME_HDR_RET_SLOT_OFF, rs)
+        let free_def = tables_ensure_rt_callee(mut tbl, env, .FrameFree)?
+        let _ = builder_call_simple(mut b, free_def, tbl.unit_ty, [ss.fp])
+        builder_tls_store(mut b, tbl, STACKLESS_TLS_CONT_FRAME, par)
+        if ss.depth_weight is .Some(w) { builder_adjust_call_depth(mut b, tbl, w, false) }
+        builder_set_term(mut b, .Suspend)
+        return
+    }
+    // Save shared/colored or RawBytes local slots back into FrameStruct.
+    for s in st.live_slots {
+        let su = s.to_u64()
+        let .Local { slot } = ss.homes[su] else { continue }
+        let .Some(fi) = plan.slot_field(s) else { continue }
+        let fld = plan.fields[fi.to_u64()]
+        if fld.size == 0 { continue }
+        let consume = !fld.borrowed && (fld.owns_buf || fld.linear)
+        if consume && su < site_states.len() && site_states[su] is .Uninit {
+            transfer_uninit_slot_bytes(mut b, tbl, slot, ss.fp, fld.offset, fld.size, true)
+            continue
+        }
+        let addr = builder_addr_offset(mut b, tbl, ss.fp, fld.offset)
+        let val = if consume { builder_take_slot(mut b, slot, orig.slots[su].ty) }
+            else { builder_load_slot(mut b, slot, orig.slots[su].ty, fld.borrowed) }
+        let _ = builder_frame_store(mut b, addr, val, consume)
+        if consume { builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, true) }
+    }
+    // Save live SSA registers from their bridge slots into FrameStruct (RegCells stay in place).
+    for r in st.live_regs {
+        let ru = r.to_u64()
+        let .Some(fi) = plan.reg_field[ru] else { continue }
+        let .Some(bs) = ss.bridge_slot[ru] else { continue }
+        let fld = plan.fields[fi.to_u64()]
+        if fld.size == 0 { continue }
+        let addr = builder_addr_offset(mut b, tbl, ss.fp, fld.offset)
+        let consume = !fld.borrowed && (fld.owns_buf || fld.linear)
+        let val = if consume { builder_take_slot(mut b, bs, orig.reg_types[ru]) } else {
+            builder_load_bridge_slot(mut b, tbl, bs, orig.reg_types[ru], ss.reg_borrowed[ru])
+        }
+        let _ = builder_frame_store(mut b, addr, val, consume)
+        if consume { builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, true) }
+    }
+    // LinkRepark: update u32 state at +24 ONLY; preserve F.parent (+8) and F.ret_slot (+16)!
+    builder_store_frame_state(mut b, tbl, ss.fp, st.state_id)
+    builder_link_and_suspend(mut b, tbl, ss.fp, sp.ret_off, ss.depth_weight)
+}
+
+priv fn lower_step_exit_cleanup(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, orig: compiler.BirFunction,
+    plan: FramePlan, ss: StepState, orig_states: [compiler.SlotState],
+) fails { compiler.BodyGap } {
+    for s in 0..orig.slots.len() {
+        let sl = orig.slots[s]
+        if !compiler.dropped_at_return(sl) { continue }
+        if s < orig_states.len() && orig_states[s] is .Uninit { continue }
+        match ss.homes[s] {
+            .Frame { field_idx, offset, ty, .. } => {
+                let fld = plan.fields[field_idx.to_u64()]
+                if fld.borrowed || !fld.owns_buf { continue }
+                builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, false)
+                let _ = builder_drop_frame_field(mut b, tbl, ss.fp, offset, ty)
+            }
+            .Local { slot } => {
+                // Unused owned params were already dropped in start_uin and never filled here.
+                if (sl.kind is .ParamValue | .ParamSink) && plan.slot_field(s.to_u32()) is .None {
+                    continue
+                }
+                if !b.slot_flags[slot.to_u64()].borrowed
+                    && compiler.owns_buf_or_unknown(m, sl.ty, mut memo)
+                {
+                    let _ = builder_drop_slot(mut b, slot)
+                }
+            }
+            .RefPtr | .RefBox => ()
+        }
+    }
+    // Drop any still-live owning register bridge before ret_slot write (no-op when .Uninit).
+    for r in 0..ss.bridge_slot.len() {
+        let .Some(bs) = ss.bridge_slot[r] else { continue }
+        if ss.reg_owning[r] && compiler.owns_buf_or_unknown(m, orig.reg_types[r], mut memo) {
+            let _ = builder_drop_slot(mut b, bs)
+        }
+    }
+    lower_all_cap_drains(mut b, mut tbl, env, plan, ss.fp, false)?
+}
+
+priv fn lower_step_return_or_irq(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, orig: compiler.BirFunction,
+    plan: FramePlan, ss: StepState, orig_states: [compiler.SlotState],
+    orig_bb: u32, ret_orig_reg: Option<u32>, mut cert: SplitCert,
+) fails { compiler.BodyGap } {
+    let start_gbb = b.cur_bb
+    let via: Vec<u32> = []
+    let rsa = compiler.type_size_align(m, mut memo, orig.return_type)
+    let ret_owns = compiler.owns_buf_or_unknown(m, orig.return_type, mut memo)
+    let ret_ol = compiler.owns_buf_or_linear(m, orig.return_type, mut memo)
+    // Materialize (and acquire if borrowed owning) before exit cleanup drops any lender.
+    let ret_val: Option<u32> = match ret_orig_reg {
+        .Some(r) => {
+            let rv = materialize_read_reg(mut b, tbl, orig, plan, ss, r, true, mut cert)?
+            if rsa.size > 0 && ret_owns && b.reg_flags[rv.to_u64()].borrowed {
+                let owned = builder_new_reg(mut b, orig.return_type, false)
+                let _ = builder_push_owned(
+                    mut b, .Copy { dst: owned, src: rv },
+                    .CopyReg { dst: owned, src: .Acquire { reg: rv } },
+                    empty_inst_ownership(),
+                )
+                .Some(owned)
+            } else { .Some(rv) }
+        }
+        .None => .None
+    }
+    // Drop ALL owned frame and local slots and drain CapNode lists strictly BEFORE populating
+    // parent's ret_slot; park an owned return in RetArea across cleanup under recoverable_unwind.
+    let spilled_ret = spill_exit_ret_for_cleanup(
+        mut b, tbl, plan, ss.fp, ret_val, rsa.size, ret_ol,
+    )
+    lower_step_exit_cleanup(mut b, mut tbl, env, m, mut memo, orig, plan, ss, orig_states)?
+    if spilled_ret && ret_orig_reg is .Some(or_) {
+        let rr = reload_exit_ret_after_cleanup(
+            mut b, tbl, plan, ss.fp, orig.return_type, or_, mut cert,
+        )
+        ret_val = .Some(rr)
+    }
+    if rsa.size > 0 {
+        let rs = builder_rt_load_u64(mut b, tbl, ss.fp, FRAME_HDR_RET_SLOT_OFF)
+        let z0 = builder_const_u64(mut b, tbl, 0)
+        let has_rs = builder_binary(mut b, tbl.bool_ty, tbl.u64_ty, .Ne, rs, z0)
+        let wr_bb = builder_new_block(mut b, "exit_ret_wr")
+        let skip_bb = builder_new_block(mut b, "exit_ret_skip")
+        let done_bb = builder_new_block(mut b, "exit_done")
+        via.push(wr_bb)
+        via.push(skip_bb)
+        via.push(done_bb)
+        builder_set_term(mut b, .Branch {
+            cond: has_rs, then_bb: wr_bb, else_bb: skip_bb, weights: .None,
+        })
+        builder_switch_block(mut b, wr_bb)
+        match ret_val {
+            .Some(rv) => {
+                let bor = b.reg_flags[rv.to_u64()].borrowed
+                let _ = builder_frame_store(mut b, rs, rv, ret_ol && !bor)
+            }
+            .None => builder_zero_bytes(mut b, tbl, rs, rsa.size, rsa.align, mut via)
+        }
+        builder_set_term(mut b, .Jump { target: done_bb })
+        builder_switch_block(mut b, skip_bb)
+        if ret_val is .Some(rv) && !b.reg_flags[rv.to_u64()].borrowed && ret_owns {
+            let _ = builder_drop_reg(mut b, rv, orig.return_type)
+        }
+        builder_set_term(mut b, .Jump { target: done_bb })
+        builder_switch_block(mut b, done_bb)
+    }
+    // StepReturnOk/Irq order: p = F.parent; frame_free(F); TLS_CONT_FRAME = p.
+    // `frame_free` never reads TLS_CONT_FRAME and never traps on a valid frame.
+    let par = builder_rt_load_u64(mut b, tbl, ss.fp, FRAME_HDR_PARENT_OFF)
+    let sync_fl: Option<u32> = if ret_orig_reg is .None && ss.use_eager {
+        let fa = builder_addr_offset(mut b, tbl, ss.fp, FRAME_HDR_FLAGS_OFF)
+        .Some(builder_frame_load(mut b, tbl.u16_ty, fa, false, false))
+    } else { .None }
+    let free_def = tables_ensure_rt_callee(mut tbl, env, .FrameFree)?
+    let _ = builder_call_simple(mut b, free_def, tbl.unit_ty, [ss.fp])
+    builder_tls_store(mut b, tbl, STACKLESS_TLS_CONT_FRAME, par)
+    if ss.depth_weight is .Some(w) { builder_adjust_call_depth(mut b, tbl, w, false) }
+    // StepReturnOk leaves TLS_CONT_STATE untouched (preserving any unconsumed -1).
+    // StepReturnIrq writes CONT_STATE_INTERRUPTED (-1), and on a synchronous EagerFrame entry
+    // (FRAME_FLAG_EAGER still set; cleared by LinkEagerFirst, omitted on bounce) tags
+    // TLS_CONT_CHILD = 1 for eager_start, independent of F.state (which defer_owning overwrites).
+    let label: SplitEdgeLabel = if ret_orig_reg is .Some { .Return } else {
+        let ki = builder_const_u64(mut b, tbl, STACKLESS_CONT_INTERRUPTED)
+        builder_tls_store(mut b, tbl, STACKLESS_TLS_CONT_STATE, ki)
+        if sync_fl is .Some(hfl) {
+            let em = builder_const_scalar(mut b, tbl.u16_ty, .U16, FRAME_FLAG_EAGER.to_u64())
+            let hit = builder_binary(mut b, tbl.u16_ty, tbl.u16_ty, .BitAnd, hfl, em)
+            let is_e = builder_binary(mut b, tbl.bool_ty, tbl.u16_ty, .Eq, hit, em)
+            let tag_bb = builder_new_block(mut b, "exit_irq_tag")
+            let ret_bb = builder_new_block(mut b, "exit_irq_ret")
+            via.push(tag_bb)
+            via.push(ret_bb)
+            builder_set_term(mut b, .Branch {
+                cond: is_e, then_bb: tag_bb, else_bb: ret_bb, weights: .None,
+            })
+            builder_switch_block(mut b, tag_bb)
+            let one = builder_const_u64(mut b, tbl, STACKLESS_EAGER_IRQ_CHILD)
+            builder_tls_store(mut b, tbl, STACKLESS_TLS_CONT_CHILD, one)
+            builder_set_term(mut b, .Jump { target: ret_bb })
+            builder_switch_block(mut b, ret_bb)
+        }
+        .Interrupt
+    }
+    let u = builder_const_unit(mut b, tbl)
+    builder_set_term(mut b, .Return { value: u, origin: .None })
+    record_edge(mut cert, .Step, orig_bb, .None, label, start_gbb, .None, move via)
+}
+
+priv fn field_drop_type(
+    orig: compiler.BirFunction, live: SuspendLiveness, fld: FrameField,
+) -> Option<u32> {
+    if fld.carrier is .Typed { ty } { return .Some(ty) }
+    match fld.kind {
+        .Slot { slot } | .EntryParam { slot, .. } => .Some(orig.slots[slot.to_u64()].ty)
+        .Reg { reg } | .RegCell { reg } => .Some(orig.reg_types[reg.to_u64()])
+        .StagedArg { site_idx, arg_idx, reg, .. } => {
+            let st = live.sites[site_idx.to_u64()]
+            for sa in st.staged_args {
+                if !(sa.kind is .CalleeClosure) && sa.arg_idx == arg_idx
+                    && (arg_idx != std.u32.MAX || sa.reg == reg)
+                { return .Some(sa.stage_ty) }
+            }
+            .None
+        }
+        .StagedCallee { reg, .. } => .Some(orig.reg_types[reg.to_u64()])
+        _ => .None
+    }
+}
+
+/// Drops an active `RetArea` inside `FRAME_STATE_ABORT` after `ret_area_init_bit` is cleared.
+/// `abort_one_frame` saves the active `FrameHdr.state` into `F.ret_slot` (`+16`) before setting
+/// `F.state = FRAME_STATE_ABORT`; dispatches on that saved state when owning return types differ.
+priv fn lower_abort_ret_area_drop(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, m: compiler.BirModule,
+    mut memo: compiler.AbiMemo, orig: compiler.BirFunction, live: SuspendLiveness,
+    plan: FramePlan, fld: FrameField, fp: u32, next_bb: u32,
+) {
+    let entries: Vec<(u32, u32)> = []
+    let distinct: Vec<u32> = []
+    for si in 0..live.sites.len() {
+        let st = live.sites[si]
+        let sp = plan.sites[si]
+        if st.is_pinned() || sp.tail_elide_eligible || sp.ret_off is .None { continue }
+        if !st.ret_owns_or_linear || compiler.reg_is_borrowed(orig, st.dst) { continue }
+        if !compiler.owns_buf_or_linear(m, st.ret_ty, mut memo) { continue }
+        entries.push((st.state_id, st.ret_ty))
+        if !distinct.contains(st.ret_ty) { distinct.push(st.ret_ty) }
+    }
+    if plan.recoverable_unwind && compiler.owns_buf_or_linear(m, orig.return_type, mut memo)
+        && compiler.type_size_align(m, mut memo, orig.return_type).size > 0
+    {
+        entries.push((STACKLESS_FRAME_STATE_EXIT_RET, orig.return_type))
+        if !distinct.contains(orig.return_type) { distinct.push(orig.return_type) }
+    }
+    if distinct.len() <= 1 {
+        if distinct.len() == 1 {
+            let _ = builder_drop_frame_field(mut b, tbl, fp, fld.offset, distinct[0])
+        }
+        builder_set_term(mut b, .Jump { target: next_bb })
+        return
+    }
+    let prev_st = builder_rt_load_u64(mut b, tbl, fp, FRAME_HDR_RET_SLOT_OFF)
+    let cases: Vec<compiler.BirSwitchCase> = Vec.with_capacity(entries.len())
+    let sw_bb = b.cur_bb
+    for (sid, rty) in entries {
+        let arm = builder_new_block(mut b, "abort_ret_$sid")
+        builder_switch_block(mut b, arm)
+        let _ = builder_drop_frame_field(mut b, tbl, fp, fld.offset, rty)
+        builder_set_term(mut b, .Jump { target: next_bb })
+        cases.push(compiler.BirSwitchCase { case: sid.to_u64(), block: arm })
+    }
+    builder_switch_block(mut b, sw_bb)
+    builder_set_term(mut b, .Switch { discr: prev_st, discr_ty: .U64, cases, default_bb: next_bb })
+}
+
+/// Emits the `FRAME_STATE_ABORT` (`0xFFFF_FFFF`) arm: drains every `cap_hd_s` via
+/// `frame_cap_drain_abort(head_addr) -> u8`, clears each `init_mask` bit `i` strictly BEFORE
+/// dropping field `i` (so a trapping drop is never double-dropped on retry and never skips `i+1`),
+/// and returns `()` WITHOUT calling `frame_free(fp)`.
+priv fn lower_abort_arm(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    m: compiler.BirModule, mut memo: compiler.AbiMemo,
+    orig: compiler.BirFunction, live: SuspendLiveness, plan: FramePlan, fp: u32,
+) -> u32 fails { compiler.BodyGap } {
+    let abort_bb = builder_new_block(mut b, "step_abort")
+    builder_switch_block(mut b, abort_bb)
+    lower_all_cap_drains(mut b, mut tbl, env, plan, fp, true)?
+    if plan.init_mask_offset is .Some(mask_off) {
+        for fld in plan.fields {
+            let .Some(bit) = fld.init_bit else { continue }
+            let word_off = mask_off + (bit.to_u64() >> 6) * 8u64
+            let flag = 1u64 << (bit.to_u64() & 63)
+            let w = builder_rt_load_u64(mut b, tbl, fp, word_off)
+            let fm = builder_const_u64(mut b, tbl, flag)
+            let hit = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .BitAnd, w, fm)
+            let z0 = builder_const_u64(mut b, tbl, 0)
+            let is_set = builder_binary(mut b, tbl.bool_ty, tbl.u64_ty, .Ne, hit, z0)
+            let drop_bb = builder_new_block(mut b, "abort_drop_$bit")
+            let next_bb = builder_new_block(mut b, "abort_next_$bit")
+            builder_set_term(mut b, .Branch {
+                cond: is_set, then_bb: drop_bb, else_bb: next_bb, weights: .None,
+            })
+            builder_switch_block(mut b, drop_bb)
+            // Clear bit i strictly BEFORE invoking field i's drop.
+            let clr_m = builder_const_u64(mut b, tbl, flag ^ std.u64.MAX)
+            let cleared = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .BitAnd, w, clr_m)
+            builder_rt_store_u64(mut b, tbl, fp, word_off, cleared)
+            if fld.kind is .RetArea {
+                lower_abort_ret_area_drop(
+                    mut b, tbl, m, mut memo, orig, live, plan, fld, fp, next_bb,
+                )
+            } else {
+                // Take/drop both owns_buf and linear-only fields (linear-only has no runtime
+                // drop glue in Blood; runtime-registered leases clear in task_abort_registrations).
+                if (fld.owns_buf || fld.linear) && fld.size > 0 {
+                    let dty = field_drop_type(orig, live, fld) ?? fail compiler.BodyGap {
+                        reason: "missing drop type for abort field ${fld.index}",
+                    }
+                    let _ = builder_drop_frame_field(mut b, tbl, fp, fld.offset, dty)
+                }
+                builder_set_term(mut b, .Jump { target: next_bb })
+            }
+            builder_switch_block(mut b, next_bb)
+        }
+    }
+    let u = builder_const_unit(mut b, tbl)
+    builder_set_term(mut b, .Return { value: u, origin: .None })
+    abort_bb
+}

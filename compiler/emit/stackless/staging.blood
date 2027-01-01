@@ -1,0 +1,931 @@
+/// `CallStage` + `uses_reg_cell` ABI pre-staging, `only_lent_by_value` `dead_uses` preservation,
+/// per-scope `CapNode` head tracking, and fail-closed `MakeStackFn` escape discovery.
+namespace blood.emit
+
+priv const TASKS_SCOPE_EXIT_SYMS: [compiler.SymbolHash; 7] = [
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.Tasks.scope_exit")),
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.PoolTasks.scope_exit")),
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.BlockingTasks.scope_exit")),
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.DetTasks.scope_exit")),
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.pool_scope_exit")),
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.blocking_scope_exit")),
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.det_scope_exit")),
+]
+
+/// Complete caller-side ABI staging requirement at a non-pinned `MayPark` `Call`/`CallFn` site,
+/// matching `call_arg_stage_with_kind` plus `ByValue` `uses_reg_cell` (`%areg_`) and `SsaView`.
+@derive(bind.Pack, Copy, Eq)
+pub enum CallArgStageKind {
+    None, OwnedValue, ViewStrAsStr, SpillValue, RegCellRef,
+    SliceSlot, ViewPairDeref, ThinDepth, CalleeClosure,
+}
+
+/// One argument (or `CallFn` callee closure) at a non-pinned `MayPark` site that must be
+/// pre-staged into a `Pinned` `FrameStruct` field so zero OS-stack scratch crosses `Suspend`.
+@derive(Copy, Eq)
+pub struct StagedCallArg {
+    pub arg_idx: u32,
+    pub kind: CallArgStageKind,
+    pub reg: Option<u32>,
+    pub stage_ty: u32,
+    pub size: u64,
+    pub align: u64,
+    pub borrowed: bool,
+    pub owns_buf: bool,
+    pub linear: bool,
+    /// True when removed from `Call`/`CallFn`'s `dead_uses` and dropped in `after_k`.
+    pub drop_after_call: bool,
+}
+
+/// Owner of a per-scope (or per-HOF-call / fallback) `CapNode` list head word in `FrameStruct`.
+@derive(bind.Pack, Copy, Eq)
+pub enum ScopeCapOwner {
+    /// Lexical `scope` backed by local `ScopeFrame` slot `slot`; drained after `scope_exit`.
+    Scope { slot: u32 },
+    /// Non-`fork` suspend-escaping `MakeStackFn` with owned `ByValue` captures; drained after call.
+    StackFn { bb_id: u32, inst_idx: u32 },
+    /// Fallback for `fork` captures issued against an external/borrowed `ScopeFrame`.
+    Function,
+}
+
+/// One `cap_hd_s` word required in `FrameStruct`.
+pub struct ScopeCapInfo {
+    pub scope_id: u32,
+    pub owner: ScopeCapOwner,
+    pub exit_sites: Vec<(u32, u32)>,
+    pub has_owned_captures: bool,
+}
+
+/// One target-live `MakeStackFn` that escapes across a suspend site or into a `fork` sink.
+@derive(Copy, Eq)
+pub struct StackFnInfo {
+    pub bb_idx: u32,
+    pub bb_id: u32,
+    pub inst_idx: u32,
+    pub dst: u32,
+    pub code: u32,
+    pub ncaps: u32,
+    pub is_task_packet: bool,
+    pub is_sink_only: bool,
+    pub needs_env_hoist: bool,
+    pub needs_cap_node: bool,
+    pub captures_thread_pinned: bool,
+    pub scope_id: Option<u32>,
+}
+
+@inline
+priv fn slot_is_ssa_slice(
+    params: [ParamStorageInfo], param_of_slot: [Option<u32>], slot: u32,
+) -> bool {
+    let su = slot.to_u64()
+    su < param_of_slot.len() && param_of_slot[su] is .Some(pi) && params[pi.to_u64()].is_ssa_slice
+}
+
+@inline
+priv fn slot_is_ssa_view(
+    params: [ParamStorageInfo], param_of_slot: [Option<u32>], slot: u32,
+) -> bool {
+    let su = slot.to_u64()
+    su < param_of_slot.len() && param_of_slot[su] is .Some(pi) && params[pi.to_u64()].is_ssa_view
+}
+
+@inline
+priv fn is_slice_header_type(m: compiler.BirModule, ty: u32) -> bool {
+    let tu = ty.to_u64()
+    if tu >= m.types.len() { return false }
+    match m.types[tu] {
+        .Slice => true
+        .View { elem } => compiler.view_is_pair(m, elem)
+        _ => false
+    }
+}
+
+@inline
+priv fn borrowed_stage(
+    arg_idx: u32, kind: CallArgStageKind, reg: Option<u32>, stage_ty: u32, size: u64, align: u64,
+) -> StagedCallArg {
+    StagedCallArg {
+        arg_idx, kind, reg, stage_ty, size, align: std.num.max<u64>(1u64, align),
+        borrowed: true, owns_buf: false, linear: false, drop_after_call: false,
+    }
+}
+
+/// Classifies one argument of a non-pinned `MayPark` call site for `Pinned` `FrameStruct` staging.
+/// Fails closed when the callee parameter signature (`want`) is unknown.
+priv fn classify_call_arg_stage(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    arg_idx: u32, arg: compiler.BirCallArg, want: Option<(u32, compiler.ParamConvention)>,
+    is_dead_lent: bool, params: [ParamStorageInfo], param_of_slot: [Option<u32>],
+    callee_addr_no_escape: bool = false,
+) -> Option<StagedCallArg> {
+    let want_pa: Option<compiler.ParamAbi> = match want {
+        .Some((wt, wc)) => .Some(compiler.param_abi(m, mut memo, wt, wc))
+        .None => .None
+    }
+    let pb = compiler.ptr_bytes(memo.ptr)
+    match arg {
+        .ByValue { reg, convention } => {
+            let ru = reg.to_u64()
+            if ru >= f.reg_types.len() { return .None }
+            let ty = f.reg_types[ru]
+            let is_owns = compiler.owns_buf_or_unknown(m, ty, mut memo)
+            let is_lin = compiler.type_is_linear_in(m, memo, ty)
+            let borrowed = compiler.reg_is_borrowed(f, reg)
+            let is_ref = want_pa is .Some(.RefPtr)
+            if (is_owns && (convention is .Read || is_ref)) || is_dead_lent {
+                let sa = compiler.type_size_align(m, mut memo, ty)
+                return .Some(StagedCallArg {
+                    arg_idx, kind: .OwnedValue, reg: .Some(reg), stage_ty: ty,
+                    size: sa.size, align: std.num.max<u64>(1u64, sa.align),
+                    borrowed, owns_buf: !borrowed && is_owns, linear: !borrowed && is_lin,
+                    drop_after_call: is_dead_lent && !borrowed && (is_owns || is_lin),
+                })
+            }
+            let is_compact_view = ty.to_u64() < m.types.len() && compiler.is_thin_view(m, ty)
+                && compiler.compact_pair_elem(m, mut memo, ty) is .Some
+            if is_compact_view {
+                match want {
+                    .Some((wt, _)) if wt.to_u64() < m.types.len()
+                        && !(m.types[wt.to_u64()] is .View) =>
+                        return .Some(borrowed_stage(
+                            arg_idx, .ViewPairDeref, .Some(reg), wt, 16u64, 8u64,
+                        ))
+                    .None => return .Some(borrowed_stage(
+                        arg_idx, .ViewPairDeref, .Some(reg), ty, 16u64, 8u64,
+                    ))
+                    _ => ()
+                }
+            }
+            if !(convention is .Read) { return .None }
+            match (want, want_pa) {
+                (.Some((wt, _)), .Some(pa)) => {
+                    if wt.to_u64() < m.types.len() && m.types[wt.to_u64()] is .Str
+                        && compiler.peels_to_view_str(m, ty)
+                    {
+                        return .Some(borrowed_stage(
+                            arg_idx, .ViewStrAsStr, .Some(reg), wt, 24u64, 8u64,
+                        ))
+                    }
+                    if pa is .RefPtr { via, .. } {
+                        let td = compiler.thin_depth(m, ty)
+                        let pd = ref_pointee_depth_of(m, via, wt)
+                        if callee_addr_no_escape && td == pd
+                            && is_callee_copied_plain_ref(m, mut memo, wt, pa)
+                            && !compiler.holds_inline_str_or_unknown(m, ty, mut memo)
+                        {
+                            return .None
+                        }
+                        if td <= pd {
+                            let sa = compiler.type_size_align(m, mut memo, ty)
+                            let kind: CallArgStageKind = if td < pd { .ThinDepth }
+                                else if compiler.uses_reg_cell(m, mut memo, ty) { .RegCellRef }
+                                else { .SpillValue }
+                            let sz = if td < pd { std.num.max<u64>(sa.size, pb) } else { sa.size }
+                            let al = if td < pd { std.num.max<u64>(sa.align, pb) } else { sa.align }
+                            return .Some(borrowed_stage(arg_idx, kind, .Some(reg), ty, sz, al))
+                        }
+                    }
+                    .None
+                }
+                _ => {
+                    if compiler.peels_to_view_str(m, ty) {
+                        .Some(borrowed_stage(arg_idx, .ViewStrAsStr, .Some(reg), ty, 24u64, 8u64))
+                    } else if compiler.uses_reg_cell(m, mut memo, ty) {
+                        let sa = compiler.type_size_align(m, mut memo, ty)
+                        .Some(borrowed_stage(
+                            arg_idx, .RegCellRef, .Some(reg), ty, sa.size, sa.align,
+                        ))
+                    } else {
+                        let sa = compiler.type_size_align(m, mut memo, ty)
+                        .Some(borrowed_stage(
+                            arg_idx, .ThinDepth, .Some(reg), ty,
+                            std.num.max<u64>(sa.size, pb), std.num.max<u64>(sa.align, pb),
+                        ))
+                    }
+                }
+            }
+        }
+        .ByPlace { place, convention } => {
+            if !(convention is .Read) { return .None }
+            let cty = compiler.place_cell_ty(m, f, place, compiler.place_type(f, place))
+            let is_ssa_sl = place.projections.len() == 0
+                && slot_is_ssa_slice(params, param_of_slot, place.root)
+                && is_slice_header_type(m, cty)
+            let (.Some((wt, _)), .Some(pa)) = (want, want_pa) else {
+                // Unknown callee signature: fail closed with the widest scratch `cty` can need.
+                if compiler.peels_to_view_str(m, cty) {
+                    return .Some(borrowed_stage(arg_idx, .ViewStrAsStr, .None, cty, 24u64, 8u64))
+                }
+                if is_ssa_sl {
+                    return .Some(borrowed_stage(arg_idx, .SliceSlot, .None, cty, 16u64, 8u64))
+                }
+                return .Some(borrowed_stage(arg_idx, .ThinDepth, .None, cty, pb, pb))
+            }
+            if wt.to_u64() < m.types.len() && m.types[wt.to_u64()] is .Str
+                && compiler.peels_to_view_str(m, cty)
+            {
+                return .Some(borrowed_stage(arg_idx, .ViewStrAsStr, .None, wt, 24u64, 8u64))
+            }
+            let .RefPtr { via, .. } = pa else { return .None }
+            let pd = ref_pointee_depth_of(m, via, wt)
+            let td = compiler.thin_depth(m, cty)
+            if is_ssa_sl && pd == td {
+                return .Some(borrowed_stage(arg_idx, .SliceSlot, .None, cty, 16u64, 8u64))
+            }
+            if (place.projections.len() == 0 && slot_is_ssa_view(params, param_of_slot, place.root)
+                && pd >= td) || td < pd
+            {
+                return .Some(borrowed_stage(arg_idx, .ThinDepth, .None, cty, pb, pb))
+            }
+            .None
+        }
+    }
+}
+
+priv fn staged_has_owned_reg(staged: [StagedCallArg], reg: u32) -> bool {
+    for p in staged {
+        if p.kind is .OwnedValue | .CalleeClosure && p.reg is .Some(r) && r == reg { return true }
+    }
+    false
+}
+
+priv fn staged_covers_arg(staged: [StagedCallArg], arg_idx: u32, reg: u32) -> bool {
+    for prev in staged {
+        if prev.arg_idx == arg_idx || (prev.reg is .Some(pr) && pr == reg) { return true }
+    }
+    false
+}
+
+priv fn collect_site_staging(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    fn_index: Map<u32, u64>, bi: u64, ii: u64, op: compiler.BirOp,
+    params: [ParamStorageInfo], param_of_slot: [Option<u32>],
+    refs: [Option<blood.link.DefRef>], plan: StacklessPlan,
+) -> (Vec<StagedCallArg>, Vec<u32>) {
+    match op {
+        .Call { callee, args, .. } => collect_site_staging_args(
+            m, mut memo, f, fn_index, bi, ii, .Some(callee), .None, args,
+            params, param_of_slot, refs, plan,
+        )
+        .CallFn { callee, args, .. } => collect_site_staging_args(
+            m, mut memo, f, fn_index, bi, ii, .None, .Some(callee), args,
+            params, param_of_slot, refs, plan,
+        )
+        _ => ([], [])
+    }
+}
+
+priv fn collect_site_staging_args(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    fn_index: Map<u32, u64>, bi: u64, ii: u64,
+    callee_def: Option<u32>, callee_reg: Option<u32>, args: Vec<compiler.BirCallArg>,
+    params: [ParamStorageInfo], param_of_slot: [Option<u32>],
+    refs: [Option<blood.link.DefRef>], plan: StacklessPlan,
+) -> (Vec<StagedCallArg>, Vec<u32>) {
+    let staged: Vec<StagedCallArg> = []
+    let lent_dead: Vec<u32> = []
+    if f.counted is .Some(own) && bi < own.blocks.len() && ii < own.blocks[bi].insts.len() {
+        let io = own.blocks[bi].insts[ii]
+        for d in io.dead_uses {
+            let du = d.to_u64()
+            if du >= f.reg_types.len() || compiler.reg_is_borrowed(f, d) { continue }
+            let ty = f.reg_types[du]
+            let is_owns = compiler.owns_buf_or_unknown(m, ty, mut memo)
+            let is_lin = compiler.type_is_linear_in(m, memo, ty)
+            if !is_owns && !is_lin { continue }
+            if callee_reg is .Some(cr) && cr == d {
+                let sa = compiler.type_size_align(m, mut memo, ty)
+                staged.push(StagedCallArg {
+                    arg_idx: std.u32.MAX, kind: .CalleeClosure, reg: .Some(d), stage_ty: ty,
+                    size: sa.size, align: std.num.max<u64>(1u64, sa.align), borrowed: false,
+                    owns_buf: is_owns, linear: is_lin, drop_after_call: true,
+                })
+                push_unique_u32(mut lent_dead, d)
+            } else if !io.single_use_dead.contains(d) || compiler.only_lent_by_value(args, d) {
+                push_unique_u32(mut lent_dead, d)
+            }
+        }
+    }
+    let cidx: Option<u64> = if callee_def is .Some(cd) { fn_index.get_cloned(cd) } else { .None }
+    let wired: Vec<u32> = []
+    for ai in 0..args.len() {
+        let want = match callee_reg {
+            .Some(cr) => indirect_param_sig(m, f, cr, ai)
+            .None => direct_param_sig(m, cidx, ai)
+        }
+        let addr_no_esc = match (callee_def, cidx) {
+            (.Some(cd), .Some(ci)) => wired_callee_copies_plain_ref(
+                m, mut memo, f, fn_index, refs, plan, cd, ai,
+                m.functions[ci].function.params.len(), mut wired,
+            )
+            _ => false
+        }
+        let is_dead_lent = args[ai] is .ByValue { reg, .. }
+            && lent_dead.contains(reg)
+        let .Some(item) = classify_call_arg_stage(
+            m, mut memo, f, ai.to_u32(), args[ai], want, is_dead_lent,
+            params, param_of_slot, addr_no_esc,
+        ) else { continue }
+        if item.kind is .OwnedValue && item.reg is .Some(r)
+            && staged_has_owned_reg(staged.view_of(), r)
+        { continue }
+        staged.push(item)
+    }
+    // Guarantee every `lent_dead` register dropped by `drop_call_args_ref` gets a staged field.
+    for d in lent_dead {
+        if staged_has_owned_reg(staged.view_of(), d) { continue }
+        let ty = f.reg_types[d.to_u64()]
+        let sa = compiler.type_size_align(m, mut memo, ty)
+        staged.push(StagedCallArg {
+            arg_idx: std.u32.MAX, kind: .OwnedValue, reg: .Some(d), stage_ty: ty,
+            size: sa.size, align: std.num.max<u64>(1u64, sa.align), borrowed: false,
+            owns_buf: compiler.owns_buf_or_unknown(m, ty, mut memo),
+            linear: compiler.type_is_linear_in(m, memo, ty), drop_after_call: true,
+        })
+    }
+    (staged, lent_dead)
+}
+
+priv fn is_scope_exit_callee(
+    f: compiler.BirFunction, refs: [Option<blood.link.DefRef>], ctx: LivenessContext,
+    callee: u32, mut wired: Vec<u32>,
+) -> bool {
+    collect_wired_targets(build_wired_index(f), callee, mut wired)
+    for tref in wired {
+        let .Some(cid) = resolve_ref_unit_id(refs, tref) else { continue }
+        if ctx.scope_exit_ids.contains(cid) { return true }
+        for sym in TASKS_SCOPE_EXIT_SYMS { if unit_id_matches_sym(cid, sym) { return true } }
+    }
+    false
+}
+
+priv fn sink_job_param_of_call(
+    f: compiler.BirFunction, refs: [Option<blood.link.DefRef>],
+    sink_params: Map<blood.link.UnitId, u32>, callee: u32, in_fork_span: bool,
+    mut wired: Vec<u32>,
+) -> Option<u32> {
+    collect_wired_targets(build_wired_index(f), callee, mut wired)
+    let want: Option<u32> = .None
+    for tref in wired {
+        let .Some(cid) = resolve_ref_unit_id(refs, tref) else { return .None }
+        let jp = match sink_params.get_cloned(cid) {
+            .Some(p) => p
+            .None => if in_fork_span { 1u32 } else { return .None }
+        }
+        if want is .Some(prev) && prev != jp { return .None }
+        want = .Some(jp)
+    }
+    want
+}
+
+priv fn ensure_scope_slot(mut scopes: Vec<ScopeCapInfo>, slot: u32) -> u32 {
+    for sc in scopes {
+        if sc.owner is .Scope { slot: s } && s == slot { return sc.scope_id }
+    }
+    let id = scopes.len().to_u32()
+    scopes.push(ScopeCapInfo {
+        scope_id: id, owner: .Scope { slot }, exit_sites: [], has_owned_captures: false,
+    })
+    id
+}
+
+@inline
+priv fn stack_fn_escape_place_indices(
+    place: compiler.BirPlace, tr: BitTable, mut escaped: BitTable,
+) {
+    for p in place.projections {
+        if p is .Index { index, .. } {
+            let _ = bitset_union_from(mut escaped, 0, tr, index.to_u64())
+        }
+    }
+}
+
+@inline
+priv fn stack_fn_load_arg(
+    arg: compiler.BirCallArg, tr: BitTable, ts: BitTable,
+    mut escaped: BitTable, mut scratch: BitTable,
+) {
+    bitset_clear_row(mut scratch, 0)
+    match arg {
+        .ByValue { reg, .. } => { let _ = bitset_union_from(mut scratch, 0, tr, reg.to_u64()) }
+        .ByPlace { place, .. } => {
+            stack_fn_escape_place_indices(place, tr, mut escaped)
+            let _ = bitset_union_from(mut scratch, 0, ts, place.root.to_u64())
+        }
+    }
+}
+
+priv fn stack_fn_escape_args(
+    args: [compiler.BirCallArg], tr: BitTable, ts: BitTable,
+    mut escaped: BitTable, mut scratch: BitTable,
+) {
+    for a in args {
+        stack_fn_load_arg(a, tr, ts, mut escaped, mut scratch)
+        let _ = bitset_union_from(mut escaped, 0, scratch, 0)
+    }
+}
+
+@inline
+priv fn stack_fn_slot_is_local(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode],
+    place: compiler.BirPlace, through_pointee: bool,
+) -> bool {
+    let su = place.root.to_u64()
+    su < f.slots.len() && f.slots[su].kind is .Local | .Temp
+        && !place_writes_external(f, types, place, through_pointee)
+}
+
+priv fn stack_fn_write_place(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode],
+    place: compiler.BirPlace, src: u32, through_pointee: bool,
+    tr: BitTable, mut ts: BitTable, mut escaped: BitTable,
+) -> bool {
+    stack_fn_escape_place_indices(place, tr, mut escaped)
+    if stack_fn_slot_is_local(f, types, place, through_pointee) {
+        bitset_union_from(mut ts, place.root.to_u64(), tr, src.to_u64())
+    } else {
+        let _ = bitset_union_from(mut escaped, 0, tr, src.to_u64())
+        false
+    }
+}
+
+/// Computes in one shared bitset fixpoint whether each `MakeStackFn` in `dst_regs` is live across
+/// or passed into any non-pinned suspend site, or escapes via `ToGlobal`, `Return`, or ANY
+/// unclassified read of a tainted register or slot (fail-closed).
+priv fn compute_stack_fn_escapes(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], cfg: CfgGraph,
+    refs: [Option<blood.link.DefRef>], plan: StacklessPlan,
+    sites: [SuspendSiteInfo], dst_regs: [u32],
+) -> Vec<bool> {
+    let k = dst_regs.len()
+    if k == 0 { return [] }
+    let nr = f.reg_types.len()
+    let ns = f.slots.len()
+    let tr = bitset_new(nr, k)
+    let ts = bitset_new(ns, k)
+    let escaped = bitset_new(1, k)
+    let scratch = bitset_new(1, k)
+    for i in 0..k {
+        let ru = dst_regs[i].to_u64()
+        if ru >= nr { let _ = bitset_set(mut escaped, 0, i) }
+        else { let _ = bitset_set(mut tr, ru, i) }
+    }
+    let reads: Vec<u32> = []
+    let wired: Vec<u32> = []
+    let grew = true
+    while grew {
+        grew = false
+        for bi in 0..cfg.nb {
+            if !cfg.reachable[bi] { continue }
+            for inst in f.blocks[bi].insts {
+                let ch = match inst.op {
+                    .Copy { dst, src } | .BlackBox { dst, src, .. } | .Cast { dst, src, .. }
+                    | .ExtractField { dst, base: src, .. } | .ExtractEnumField { dst, src, .. }
+                    | .MakeArrayRepeat { dst, elem: src, .. } | .BufFilled { dst, elem: src, .. } =>
+                        bitset_union_into(mut tr, dst.to_u64(), src.to_u64())
+                    .MakeStruct { dst, fields, .. } | .MakeEnum { dst, fields, .. }
+                    | .ConstructRec { dst, fields, .. } | .MakeTuple { dst, elems: fields, .. }
+                    | .MakeFn { dst, captures: fields, .. } => {
+                        let any = false
+                        for r in fields {
+                            if bitset_union_into(mut tr, dst.to_u64(), r.to_u64()) { any = true }
+                        }
+                        any
+                    }
+                    .MakeStackFn { dst, captures, .. } => {
+                        let any = false
+                        for cap in captures {
+                            stack_fn_load_arg(cap, tr, ts, mut escaped, mut scratch)
+                            if bitset_union_from(mut tr, dst.to_u64(), scratch, 0) { any = true }
+                        }
+                        any
+                    }
+                    .StorePlace { place, src } =>
+                        stack_fn_write_place(f, types, place, src, false, tr, mut ts, mut escaped)
+                    .BufSet { place, elem: src, .. } | .BufPush { place, elem: src } =>
+                        stack_fn_write_place(f, types, place, src, true, tr, mut ts, mut escaped)
+                    .BufPushWithinCap { dst, place, elem, .. } => {
+                        let a = stack_fn_write_place(
+                            f, types, place, elem, true, tr, mut ts, mut escaped,
+                        )
+                        let b = bitset_union_into(mut tr, dst.to_u64(), elem.to_u64())
+                        a || b
+                    }
+                    .SwapPlaces { a, b } => {
+                        stack_fn_escape_place_indices(a, tr, mut escaped)
+                        stack_fn_escape_place_indices(b, tr, mut escaped)
+                        let ca = if stack_fn_slot_is_local(f, types, a, false) {
+                            bitset_union_into(mut ts, a.root.to_u64(), b.root.to_u64())
+                        } else {
+                            let _ = bitset_union_from(mut escaped, 0, ts, b.root.to_u64())
+                            false
+                        }
+                        let cb = if stack_fn_slot_is_local(f, types, b, false) {
+                            bitset_union_into(mut ts, b.root.to_u64(), a.root.to_u64())
+                        } else {
+                            let _ = bitset_union_from(mut escaped, 0, ts, a.root.to_u64())
+                            false
+                        }
+                        ca || cb
+                    }
+                    .LoadPlace { dst, place } | .BufPop { dst, place, .. }
+                    | .BufGet { dst, source: .Place { place }, .. }
+                    | .LendPlace { dst, place } | .BufSlice { dst, place, .. } => {
+                        stack_fn_escape_place_indices(place, tr, mut escaped)
+                        bitset_union_from(mut tr, dst.to_u64(), ts, place.root.to_u64())
+                    }
+                    .TakeSlot { dst, slot } | .TakeRec { dst, owner: slot, .. } =>
+                        bitset_union_from(mut tr, dst.to_u64(), ts, slot.to_u64())
+                    .DropSlot => false
+                    .Call { dst, callee, args } => {
+                        let any = false
+                        for ai in 0..args.len() {
+                            stack_fn_load_arg(args[ai], tr, ts, mut escaped, mut scratch)
+                            if bitset_row_empty(scratch, 0) { continue }
+                            match joined_callee_param_escape(f, refs, plan, callee, ai, mut wired) {
+                                .NoEscape => ()
+                                .ToReturn => {
+                                    if bitset_union_from(mut tr, dst.to_u64(), scratch, 0) {
+                                        any = true
+                                    }
+                                }
+                                .ToGlobal => {
+                                    let _ = bitset_union_from(mut escaped, 0, scratch, 0)
+                                    if bitset_union_from(mut tr, dst.to_u64(), scratch, 0) {
+                                        any = true
+                                    }
+                                }
+                            }
+                        }
+                        any
+                    }
+                    .CallFn { dst, callee, args } => {
+                        stack_fn_escape_args(args.view_of(), tr, ts, mut escaped, mut scratch)
+                        bitset_union_into(mut tr, dst.to_u64(), callee.to_u64())
+                    }
+                    .CCall { args, .. } => {
+                        stack_fn_escape_args(args.view_of(), tr, ts, mut escaped, mut scratch)
+                        false
+                    }
+                    _ => {
+                        // Fail closed on ANY unclassified read of a tainted register or slot.
+                        reads.clear()
+                        compiler.op_push_reads(inst.op, mut reads)
+                        for r in reads {
+                            let _ = bitset_union_from(mut escaped, 0, tr, r.to_u64())
+                        }
+                        compiler.for_each_op_place(inst.op, |pl, _| {
+                            let _ = bitset_union_from(mut escaped, 0, ts, pl.root.to_u64())
+                        })
+                        let _ = compiler.any_op_bare_slot(inst.op, |s| {
+                            let _ = bitset_union_from(mut escaped, 0, ts, s.to_u64())
+                            false
+                        })
+                        false
+                    }
+                }
+                if inst.ownership is .Some(.LendValue { src, .. }) {
+                    let _ = bitset_union_from(mut escaped, 0, tr, src.to_u64())
+                }
+                if ch { grew = true }
+            }
+            if f.blocks[bi].term is .Return { value, .. } {
+                let _ = bitset_union_from(mut escaped, 0, tr, value.to_u64())
+            }
+        }
+    }
+    for st in sites {
+        if st.is_pinned() { continue }
+        for r in st.live_regs { let _ = bitset_union_from(mut escaped, 0, tr, r.to_u64()) }
+        for r in st.lent_dead_regs { let _ = bitset_union_from(mut escaped, 0, tr, r.to_u64()) }
+        for s in st.live_slots { let _ = bitset_union_from(mut escaped, 0, ts, s.to_u64()) }
+        match f.blocks[st.bb_idx.to_u64()].insts[st.inst_idx.to_u64()].op {
+            .Call { args, .. } =>
+                stack_fn_escape_args(args.view_of(), tr, ts, mut escaped, mut scratch)
+            .CallFn { callee, args, .. } => {
+                let _ = bitset_union_from(mut escaped, 0, tr, callee.to_u64())
+                stack_fn_escape_args(args.view_of(), tr, ts, mut escaped, mut scratch)
+            }
+            _ => ()
+        }
+    }
+    [bitset_get(escaped, 0, i) for i in 0..k]
+}
+
+@derive(Copy, Eq)
+priv enum ScopeAssoc { None, One { id: u32 }, Ambiguous }
+
+@inline
+priv fn join_scope_assoc(a: ScopeAssoc, b: ScopeAssoc) -> ScopeAssoc {
+    match (a, b) {
+        (.None, x) | (x, .None) => x
+        (.One { id: x }, .One { id: y }) => if x == y { a } else { .Ambiguous }
+        _ => .Ambiguous
+    }
+}
+
+@inline
+priv fn merge_reg_origin(mut reg_orig: Vec<ScopeAssoc>, dst: u32, val: ScopeAssoc) -> bool {
+    let du = dst.to_u64()
+    if du >= reg_orig.len() { return false }
+    let next = join_scope_assoc(reg_orig[du], val)
+    if next == reg_orig[du] { return false }
+    reg_orig[du] = next
+    true
+}
+
+@inline
+priv fn is_whole_local_slot(f: compiler.BirFunction, place: compiler.BirPlace) -> bool {
+    let su = place.root.to_u64()
+    place.projections.len() == 0 && su < f.slots.len() && f.slots[su].kind is .Local | .Temp
+}
+
+/// Traces `ByValue` scope-frame registers back through `LoadPlace`/`LendPlace`/`Copy` to a unique
+/// local `Struct` slot (matching `prove/bir/fork.blood:660-665`). Any other def joins `Ambiguous`.
+priv fn collect_scope_reg_origins(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], cfg: CfgGraph,
+) -> Vec<ScopeAssoc> {
+    let nr = f.reg_types.len()
+    let orig = Vec.filled(nr, ScopeAssoc.None)
+    let changed = true
+    while changed {
+        changed = false
+        for bi in 0..cfg.nb {
+            if !cfg.reachable[bi] { continue }
+            for inst in f.blocks[bi].insts {
+                let ch = match inst.op {
+                    .LoadPlace { dst, place } | .LendPlace { dst, place } => {
+                        let ok = is_whole_local_slot(f, place)
+                            && f.slots[place.root.to_u64()].ty.to_u64() < types.len()
+                            && types[f.slots[place.root.to_u64()].ty.to_u64()] is .Struct
+                        let v: ScopeAssoc = if ok { .One { id: place.root } } else { .Ambiguous }
+                        merge_reg_origin(mut orig, dst, v)
+                    }
+                    .Copy { dst, src } if src.to_u64() < nr => {
+                        let sv = orig[src.to_u64()]
+                        merge_reg_origin(mut orig, dst, sv)
+                    }
+                    _ => {
+                        let (d0, d1) = compiler.op_defs(inst.op)
+                        let a = d0 is .Some(r) && merge_reg_origin(mut orig, r, .Ambiguous)
+                        let b = d1 is .Some(r) && merge_reg_origin(mut orig, r, .Ambiguous)
+                        a || b
+                    }
+                }
+                if ch { changed = true }
+            }
+        }
+    }
+    orig
+}
+
+@inline
+priv fn resolve_scope_arg_slot(
+    f: compiler.BirFunction, arg: compiler.BirCallArg, scope_regs: [ScopeAssoc],
+) -> Option<u32> {
+    match arg {
+        .ByPlace { place, .. } if is_whole_local_slot(f, place) => .Some(place.root)
+        .ByValue { reg, .. } if reg.to_u64() < scope_regs.len() =>
+            if scope_regs[reg.to_u64()] is .One { id } { .Some(id) } else { .None }
+        _ => .None
+    }
+}
+
+/// Flow-sensitively tracks `MakeStackFn` origins through `Copy`, whole-slot `StorePlace` (strong
+/// update on `Local`/`Temp` so sequential scopes reusing one temp slot stay distinct), whole-slot
+/// `LoadPlace`, and `TakeSlot`, associating each `MakeStackFn` `dst` with its unique local
+/// `ScopeFrame` at `fork` sink calls (both `ByValue` and `ByPlace` `args[1]`).
+priv fn collect_sink_scopes(
+    f: compiler.BirFunction, cfg: CfgGraph, refs: [Option<blood.link.DefRef>],
+    sink_params: Map<blood.link.UnitId, u32>, scope_regs: [ScopeAssoc],
+    mut scopes: Vec<ScopeCapInfo>,
+) -> Map<u32, ScopeAssoc> {
+    let nr = f.reg_types.len()
+    let ns = f.slots.len()
+    let reg_orig = Vec.filled(nr, ScopeAssoc.None)
+    let slot_in = Vec.filled(cfg.nb * ns, ScopeAssoc.None)
+    let cur_s = Vec.filled(ns, ScopeAssoc.None)
+    let dirty = cfg.reachable.clone()
+    let more = true
+    while more {
+        more = false
+        let reg_changed = false
+        for bi in 0..cfg.nb {
+            if !dirty[bi] { continue }
+            dirty[bi] = false
+            let base = bi * ns
+            for s in 0..ns { cur_s[s] = slot_in[base + s] }
+            for inst in f.blocks[bi].insts {
+                let rc = match inst.op {
+                    .MakeStackFn { dst, .. } =>
+                        merge_reg_origin(mut reg_orig, dst, .One { id: dst })
+                    .Copy { dst, src } if src.to_u64() < nr => {
+                        let sv = reg_orig[src.to_u64()]
+                        merge_reg_origin(mut reg_orig, dst, sv)
+                    }
+                    .StorePlace { place, src } if is_whole_local_slot(f, place) => {
+                        cur_s[place.root.to_u64()] =
+                            if src.to_u64() < nr { reg_orig[src.to_u64()] } else { .None }
+                        false
+                    }
+                    .LoadPlace { dst, place } if place.projections.len() == 0
+                        && place.root.to_u64() < ns =>
+                        merge_reg_origin(mut reg_orig, dst, cur_s[place.root.to_u64()])
+                    .TakeSlot { dst, slot } if slot.to_u64() < ns => {
+                        let val = cur_s[slot.to_u64()]
+                        cur_s[slot.to_u64()] = .None
+                        merge_reg_origin(mut reg_orig, dst, val)
+                    }
+                    _ => false
+                }
+                if rc { reg_changed = true }
+            }
+            for si in cfg.succs[bi] {
+                let sb = si * ns
+                for s in 0..ns {
+                    let next = join_scope_assoc(slot_in[sb + s], cur_s[s])
+                    if next != slot_in[sb + s] {
+                        slot_in[sb + s] = next
+                        dirty[si] = true
+                        more = true
+                    }
+                }
+            }
+        }
+        if reg_changed {
+            for bi in 0..cfg.nb { if cfg.reachable[bi] { dirty[bi] = true } }
+            more = true
+        }
+    }
+    let out = Map.new<u32, ScopeAssoc>()
+    let wired: Vec<u32> = []
+    for bi in 0..cfg.nb {
+        if !cfg.reachable[bi] { continue }
+        let base = bi * ns
+        for s in 0..ns { cur_s[s] = slot_in[base + s] }
+        let in_fork = false
+        for inst in f.blocks[bi].insts {
+            match inst.op {
+                .Fork { step: .Open } => { in_fork = true }
+                .Fork { step: .Seal } => { in_fork = false }
+                .StorePlace { place, src } if is_whole_local_slot(f, place) => {
+                    cur_s[place.root.to_u64()] =
+                        if src.to_u64() < nr { reg_orig[src.to_u64()] } else { .None }
+                }
+                .TakeSlot { slot, .. } if slot.to_u64() < ns => { cur_s[slot.to_u64()] = .None }
+                .Call { callee, args, .. } if args.len() >= 2 => {
+                    let jp = sink_job_param_of_call(
+                        f, refs, sink_params, callee, in_fork, mut wired,
+                    )
+                    if !(jp is .Some(p) && p == 1u32) { continue }
+                    let orig: ScopeAssoc = match args[1] {
+                        .ByValue { reg, .. } if reg.to_u64() < nr => reg_orig[reg.to_u64()]
+                        .ByPlace { place, .. } if place.projections.len() == 0
+                            && place.root.to_u64() < ns => cur_s[place.root.to_u64()]
+                        _ => .None
+                    }
+                    let .One { id: fn_dst } = orig else { continue }
+                    let target: ScopeAssoc = match resolve_scope_arg_slot(f, args[0], scope_regs) {
+                        .Some(slot) => .One { id: ensure_scope_slot(mut scopes, slot) }
+                        .None => .Ambiguous
+                    }
+                    let prev: ScopeAssoc = out.get_cloned(fn_dst) ?? .None
+                    out.insert(fn_dst, join_scope_assoc(prev, target))
+                }
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+priv fn collect_scopes_and_stack_fns(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    cfg: CfgGraph, live_mask: Option<Vec<bool>>, refs: [Option<blood.link.DefRef>],
+    plan: StacklessPlan, ctx: LivenessContext, sink_params: Map<blood.link.UnitId, u32>,
+    ps: ProvenanceState, slot_used: [bool], slot_tp: [bool], reg_tp: [bool],
+    sites: [SuspendSiteInfo], mut slot_pinned: Vec<bool>, mut reg_cell_pinned: Vec<bool>,
+    mut has_pinned_staging: bool,
+) -> (Vec<ScopeCapInfo>, Vec<StackFnInfo>, bool) {
+    let scopes: Vec<ScopeCapInfo> = []
+    let ns = f.slots.len()
+    for s in 0..ns {
+        if !slot_used[s] || !(f.slots[s].kind is .Local | .Temp) { continue }
+        let tu = f.slots[s].ty.to_u64()
+        if tu < m.types.len() && m.types[tu] is .Struct { def }
+            && ctx.scope_frame_defs.contains(def)
+        { let _ = ensure_scope_slot(mut scopes, s.to_u32()) }
+    }
+    let wired: Vec<u32> = []
+    let fn_locs: Vec<(u64, u64)> = []
+    let fn_dsts: Vec<u32> = []
+    let scope_regs: Vec<ScopeAssoc> = []
+    for bi in 0..cfg.nb {
+        if !cfg.reachable[bi] { continue }
+        let blk = f.blocks[bi]
+        for ii in 0..blk.insts.len() {
+            match blk.insts[ii].op {
+                .Call { callee, args, .. } if args.len() > 0 => {
+                    if is_scope_exit_callee(f, refs, ctx, callee, mut wired) {
+                        if args[0] is .ByValue && scope_regs.len() == 0 {
+                            scope_regs = collect_scope_reg_origins(f, m.types.view_of(), cfg)
+                        }
+                        if resolve_scope_arg_slot(f, args[0], scope_regs.view_of()) is .Some(slot) {
+                            let sid = ensure_scope_slot(mut scopes, slot)
+                            scopes[sid.to_u64()].exit_sites.push((blk.id, ii.to_u32()))
+                        }
+                    }
+                }
+                .MakeStackFn { dst, .. } => {
+                    fn_locs.push((bi, ii))
+                    fn_dsts.push(dst)
+                }
+                _ => ()
+            }
+        }
+    }
+    let any_non_pinned = for st in sites { if !st.is_pinned() { break true } } else { false }
+    let sink_scope_of_reg = if fn_dsts.len() > 0 && any_non_pinned {
+        if scope_regs.len() == 0 {
+            scope_regs = collect_scope_reg_origins(f, m.types.view_of(), cfg)
+        }
+        collect_sink_scopes(f, cfg, refs, sink_params, scope_regs.view_of(), mut scopes)
+    } else { Map.new<u32, ScopeAssoc>() }
+    let crosses_all = if fn_dsts.len() > 0 && any_non_pinned {
+        compute_stack_fn_escapes(f, m.types.view_of(), cfg, refs, plan, sites, fn_dsts.view_of())
+    } else { [] }
+    let stack_fns: Vec<StackFnInfo> = []
+    let any_owned_stack_cap = false
+    let fallback_scope: Option<u32> = .None
+    let bits: Vec<u32> = []
+    for fi in 0..fn_locs.len() {
+        let (bi, ii) = fn_locs[fi]
+        let blk = f.blocks[bi]
+        let .MakeStackFn { dst, code, captures } = blk.insts[ii].op else { continue }
+        let ncaps = captures.len()
+        let dst_ty = if dst.to_u64() < f.reg_types.len() { f.reg_types[dst.to_u64()] } else { 0u32 }
+        let is_pkt = compiler.is_task_packet_dst(m, dst_ty, ncaps)
+        let is_sink = is_stack_fn_sink_only(f, refs, live_mask, sink_params, dst)
+        let has_owned_cap = for cap in captures {
+            if cap is .ByValue { reg, .. } && reg.to_u64() < f.reg_types.len()
+                && !compiler.reg_is_borrowed(f, reg)
+                && compiler.owns_buf_or_linear(m, f.reg_types[reg.to_u64()], mut memo)
+            { break true }
+        } else { false }
+        if has_owned_cap { any_owned_stack_cap = true }
+        if !any_non_pinned { continue }
+        let crosses = crosses_all[fi]
+        if !crosses && !is_sink { continue }
+        let cap_tp = for cap in captures {
+            if call_arg_is_thread_pinned(cap, slot_tp, reg_tp) { break true }
+        } else { false }
+        // Pin every pinnable slot or register-cell root captured directly or transitively.
+        bits.clear()
+        bitset_push_bits(ps.reg_prov, dst.to_u64(), ps.roots.len(), mut bits)
+        for ri in bits {
+            pin_provenance_root(ps, ri.to_u64(), mut slot_pinned, mut reg_cell_pinned)
+        }
+        let needs_env_hoist = ncaps > 0 && crosses
+        let scope_id = assign_stack_fn_scope(
+            mut scopes, mut fallback_scope, sink_scope_of_reg,
+            blk.id, ii.to_u32(), dst, is_sink || is_pkt, has_owned_cap,
+        )
+        if needs_env_hoist || has_owned_cap { has_pinned_staging = true }
+        stack_fns.push(StackFnInfo {
+            bb_idx: bi.to_u32(), bb_id: blk.id, inst_idx: ii.to_u32(), dst, code,
+            ncaps: ncaps.to_u32(), is_task_packet: is_pkt, is_sink_only: is_sink,
+            needs_env_hoist, needs_cap_node: has_owned_cap,
+            captures_thread_pinned: cap_tp, scope_id,
+        })
+    }
+    if any_non_pinned && scopes.len() > 0 { has_pinned_staging = true }
+    (scopes, stack_fns, any_owned_stack_cap)
+}
+
+priv fn assign_stack_fn_scope(
+    mut scopes: Vec<ScopeCapInfo>, mut fallback_scope: Option<u32>,
+    sink_scope_of_reg: Map<u32, ScopeAssoc>, bb_id: u32, inst_idx: u32, dst: u32,
+    is_fork_like: bool, has_owned_cap: bool,
+) -> Option<u32> {
+    if is_fork_like {
+        if sink_scope_of_reg.get_cloned(dst) is .Some(.One { id: sid }) {
+            if has_owned_cap { scopes[sid.to_u64()].has_owned_captures = true }
+            return .Some(sid)
+        }
+        if !has_owned_cap { return .None }
+        if fallback_scope is .Some(id) { return .Some(id) }
+        let id = scopes.len().to_u32()
+        scopes.push(ScopeCapInfo {
+            scope_id: id, owner: .Function, exit_sites: [], has_owned_captures: true,
+        })
+        fallback_scope = .Some(id)
+        return .Some(id)
+    }
+    if !has_owned_cap { return .None }
+    let id = scopes.len().to_u32()
+    scopes.push(ScopeCapInfo {
+        scope_id: id, owner: .StackFn { bb_id, inst_idx },
+        exit_sites: [], has_owned_captures: true,
+    })
+    .Some(id)
+}

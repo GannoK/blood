@@ -16,6 +16,8 @@ pub struct ShardDepIndex {
     const_dig: Map<blood.link.UnitId, blood.Hash>, const_noms: Map<blood.link.UnitId, Vec<blood.link.LayoutId>>,
     nom_dig: Map<blood.link.LayoutId, blood.Hash>, nom_edges: Map<blood.link.LayoutId, Vec<blood.link.LayoutId>>,
     noms: NomClosure = NomClosure {},
+    /// Canonical per-unit stackless lowering-plan digests (absent for pure Class 1 `Sync` units).
+    priv plan_digests: Map<blood.link.UnitId, blood.Hash> = Map.new(),
     /// Precomputed `emit_row_stamp` per unique unit when planned with `RowStampRetention.Keep`.
     priv row_stamps: Map<blood.link.UnitId, blood.Hash> = Map.new(),
 }
@@ -366,7 +368,12 @@ priv fn emit_shard_dep_index_impl(table: EmitFrozenTable, move label_by_id: Map<
     let digs = emit_callee_dep_digests(table, label_by_id, cands, workers); let di: u64 = 0u64
     for (dig, ns) in move digs {
         if di >= cands.len() { break }; let id = table.callees[cands[di]].id; di += 1u64
-        callee_dig.insert(id, dig)
+        let eff_dig = if table.stackless is .Some(sp) && stackless_plan_may_park(sp, id) {
+            fold_plan_digest(dig, .Some(EMIT_CALLEE_MAY_PARK_MARKER))
+        } else {
+            dig
+        }
+        callee_dig.insert(id, eff_dig)
         if ns.len() > 0 { callee_noms.insert(id, ns) }
     }
     let const_dig = Map.with_capacity<blood.link.UnitId, blood.Hash>(table.consts.len())
@@ -381,7 +388,14 @@ priv fn emit_shard_dep_index_impl(table: EmitFrozenTable, move label_by_id: Map<
     for (nlh, nlbl) in table.nominal_labels { if nlbl.len > 0 { nom_lbl.insert(nlh, nlbl.clone()) } }
     let (nom_dig, nom_edges) = emit_nom_index(table.nominals, nom_lbl, workers, table.nominals.len())
     let (shared_rt, noms) = emit_shared_rt_of(table, label_by_id, rt_nom_roots, nom_dig, nom_edges)
-    ShardDepIndex { shared_rt, rt_callee_ids, label_by_id, callee_dig, callee_noms, const_dig, const_noms, nom_dig, nom_edges, noms }
+    let plan_digests = match table.stackless {
+        .Some(sp) => sp.plan_digest_by_id.clone()
+        .None => Map.new<blood.link.UnitId, blood.Hash>()
+    }
+    ShardDepIndex {
+        shared_rt, rt_callee_ids, label_by_id, callee_dig, callee_noms,
+        const_dig, const_noms, nom_dig, nom_edges, noms, plan_digests,
+    }
 }
 
 priv fn emit_nom_stamp_label_into(dig: blood.Hash, lbl: str, mut nb: Vec<u8>) -> blood.Hash {
@@ -516,6 +530,10 @@ priv const EMIT_MEMBER_STAMP_CV: [u32; 8] = std.hash.derive_key_cv_short("b2.sha
 priv const EMIT_CALLEE_DEP_CV: [u32; 8] = std.hash.derive_key_cv_short("b2.shard.callee.v4")
 priv const EMIT_CONSTREF_DEP_CV: [u32; 8] = std.hash.derive_key_cv_short("b2.shard.constref.v2")
 priv const EMIT_NOM_LABEL_CV: [u32; 8] = std.hash.derive_key_cv_short("b2.shard.nom-label.v1")
+/// Fixed marker folded via [[fold_plan_digest]] into `callee_dig` for `MayPark` callees so even
+/// callers of already-impure callees invalidate when `UnitCallee.may_park` flips.
+priv const EMIT_CALLEE_MAY_PARK_MARKER: blood.Hash =
+    blood.Hash { a: 0x6D61_7970_6172_6B01, b: 0, c: 0, d: 0 }
 
 /// `blood.digest` under a compile-time `derive_key_cv_short` context chaining value.
 @inline
@@ -541,7 +559,8 @@ priv fn emit_member_stamp_ref_into(label_by_id: Map<blood.link.UnitId, str>, id:
 
 priv fn emit_row_stamp(dep: ShardDepIndex, id: blood.link.UnitId, unit_hash: blood.Hash, refs: Vec<Option<blood.link.DefRef>>, mut nc: NomDigestCache) -> blood.Hash {
     let rdig = emit_unit_refs_digest_with(refs, dep, mut nc)
-    emit_member_stamp_ref_into(dep.label_by_id, id, unit_hash, rdig, mut nc.ck)
+    let base = emit_member_stamp_ref_into(dep.label_by_id, id, unit_hash, rdig, mut nc.ck)
+    fold_plan_digest(base, dep.plan_digests.get_cloned(id))
 }
 
 /// Return `fu`'s precomputed `emit_row_stamp` from `dep.row_stamps` when present, or compute it
@@ -564,8 +583,13 @@ priv fn emit_row_stamp_span(dep: ShardDepIndex, units: [DirectFnUnit], held: Map
     for i in span.start.to_u64()..span.end.to_u64() {
         let fu = units[i]
         if !record && !has_held { out.push(emit_row_stamp(dep, fu.id, fu.unit.hash, fu.refs, mut nc)); continue }
-        nc.ck.clear(); bind.Pack.pack(fu.refs, mut nc.ck.items)
-        let rh = emit_digest_cv(EMIT_PLAN_REFS_KEY_CV, nc.ck.view_of())
+        let pdig = dep.plan_digests.get_cloned(fu.id)
+        nc.ck.clear()
+        bind.Pack.pack(fu.refs, mut nc.ck.items)
+        // Folding `pdig` via `fold_plan_digest` keeps pure Class 1 `rh` keys bit-identical while
+        // forcing a `held` miss on any `plan_digest` flip (including indirect-site-only,
+        // `addr_taken` HOF, or `cap_mask` flips with empty `dirty`).
+        let rh = fold_plan_digest(emit_digest_cv(EMIT_PLAN_REFS_KEY_CV, nc.ck.view_of()), pdig)
         let rdig = if !has_held {
             missed = true; emit_unit_refs_digest_with(fu.refs, dep, mut nc)
         } else {
@@ -577,7 +601,10 @@ priv fn emit_row_stamp_span(dep: ShardDepIndex, units: [DirectFnUnit], held: Map
                 _ => { missed = true; emit_unit_refs_digest_with(fu.refs, dep, mut nc) }
             }
         }
-        out.push(emit_member_stamp_ref_into(dep.label_by_id, fu.id, fu.unit.hash, rdig, mut nc.ck))
+        let base = emit_member_stamp_ref_into(
+            dep.label_by_id, fu.id, fu.unit.hash, rdig, mut nc.ck,
+        )
+        out.push(fold_plan_digest(base, pdig))
         if record { rows.push((fu.id, rh, rdig)) }
     }
     (out, rows, missed)

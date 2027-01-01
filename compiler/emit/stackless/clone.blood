@@ -1,0 +1,914 @@
+/// Phase 1 stackless bundle preparation: safe-by-default HOF 2-cloning (`TwinKind.Res` and
+/// `TwinKind.Sync`), per-site call rewriting, `std.rt.stackless_compiler_cap` rewriting,
+/// mandatory pre-split tiny leaf-wrapper fusion, and exact per-site `UnitLoweringPlan` digests.
+namespace blood.emit
+
+/// Closed two-variant kind for HOF specialization twins (excludes `TwinKind.Own` by construction).
+@derive(Copy, Eq)
+priv enum HofTwinKind {
+    Res,
+    Sync,
+}
+
+/// Canonical `UnitId` for a planned `$res` or `$sync` HOF twin of `base`.
+@inline
+priv fn planned_hof_twin_unit_id(
+    base: blood.link.UnitId, kind: HofTwinKind,
+) -> blood.link.UnitId {
+    let sym = match kind {
+        .Res => TwinKind.res_symbol(base)
+        .Sync => TwinKind.sync_symbol(base)
+    }
+    blood.link.unit_id_symbol(compiler.symbol_hash(sym))
+}
+
+/// Block-label prefix stamped onto each spliced leaf-wrapper entry block so repeated runs of
+/// [[emit_prepare_stackless_bundle]] stay idempotent in both BIR and `inlined_wrapper_digests`.
+/// `compiler/link/prepare_direct.blood` clears `BirBlock.label` before backend emission.
+priv const STACKLESS_INLINE_LABEL_PREFIX: str = "stackless_inline_"
+
+priv fn format_inlined_wrapper_label(digest: blood.Hash) -> str {
+    "${STACKLESS_INLINE_LABEL_PREFIX}${blood.Hash.hex(digest)}"
+}
+
+priv fn parse_inlined_wrapper_label(label: str) -> Option<blood.Hash> {
+    let plen = STACKLESS_INLINE_LABEL_PREFIX.len()
+    if label.len() != plen + 64 || !label.starts_with(STACKLESS_INLINE_LABEL_PREFIX) {
+        return .None
+    }
+    (try blood.Hash.from_hex_at(label, plen)).ok()
+}
+
+priv fn has_inlined_wrapper_marker(f: compiler.BirFunction) -> bool {
+    for blk in f.blocks {
+        if parse_inlined_wrapper_label(blk.label) is .Some { return true }
+    }
+    false
+}
+
+/// Recovers the ordered wrapper digests previously spliced into `f` (each splice appends its
+/// `entry_block` at a strictly increasing block index).
+priv fn collect_inlined_wrapper_digests(f: compiler.BirFunction) -> Vec<blood.Hash> {
+    let out: Vec<blood.Hash> = []
+    for blk in f.blocks {
+        if parse_inlined_wrapper_label(blk.label) is .Some(d) { out.push(d) }
+    }
+    out
+}
+
+/// Decodes `lu` into its exact `(BirFunction, BirFrames)` pair, validating the self-ref and full
+/// byte consumption without cloning `lu.unit.types`.
+priv fn decode_exact_link_unit(
+    lu: blood.link.LinkUnit,
+) -> (compiler.BirFunction, compiler.BirFrames) fails { EmitFault } {
+    if lu.unit.body.len() == 0 || lu.refs.len() != lu.unit.refs.len() {
+        fail EmitFault.Malformed { item: "#${lu.id.a}", at: 0 }
+    }
+    let probe = blood.link.probe_refs(lu.unit)
+    let at: u64 = 0
+    let pf = try {
+        compiler.unpack_function_checked(
+            lu.unit.body.view_of(), mut at, probe, lu.unit.types, true,
+        )?
+    } catch {
+        std.Malformed { at: pos } => fail EmitFault.Malformed { item: "#${lu.id.a}", at: pos }
+    }
+    if at != lu.unit.body.len() {
+        fail EmitFault.Malformed { item: "#${lu.id.a}", at }
+    }
+    let .Some(fr) = pf.frames else {
+        fail EmitFault.Malformed { item: "#${lu.id.a}", at }
+    }
+    let f = pf.function
+    let du = f.def.to_u64()
+    if du >= lu.refs.len() || !(lu.refs[du] is .Some(self_h) && self_h.eq(lu.id)) {
+        fail EmitFault.Malformed { item: "#${lu.id.a}", at: 0 }
+    }
+    (move f, move fr)
+}
+
+/// Computes the canonical `SOLVED_UNIT_DOMAIN` hash matching `blood.link.SolvedUnitIdentity`.
+priv fn compute_solved_unit_hash(
+    strings: Vec<str>, types: Vec<compiler.BirTypeNode>, refs: Vec<blood.UnitRef>,
+    body: Vec<u8>, type_args: Vec<blood.TyTree>, group: Option<blood.GroupMember>,
+    forwarded_caps: u32,
+) -> Option<blood.Hash> {
+    if !compiler.bir_type_table_ok(types, refs.len()) { return .None }
+    let grp: Option<blood.link.SolvedGroupIdentity> = match group {
+        .None => .None
+        .Some(g) => .Some(blood.link.SolvedGroupIdentity {
+            group_hash: g.group_hash, index: g.index, count: g.count,
+        })
+    }
+    let bytes = std.buf.new<u8>()
+    bind.Pack.pack(strings, mut bytes)
+    bind.Pack.pack(types, mut bytes)
+    bind.Pack.pack(refs, mut bytes)
+    bind.pack_u8_vec(body, mut bytes)
+    bind.Pack.pack(type_args, mut bytes)
+    bind.Pack.pack(grp, mut bytes)
+    bind.Pack.pack(forwarded_caps, mut bytes)
+    .Some(blood.digest(blood.SOLVED_UNIT_DOMAIN, bytes.view_of()))
+}
+
+/// Re-encodes a rewritten `(f, fr)` against `lu`'s metadata via `blood.link.write_exact_indexed`.
+priv fn reencode_exact_link_unit(
+    lu: blood.link.LinkUnit, move types: Vec<compiler.BirTypeNode>,
+    move urefs: Vec<blood.UnitRef>, move rrefs: Vec<Option<blood.Hash>>,
+    f: compiler.BirFunction, fr: compiler.BirFrames,
+) -> blood.link.LinkUnit fails { EmitFault } {
+    let strings = lu.unit.strings.clone()
+    let index = blood.link.string_index(strings)
+    let body = try {
+        blood.link.write_exact_indexed(f, fr, mut strings, mut index)?
+    } catch {
+        std.Malformed { at } => fail EmitFault.Malformed { item: "#${lu.id.a}", at }
+    }
+    let hash = compute_solved_unit_hash(
+        strings, types, urefs, body, lu.unit.type_args, lu.unit.group, lu.unit.forwarded_caps,
+    ) ?? fail EmitFault.Malformed { item: "#${lu.id.a}", at: 24 }
+    blood.link.LinkUnit {
+        unit: blood.Unit { hash, strings, types, refs: urefs, body, ..lu.unit.clone() },
+        refs: rrefs,
+        ..lu.clone()
+    }
+}
+
+/// Drops `f.call_muts` rows whose callee ref is no longer referenced by any `BirOp.Call`.
+priv fn prune_dead_call_muts(mut f: compiler.BirFunction) {
+    if f.call_muts.len() == 0 { return }
+    let live = Set.new<u32>()
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is .Call { callee, .. } { let _ = live.insert(callee) }
+        }
+    }
+    f.call_muts.retain(|cm| live.contains(cm.callee))
+}
+
+priv fn append_rewritten_ref(
+    mut urefs: Vec<blood.UnitRef>, mut rrefs: Vec<Option<blood.Hash>>,
+    mut added: Vec<(u32, blood.Hash, u32)>, old_ref: u32, target_hash: blood.Hash,
+) -> Option<u32> {
+    for (o, h, n) in added {
+        if o == old_ref && h.eq(target_hash) { return .Some(n) }
+    }
+    if old_ref.to_u64() >= urefs.len() { return .None }
+    let n = urefs.len().to_u32()
+    let tmpl = urefs[old_ref.to_u64()].clone()
+    urefs.push(move tmpl)
+    rrefs.push(.Some(target_hash))
+    added.push((old_ref, target_hash, n))
+    .Some(n)
+}
+
+priv fn copy_and_prune_call_muts(
+    mut f: compiler.BirFunction,
+    added: [(u32, blood.Hash, u32)],
+) {
+    if f.call_muts.len() == 0 { return }
+    for (old_ref, _, new_ref) in added {
+        let has = for cm in f.call_muts { if cm.callee == new_ref { break true } } else { false }
+        if has { continue }
+        let found: Option<u64> = for i in 0..f.call_muts.len() {
+            if f.call_muts[i].callee == old_ref { break Option.Some(i) }
+        } else { Option.None }
+        if found is .Some(i) {
+            let args = f.call_muts[i].args.clone()
+            f.call_muts.push(compiler.BirCallMut { callee: new_ref, args })
+        }
+    }
+    prune_dead_call_muts(mut f)
+}
+
+/// Resolves a `std.rt.<name>` unit in `prog` by `rt_by_name` first, then canonical public symbol.
+priv fn find_rt_unit(prog: blood.query.ClosedBundle, qualified: str) -> Option<blood.link.UnitId> {
+    if prog.rt_by_name.get_cloned(qualified) is .Some(id) && prog.unit_by_id.contains(id) {
+        return .Some(id)
+    }
+    let id = blood.link.unit_id_name(compiler.public_symbol(qualified))
+    if prog.unit_by_id.contains(id) { .Some(id) } else { .None }
+}
+
+/// Resolves all conditionally rooted stackless `std.rt` helper unit IDs from `prog`.
+/// Returns `.None` if any required helper is absent.
+priv fn resolve_stackless_rt_syms(
+    prog: blood.query.ClosedBundle,
+) -> Option<blood.link.StacklessRtSyms> {
+    .Some(blood.link.StacklessRtSyms {
+        task_suspend_now: find_rt_unit(prog, "std.rt.task_suspend_now") ?? return .None,
+        frame_alloc: find_rt_unit(prog, "std.rt.frame_alloc") ?? return .None,
+        frame_free: find_rt_unit(prog, "std.rt.frame_free") ?? return .None,
+        frame_cap_push: find_rt_unit(prog, "std.rt.frame_cap_push") ?? return .None,
+        frame_cap_mark_init: find_rt_unit(prog, "std.rt.frame_cap_mark_init") ?? return .None,
+        frame_cap_drain: find_rt_unit(prog, "std.rt.frame_cap_drain") ?? return .None,
+        frame_cap_drain_abort: find_rt_unit(prog, "std.rt.frame_cap_drain_abort"),
+        cap_free: find_rt_unit(prog, "std.rt.cap_free") ?? return .None,
+        task_resume_entry: find_rt_unit(prog, "std.rt.task_resume_entry") ?? return .None,
+        task_bounce_now: find_rt_unit(prog, "std.rt.task_bounce_now") ?? return .None,
+        task_pin_enter: find_rt_unit(prog, "std.rt.task_pin_enter") ?? return .None,
+        task_pin_leave: find_rt_unit(prog, "std.rt.task_pin_leave") ?? return .None,
+        stackless_compiler_cap: find_rt_unit(prog, "std.rt.stackless_compiler_cap") ?? return .None,
+    })
+}
+
+/// Rewrites `std.rt.stackless_compiler_cap` to `return cap_mask` (idempotent; returns `.None` when
+/// `cap_mask == 0` or the body already returns `cap_mask`). Fails closed if the signature is not
+/// `() -> u32`.
+priv fn rewrite_stackless_cap_unit(
+    lu: blood.link.LinkUnit,
+    cap_mask: u32,
+) -> Option<blood.link.LinkUnit> fails { EmitFault } {
+    if cap_mask == 0 { return .None }
+    let (f, _) = decode_exact_link_unit(lu)?
+    let rt = f.return_type.to_u64()
+    if f.params.len() != 0 || !(f.fails is .None) || rt >= lu.unit.types.len()
+        || !(lu.unit.types[rt] is .Scalar { scalar: .U32 })
+    {
+        fail EmitFault.BodyGap {
+            item: "std.rt.stackless_compiler_cap",
+            reason: "expected infallible () -> u32 signature",
+        }
+    }
+    let want_bits = cap_mask.to_u64()
+    if f.slots.len() == 0 && f.reg_types.len() == 1 && f.blocks.len() == 1
+        && f.blocks[0].insts.len() == 1
+        && f.blocks[0].insts[0].op is .Const {
+            dst: 0, value: .Scalar { scalar: .U32, bits },
+        }
+        && bits == want_bits
+        && f.blocks[0].term is .Return { value: 0, .. }
+        && f.inline_never && !f.always_inline && !f.inline_hint
+    {
+        return .None
+    }
+    let ret_ty = f.return_type
+    f.slots = []
+    f.reg_types = [ret_ty]
+    f.inline_never = true
+    f.always_inline = false
+    f.inline_hint = false
+    f.uses_arena = false
+    f.wired = []
+    f.call_muts = []
+    let cap_inst = compiler.BirInst {
+        ownership: .None, origin: .None, body_start: 0, body_len: 0,
+        op: .Const { dst: 0, value: .Scalar { scalar: .U32, bits: want_bits } },
+    }
+    f.blocks = [compiler.BirBlock {
+        id: 0, label: "entry", insts: [cap_inst],
+        term: .Return { value: 0, origin: .None }, loop_origin: .None,
+    }]
+    f.counted = .Some(compiler.FnOwnership {
+        regs: [compiler.RcFlags { borrowed: false, needs_zero: false }], slots: [],
+        blocks: [compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: [qo_empty_io()] }],
+    })
+    let fr = compiler.BirFrames {
+        slots: [], regs: [.Plain], loans: 0, flags: [], pairs: 0, tokens: 0,
+        blocks: [compiler.BirBlockEffects {
+            insts: [compiler.BirInstEffects { before: [], after: [] }],
+            result: .Some(.Inspect { reg: 0 }), edges: [[]],
+        }],
+    }
+    let types = lu.unit.types.clone()
+    let urefs = lu.unit.refs.clone()
+    let rrefs = lu.refs.clone()
+    .Some(reencode_exact_link_unit(lu, move types, move urefs, move rrefs, f, fr)?)
+}
+
+/// Mints a fresh unsplit `$$res` or `$$sync` `FinalUnit` from `base_cu`.
+/// Self-references inside instructions stay bound to `base_cu.content` so `MakeFn` of an
+/// address-taken HOF keeps its `MayParkResCb` base and the per-site rewriter chooses `base` vs
+/// `twin` for each recursive `Call`.
+priv fn mint_hof_twin(
+    base_cu: blood.query.FinalUnit,
+    kind: HofTwinKind,
+) -> blood.query.FinalUnit fails { EmitFault } {
+    let sym = match kind {
+        .Res => TwinKind.res_symbol(base_cu.id)
+        .Sync => TwinKind.sync_symbol(base_cu.id)
+    }
+    let sh = compiler.symbol_hash(sym)
+    let sid = blood.link.sym_unit_id(sh)
+    let uid = blood.link.unit_id_symbol(sh)
+    let (f, fr) = decode_exact_link_unit(base_cu.unit)?
+    // Twins are internal specializations; never duplicate an `@export`/`@c_fn` C symbol.
+    f.export_name = .None
+    f.signal_safe = false
+    let urefs = base_cu.unit.unit.refs.clone()
+    let rrefs = base_cu.unit.refs.clone()
+    let self_def = f.def
+    let added: Vec<(u32, blood.Hash, u32)> = []
+    let base_ref_opt: Option<u32> = .None
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            let needs_base = match f.blocks[bi].insts[ii].op {
+                .Call { callee, .. } => callee == self_def
+                .MakeFn { code, .. } | .MakeStackFn { code, .. } => code == self_def
+                .CCall { sig, .. } => for cb in sig.callbacks {
+                    if cb.target is .Some(t) && t == self_def { break true }
+                } else { false }
+                _ => false
+            }
+            if !needs_base { continue }
+            let bref = match base_ref_opt {
+                .Some(r) => r
+                .None => {
+                    let r = append_rewritten_ref(
+                        mut urefs, mut rrefs, mut added, self_def, base_cu.content,
+                    ) ?? fail EmitFault.Malformed { item: stackless_unit_name(uid), at: 0 }
+                    base_ref_opt = .Some(r)
+                    r
+                }
+            }
+            let replacement: Option<compiler.BirOp> = match f.blocks[bi].insts[ii].op {
+                .Call { dst, args, .. } => .Some(.Call { dst, callee: bref, args: args.clone() })
+                .MakeFn { dst, captures, .. } =>
+                    .Some(.MakeFn { dst, code: bref, captures: captures.clone() })
+                .MakeStackFn { dst, captures, .. } =>
+                    .Some(.MakeStackFn { dst, code: bref, captures: captures.clone() })
+                .CCall { dst, errno, sig, args } => {
+                    let nsig = sig.clone()
+                    for ci in 0..nsig.callbacks.len() {
+                        if nsig.callbacks[ci].target is .Some(t) && t == self_def {
+                            nsig.callbacks[ci].target = .Some(bref)
+                        }
+                    }
+                    .Some(.CCall { dst, errno, sig: nsig, args: args.clone() })
+                }
+                _ => .None
+            }
+            if replacement is .Some(nop) { f.blocks[bi].insts[ii].op = move nop }
+        }
+    }
+    if added.len() > 0 { copy_and_prune_call_muts(mut f, added.view_of()) }
+    rrefs[self_def.to_u64()] = .Some(sid)
+    let types = base_cu.unit.unit.types.clone()
+    let encoded = reencode_exact_link_unit(
+        base_cu.unit, move types, move urefs, move rrefs, f, fr,
+    )?
+    let twin_lu = blood.link.LinkUnit {
+        id: sid, unit: encoded.unit, refs: encoded.refs,
+        nominals: base_cu.unit.nominals.clone(), symbol: .Some(sym),
+        origin: .Plain, inst_digest: .None, stub_marks: .None, cond_rt_bits: .None,
+    }
+    let digest = blood.query.raw_unit_content_digest(twin_lu.unit)
+    blood.query.FinalUnit { id: uid, content: sid, content_digest: digest, unit: move twin_lu }
+}
+
+/// Collects authenticated already-minted `TwinKind.Res` and `TwinKind.Sync` twins in `prog`.
+priv fn collect_existing_hof_twins(
+    prog: blood.query.ClosedBundle,
+) -> (Map<blood.link.UnitId, blood.link.UnitId>, Map<blood.link.UnitId, blood.link.UnitId>) {
+    let res_map = Map.new<blood.link.UnitId, blood.link.UnitId>()
+    let sync_map = Map.new<blood.link.UnitId, blood.link.UnitId>()
+    for cu in prog.units {
+        let .Some(.Private { file, name, inst: .None }) = cu.unit.symbol else { continue }
+        let .Some(kind) = TwinKind.from_file(file) else { continue }
+        if !(kind is .Res | .Sync) { continue }
+        let .Some(base) = emit_parse_twin_base(file, name) else { continue }
+        let sh = compiler.symbol_hash(compiler.private_symbol(file, name))
+        if !blood.link.sym_unit_id(sh).eq(cu.content) { continue }
+        match kind {
+            .Res => res_map.insert(base, cu.id)
+            .Sync => sync_map.insert(base, cu.id)
+            .Own => ()
+        }
+    }
+    (res_map, sync_map)
+}
+
+priv fn refresh_graph_node_digests(mut prog: blood.query.ClosedBundle, touched: Set<u64>) {
+    if touched.len() == 0 || prog.graph_nodes.len() == 0 { return }
+    let refreshed = Map.with_capacity<blood.link.UnitId, blood.Hash>(touched.len())
+    for ui in touched.items_view() {
+        if ui < prog.units.len() {
+            refreshed.insert(prog.units[ui].id, prog.units[ui].content_digest)
+        }
+    }
+    for k in 0..prog.graph_nodes.len() {
+        if refreshed.get_cloned(prog.graph_nodes[k].summary.id) is .Some(d) {
+            prog.graph_nodes[k].summary.unit_digest = d
+        }
+    }
+}
+
+/// Validates that a nonzero `cap_mask` has every mandatory stackless runtime helper and a live,
+/// well-typed `std.rt.stackless_compiler_cap` unit before any bundle mutation runs.
+priv fn prepare_cap_rewrite(
+    prog: blood.query.ClosedBundle,
+    cap_mask: u32,
+    plan: StacklessPlan,
+) -> Option<(u64, blood.link.LinkUnit)> fails { EmitFault } {
+    if cap_mask == 0 { return .None }
+    let .Some(rt) = plan.stackless_rt else {
+        fail EmitFault.BodyGap {
+            item: "std.rt.stackless_compiler_cap",
+            reason: "nonzero stackless cap_mask requires all mandatory std.rt stackless helpers",
+        }
+    }
+    let .Some(cap_id) = plan.cap_fn_id else {
+        fail EmitFault.BodyGap {
+            item: "std.rt.stackless_compiler_cap",
+            reason: "nonzero stackless cap_mask requires a live std.rt.stackless_compiler_cap unit",
+        }
+    }
+    if cap_id != rt.stackless_compiler_cap {
+        fail EmitFault.BodyGap {
+            item: "std.rt.stackless_compiler_cap",
+            reason: "capability unit disagrees with resolved StacklessRtSyms",
+        }
+    }
+    let .Some(ci) = prog.unit_by_id.get_cloned(cap_id) else {
+        fail EmitFault.BodyGap {
+            item: "std.rt.stackless_compiler_cap",
+            reason: "std.rt.stackless_compiler_cap unit is missing from ClosedBundle",
+        }
+    }
+    match rewrite_stackless_cap_unit(prog.units[ci].unit, cap_mask)? {
+        .Some(new_cap) => .Some((ci, move new_cap))
+        .None => .None
+    }
+}
+
+/// Fails closed when a `Call` with `f.wired` alternatives involves a twinned HOF or a wired HOF
+/// alternative whose specialization differs from the nominal callee (`prepare_direct` clears
+/// `f.wired` in real builds, so rejecting avoids a `Sync` site dispatching to a `$$res` target).
+priv fn check_wired_hof_call(
+    uid: blood.link.UnitId,
+    callee: u32,
+    wired: WiredIndex,
+    mut wired_buf: Vec<u32>,
+    refs: [Option<blood.link.DefRef>],
+    plan: StacklessPlan,
+    effective_hof_ids: Set<blood.link.UnitId>,
+) fails { EmitFault } {
+    if !wired_has_override(wired, callee) { return }
+    collect_wired_targets(wired, callee, mut wired_buf)
+    if wired_buf.len() <= 1 { return }
+    let nom_res = resolve_ref_unit_id(refs, callee) is .Some(id) && plan.res_cb_ids.contains(id)
+    for tref in wired_buf {
+        let .Some(wid) = resolve_ref_unit_id(refs, tref) else { continue }
+        let has_twin = plan.res_twin_by_base.contains(wid)
+            || plan.sync_twin_by_base.contains(wid)
+        let is_alt_hof = tref != callee && effective_hof_ids.contains(wid)
+            && plan.res_cb_ids.contains(wid) != nom_res
+        if has_twin || is_alt_hof {
+            fail EmitFault.BodyGap {
+                item: stackless_unit_name(uid),
+                reason: "wired call target requires unsupported HOF specialization",
+            }
+        }
+    }
+}
+
+/// Rewrites direct HOF call sites per site across all live units (including newly minted twins),
+/// failing closed whenever a site requires resumable dispatch to a `Sync`-callback HOF without a
+/// planned `$$res` twin.
+priv fn rewrite_hof_call_sites(
+    mut prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    target: Option<compiler.LlvmTarget>,
+    dead_units: Set<blood.link.UnitId>,
+    plan: StacklessPlan,
+    scan_by_id: Map<blood.link.UnitId, ParkScan>,
+    effective_hof_ids: Set<blood.link.UnitId>,
+    queueing_sinks: Map<blood.link.UnitId, u32>,
+    known_ids: Set<blood.link.UnitId>,
+    known_sigs: Set<u64>,
+    any_unknown_sig_parks: bool,
+    mut touched: Set<u64>,
+) fails { EmitFault } {
+    if plan.res_twin_by_base.len() == 0 && plan.sync_twin_by_base.len() == 0
+        && effective_hof_ids.len() == 0
+    {
+        return
+    }
+    let total_n = prog.units.len()
+    for ui in 0..total_n {
+        let uid = prog.units[ui].id
+        if dead_units.contains(uid) { continue }
+        let refs = emit_unit_refs_with(prog.units[ui].unit, prog, const_by_hash)
+        let calls_hof = for r in refs {
+            if r is .Some(.Unit { id: cid })
+                && (plan.res_twin_by_base.contains(cid)
+                    || plan.sync_twin_by_base.contains(cid)
+                    || effective_hof_ids.contains(cid))
+            {
+                break true
+            }
+        } else { false }
+        if !calls_hof { continue }
+        let (f, fr) = decode_exact_link_unit(prog.units[ui].unit)?
+        let types = prog.units[ui].unit.unit.types.clone()
+        let live: Option<Vec<bool>> = match target {
+            .Some(on) => compiler.target_live_blocks(f, types, on)
+            .None => .None
+        }
+        let tview = types.view_of()
+        let rview = refs.view_of()
+        let memo = type_sig_memo_new()
+        let cf = compute_callback_flow(f, tview, rview, live, mut memo)
+        let caller_is_res = plan.res_cb_ids.contains(uid)
+        let urefs = prog.units[ui].unit.unit.refs.clone()
+        let rrefs = prog.units[ui].unit.refs.clone()
+        let wired = build_wired_index(f)
+        let wired_buf: Vec<u32> = []
+        let added: Vec<(u32, blood.Hash, u32)> = []
+        let changed = false
+        for bi in 0..f.blocks.len() {
+            if !is_block_target_live(live, bi) { continue }
+            for ii in 0..f.blocks[bi].insts.len() {
+                if f.blocks[bi].insts[ii].op is .Call { callee, .. } {
+                    check_wired_hof_call(
+                        uid, callee, wired, mut wired_buf, rview, plan, effective_hof_ids,
+                    )?
+                }
+                let pick: Option<(u32, u32, blood.link.UnitId, Vec<compiler.BirCallArg>)> =
+                    match f.blocks[bi].insts[ii].op {
+                        .Call { dst, callee, args } => match resolve_ref_unit_id(rview, callee) {
+                            .Some(cid) => {
+                                let res_opt = plan.res_twin_by_base.get_cloned(cid)
+                                let sync_opt = plan.sync_twin_by_base.get_cloned(cid)
+                                let is_res_base = plan.res_cb_ids.contains(cid)
+                                let is_sync_hof = !is_res_base && effective_hof_ids.contains(cid)
+                                if res_opt is .None && sync_opt is .None && !is_sync_hof {
+                                    .None
+                                } else {
+                                    let mp = site_hof_call_may_park(
+                                        f, tview, rview, cf, mut memo, args.view_of(), cid,
+                                        caller_is_res, plan, scan_by_id, queueing_sinks, known_ids,
+                                        known_sigs, any_unknown_sig_parks,
+                                    )
+                                    if mp {
+                                        match res_opt {
+                                            .Some(tid) => .Some((dst, callee, tid, args.clone()))
+                                            .None => {
+                                                if !is_res_base {
+                                                    let msg = "HOF call needs resumable twin"
+                                                    fail EmitFault.BodyGap {
+                                                        item: stackless_unit_name(uid),
+                                                        reason: msg,
+                                                    }
+                                                }
+                                                .None
+                                            }
+                                        }
+                                    } else {
+                                        match sync_opt {
+                                            .Some(tid) => .Some((dst, callee, tid, args.clone()))
+                                            .None => .None
+                                        }
+                                    }
+                                }
+                            }
+                            .None => .None
+                        }
+                        _ => .None
+                    }
+                let .Some((dst, callee, tid, nargs)) = pick else { continue }
+                let .Some(ti) = prog.unit_by_id.get_cloned(tid) else {
+                    fail EmitFault.BodyGap {
+                        item: stackless_unit_name(uid),
+                        reason: "planned HOF twin is missing from ClosedBundle",
+                    }
+                }
+                let thash = prog.units[ti].content
+                let nref = append_rewritten_ref(mut urefs, mut rrefs, mut added, callee, thash)
+                    ?? fail EmitFault.Malformed { item: stackless_unit_name(uid), at: 0 }
+                f.blocks[bi].insts[ii].op = .Call { dst, callee: nref, args: nargs }
+                changed = true
+            }
+        }
+        if !changed { continue }
+        copy_and_prune_call_muts(mut f, added.view_of())
+        let new_lu = reencode_exact_link_unit(
+            prog.units[ui].unit, move types, move urefs, move rrefs, f, fr,
+        )?
+        prog.units[ui].content_digest = blood.query.raw_unit_content_digest(new_lu.unit)
+        prog.units[ui].unit = move new_lu
+        let _ = touched.insert(ui)
+    }
+}
+
+priv fn check_plan_safety_gates(
+    plan: StacklessPlan,
+    entries: [ParkScanEntry],
+    live_rows: [u64],
+) fails { EmitFault } {
+    if plan.signal_safe_violations.len() > 0 {
+        let bad = plan.signal_safe_violations[0]
+        fail EmitFault.BodyGap {
+            item: stackless_unit_name(bad),
+            reason: "@c_fn(..., signal_safe: true) may suspend via std.rt.task_suspend_now",
+        }
+    }
+    for ri in live_rows {
+        let row = entries[ri]
+        if row.aux.is_implicit_rt_callee
+            && (plan.may_park_ids.contains(row.id) || plan.res_twin_by_base.contains(row.id))
+        {
+            fail EmitFault.BodyGap {
+                item: stackless_unit_name(row.id),
+                reason: "implicit runtime helper or hook may suspend via std.rt.task_suspend_now",
+            }
+        }
+    }
+}
+
+priv fn check_planned_twins_present(
+    prog: blood.query.ClosedBundle,
+    twins: Map<blood.link.UnitId, blood.link.UnitId>,
+) fails { EmitFault } {
+    for base in sorted_map_unit_keys(twins) {
+        let tid = twins.get_cloned(base) ?? continue
+        if !prog.unit_by_id.contains(tid) {
+            fail EmitFault.BodyGap {
+                item: stackless_unit_name(base),
+                reason: "post-rewrite planned HOF twin is missing from ClosedBundle",
+            }
+        }
+    }
+}
+
+/// Idempotent Phase 1 stackless preparation over a native `ClosedBundle`.
+///
+/// 1. Exits before building constant maps or decoding any unit when `std.rt.task_suspend_now` is
+///    absent or unreferenced (0% tax on pure `Sync` programs).
+/// 2. Reuses sink-independent `cached_scans` (from `emit_scan_rows_park_map`) when supplied, and
+///    otherwise streams decode-scan-drop one unit at a time without retaining decoded bodies.
+/// 3. Solves `MayPark`, `ParamEscape`, HOF 2-cloning, and recursive `MayPark` SCCs; fails closed
+///    before mutating `prog` on `signal_safe && MayPark`, `MayPark` implicit runtime callees, or
+///    `cap_mask != 0` without a complete stackless runtime and live capability unit.
+/// 4. Mints `TwinKind.Res` / `TwinKind.Sync` twins and rewrites direct HOF call sites per site.
+/// 5. Runs mandatory pre-split tiny suspending leaf-wrapper fusion (`<= 24` BIR insts, `@inline`).
+/// 6. Applies the `std.rt.stackless_compiler_cap` rewrite when `cap_mask != 0`.
+/// 7. When HOF rewriting or leaf fusion changed the graph, re-scans touched/new units, re-solves
+///    from rewritten edges, and re-checks safety gates plus planned-twin presence in `prog`.
+/// 8. Builds canonical per-site `UnitLoweringPlan`s and `plan_digest_by_id` (`.None` for every
+///    untouched Class 1 `Sync` unit), re-decoding only non-pure-`Sync` or touched units.
+priv fn emit_prepare_stackless_bundle(
+    mut prog: blood.query.ClosedBundle,
+    cap_mask: u32 = 0u32,
+    cached_scans: Map<blood.link.UnitId, CachedParkScan> = Map.new(),
+    cached_step_cone: Option<Set<blood.link.UnitId>> = .None,
+) -> StacklessPlan fails { EmitFault } {
+    let target = compiler.target_from_triple(prog.target)
+    let ptr_width = match target {
+        .Some(t) => compiler.target_ptr_width(t)
+        .None => compiler.PtrWidth.B64
+    }
+    let recoverable_unwind = prog.rt_mode is .Library | .HostExport | .Shared
+
+    // Fast pre-check before building const maps or decoding any unit.
+    if !bundle_has_suspend_leaf(prog) || !bundle_leaf_may_be_referenced(prog) {
+        return StacklessPlan {
+            target: prog.target.clone(), ptr_width, recoverable_unwind, cap_mask: 0u32,
+            cap_fn_id: find_rt_unit(prog, "std.rt.stackless_compiler_cap"), stackless_rt: .None,
+        }
+    }
+
+    let const_by_hash = Map.with_capacity<blood.Hash, blood.link.UnitId>(prog.consts.len())
+    for c in prog.consts { const_by_hash.insert(c.baked.def, c.id) }
+    let const_u8 = emit_const_u8_map(prog)
+
+    // Single streaming pass: reuse cached sink-independent scans or decode-scan-drop per unit.
+    let orig_n = prog.units.len()
+    let entries: Vec<ParkScanEntry> = Vec.with_capacity(orig_n)
+    let sink_params = Map.new<blood.link.UnitId, u32>()
+    for i in 0..orig_n {
+        let cu = prog.units[i]
+        let CachedParkScan { scan, aux } = match cached_scans.get_cloned(cu.id) {
+            .Some(cs) => cs
+            .None => {
+                let dec = emit_decode_unit_with(cu, prog, const_by_hash, const_u8)?
+                scan_unit_park_cached(
+                    dec.function, dec.types, dec.refs.view_of(), cu.unit.symbol, target,
+                )
+            }
+        }
+        if aux.fork_job_param is .Some(jp) { sink_params.insert(cu.id, jp) }
+        entries.push(ParkScanEntry { id: cu.id, scan, aux })
+    }
+
+    let dead_units = compute_target_unreachable_units(prog, entries.view_of())
+    let leaf_live = for e in entries {
+        if e.scan.is_leaf && !dead_units.contains(e.id) { break true }
+    } else { false }
+    if !leaf_live {
+        return StacklessPlan {
+            target: prog.target.clone(), ptr_width, recoverable_unwind, cap_mask: 0u32,
+            cap_fn_id: find_rt_unit(prog, "std.rt.stackless_compiler_cap"), stackless_rt: .None,
+        }
+    }
+
+    let export_roots = Set.new<blood.link.UnitId>()
+    if prog.entry is .Exports { exports } {
+        for e in exports { let _ = export_roots.insert(e.unit_id) }
+    }
+    for uid in prog.native_roots { let _ = export_roots.insert(uid) }
+    let (existing_res, existing_sync) = collect_existing_hof_twins(prog)
+    let stackless_rt = resolve_stackless_rt_syms(prog)
+    let thread_pinned_layouts =
+        blood.link.nominal_thread_pinned_set(prog.nominals, prog.nominal_pin_affinity)
+
+    let plan = solve_may_park(entries.view_of(), MayParkInput {
+        target: prog.target.clone(), ptr_width, recoverable_unwind, cap_mask,
+        stackless_rt: stackless_rt.clone(), export_roots: export_roots.clone(),
+        dead_units: dead_units.clone(), sink_params: sink_params.clone(),
+        existing_res_twins: existing_res, existing_sync_twins: existing_sync,
+        thread_pinned_layouts: thread_pinned_layouts.clone(),
+    })?
+
+    // Fail-closed pre-mutation gates (in canonical `UnitId` order).
+    let live_rows = collect_sorted_live_rows(entries.view_of(), dead_units)
+    check_plan_safety_gates(plan, entries.view_of(), live_rows.view_of())?
+    let pending_cap = prepare_cap_rewrite(prog, cap_mask, plan)?
+
+    let queueing_sinks =
+        compute_queueing_sink_params(entries.view_of(), live_rows.view_of(), sink_params)
+    let scan_by_id = Map.with_capacity<blood.link.UnitId, ParkScan>(entries.len())
+    let effective_hof_ids = Set.new<blood.link.UnitId>()
+    for e in entries {
+        if !dead_units.contains(e.id) && scan_is_effective_hof(e.scan, queueing_sinks) {
+            let _ = effective_hof_ids.insert(e.id)
+        }
+        scan_by_id.insert(e.id, e.scan.clone())
+    }
+
+    // Mint missing `$$res` and `$$sync` twins in canonical base `UnitId` order.
+    let to_mint: Vec<(blood.link.UnitId, HofTwinKind)> = []
+    for base in sorted_map_unit_keys(plan.res_twin_by_base) {
+        let tid = plan.res_twin_by_base.get_cloned(base) ?? continue
+        if !prog.unit_by_id.contains(tid) { to_mint.push((base, .Res)) }
+    }
+    for base in sorted_map_unit_keys(plan.sync_twin_by_base) {
+        let tid = plan.sync_twin_by_base.get_cloned(base) ?? continue
+        if !prog.unit_by_id.contains(tid) { to_mint.push((base, .Sync)) }
+    }
+    // cache-key: order-independent: canonical (base UnitId, HofTwinKind) twin mint order
+    to_mint.sort_by(|a, b| -> Ordering {
+        let c = emit_unit_id_cmp(a.0, b.0)
+        if !(c is .Equal) { return c }
+        let ta: u8 = if a.1 is .Res { 0u8 } else { 1u8 }
+        let tb: u8 = if b.1 is .Res { 0u8 } else { 1u8 }
+        ta.cmp(tb)
+    })
+    for (base, kind) in to_mint {
+        let .Some(bi) = prog.unit_by_id.get_cloned(base) else {
+            fail EmitFault.BodyGap {
+                item: stackless_unit_name(base),
+                reason: "HOF twin base unit is missing from ClosedBundle",
+            }
+        }
+        let twin = mint_hof_twin(prog.units[bi], kind)?
+        let at = prog.units.len()
+        let tid = twin.id
+        prog.unit_by_id.insert(tid, at)
+        prog.unit_by_hash.insert(twin.content, at)
+        prog.units.push(move twin)
+        if scan_by_id.get_cloned(base) is .Some(bscan) {
+            if scan_is_effective_hof(bscan, queueing_sinks) {
+                let _ = effective_hof_ids.insert(tid)
+            }
+            scan_by_id.insert(tid, move bscan)
+        }
+    }
+    let has_new_twins = prog.units.len() > orig_n
+    if has_new_twins && prog.graph_nodes.len() > 0 {
+        let nodes = std.mem.take(mut prog.graph_nodes)
+        emit_append_twin_nodes(mut nodes, prog.units, prog.unit_by_id)
+        prog.graph_nodes = move nodes
+    }
+
+    let known_ids = Set.with_capacity<blood.link.UnitId>(prog.units.len())
+    for cu in prog.units {
+        if !dead_units.contains(cu.id) { let _ = known_ids.insert(cu.id) }
+    }
+    let (known_sigs, any_unknown_sig_parks) = collect_known_sig_facts(
+        entries.view_of(), live_rows.view_of(), queueing_sinks, plan, known_ids,
+    )
+    let res_twin_ids = Set.new<blood.link.UnitId>()
+    let sync_twin_ids = Set.new<blood.link.UnitId>()
+    let twin_ids = Set.new<blood.link.UnitId>()
+    for tid in plan.res_twin_by_base.values_view() {
+        let _ = res_twin_ids.insert(tid)
+        let _ = twin_ids.insert(tid)
+    }
+    for tid in plan.sync_twin_by_base.values_view() {
+        let _ = sync_twin_ids.insert(tid)
+        let _ = twin_ids.insert(tid)
+    }
+
+    let touched = Set.new<u64>()
+    rewrite_hof_call_sites(
+        mut prog, const_by_hash, target, dead_units, plan, scan_by_id, effective_hof_ids,
+        queueing_sinks, known_ids, known_sigs, any_unknown_sig_parks, mut touched,
+    )?
+
+    // Mandatory pre-split tiny suspending leaf-wrapper fusion (only on `StepCount.Off` callers).
+    let step_cone = compute_bundle_step_cone(
+        prog, dead_units, scan_by_id, const_by_hash, const_u8, cached_step_cone, has_new_twins,
+    )?
+    let inlined_any = inline_suspending_leaf_wrappers(
+        mut prog, const_by_hash, target, plan, scan_by_id, step_cone, mut touched,
+    )?
+    let rewrote_graph = has_new_twins || inlined_any || touched.len() > 0
+
+    // Apply validated `std.rt.stackless_compiler_cap` rewrite when `cap_mask != 0`.
+    if move pending_cap is .Some((ci, new_cap)) {
+        prog.units[ci].content_digest = blood.query.raw_unit_content_digest(new_cap.unit)
+        prog.units[ci].unit = move new_cap
+        let _ = touched.insert(ci)
+    }
+
+    refresh_graph_node_digests(mut prog, touched)
+
+    // Re-scan touched/new units and re-solve from actual rewritten edges after HOF rewriting or
+    // leaf fusion so liveness (including dead twin bases), recursive SCCs, `param_escape_by_id`,
+    // and `plan_digest_by_id` match a second pass identically.
+    if rewrote_graph {
+        for ui in 0..prog.units.len() {
+            if ui < orig_n && !touched.contains(ui) { continue }
+            let cu = prog.units[ui]
+            let dec = emit_decode_unit_with(cu, prog, const_by_hash, const_u8)?
+            let CachedParkScan { scan, aux } = scan_unit_park_cached(
+                dec.function, dec.types, dec.refs.view_of(), cu.unit.symbol, target,
+            )
+            if aux.fork_job_param is .Some(jp) { sink_params.insert(cu.id, jp) }
+            let entry = ParkScanEntry { id: cu.id, scan, aux }
+            if ui < entries.len() { entries[ui] = move entry } else { entries.push(move entry) }
+        }
+        dead_units = compute_target_unreachable_units(prog, entries.view_of())
+        let (post_res, post_sync) = collect_existing_hof_twins(prog)
+        plan = solve_may_park(entries.view_of(), MayParkInput {
+            target: prog.target.clone(), ptr_width, recoverable_unwind, cap_mask,
+            stackless_rt, export_roots, dead_units: dead_units.clone(),
+            sink_params: sink_params.clone(),
+            existing_res_twins: post_res, existing_sync_twins: post_sync,
+            thread_pinned_layouts,
+        })?
+        let post_live = collect_sorted_live_rows(entries.view_of(), dead_units)
+        check_plan_safety_gates(plan, entries.view_of(), post_live.view_of())?
+        check_planned_twins_present(prog, plan.res_twin_by_base)?
+        check_planned_twins_present(prog, plan.sync_twin_by_base)?
+        let post_sinks =
+            compute_queueing_sink_params(entries.view_of(), post_live.view_of(), sink_params)
+        known_ids = Set.with_capacity<blood.link.UnitId>(prog.units.len())
+        for cu in prog.units {
+            if !dead_units.contains(cu.id) { let _ = known_ids.insert(cu.id) }
+        }
+        let (ks, aus) = collect_known_sig_facts(
+            entries.view_of(), post_live.view_of(), post_sinks, plan, known_ids,
+        )
+        known_sigs = move ks
+        any_unknown_sig_parks = aus
+    }
+
+    // Rebuild `unit_plans` and `plan_digest_by_id` in canonical `UnitId` order, streaming-decoding
+    // only touched, newly minted, or non-pure-`Sync` units.
+    let order: Vec<u64> = Vec.with_capacity(prog.units.len())
+    for ui in 0..prog.units.len() {
+        if !dead_units.contains(prog.units[ui].id) { order.push(ui) }
+    }
+    // cache-key: order-independent: canonical UnitId order for unit_plans
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        emit_unit_id_cmp(prog.units[a].id, prog.units[b].id)
+    })
+    let prev_plans = std.mem.replace(mut plan.unit_plans, Map.with_capacity(order.len()))
+    for ui in order {
+        let cu = prog.units[ui]
+        let is_rt = res_twin_ids.contains(cu.id)
+        let is_st = sync_twin_ids.contains(cu.id)
+        if ui < orig_n && !touched.contains(ui)
+            && unit_is_untouched_pure_sync(
+                cu.id, entries[ui].scan, entries[ui].aux, plan,
+                twin_ids, known_ids, known_sigs, any_unknown_sig_parks,
+            )
+        {
+            let up = prev_plans.get_cloned(cu.id)
+                ?? UnitLoweringPlan { is_cap_fn: entries[ui].scan.is_cap_fn }
+            plan.unit_plans.insert(cu.id, move up)
+            continue
+        }
+        let dec = emit_decode_unit_with(cu, prog, const_by_hash, const_u8)?
+        let up = build_exact_unit_plan(
+            cu, dec.function, dec.types, dec.refs.view_of(), target, plan,
+            twin_ids, known_ids, known_sigs, any_unknown_sig_parks, is_rt, is_st,
+        )
+        if !up.self_mode.may_park() {
+            for site in up.sites {
+                if site.site_kind is .Suspend {
+                    fail EmitFault.BodyGap {
+                        item: stackless_unit_name(cu.id),
+                        reason: "Sync unit lowering plan contains a Suspend call site",
+                    }
+                }
+            }
+        }
+        plan.unit_plans.insert(cu.id, move up)
+    }
+    prune_dead_plan_members(mut plan, dead_units)
+    populate_plan_digests(mut plan)?
+    plan
+}

@@ -21,7 +21,7 @@ priv fn emit_term_target(term: compiler.BirTerminator, ni: u64) -> Option<u32> {
             let nc = cases.len()
             if ni < nc { Option.Some(cases[ni].block) } else if ni == nc { Option.Some(default_bb) } else { Option.None }
         }
-        compiler.BirTerminator.Return { .. } | compiler.BirTerminator.Trap { .. } | compiler.BirTerminator.Interrupt { .. } => Option.None
+        .Return | .Trap | .Interrupt | .Suspend => Option.None
     }
 }
 
@@ -185,20 +185,34 @@ priv fn emit_unit_edges(id: blood.link.UnitId, f: compiler.BirFunction, refs: Ve
 }
 
 /// Unit ids of trusted step-uncounted runtime units in `prog.units` (including bases later
-/// pruned into `target_dead_units`), computed only when `prog.units` carries a `$$own` move twin.
+/// pruned into `target_dead_units` and intermediate synthetic twins in chains such as
+/// `h -> h$$own -> h$$own$$res`), computed only when `prog.units` carries a synthetic twin
+/// (`$$own`, `$$res`, or `$$sync`).
 priv fn emit_uncounted_own_bases(prog: blood.query.ClosedBundle) -> Set<blood.link.UnitId> {
-    if !emit_has_own_twin(prog.units) { return Set.new<blood.link.UnitId>() }
+    if !has_twin_unit(prog.units) { return Set.new<blood.link.UnitId>() }
     let out = Set.new<blood.link.UnitId>()
     for cu in prog.units {
-        if cu.unit.symbol is .Some(sym) && blood.query.symbol_is_rt_step_uncounted(sym) {
+        let .Some(sym) = cu.unit.symbol else { continue }
+        if sym is .Private { file, inst: .None, .. } && is_twin_file(file) { continue }
+        if blood.query.symbol_is_rt_step_uncounted(sym) {
             let _ = out.insert(cu.id)
+        }
+    }
+    if out.len() == 0 { return out }
+    let roots = resolve_twin_roots(prog.units, prog.unit_by_id, .None)
+    let ks = roots.keys_view()
+    let vs = roots.values_view()
+    for i in 0..roots.len() {
+        if out.contains(prog.units[vs[i]].id) {
+            let _ = out.insert(prog.units[ks[i]].id)
         }
     }
     out
 }
 
 /// Stamps `edges.step_budget` via [[blood.link.UnitEdges.mark_uncounted_body]] for `cu`, letting
-/// a `$$own` move twin inherit its base unit's classification from `uncounted_bases`.
+/// an authenticated synthetic `$$own`, `$$res`, or `$$sync` twin inherit its canonical root's
+/// classification from `uncounted_bases`. Forged, broken, or cyclic twins never inherit it.
 @inline
 priv fn emit_stamp_uncounted_body(
     mut edges: blood.link.UnitEdges,
@@ -206,8 +220,8 @@ priv fn emit_stamp_uncounted_body(
     uncounted_bases: Set<blood.link.UnitId>,
 ) {
     let .Some(sym) = cu.unit.symbol else { return }
-    let uncounted = if sym is .Private { file, name, inst: .None } && file == "$$own" {
-        emit_parse_own_base(name) is .Some(base) && uncounted_bases.contains(base)
+    let uncounted = if sym is .Private { file, inst: .None, .. } && is_twin_file(file) {
+        validated_twin_parent(cu) is .Some(base) && uncounted_bases.contains(base)
     } else {
         blood.query.symbol_is_rt_step_uncounted(sym)
     }
@@ -507,6 +521,25 @@ priv fn TargetDeadWalk.dead_units(w: TargetDeadWalk, prog: blood.query.ClosedBun
     dead
 }
 
+/// Seeds conditionally rooted `StacklessRtSyms` helpers once when `std.rt.task_suspend_now` is
+/// reached during target-live traversal, mirroring `close.blood`'s leaf-gated rooting.
+priv fn TargetDeadWalk.seed_stackless_rt_on_leaf(
+    mut w: TargetDeadWalk,
+    prog: blood.query.ClosedBundle,
+    row_index: u64,
+    mut seeded: bool,
+) {
+    if seeded { return }
+    let .Symbol { sym } = prog.units[row_index].id else { return }
+    if !compiler.bir_is_builtin_suspend_sym(sym) { return }
+    seeded = true
+    if resolve_stackless_rt_syms(prog) is .Some(rt) {
+        for hid in stackless_rt_helper_ids(rt) {
+            TargetDeadWalk.mark_live(w.index, prog.unit_by_id, hid, mut w.work)
+        }
+    }
+}
+
 /// Units of `prog` no longer reachable on `prog.target` once target-dead branches
 /// (`compiler.target_live_blocks`) are pruned. Returns empty when no unit cut a target-dead
 /// call or C symbol reference, preserving synthetic bundles without target guards untouched.
@@ -524,7 +557,9 @@ priv fn emit_target_dead_units(
     let walk = TargetDeadWalk.new(prog)
     for i in 0..n { walk.record_export(i, prog.units[i].id, reaches[i]) }
     walk.seed_roots(prog)
+    let seeded_sl = false
     while walk.work.pop() is .Some(i) {
+        walk.seed_stackless_rt_on_leaf(prog, i, mut seeded_sl)
         walk.push_edges(prog.unit_by_id, unit_edges[i], reaches[i])
     }
     walk.dead_units(prog)
@@ -543,7 +578,9 @@ priv fn emit_target_dead_units_rows(
     let walk = TargetDeadWalk.new(prog)
     for i in 0..n { walk.record_export(i, prog.units[i].id, rows[i].target_reach) }
     walk.seed_roots(prog)
+    let seeded_sl = false
     while walk.work.pop() is .Some(i) {
+        walk.seed_stackless_rt_on_leaf(prog, i, mut seeded_sl)
         walk.push_edges(prog.unit_by_id, rows[i].edges, rows[i].target_reach)
     }
     walk.dead_units(prog)
@@ -574,7 +611,13 @@ priv struct UncachedScanRow {
 /// the scan-table format independent of `NominalLayout`).
 /// The step cone is then walked over the edges alone, skipping units unreachable after target-OS
 /// branch pruning.
-priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood.Hash, blood.link.UnitId>, collect_leaves: bool, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> (EmitFlags, Vec<LeafCandSummary>, ReleaseShardHints) fails { EmitFault } {
+priv fn emit_scan_flags(
+    prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    collect_leaves: bool,
+    mut cache: Map<blood.link.UnitId, ResolvedCallee>,
+    extra_dead: Set<blood.link.UnitId> = Set.new(),
+) -> (EmitFlags, Vec<LeafCandSummary>, ReleaseShardHints) fails { EmitFault } {
     let n = prog.units.len()
     let target_opt = compiler.target_from_triple(prog.target)
     let key_deps = emit_scan_key_deps(prog)
@@ -633,6 +676,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         })
     }
     let dead = emit_target_dead_units(prog, unit_edges.view_of(), reaches.view_of())
+    for uid in extra_dead.items_view() { let _ = dead.insert(uid) }
     let has_dead = dead.len() > 0u64
     let edges = Map.new<blood.link.UnitId, blood.link.UnitEdges>()
     let cone_seeds = Vec.with_capacity<blood.link.UnitConeSeeds>(n)
@@ -972,6 +1016,7 @@ priv fn emit_build_frozen_table(
     step_impure: Set<blood.link.UnitId>,
     drain_cache: bool,
     mut cache: Map<blood.link.UnitId, ResolvedCallee>,
+    move stackless: Option<StacklessPlan> = .None,
 ) -> EmitFrozenTable fails { EmitFault } {
     let rt_by_name: Vec<FrozenRtNameEntry> = Vec.with_capacity(prog.rt_by_name.len())
     for k in compiler.sorted_text(prog.rt_by_name.keys_view()) { if prog.rt_by_name.get_cloned(k) is Option.Some(id) { rt_by_name.push(FrozenRtNameEntry { name: k.clone(), id }) } }
@@ -988,22 +1033,41 @@ priv fn emit_build_frozen_table(
         }
         let rc = if drain_cache { cache.remove(uid) ?? emit_resolve_callee_with(prog, i, const_by_hash, mut cache)? } else { emit_resolve_callee_with(prog, i, const_by_hash, mut cache)? }
         let abi = rc.abi
+        let is_may_park = stackless is .Some(sp) && stackless_plan_may_park(sp, uid)
         if has_step && step_impure.contains(uid) { abi.memory = .Impure; abi.willreturn = false }
-        let with_capacity_empty = emit_unit_with_capacity_empty(
+        if is_may_park {
+            abi.body_nocapture = false
+            abi.memory = .Impure
+            abi.willreturn = false
+        }
+        let with_capacity_empty = !is_may_park && emit_unit_with_capacity_empty(
             prog, const_by_hash, prog.units[i], abi, rc.failure is .Some,
             nominals.view_of(), mut nom_idx, mut nom_indexed,
         )
-        callees.push(FrozenCalleeEntry { id: uid, abi, failure: rc.failure, switch_arm_inline: rc.switch_arm_inline, with_capacity_empty })
+        callees.push(FrozenCalleeEntry {
+            id: uid, abi, failure: rc.failure,
+            switch_arm_inline: !is_may_park && rc.switch_arm_inline,
+            with_capacity_empty,
+        })
     }
     if has_step {
         for rc in mut rt_callees {
             if step_impure.contains(rc.id) { rc.memory = .Impure; rc.willreturn = false }
         }
     }
+    if stackless is .Some(sp) {
+        for rc in mut rt_callees {
+            if stackless_plan_may_park(sp, rc.id) {
+                rc.body_nocapture = false
+                rc.memory = .Impure
+                rc.willreturn = false
+            }
+        }
+    }
     EmitFrozenTable {
         target: prog.target.clone(), emitter, unchecked_bounds: false, recoverable_handles: false,
         rt_mode: prog.rt_mode, rt_bindings, rt_callees, rt_failures, rt_by_name, callees, consts,
         nominals, labels, blame_hashes, nominal_labels: nom_label_rows, apple_objc, simd_isa,
-        target_attrs,
+        target_attrs, stackless,
     }
 }

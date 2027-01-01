@@ -218,7 +218,7 @@ priv fn native_reg_use_def_counts(b: NativeBody) -> (Vec<u8>, Vec<u8>) {
         }
         match block.term {
             .Branch { cond: r, .. } | .Switch { discr: r, .. } | .Return { value: r, .. } => native_bump_sat(mut uses, r)
-            .Jump | .Trap | .Interrupt => ()
+            .Jump | .Trap | .Interrupt | .Suspend => ()
         }
     }
     (uses, defs)
@@ -285,12 +285,46 @@ priv fn NativeCode.terminator(mut c: NativeCode, b: NativeBody, ret: NativeShape
         }
         .Return { value, .. } => c.epilogue(b, ret, value)?
         .Interrupt { .. } => { c.interrupt_set(b)?; c.epilogue_interrupt(b, ret) }
+        .Suspend => c.epilogue_interrupt(b, ret)
         .Trap { kind, .. } => {
             c.blame(b, kind)?
             let target = c.failure(b, .Kind(kind))
             c.jump(target)
         }
     }
+}
+
+/// Saves and saturating-increments only the low 32-bit lexical `TLS_PIN_DEPTH[0..31]` in
+/// `deadlines + 40` (unused scratch once `enter_limits` finishes) via full 64-bit accesses, never
+/// carrying into resource/sticky bits `32..63` and avoiding 4B/8B store-to-load forwarding stalls.
+priv fn NativeCode.enter_budget_pin(mut c: NativeCode, at: i32) {
+    let off = std.rt.TLS_PIN_DEPTH.to_i32()
+    c.call_sym("blood_dev_rt_tls_address")
+    c.mov(.Ptr, c.result())
+    c.ld(.Tmp, .Ptr, off)
+    c.imm(.A1, std.rt.TLS_PIN_LEX_MASK)
+    c.mov(.Acc, .Tmp)
+    c.and_bits(.Acc, .A1)
+    c.st(.Fp, at + 40, .Acc)
+    c.imm(.A2, 1)
+    c.add(.A2, .Tmp)
+    c.cmp(.Acc, .A1)
+    c.take_if(.Eq, .A2, .Tmp)
+    c.st(.Ptr, off, .A2)
+}
+
+/// Restores only the low 32-bit lexical `TLS_PIN_DEPTH[0..31]` saved by
+/// [[NativeCode.enter_budget_pin]], preserving live resource/sticky bits `32..63`.
+priv fn NativeCode.leave_budget_pin(mut c: NativeCode, at: i32) {
+    let off = std.rt.TLS_PIN_DEPTH.to_i32()
+    c.call_sym("blood_dev_rt_tls_address")
+    c.mov(.Ptr, c.result())
+    c.ld(.Acc, .Ptr, off)
+    c.imm(.A1, std.rt.TLS_PIN_HI_MASK)
+    c.and_bits(.Acc, .A1)
+    c.ld(.Tmp, .Fp, at + 40)
+    c.or_bits(.Acc, .Tmp)
+    c.st(.Ptr, off, .Acc)
 }
 
 /// The scan describes only this block. An edge, a call and a glue action
@@ -301,7 +335,11 @@ priv fn NativeCode.body(mut c: NativeCode, b: NativeBody, sig: NativeSig) fails 
     c.trap = c.label()
     c.prologue(b, sig)
     let at = b.frame.deadlines
+    // Conservative superset of LLVM's `budget_pins_tls`: the direct backend does not elide dead
+    // heap/copy deadlines in `enter_limits`, so any `f.budget is .Some` or `StepCount.Own` pins.
+    let pin_budget = at != 0 && !b.f.signal_safe && (b.f.budget is .Some || b.sites.steps is .Own)
     if at != 0 { c.enter_limits(at, b.f, b.sites.steps) }
+    if pin_budget { c.enter_budget_pin(at) }
     if b.dev && b.f.counted is .Some(own) { c.init_owners(b, own)? }
     let labels: Vec<Label> = []
     for _ in b.f.blocks { labels.push(c.label()) }
@@ -369,6 +407,7 @@ priv fn NativeCode.body(mut c: NativeCode, b: NativeBody, sig: NativeSig) fails 
         if !(b.sites.steps is .Off) { c.charge(at) }
         if block.term is .Return { .. } || block.term is .Interrupt {
             if at != 0 { c.leave_limits(at, b.f, b.sites.steps) }
+            if pin_budget { c.leave_budget_pin(at) }
             if b.dev && b.f.counted is .Some(own) {
                 if block.term is .Return { value, .. } && own.regs[value.to_u64()].borrowed { c.reg_glue(b, value, "retain") }
                 c.end_captures(b)
@@ -376,6 +415,8 @@ priv fn NativeCode.body(mut c: NativeCode, b: NativeBody, sig: NativeSig) fails 
                     if dropped_at_return(b.f.slots[i]) { c.slot_drop(b, own, states, i.to_u32(), false)? }
                 }
             }
+        } else if block.term is .Suspend && at != 0 {
+            c.leave_limits(at, b.f, b.sites.steps)
         }
         c.terminator(b, sig.ret, block.term, labels, next_bb)?
     }
@@ -837,9 +878,100 @@ fn NativeCode.instruction(mut c: NativeCode, b: NativeBody, op: BirOp) fails { N
         .CryptoSha512Blocks { .. } => fail NativeGap.Op(.CryptoSha512Blocks)
         .CryptoSha1Blocks { .. } => fail NativeGap.Op(.CryptoSha1Blocks)
         .Fork { step } => c.fork(b, step)?
+        .Frame { step } => c.frame_op(b, step)?
         .VolatileLoad => fail .Op(.VolatileLoad)
         .VolatileStore => fail .Op(.VolatileStore)
         .HostIo => fail NativeGap.Op(.HostIo)
+    }
+}
+
+priv fn require_frame_addr_u64(b: NativeBody, addr: u32) fails { NativeGap } {
+    if frame_reg_is_u64(b.m, b.f, addr) { return }
+    let au = addr.to_u64()
+    if au < b.f.reg_types.len() { fail NativeGap.Layout(b.f.reg_types[au]) }
+    fail NativeGap.Local(addr)
+}
+
+priv fn NativeCode.frame_op(
+    mut c: NativeCode, b: NativeBody, step: BirFrameOp,
+) fails { NativeGap } {
+    match step {
+        .AddrAsMut { dst, addr } => {
+            require_frame_addr_u64(b, addr)?
+            let du = dst.to_u64()
+            if du >= b.f.reg_types.len() { fail NativeGap.Local(dst) }
+            let ty = b.f.reg_types[du]
+            let ok = ty.to_u64() < b.m.types.len()
+                && b.m.types[ty.to_u64()] is .Mut { elem }
+                && elem.to_u64() < b.m.types.len()
+                && b.m.types[elem.to_u64()] is .Struct
+                && !view_is_pair(b.m, elem)
+            if !ok { fail NativeGap.Layout(ty) }
+            c.get(b, .Ptr, addr)?
+            c.put(b, dst, .Ptr)?
+        }
+        .Load { dst, addr, take } => {
+            require_frame_addr_u64(b, addr)?
+            let du = dst.to_u64()
+            if du >= b.f.reg_types.len() || du >= b.frame.homes.cells.len() {
+                fail NativeGap.Ownership(.InvalidSolution)
+            }
+            let ty = b.f.reg_types[du]
+            if ty.to_u64() >= b.m.types.len() { fail NativeGap.Layout(ty) }
+            let .Some(own) = b.f.counted else {
+                fail NativeGap.Ownership(.MissingSolvedRegGlue)
+            }
+            if du >= own.regs.len() { fail NativeGap.Ownership(.InvalidSolution) }
+            let own_status = owns_buf_status(b.m, ty, mut c.memo)
+            if own_status is .Unknown { fail NativeGap.Layout(ty) }
+            let owns = own_status is .Yes
+            let borrowed = own.regs[du].borrowed
+            if (owns || type_is_linear_in(b.m, c.memo, ty)) && take != !borrowed {
+                fail NativeGap.Ownership(.InvalidSolution)
+            }
+            let need_rehome = !take && borrowed && holds_inline_str(b.m, ty, mut c.memo)
+            if need_rehome
+                && (!b.dev || !b.sites.glue.contains(ty) || !b.sites.inline_strings.contains(ty))
+            {
+                fail NativeGap.Ownership(.MissingBufferGlue)
+            }
+            c.get(b, .Ptr, addr)?
+            c.copy_from(b, dst, .Ptr, 0)?
+            if take && owns {
+                let n = c.size(b, ty)?
+                c.zero(.Ptr, 0, n)
+            } else if need_rehome {
+                c.mov(.A1, .Ptr)
+                c.reg_glue(b, dst, "rehome")
+            }
+        }
+        .Store { addr, val, consume } => {
+            require_frame_addr_u64(b, addr)?
+            let vu = val.to_u64()
+            if vu >= b.f.reg_types.len() || vu >= b.frame.homes.cells.len() {
+                fail NativeGap.Ownership(.InvalidSolution)
+            }
+            let ty = b.f.reg_types[vu]
+            if ty.to_u64() >= b.m.types.len() { fail NativeGap.Layout(ty) }
+            let .Some(own) = b.f.counted else {
+                fail NativeGap.Ownership(.MissingSolvedRegGlue)
+            }
+            if vu >= own.regs.len() { fail NativeGap.Ownership(.InvalidSolution) }
+            if consume {
+                let flags = own.regs[vu]
+                if flags.borrowed { fail NativeGap.Ownership(.InvalidSolution) }
+                if c.bi >= own.blocks.len() || c.ii >= own.blocks[c.bi].insts.len() {
+                    fail NativeGap.Ownership(.InvalidSolution)
+                }
+                let owning = owns_buf_or_linear(b.m, ty, mut c.memo)
+                if owning && !b.dev { fail NativeGap.Ownership(.MissingSolvedRegGlue) }
+                if owning && !(check_frame_store_consume(b.f, own, c.bi, c.ii, val) is .Ok) {
+                    fail NativeGap.Ownership(.InvalidSolution)
+                }
+            }
+            c.get(b, .Ptr, addr)?
+            c.copy_to(b, .Ptr, 0, val)?
+        }
     }
 }
 

@@ -51,6 +51,8 @@ pub struct DirectWorkerCtx {
     debug_labels: Map<blood.link.LayoutId, str> = Map.new()
     target: str, emitter: compiler.UnitEmitterId,
     opts: blood.link.UnitDirectOptions, rt_table: Vec<compiler.UnitRtDecl>, rt_by_name: Map<str, blood.link.UnitId>, env: blood.link.DirectEmitEnv,
+    /// Active Phase 1 stackless lowering plan (retained for per-site `unit_plans` during Phase 2).
+    pub stackless: Option<StacklessPlan> = .None,
 }
 
 priv struct WorkerDecodedLeaf {
@@ -73,7 +75,14 @@ priv struct DirectLeafPool {
 /// Append `leaf` to `pool`, judged once against `env`.
 priv fn emit_direct_leaf_pool_push(mut pool: DirectLeafPool, move leaf: WorkerDecodedLeaf, env: blood.link.DirectEmitEnv) {
     let WorkerDecodedLeaf { cand, calls, source } = move leaf
-    pool.fit.push(blood.link.direct_leaf_eligible(cand.function, cand.types) && blood.link.direct_leaf_matches_env(cand, env))
+    let excluded = stackless_leaf_excluded_in(
+        env.may_park_ids, env.res_cb_ids, env.stackless_rt, cand.id,
+    )
+    pool.fit.push(
+        !excluded
+            && blood.link.direct_leaf_eligible(cand.function, cand.types)
+            && blood.link.direct_leaf_matches_env(cand, env),
+    )
     pool.cands.push(cand)
     pool.calls.push(calls)
     pool.sources.push(source)
@@ -139,9 +148,14 @@ priv fn emit_direct_worker_ctx_from_table(move table: EmitFrozenTable) -> Direct
         target: target_str.clone(), located: false, unchecked_bounds,
         recoverable_handles, apple_objc, simd_isa, rt_mode: table.rt_mode, target_attrs,
     }
+    let stackless = table.stackless
+    if stackless is .Some(sp) { sp.apply_to_env(mut env)? }
     let debug_labels = Map.new<blood.link.LayoutId, str>()
     for (id, name) in table.debug_labels { debug_labels.insert(id, name.clone()) }
-    DirectWorkerCtx { debug_labels, target: target_str, emitter, opts, rt_table, rt_by_name: decode_rt_by_name, env }
+    DirectWorkerCtx {
+        debug_labels, target: target_str, emitter, opts, rt_table,
+        rt_by_name: decode_rt_by_name, env, stackless,
+    }
 }
 
 /// Resolve a readable diagnostic label for `id` on error paths, falling back to `fallback` when
@@ -206,6 +220,195 @@ priv fn emit_verified_direct_unit(
     mut shard_glue: Set<str>,
 ) -> compiler.UnitEmission fails { std.Malformed, compiler.BodyGap } {
     compiler.emit_fn_unit_in_shard(verified.into_input(), mut shard_md, mut shard_glue)?
+}
+
+/// One physical LLVM unit emitted from a verified logical unit, paired with the symbol to mark
+/// `internal` (empty to keep `hidden`, used for `Step` and `CapDropThunk` helpers so hoisted
+/// `qfnthunk_*` glue shards can always reference them).
+priv struct EmittedPhysicalUnit {
+    priv unit_name: str,
+    priv internal_sym: str,
+    priv rows: Vec<compiler.EmitRow>,
+    priv shared: Vec<compiler.UnitSharedSym>,
+}
+
+/// Output of lowering one logical unit: keeps the unsplit `Sync` path free of a singleton `Vec`
+/// and unit-name clone while carrying `start`, `step`, and helpers for a split `MayPark` unit.
+priv enum EmittedLogicalUnit {
+    Single {
+        internal_sym: str,
+        rows: Vec<compiler.EmitRow>,
+        shared: Vec<compiler.UnitSharedSym>,
+    },
+    Split {
+        units: Vec<EmittedPhysicalUnit>,
+    },
+}
+
+/// Checks shared symbols and appends one physical unit's rows into `assembly`.
+priv fn emit_direct_append_physical_unit(
+    mut assembly: compiler.ShardAssembly,
+    mut shared_seen: Map<str, str>,
+    sname: str,
+    unit_name: str,
+    internal_sym: str,
+    move rows: Vec<compiler.EmitRow>,
+    shared: Vec<compiler.UnitSharedSym>,
+) fails { EmitFault } {
+    try { compiler.check_unit_shared_syms(mut shared_seen, unit_name, shared)? } catch {
+        compiler.BodyGap { reason } => fail EmitFault.SharedSymbolConflict {
+            unit: unit_name.clone(), reason,
+        }
+    }
+    try {
+        for row in mut rows {
+            compiler.shard_internal_row(mut row, internal_sym)
+            compiler.shard_add_row(mut assembly, row)?
+        }
+    } catch {
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap {
+            item: sname.clone(), reason,
+        }
+    }
+}
+
+/// Effective Phase 2 split mode for `id` under `ctx`. Returns `.Sync` when stackless lowering is
+/// inactive (`cap_mask == 0` or missing `stackless_rt`) and for `std.rt.task_suspend_now` itself
+/// (the sole suspend leaf is never split, while keeping `UnitInput.may_park = true`).
+@inline
+priv fn emit_direct_stackless_mode(ctx: DirectWorkerCtx, id: blood.link.UnitId) -> ParkMode {
+    if ctx.env.cap_mask == 0u32 { return .Sync }
+    let .Some(rt) = ctx.env.stackless_rt else { return .Sync }
+    if id == rt.task_suspend_now { return .Sync }
+    if id is .Symbol { sym } && compiler.bir_is_builtin_suspend_sym(sym) { return .Sync }
+    if ctx.env.res_cb_ids.contains(id) { .MayParkResCb }
+    else if ctx.env.may_park_ids.contains(id) { .MayPark }
+    else { .Sync }
+}
+
+/// Builds a [[LivenessContext]] from `direct_unit_input_with_leaf_pool`'s folded def table so
+/// `UnitId.Content`, `UnitId.Symbol`, and transitive `ThreadPinned` `LayoutId`s resolve accurately.
+priv fn emit_direct_split_liveness(
+    ctx: DirectWorkerCtx,
+    self_id: blood.link.UnitId,
+    folded: [blood.link.DefRef],
+) -> LivenessContext {
+    let refs: Vec<Option<blood.link.DefRef>> = Vec.with_capacity(folded.len())
+    let thread_pinned_defs = Set.new<u32>()
+    let has_tp = ctx.env.thread_pinned_layouts.len() > 0
+    for i in 0..folded.len() {
+        let d = folded[i]
+        if has_tp && d is .Layout { id } && ctx.env.thread_pinned_layouts.contains(id) {
+            let _ = thread_pinned_defs.insert(i.to_u32())
+        }
+        refs.push(.Some(d))
+    }
+    LivenessContext {
+        refs,
+        thread_pinned_defs,
+        self_id: .Some(self_id),
+        target: compiler.target_from_triple(ctx.target),
+    }
+}
+
+/// Classifies one split physical unit strictly via `SplitOutput`'s explicit role maps (never
+/// symbol-suffix sniffing), failing closed if the two maps are missing or disagree.
+priv fn emit_direct_require_role(
+    uin: compiler.UnitInput,
+    roles_by_def: Map<u32, PhysicalRole>,
+    roles_by_unit_name: Map<str, PhysicalRole>,
+) -> PhysicalRole fails { compiler.BodyGap } {
+    let name = uin.self_sym.unit_name
+    let by_def = roles_by_def.get_cloned(uin.function.def) ?? fail compiler.BodyGap {
+        reason: "stackless split unit $name missing from roles_by_def",
+    }
+    let by_name = roles_by_unit_name.get_cloned_str(name) ?? fail compiler.BodyGap {
+        reason: "stackless split unit $name missing from roles_by_unit_name",
+    }
+    if by_def != by_name {
+        fail compiler.BodyGap {
+            reason: "stackless split unit $name has conflicting physical roles",
+        }
+    }
+    by_def
+}
+
+/// Emits a verified `MayPark` unit after running Phase 2 [[lower_unit_stackless]] (including
+/// `verify_split_unit`), placing `start`, `step`, and all `CapDropThunk` `helpers` into the same
+/// shard in deterministic order.
+priv fn emit_verified_stackless_units(
+    move verified: blood.prove.VerifiedUnit,
+    mode: ParkMode,
+    ctx: DirectWorkerCtx,
+    move liveness: LivenessContext,
+    start_internal_sym: str,
+    mut shard_md: compiler.ShardMetadata,
+    mut shard_glue: Set<str>,
+) -> Vec<EmittedPhysicalUnit> fails { std.Malformed, compiler.BodyGap } {
+    let uin = verified.into_input()
+    if compiler.target_from_triple(uin.target) is .Some(on) {
+        compiler.prune_target_blocks(mut uin.function, uin.types, on, uin.target)?
+    }
+    let src_locals: [str] = match uin.source {
+        .Some(src) => src.locals.view_of()
+        .None => []
+    }
+    elide_dead_plain_slot_stores(mut uin.function, uin.types.view_of(), src_locals)
+    let opts = SplitOptions {
+        liveness,
+        layout: FrameLayoutOptions { stable_call_arg_scratch: true },
+        verify: true,
+    }
+    let lowered = lower_unit_stackless(move uin, mode, ctx.env, opts, ctx.stackless)?
+    let .Split { output } = move lowered else {
+        fail compiler.BodyGap { reason: "lower_unit_stackless returned Unchanged for MayPark unit" }
+    }
+    let SplitOutput { start, step, helpers, roles_by_def, roles_by_unit_name, .. } = move output
+    let start_role = emit_direct_require_role(start, roles_by_def, roles_by_unit_name)?
+    if !(start_role is .Start | .EntryShim) {
+        fail compiler.BodyGap { reason: "stackless start unit does not carry Start/EntryShim role" }
+    }
+    let step_role = emit_direct_require_role(step, roles_by_def, roles_by_unit_name)?
+    if !(step_role is .Step) {
+        fail compiler.BodyGap { reason: "stackless step unit does not carry Step role" }
+    }
+    let out: Vec<EmittedPhysicalUnit> = Vec.with_capacity(2 + helpers.len())
+    let start_name = start.self_sym.unit_name.clone()
+    start.may_park = true
+    let em_start = compiler.emit_fn_unit_in_shard(move start, mut shard_md, mut shard_glue)?
+    out.push(EmittedPhysicalUnit {
+        unit_name: start_name,
+        internal_sym: start_internal_sym.clone(),
+        rows: em_start.rows,
+        shared: em_start.meta.shared,
+    })
+    let step_name = step.self_sym.unit_name.clone()
+    step.may_park = true
+    let em_step = compiler.emit_fn_unit_in_shard(move step, mut shard_md, mut shard_glue)?
+    out.push(EmittedPhysicalUnit {
+        unit_name: step_name,
+        internal_sym: "",
+        rows: em_step.rows,
+        shared: em_step.meta.shared,
+    })
+    for h in move helpers {
+        let h_role = emit_direct_require_role(h, roles_by_def, roles_by_unit_name)?
+        if !(h_role is .CapDropThunk) {
+            fail compiler.BodyGap {
+                reason: "stackless helper unit does not carry CapDropThunk role",
+            }
+        }
+        let h_name = h.self_sym.unit_name.clone()
+        h.may_park = true
+        let em_h = compiler.emit_fn_unit_in_shard(move h, mut shard_md, mut shard_glue)?
+        out.push(EmittedPhysicalUnit {
+            unit_name: h_name,
+            internal_sym: "",
+            rows: em_h.rows,
+            shared: em_h.meta.shared,
+        })
+    }
+    out
 }
 
 /// Whether `refs` reaches `std.Box<T>` or a recursive-enum cell through `env.nominal_by_id`, so
@@ -457,7 +660,11 @@ priv fn emit_direct_run_bucket_core(
         let Option.Some(dec) = std.mem.replace<Option<blood.link.DecodedClosed>>(mut dec_slots[idx], Option.None) else { continue }
         let ns_params = facts.never_static.get_cloned(ids[idx]) ?? 0u64
         let steps = blood.link.step_count_flag(dec, counted[idx])
-        let want_leaves = emit_leaves || (dec.function.export_name is .Some(_))
+        let park_mode = emit_direct_stackless_mode(ctx, ids[idx])
+        let will_split = park_mode.may_park()
+        // `assemble_split_unit` clears `leaves`, so skip attaching leaves to units about to split
+        // and leave them available for `Sync` siblings in the same shard.
+        let want_leaves = !will_split && (emit_leaves || (dec.function.export_name is .Some(_)))
         let sub_idxs: Vec<u64> = if want_leaves && remaining_leaves > 0 && !counted[idx] && steps is compiler.StepCount.Off {
             let picked = emit_direct_pick_unit_leaf_idxs(ids[idx], dec.function, dec.refs, dec.types, ctx.env, kept, pool.calls, leaf_idx, skip_leaf_ids, rt_seeds.view_of())
             [kept[li] for li in picked]
@@ -465,95 +672,143 @@ priv fn emit_direct_run_bucket_core(
         let blood.link.DecodedClosed { function: dec_fn, refs: dec_refs, types: dec_types, .. } = move dec
         let attached: Vec<blood.link.UnitId> = []
         let leaf_twin_syms: Vec<(blood.link.UnitId, str)> = []
-        let self_sym: str = ""
-        let (rows, meta_shared) = {
-            let emitted = try {
-                // With no `sub_idxs` this is `direct_unit_input_with_env`, and the body moves in either way.
-                let built_u = blood.link.direct_unit_input_with_leaf_pool(
-                    ids[idx],
-                    move dec_fn, dec_refs, dec_types, steps, ctx.opts, ctx.rt_table, ctx.env,
-                    pool.cands, pool.calls, sub_idxs, skip_leaf_ids,
-                    blood.link.LeafPoolFilter.PreFiltered,
-                )?
-                let blood.link.DirectUnitWithLeaves { defs: built_defs, leaf_ids: built_leaf_ids } = built_u
-                for lid in built_leaf_ids { attached.push(lid) }
-                let debug_labels: Vec<(u32, str)> = []
-                if !ctx.debug_labels.is_empty() {
-                    for i in 0..built_defs.folded.len() {
-                        if built_defs.folded[i] is .Layout { id } && ctx.debug_labels.get_cloned(id) is .Some(name) {
-                            debug_labels.push((i.to_u32(), name))
-                        }
+        let physical = try {
+            // With no `sub_idxs` this is `direct_unit_input_with_env`; the body moves either way.
+            let built_u = blood.link.direct_unit_input_with_leaf_pool(
+                ids[idx],
+                move dec_fn, dec_refs, dec_types, steps, ctx.opts, ctx.rt_table, ctx.env,
+                pool.cands, pool.calls, sub_idxs, skip_leaf_ids,
+                blood.link.LeafPoolFilter.PreFiltered,
+            )?
+            let blood.link.DirectUnitWithLeaves {
+                defs: built_defs, leaf_ids: built_leaf_ids,
+            } = built_u
+            for lid in built_leaf_ids { attached.push(lid) }
+            let debug_labels: Vec<(u32, str)> = []
+            if !ctx.debug_labels.is_empty() {
+                for i in 0..built_defs.folded.len() {
+                    if built_defs.folded[i] is .Layout { id }
+                        && ctx.debug_labels.get_cloned(id) is .Some(name)
+                    {
+                        debug_labels.push((i.to_u32(), name))
                     }
                 }
-                let clmul_leaves: [compiler.UnitLeaf] = if emit_leaves { built_defs.input.leaves.view_of() } else { [] }
-                let planned_clmul = clmul_unit_plan_for(
-                    clmul_plan, ids[idx], built_defs.folded.view_of(),
-                    clmul_leaves, emitted_leaf_twins,
-                )
-                let uin = blood.link.direct_unit_with_buf_facts(move built_defs, facts.clean, ns_params)
-                uin.debug_labels = move debug_labels
-                uin.uses_arena_cone = arena_cones[idx]
-                uin.uses_frame_cone = frame_cones[idx]
-                uin.elide_heap_deadline = elide_heaps[idx]
-                uin.internal_call_sites = private_call_sites.get_cloned(ids[idx]) ?? 0u64
-                if !(locate is compiler.LocateMode.Off) {
-                    uin.locate = locate
-                }
-                if sanitizer.is_enabled() {
-                    uin.sanitizer = sanitizer
-                }
-                if !optimized {
-                    uin.optimized = false
-                }
-                if unit_sources.remove(idx) is Option.Some(src) {
-                    uin.source = Option.Some(src)
-                }
-                for li in 0..uin.leaves.len() {
-                    if li < attached.len() {
-                        let lid = attached[li]
-                        let k = leaf_idx.get_cloned(lid) ?? fail compiler.BodyGap { reason: "an attached leaf is not in its shard's leaf table" }
-                        uin.leaves[li].source = pool.sources[kept[k]].clone()
-                        if buf_facts_global {
-                            uin.leaves[li].never_static_params = facts.never_static.get_cloned(lid) ?? 0u64
-                        }
-                    }
-                }
-                if private_ids.contains(ids[idx]) { self_sym = uin.self_sym.fn_sym.raw.clone() }
-                uin.leaf_emit = leaf_emit
-                uin.clmul = move planned_clmul.plan
-                leaf_twin_syms = move planned_clmul.leaf_syms
-                let verified = emit_direct_verify_unit_in(
-                    move uin, attached.view_of(), ctx.env.label_by_id,
-                )?
-                emit_verified_direct_unit(move verified, mut shard_md, mut shard_glue)?
-            } catch {
-                std.Malformed { at: mat } => fail EmitFault.Malformed { item: emit_direct_unit_label(ids[idx], ctx.env.label_by_id, sym), at: mat }
-                compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: emit_direct_unit_label(ids[idx], ctx.env.label_by_id, sym), reason }
             }
-            (emitted.rows, emitted.meta.shared)
-        }
-        // Under `Emit`, attached leaves join `skip_leaf_ids` so each body is emitted once per
-        // shard; under `InspectOnly`, every `@export` unit in the shard may inspect the same leaf.
-        if emit_leaves {
-            clmul_record_emitted_leaf_twins(
-                rows.view_of(), leaf_twin_syms.view_of(), mut emitted_leaf_twins,
+            let split_liveness = if will_split {
+                emit_direct_split_liveness(ctx, ids[idx], built_defs.folded.view_of())
+            } else {
+                LivenessContext {}
+            }
+            let clmul_leaves: [compiler.UnitLeaf] = if emit_leaves {
+                built_defs.input.leaves.view_of()
+            } else {
+                []
+            }
+            let planned_clmul = clmul_unit_plan_for(
+                clmul_plan, ids[idx], built_defs.folded.view_of(),
+                clmul_leaves, emitted_leaf_twins,
             )
-            for lid in attached {
-                if skip_leaf_ids.insert(lid) && remaining_leaves > 0 {
-                    remaining_leaves -= 1
+            let uin = blood.link.direct_unit_with_buf_facts(
+                move built_defs, facts.clean, ns_params,
+            )
+            uin.debug_labels = move debug_labels
+            uin.uses_arena_cone = arena_cones[idx]
+            uin.uses_frame_cone = frame_cones[idx]
+            uin.elide_heap_deadline = !will_split && !uin.may_park && elide_heaps[idx]
+            uin.indirect_may_park = match ctx.stackless {
+                .Some(sp) => stackless_unit_indirect_may_park(sp, ids[idx])
+                .None => false
+            }
+            uin.internal_call_sites = private_call_sites.get_cloned(ids[idx]) ?? 0u64
+            if !(locate is compiler.LocateMode.Off) {
+                uin.locate = locate
+            }
+            if sanitizer.is_enabled() {
+                uin.sanitizer = sanitizer
+            }
+            if !optimized {
+                uin.optimized = false
+            }
+            if unit_sources.remove(idx) is Option.Some(src) {
+                uin.source = Option.Some(src)
+            }
+            for li in 0..uin.leaves.len() {
+                if li < attached.len() {
+                    let lid = attached[li]
+                    let k = leaf_idx.get_cloned(lid) ?? fail compiler.BodyGap {
+                        reason: "an attached leaf is not in its shard's leaf table",
+                    }
+                    uin.leaves[li].source = pool.sources[kept[k]].clone()
+                    if buf_facts_global {
+                        uin.leaves[li].never_static_params =
+                            facts.never_static.get_cloned(lid) ?? 0u64
+                    }
                 }
+            }
+            let self_sym: str = if private_ids.contains(ids[idx]) {
+                uin.self_sym.fn_sym.raw.clone()
+            } else {
+                ""
+            }
+            uin.leaf_emit = leaf_emit
+            uin.clmul = move planned_clmul.plan
+            leaf_twin_syms = move planned_clmul.leaf_syms
+            let verified = emit_direct_verify_unit_in(
+                move uin, attached.view_of(), ctx.env.label_by_id,
+            )?
+            if will_split {
+                let units = emit_verified_stackless_units(
+                    move verified, park_mode, ctx, move split_liveness, self_sym,
+                    mut shard_md, mut shard_glue,
+                )?
+                EmittedLogicalUnit.Split { units }
+            } else {
+                let emitted = emit_verified_direct_unit(
+                    move verified, mut shard_md, mut shard_glue,
+                )?
+                EmittedLogicalUnit.Single {
+                    internal_sym: self_sym,
+                    rows: emitted.rows,
+                    shared: emitted.meta.shared,
+                }
+            }
+        } catch {
+            std.Malformed { at: mat } => fail EmitFault.Malformed {
+                item: emit_direct_unit_label(ids[idx], ctx.env.label_by_id, sym), at: mat,
+            }
+            compiler.BodyGap { reason } => fail EmitFault.BodyGap {
+                item: emit_direct_unit_label(ids[idx], ctx.env.label_by_id, sym), reason,
             }
         }
         renders = renders + 1u64
-        try { compiler.check_unit_shared_syms(mut shared_seen, sym, meta_shared)? } catch {
-            compiler.BodyGap { reason } => fail EmitFault.SharedSymbolConflict { unit: sym.clone(), reason }
-        }
-        try {
-            for row in mut rows {
-                compiler.shard_internal_row(mut row, self_sym)
-                compiler.shard_add_row(mut assembly, row)?
+        match move physical {
+            .Single { internal_sym, rows, shared } => {
+                // Under `Emit`, attached leaves join `skip_leaf_ids` so each body is emitted once
+                // per shard; under `InspectOnly`, every `@export` unit may inspect the same leaf.
+                if emit_leaves {
+                    clmul_record_emitted_leaf_twins(
+                        rows.view_of(), leaf_twin_syms.view_of(), mut emitted_leaf_twins,
+                    )
+                    for lid in attached {
+                        if skip_leaf_ids.insert(lid) && remaining_leaves > 0 {
+                            remaining_leaves -= 1
+                        }
+                    }
+                }
+                emit_direct_append_physical_unit(
+                    mut assembly, mut shared_seen, sname, sym, internal_sym, move rows, shared,
+                )?
             }
-        } catch { compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: sname.clone(), reason } }
+            .Split { units } => {
+                for pu in move units {
+                    let EmittedPhysicalUnit { unit_name, internal_sym, rows, shared } = move pu
+                    emit_direct_append_physical_unit(
+                        mut assembly, mut shared_seen, sname, unit_name, internal_sym,
+                        move rows, shared,
+                    )?
+                }
+            }
+        }
     }
     let (glue_defs, glue_support) = emit_extract_shard_glue(mut assembly)
     try { emit_mirror_shard_consts(mut assembly, move job.const_mirrors)? } catch {

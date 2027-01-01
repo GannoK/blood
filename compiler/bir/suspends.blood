@@ -6,50 +6,37 @@
 /// returned analysis are valid only for the exact analyzed BIR revision.
 ///
 /// Soundness rules:
-/// - Seeds declared and built-in leaf suspend symbols for *every* definition (including entries
-///   with non-empty fallback bodies such as `std.tasks.fiber_yield` / `fiber_join` / `fiber_sleep`),
-///   then also scans reachable body instructions.
+/// - Seeds the sole built-in suspend leaf (`std.rt.task_suspend_now`) and any caller-declared
+///   `leaf_syms` for *every* definition (including entries with non-empty bodies), then also scans
+///   reachable body instructions.
 /// - Treats `BirFunction` signature stubs (`counted` is `None` with either zero blocks or a single
 ///   empty `Trap.RequiresViolation` block) as external definitions rather than synchronous bodies.
 /// - Supports both symbol-keyed (via [[bir_ref_symbol]], rejecting all-zero placeholder hashes)
 ///   and def-keyed external summaries. Does *not* treat `FnMemory` as proof of synchrony.
-/// - Treats `BirOp.Park { op: ParkOp.Wait, .. }` as a direct leaf suspend point and `WakeOne` /
-///   `WakeAll` as non-suspending. Treats `BirOp.CallFn` as conservatively suspending unless listed
-///   in `sync_call_sites`. Never erases the original `Call.callee` when `BirFunction.wired` is
-///   present (conservatively unions the original callee with matching wired targets).
+/// - Treats `BirOp.Park` (raw OS futex `Wait`/`WakeOne`/`WakeAll`) as non-suspending; only
+///   `std.rt.task_suspend_now` writes `CONT_STATE_PARKING`. Treats `BirOp.CallFn` as
+///   conservatively suspending unless listed in `sync_call_sites`. Never erases the original
+///   `Call.callee` when `BirFunction.wired` is present (conservatively unions the original callee
+///   with matching wired targets).
 /// - Propagates `may_suspend` in `O(V + E)` via iterative Tarjan SCCs ([[csr_sccs]]) in reverse
 ///   topological order. Pass 3 emits exact immediate `TransitiveCall` reasons; SCC-level entries
 ///   record `SccWitness` so callers never mistake an indirect SCC seed for a direct edge.
-/// - Tracks `ArenaSave`/`ArenaRestore` using a watermark-register stack with an absorbing `Unknown`
-///   state on depth overflow, mismatched restore, or differing CFG join stacks (skipped entirely
-///   for arena-free functions).
+/// - Tracks `ArenaSave`/`ArenaRestore` and un-restored `ArenaAllocSlice` using a
+///   watermark-register stack with an absorbing `Unknown` state on depth overflow, mismatched
+///   restore, un-scoped `ArenaAllocSlice`, or differing CFG join stacks (skipped entirely for
+///   arena-free functions).
 /// - Enforces synchronous barriers for `sync_only_defs` (including definition-level violations for
 ///   suspending stubs, leaves, and external ref-only defs checked in sorted `def` order) and
 ///   `BirOp.CCall` `callbacks` targets (including unknown/null-target callbacks unconditionally as
 ///   `ForeignCallback`).
 namespace compiler
 
-/// Built-in runtime and VM wait primitives whose invocation may park or yield without `Tasks`.
-/// Generic stdlib wrappers such as `Channel.recv<T>` propagate through their instantiated bodies
-/// reaching `park_point`.
-priv const SUSPEND_LEAF_SYMS: [SymbolHash; 17] = [
-    symbol_hash(public_symbol("std.rt.park_point")),
-    symbol_hash(public_symbol("std.rt.park_u32")),
-    symbol_hash(public_symbol("std.rt.park_u32_raw")),
-    symbol_hash(public_symbol("std.rt.park_u32_timeout")),
-    symbol_hash(public_symbol("std.rt.park_u32_timeout_raw")),
-    symbol_hash(public_symbol("std.rt.blocking_wait")),
-    symbol_hash(public_symbol("std.rt.vm_wait_park")),
-    symbol_hash(public_symbol("std.rt.wait_round_park_native")),
-    symbol_hash(public_symbol("std.rt.wait_round_wait_published")),
-    symbol_hash(public_symbol("std.rt.wait_round_retire")),
-    symbol_hash(public_symbol("std.tasks.fiber_spawn")),
-    symbol_hash(public_symbol("std.tasks.fiber_yield")),
-    symbol_hash(public_symbol("std.tasks.fiber_join")),
-    symbol_hash(public_symbol("std.tasks.fiber_sleep")),
-    symbol_hash(public_symbol("std.tasks.fiber_park_timeout")),
-    symbol_hash(public_symbol("std.sync.WaitFlag.wait_timeout")),
-    symbol_hash(public_symbol("std.sync.WaitFlag.wait_cancel")),
+/// The sole built-in stackless suspend leaf: `std.rt.task_suspend_now` is the only function that
+/// writes `CONT_STATE_PARKING`. Raw OS latches (`park_u32_raw`, `park_u32_timeout_raw`),
+/// `wait_round_wait_published`, `wait_round_retire`, `BirOp.Park`, and VM fiber helpers are not
+/// suspend leaves; user-visible waits propagate through their bodies to this leaf.
+pub const SUSPEND_LEAF_SYMS: [SymbolHash; 1] = [
+    symbol_hash(public_symbol("std.rt.task_suspend_now")),
 ]
 
 /// Maximum tracked `ArenaSave` nesting depth before transitioning to absorbing `ArenaState.Unknown`.
@@ -67,7 +54,6 @@ pub struct SuspendCallSite {
 @derive(std.Eq, Copy)
 pub enum SuspendReason {
     None,
-    LeafPark,
     LeafSymbol { sym: SymbolHash },
     LeafDef { def: u32 },
     ExternalSummary { sym: SymbolHash },
@@ -148,10 +134,11 @@ pub struct SuspendAnalysis {
     pub def_to_idx: Map<u32, u64>,
 }
 
-/// Returns `true` iff `sym` is a built-in runtime/VM suspend primitive.
+/// Returns `true` iff `sym` is the sole built-in stackless suspend leaf
+/// (`std.rt.task_suspend_now`).
 @inline
-priv fn bir_is_builtin_suspend_sym(sym: SymbolHash) -> bool {
-    for s in SUSPEND_LEAF_SYMS { if s == sym { break true } } else { false }
+pub fn bir_is_builtin_suspend_sym(sym: SymbolHash) -> bool {
+    sym == SUSPEND_LEAF_SYMS[0]
 }
 
 /// Returns `true` iff `f` is a signature-only stub (`counted` is `None` and either zero blocks or
@@ -252,15 +239,18 @@ priv fn collect_call_targets(f: BirFunction, callee: u32, mut out: Vec<u32>) {
     }
 }
 
-/// Persistent watermark-register stack state for `ArenaSave` / `ArenaRestore` barrier checking.
-priv enum ArenaState {
+/// Persistent watermark-register stack state for `ArenaSave` / `ArenaRestore` / `ArenaAllocSlice`
+/// barrier checking and stackless dynamic-pin placement.
+pub enum ArenaState {
     Unvisited,
     Active { stack: Vec<u32> },
-    /// Overflow, mismatched restore, or differing CFG join stacks (absorbing, fail-closed active).
+    /// Overflow, mismatched restore, un-scoped `ArenaAllocSlice`, or differing CFG join stacks
+    /// (absorbing, fail-closed active).
     Unknown,
 }
 
-priv fn arena_state_clone(s: ArenaState) -> ArenaState {
+/// Clones an [[ArenaState]] watermark stack.
+pub fn arena_state_clone(s: ArenaState) -> ArenaState {
     match s {
         .Unvisited => ArenaState.Unvisited,
         .Unknown => ArenaState.Unknown,
@@ -276,7 +266,10 @@ priv fn arena_stacks_eq(a: [u32], b: [u32]) -> bool {
     true
 }
 
-priv fn arena_step(move s: ArenaState, op: BirOp) -> ArenaState {
+/// Advances an [[ArenaState]] across one BIR instruction. An `ArenaAllocSlice` inside an open
+/// `ArenaSave` stays scoped to that watermark; one with an empty stack cannot be restored inside
+/// this function and transitions to absorbing `Unknown`.
+pub fn arena_step(move s: ArenaState, op: BirOp) -> ArenaState {
     match move s {
         .Unvisited => ArenaState.Unvisited,
         .Unknown => ArenaState.Unknown,
@@ -292,7 +285,7 @@ priv fn arena_step(move s: ArenaState, op: BirOp) -> ArenaState {
                     }
                 },
                 BirOp.ArenaRestore { watermark } => {
-                    // Trim back to the matching saved watermark (handles nested outer restores too);
+                    // Trim back to the matching saved watermark (handles nested outer restores);
                     // a missing/duplicate watermark becomes absorbing Unknown (fail-closed).
                     let found: Option<u64> = Option.None
                     let k: u64 = next_stack.len()
@@ -308,14 +301,22 @@ priv fn arena_step(move s: ArenaState, op: BirOp) -> ArenaState {
                         .None => ArenaState.Unknown,
                     }
                 },
+                BirOp.ArenaAllocSlice { .. } => {
+                    if next_stack.len() == 0u64 {
+                        ArenaState.Unknown
+                    } else {
+                        ArenaState.Active { stack: move next_stack }
+                    }
+                },
                 _ => ArenaState.Active { stack: move next_stack },
             }
         },
     }
 }
 
+/// Returns `true` when an arena watermark or un-restored `ArenaAllocSlice` may be live.
 @inline
-priv fn arena_is_live(s: ArenaState) -> bool {
+pub fn arena_is_live(s: ArenaState) -> bool {
     match s {
         .Unknown => true,
         .Active { stack } => stack.len() > 0u64,
@@ -323,12 +324,21 @@ priv fn arena_is_live(s: ArenaState) -> bool {
     }
 }
 
-priv fn arena_has_ops(f: BirFunction) -> bool {
+/// Returns `true` iff `f` contains any `ArenaSave`, `ArenaRestore`, or `ArenaAllocSlice` op.
+/// (`ArenaEmptySlice` yields `{ null, 0 }` without touching the TLS arena watermark.)
+///
+/// This gate is intentionally intraprocedural: a caller with no arena ops of its own relies on the
+/// type checker forbidding `std.mem.Arena` forwarding across task boundaries and restricting
+/// arena-backed slices to their enclosing `provide { std.mem.Arena }` scope
+/// (`compiler/check/service.blood`, `compiler/check/call/closure.blood`), whose `ArenaSave` and
+/// `ArenaRestore` bracket pins any suspending call inside that scope.
+pub fn arena_has_ops(f: BirFunction) -> bool {
     for bi in 0u64..f.blocks.len() {
         let blk = f.blocks[bi]
         for ii in 0u64..blk.insts.len() {
             match blk.insts[ii].op {
-                BirOp.ArenaSave { .. } | BirOp.ArenaRestore { .. } => return true,
+                BirOp.ArenaSave { .. } | BirOp.ArenaRestore { .. }
+                | BirOp.ArenaAllocSlice { .. } => return true,
                 _ => (),
             }
         }
@@ -352,7 +362,8 @@ priv fn push_term_succs(term: BirTerminator, id_to_idx: Map<u32, u64>, mut out: 
             }
             if map_get_u64(id_to_idx, default_bb) is .Some(di) { out.push(di) }
         },
-        BirTerminator.Return { .. } | BirTerminator.Trap { .. } | BirTerminator.Interrupt { .. } => (),
+        BirTerminator.Return { .. } | BirTerminator.Trap { .. } | BirTerminator.Interrupt { .. }
+        | BirTerminator.Suspend => (),
     }
 }
 
@@ -380,7 +391,8 @@ priv fn reachable_blocks(f: BirFunction) -> Vec<bool> {
     seen
 }
 
-priv fn arena_entry_states(f: BirFunction) -> Vec<ArenaState> {
+/// Computes the forward-dataflow [[ArenaState]] at the entry of each block in `f.blocks`.
+pub fn arena_entry_states(f: BirFunction) -> Vec<ArenaState> {
     let nb: u64 = f.blocks.len()
     let states: Vec<ArenaState> = Vec.with_capacity(nb)
     for _ in 0u64..nb { states.push(ArenaState.Unvisited) }
@@ -464,7 +476,7 @@ priv fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysi
             all_reach.push([])
             continue
         }
-        // Always check explicit leaf/built-in seeds even when a body is present (e.g. fiber_yield).
+        // Always check explicit leaf/built-in seeds even when a body is present.
         let seed = classify_explicit_seed(m, cfg, fn_def)
         if !(seed is SuspendReason.None) {
             may_suspend[i] = true
@@ -476,12 +488,6 @@ priv fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysi
             let blk = f.blocks[bi]
             for ii in 0u64..blk.insts.len() {
                 match blk.insts[ii].op {
-                    BirOp.Park { op: ParkOp.Wait, .. } => {
-                        if !may_suspend[i] {
-                            may_suspend[i] = true
-                            reasons[i] = SuspendReason.LeafPark
-                        }
-                    },
                     BirOp.CallFn { .. } => {
                         let site = SuspendCallSite { fn_def, block_id: blk.id, inst_idx: ii.to_u32() }
                         if !cfg.sync_call_sites.contains(site) && !may_suspend[i] {
@@ -585,7 +591,8 @@ priv fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysi
                 let op = blk.insts[ii].op
                 if track_arena {
                     match op {
-                        BirOp.ArenaSave { .. } | BirOp.ArenaRestore { .. } => {
+                        BirOp.ArenaSave { .. } | BirOp.ArenaRestore { .. }
+                        | BirOp.ArenaAllocSlice { .. } => {
                             a_st = arena_step(move a_st, op)
                             continue
                         },
@@ -621,7 +628,6 @@ priv fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysi
                 if !may_suspend[i] { continue }
                 let site = SuspendCallSite { fn_def, block_id: blk.id, inst_idx: ii.to_u32() }
                 let reason: SuspendReason = match op {
-                    BirOp.Park { op: ParkOp.Wait, .. } => SuspendReason.LeafPark,
                     BirOp.CallFn { .. } => if cfg.sync_call_sites.contains(site) { SuspendReason.None } else { SuspendReason.IndirectCall },
                     BirOp.Call { callee, .. } => {
                         collect_call_targets(f, callee, mut targets_buf)

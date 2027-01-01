@@ -1,0 +1,998 @@
+/// `ThreadPinned` (including nested aggregates, closure-capture taint, and opaque callable
+/// returns), exhaustive `RtCellAddr(Tls)` rematerialization and escape tracking (`CurrentTid`
+/// excluded), and exhaustive fail-closed `TLS_PIN_DEPTH` bracket must-analysis for stackless
+/// suspend-site pinning.
+namespace blood.emit
+
+/// Classification of a register relative to `RtCellAddr(Tls)`. `CurrentTid` is always `None`
+/// because it is an observable historical scalar that must be spilled across migration.
+@derive(Copy, Eq)
+pub enum TlsRemat {
+    None,
+    /// Exact `RtCellAddr(Tls, ty) + offset` (wrapping `u64`); rematerialized in `resume_k`.
+    BasePlusOffset { ty: u32, offset: u64 },
+    /// Non-constant or aggregate-wrapped TLS-derived value; cannot be spilled across suspend.
+    Tainted,
+}
+
+/// One `RtCellAddr(Tls) + const_off` register to rematerialize in `resume_k` (never spilled).
+@derive(Copy, Eq)
+pub struct TlsRematReg { pub reg: u32, pub ty: u32, pub offset: u64 }
+
+@inline
+priv fn call_arg_is_thread_pinned(
+    arg: compiler.BirCallArg, slot_tp: [bool], reg_tp: [bool],
+) -> bool {
+    match arg {
+        .ByValue { reg, .. } => reg.to_u64() < reg_tp.len() && reg_tp[reg.to_u64()]
+        .ByPlace { place, .. } =>
+            place.root.to_u64() < slot_tp.len() && slot_tp[place.root.to_u64()]
+    }
+}
+
+@inline
+priv fn any_arg_thread_pinned(
+    args: [compiler.BirCallArg], slot_tp: [bool], reg_tp: [bool],
+) -> bool {
+    for a in args { if call_arg_is_thread_pinned(a, slot_tp, reg_tp) { return true } }
+    false
+}
+
+priv fn taint_inout_callable_args(
+    f: compiler.BirFunction, cview: [bool], args: [compiler.BirCallArg],
+    mut slot_tp: Vec<bool>, mut changed: bool,
+) {
+    for a in args {
+        if a is .ByPlace { place, convention: .Inout } && place.root.to_u64() < slot_tp.len()
+            && !slot_tp[place.root.to_u64()] && type_flag_at(cview, f.slots[place.root.to_u64()].ty)
+        {
+            slot_tp[place.root.to_u64()] = true
+            changed = true
+        }
+    }
+}
+
+/// Returns `(may_return_pinned, may_write_inout_pinned)` using separate return and `Inout` proofs.
+priv fn callee_opaque_pinned_closure(
+    f: compiler.BirFunction, refs: [Option<blood.link.DefRef>], ctx: LivenessContext,
+    callee: u32, may_have_tp_closure: bool, mut wired: Vec<u32>,
+) -> (bool, bool) {
+    collect_wired_targets(build_wired_index(f), callee, mut wired)
+    let ret_ok = true
+    let io_ok = true
+    for tref in wired {
+        let .Some(cid) = resolve_ref_unit_id(refs, tref) else {
+            ret_ok = false
+            io_ok = false
+            continue
+        }
+        if ctx.thread_pinned_closure_targets.contains(cid) { return (true, true) }
+        if !ctx.unpinned_closure_callees.contains(cid) { ret_ok = false }
+        if !ctx.unpinned_closure_inout_callees.contains(cid) { io_ok = false }
+    }
+    (may_have_tp_closure && !ret_ok, may_have_tp_closure && !io_ok)
+}
+
+/// Computes `ThreadPinned` flags for slots and registers, propagating closure-capture taint from
+/// `MakeStackFn`/`MakeFn` and conservatively tainting opaque callable-bearing values returned from
+/// `Call`/`CallFn`/`CCall`, written via `Inout`, or loaded via indirection/raw cells whenever any
+/// `ThreadPinned` closure may exist (or a tainted value hits `CellStore`/`VolatileStore`/
+/// `Frame.Store`). Incoming callable params stay unseeded: `MayPark` callers pin tainted args,
+/// `Sync` cannot call `MayPark`, `@export`/`@c_fn` C boundary wrappers pin at runtime,
+/// `SchedRoot` entries are pinned, and `fork` gates `Portable` (plus `CallbackShareable` for
+/// forwarded callable formals).
+priv fn compute_thread_pinned_taint(
+    m: compiler.BirModule, memo: compiler.AbiMemo, f: compiler.BirFunction, reachable: [bool],
+    ps: ProvenanceState, refs: [Option<blood.link.DefRef>], plan: StacklessPlan,
+    ctx: LivenessContext,
+) -> (Vec<bool>, Vec<bool>) {
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    let slot_tp = Vec.filled(ns, false)
+    let reg_tp = Vec.filled(nr, false)
+    let tp_tys = compute_type_predicate(m, memo, f, refs, plan, ctx, .ThreadPinned)
+    let any_seed = false
+    for s in 0..ns {
+        if type_flag_at(tp_tys.view_of(), f.slots[s].ty) {
+            slot_tp[s] = true
+            any_seed = true
+        }
+    }
+    for r in 0..nr {
+        if type_flag_at(tp_tys.view_of(), f.reg_types[r]) {
+            reg_tp[r] = true
+            any_seed = true
+        }
+    }
+    let has_targets = ctx.thread_pinned_closure_targets.len() > 0
+    let may_have_tp_closure = ctx.has_any_thread_pinned_closure ?? (
+        plan.thread_pinned_layouts.len() > 0 || ctx.thread_pinned_defs.len() > 0 || has_targets
+    )
+    if !any_seed && !may_have_tp_closure && !has_targets { return (slot_tp, reg_tp) }
+    let callable_tys = compute_type_predicate(m, memo, f, refs, plan, ctx, .Callable)
+    let cview = callable_tys.view_of()
+    let tview = m.types.view_of()
+    let wired: Vec<u32> = []
+    let bits: Vec<u32> = []
+    let cell_tp = false
+    let changed = true
+    while changed {
+        changed = false
+        for bi in 0..f.blocks.len() {
+            if !reachable[bi] { continue }
+            for inst in f.blocks[bi].insts {
+                let mark: Option<u32> = match inst.op {
+                    .MakeFn { dst, code, captures } => {
+                        let code_tp = resolve_ref_unit_id(refs, code) is .Some(cid)
+                            && ctx.thread_pinned_closure_targets.contains(cid)
+                        let hit = code_tp || any_reg_flagged(captures.view_of(), reg_tp.view_of())
+                        if hit { .Some(dst) } else { .None }
+                    }
+                    .MakeStruct { dst, struct_hash, fields } =>
+                        if make_struct_inherits_thread_pinned(
+                            m, memo, f, refs, plan, ctx, cview, reg_tp.view_of(),
+                            struct_hash, fields.view_of(),
+                        ) { .Some(dst) } else { .None }
+                    .MakeEnum { dst, fields, .. } | .ConstructRec { dst, fields, .. }
+                    | .MakeTuple { dst, elems: fields, .. } =>
+                        if any_reg_flagged(fields.view_of(), reg_tp.view_of()) { .Some(dst) }
+                        else { .None }
+                    .MakeStackFn { dst, code, captures } => {
+                        let code_tp = resolve_ref_unit_id(refs, code) is .Some(cid)
+                            && ctx.thread_pinned_closure_targets.contains(cid)
+                        let hit = code_tp || any_arg_thread_pinned(
+                            captures.view_of(), slot_tp.view_of(), reg_tp.view_of(),
+                        )
+                        if hit { .Some(dst) } else { .None }
+                    }
+                    .Copy { dst, src } | .BlackBox { dst, src, .. } | .Cast { dst, src, .. }
+                    | .SliceSub { dst, src, .. } | .RtBindBorrow { dst, src, .. }
+                    | .MakeArrayRepeat { dst, elem: src, .. } | .BufFilled { dst, elem: src, .. }
+                        if src.to_u64() < nr && reg_tp[src.to_u64()] => .Some(dst)
+                    .LoadPlace { dst, place } | .BufPop { dst, place, .. }
+                    | .BufGet { dst, source: .Place { place }, .. }
+                    | .LendPlace { dst, place } | .BufSlice { dst, place, .. }
+                    | .AtomicLoad { dst, target: .Place { place }, .. } => {
+                        let su = place.root.to_u64()
+                        let opaque_mem = may_have_tp_closure || cell_tp
+                        let hit = (su < ns && slot_tp[su])
+                            || (opaque_mem && !place_is_direct_in_slot(f, tview, place))
+                        if hit && reg_may_hold_callable(f, cview, dst) { .Some(dst) } else { .None }
+                    }
+                    .CellLoad { dst, .. } | .VolatileLoad { dst, .. }
+                    | .AtomicLoad { dst, target: .Addr, .. } | .RtLoadU64 { dst, .. }
+                    | .RtAtomicLoadU64 { dst, .. } | .Frame { step: .Load { dst, .. } }
+                        if (may_have_tp_closure || cell_tp)
+                            && reg_may_hold_callable(f, cview, dst) => .Some(dst)
+                    .CellStore { addr, val } | .VolatileStore { addr, val, .. }
+                    | .Frame { step: .Store { addr, val, .. } }
+                        if val.to_u64() < nr && reg_tp[val.to_u64()] => {
+                        if !cell_tp {
+                            cell_tp = true
+                            changed = true
+                        }
+                        taint_tls_prov_slots(
+                            ps, ps.reg_prov, addr.to_u64(), mut slot_tp, mut bits, mut changed,
+                        )
+                        .None
+                    }
+                    .TakeSlot { dst, slot } | .TakeRec { dst, owner: slot, .. }
+                        if slot.to_u64() < ns && slot_tp[slot.to_u64()]
+                            && reg_may_hold_callable(f, cview, dst) => .Some(dst)
+                    .ExtractField { dst, base: src, .. } | .ExtractEnumField { dst, src, .. }
+                        if src.to_u64() < nr && reg_tp[src.to_u64()]
+                            && reg_may_hold_callable(f, cview, dst) => .Some(dst)
+                    .Call { dst, callee, args } => {
+                        let (op_ret, op_io) = callee_opaque_pinned_closure(
+                            f, refs, ctx, callee, may_have_tp_closure || cell_tp, mut wired,
+                        )
+                        let esc_ret = op_ret
+                        let esc_io = op_io
+                        for ai in 0..args.len() {
+                            if (esc_ret && esc_io) || !call_arg_is_thread_pinned(
+                                args[ai], slot_tp.view_of(), reg_tp.view_of(),
+                            ) { continue }
+                            match joined_callee_param_escape(f, refs, plan, callee, ai, mut wired) {
+                                .NoEscape => ()
+                                .ToReturn => { esc_ret = true }
+                                .ToGlobal => {
+                                    esc_ret = true
+                                    esc_io = true
+                                }
+                            }
+                        }
+                        if esc_io {
+                            taint_inout_callable_args(
+                                f, cview, args.view_of(), mut slot_tp, mut changed,
+                            )
+                        }
+                        if esc_ret && reg_may_hold_callable(f, cview, dst) { .Some(dst) }
+                        else { .None }
+                    }
+                    .CallFn { dst, args, .. } | .CCall { dst, args, .. } => {
+                        let cb_tp = inst.op is .CallFn { callee, .. }
+                            && callee.to_u64() < nr && reg_tp[callee.to_u64()]
+                        let any_in = may_have_tp_closure || cell_tp || cb_tp
+                            || any_arg_thread_pinned(
+                                args.view_of(), slot_tp.view_of(), reg_tp.view_of(),
+                            )
+                        if any_in {
+                            taint_inout_callable_args(
+                                f, cview, args.view_of(), mut slot_tp, mut changed,
+                            )
+                        }
+                        if any_in && reg_may_hold_callable(f, cview, dst) { .Some(dst) }
+                        else { .None }
+                    }
+                    .StorePlace { place, src } | .BufSet { place, elem: src, .. }
+                    | .BufPush { place, elem: src } => {
+                        let su = place.root.to_u64()
+                        if src.to_u64() < nr && reg_tp[src.to_u64()] && su < ns && !slot_tp[su] {
+                            slot_tp[su] = true
+                            changed = true
+                        }
+                        .None
+                    }
+                    .BufPushWithinCap { dst, place, elem: src, .. } => {
+                        let su = place.root.to_u64()
+                        if src.to_u64() < nr && reg_tp[src.to_u64()] {
+                            if su < ns && !slot_tp[su] {
+                                slot_tp[su] = true
+                                changed = true
+                            }
+                            .Some(dst)
+                        } else { .None }
+                    }
+                    .SwapPlaces { a, b } => {
+                        let au = a.root.to_u64()
+                        let bu = b.root.to_u64()
+                        if au < ns && bu < ns && slot_tp[au] != slot_tp[bu] {
+                            slot_tp[au] = true
+                            slot_tp[bu] = true
+                            changed = true
+                        }
+                        .None
+                    }
+                    _ => .None
+                }
+                if mark is .Some(d) && d.to_u64() < nr && !reg_tp[d.to_u64()] {
+                    reg_tp[d.to_u64()] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    (slot_tp, reg_tp)
+}
+
+/// Precomputes a 1-row bitset of `ThreadPinned` provenance roots for word-at-a-time site checks.
+priv fn build_thread_pinned_root_mask(
+    ps: ProvenanceState, slot_tp: [bool], reg_tp: [bool],
+) -> (BitTable, bool) {
+    let k = ps.roots.len()
+    let mask = bitset_new(1, k)
+    let any = false
+    for ri in 0..k {
+        let hit = match ps.roots[ri] {
+            .Local { slot, .. } => slot.to_u64() < slot_tp.len() && slot_tp[slot.to_u64()]
+            .RegCell { reg } => reg.to_u64() < reg_tp.len() && reg_tp[reg.to_u64()]
+            // Keep the OS stack alive while a `ByPlace view str -> str` 24 B handle stays live.
+            .SyncAdapter => true
+        }
+        if hit {
+            let _ = bitset_set(mut mask, 0, ri)
+            any = true
+        }
+    }
+    (mask, any)
+}
+
+priv fn site_has_thread_pinned(
+    ps: ProvenanceState, f: compiler.BirFunction, types: [compiler.BirTypeNode],
+    raw_regs: [u32], live_slots: [u32], args: [compiler.BirCallArg], callee_reg: Option<u32>,
+    cur_esc: BitTable, slot_tp: [bool], reg_tp: [bool],
+    tp_roots: BitTable, any_tp_root: bool, mut scratch: BitTable,
+) -> bool {
+    for r in raw_regs {
+        let ru = r.to_u64()
+        if reg_tp[ru] || (any_tp_root && bitset_intersects_from(ps.reg_prov, ru, tp_roots, 0)) {
+            return true
+        }
+    }
+    for s in live_slots {
+        let su = s.to_u64()
+        if slot_tp[su] || (any_tp_root && bitset_intersects_from(ps.slot_prov, su, tp_roots, 0)) {
+            return true
+        }
+    }
+    for a in args {
+        if call_arg_is_thread_pinned(a, slot_tp, reg_tp) { return true }
+        if any_tp_root {
+            provenance_load_arg(ps, f, types, a, true, true, mut scratch)
+            if bitset_intersects_from(scratch, 0, tp_roots, 0) { return true }
+        }
+    }
+    if callee_reg is .Some(cr) && cr.to_u64() < reg_tp.len() {
+        let cu = cr.to_u64()
+        if reg_tp[cu] || (any_tp_root && bitset_intersects_from(ps.reg_prov, cu, tp_roots, 0)) {
+            return true
+        }
+    }
+    any_tp_root && bitset_intersects_from(cur_esc, 0, tp_roots, 0)
+}
+
+/// Deterministic smallest-ID witness for a TLS-derived address escaping into raw/external memory.
+@derive(Copy, Eq)
+priv struct TlsEscape { priv reg: Option<u32> = .None, priv slot: Option<u32> = .None }
+
+@inline
+priv fn join_tls_escape(a: TlsEscape, b: TlsEscape) -> TlsEscape {
+    TlsEscape { reg: min_opt_u32(a.reg, b.reg), slot: min_opt_u32(a.slot, b.slot) }
+}
+
+priv struct TlsAnalysis {
+    priv has_tls: bool, priv mem_tainted: bool,
+    priv regs: Vec<TlsRemat>, priv slots: Vec<bool>, priv esc_in: Vec<TlsEscape>,
+}
+
+@inline
+priv fn tls_remat_join(a: TlsRemat, b: TlsRemat) -> TlsRemat {
+    match (a, b) {
+        (.None, x) | (x, .None) => x
+        (.BasePlusOffset { ty: ta, offset: oa }, .BasePlusOffset { ty: tb, offset: ob }) =>
+            if ta == tb && oa == ob { a } else { .Tainted }
+        _ => .Tainted
+    }
+}
+
+@overflow(wrap) priv fn tls_offset_add(a: u64, b: u64) -> u64 { a + b }
+@overflow(wrap) priv fn tls_offset_sub(a: u64, b: u64) -> u64 { a - b }
+
+@inline
+priv fn reg_has_tls(regs: [TlsRemat], r: u32) -> bool {
+    r.to_u64() < regs.len() && !(regs[r.to_u64()] is .None)
+}
+
+@inline
+priv fn any_reg_tls(regs: [u32], tls: [TlsRemat]) -> bool {
+    for r in regs { if reg_has_tls(tls, r) { return true } }
+    false
+}
+
+@inline
+priv fn call_arg_has_tls(arg: compiler.BirCallArg, regs: [TlsRemat], slots: [bool]) -> bool {
+    match arg {
+        .ByValue { reg, .. } => reg_has_tls(regs, reg)
+        .ByPlace { place, .. } => place.root.to_u64() < slots.len() && slots[place.root.to_u64()]
+    }
+}
+
+@inline
+priv fn mark_tls_mem_tainted(mut tls: TlsAnalysis, mut changed: bool) {
+    if !tls.mem_tainted {
+        tls.mem_tainted = true
+        changed = true
+    }
+}
+
+@inline
+priv fn escape_tls_arg(
+    arg: compiler.BirCallArg, mut tls: TlsAnalysis, mut esc: TlsEscape, mut changed: bool,
+) {
+    match arg {
+        .ByValue { reg, .. } => { esc.reg = min_opt_u32(esc.reg, .Some(reg)) }
+        .ByPlace { place, .. } => { esc.slot = min_opt_u32(esc.slot, .Some(place.root)) }
+    }
+    mark_tls_mem_tainted(mut tls, mut changed)
+}
+
+priv fn escape_tls_call_args(
+    args: [compiler.BirCallArg], mut tls: TlsAnalysis, mut esc: TlsEscape, mut changed: bool,
+) -> bool {
+    let hit = false
+    for a in args {
+        if call_arg_has_tls(a, tls.regs.view_of(), tls.slots.view_of()) {
+            hit = true
+            escape_tls_arg(a, mut tls, mut esc, mut changed)
+        }
+    }
+    hit
+}
+
+priv fn taint_tls_prov_slots(
+    ps: ProvenanceState, table: BitTable, row: u64,
+    mut slots: Vec<bool>, mut bits: Vec<u32>, mut changed: bool,
+) {
+    if ps.roots.len() == 0 { return }
+    bits.clear()
+    bitset_push_bits(table, row, ps.roots.len(), mut bits)
+    for ri in bits {
+        if ps.roots[ri.to_u64()] is .Local { slot, .. }
+            && slot.to_u64() < slots.len() && !slots[slot.to_u64()]
+        {
+            slots[slot.to_u64()] = true
+            changed = true
+        }
+    }
+}
+
+priv fn raw_addr_reads_tls(
+    ps: ProvenanceState, addr: u32, tls: TlsAnalysis, mut bits: Vec<u32>,
+) -> bool {
+    if tls.mem_tainted { return true }
+    if ps.roots.len() == 0 { return false }
+    bits.clear()
+    bitset_push_bits(ps.reg_prov, addr.to_u64(), ps.roots.len(), mut bits)
+    for ri in bits {
+        if ps.roots[ri.to_u64()] is .Local { slot, .. }
+            && slot.to_u64() < tls.slots.len() && tls.slots[slot.to_u64()]
+        { return true }
+    }
+    false
+}
+
+priv fn record_tls_raw_store(
+    ps: ProvenanceState, addr: Option<u32>, val: u32,
+    mut tls: TlsAnalysis, mut esc: TlsEscape, mut bits: Vec<u32>, mut changed: bool,
+) {
+    if !reg_has_tls(tls.regs.view_of(), val) { return }
+    esc.reg = min_opt_u32(esc.reg, .Some(val))
+    mark_tls_mem_tainted(mut tls, mut changed)
+    if addr is .Some(a) {
+        taint_tls_prov_slots(ps, ps.reg_prov, a.to_u64(), mut tls.slots, mut bits, mut changed)
+    }
+}
+
+priv fn write_tls_place(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], ps: ProvenanceState,
+    place: compiler.BirPlace, src: u32, through_pointee: bool,
+    mut tls: TlsAnalysis, mut esc: TlsEscape, mut bits: Vec<u32>, mut changed: bool,
+) {
+    if !reg_has_tls(tls.regs.view_of(), src) { return }
+    if place_writes_external(f, types, place, through_pointee) {
+        esc.reg = min_opt_u32(esc.reg, .Some(src))
+        mark_tls_mem_tainted(mut tls, mut changed)
+        taint_tls_prov_slots(
+            ps, ps.slot_prov, place.root.to_u64(), mut tls.slots, mut bits, mut changed,
+        )
+        return
+    }
+    let su = place.root.to_u64()
+    if su < tls.slots.len() && !tls.slots[su] {
+        tls.slots[su] = true
+        changed = true
+    }
+}
+
+priv fn write_tls_swap_side(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], dst: compiler.BirPlace,
+    src_root: u32, mut tls: TlsAnalysis, mut esc: TlsEscape, mut changed: bool,
+) {
+    if place_writes_external(f, types, dst, false) {
+        esc.slot = min_opt_u32(esc.slot, .Some(src_root))
+        mark_tls_mem_tainted(mut tls, mut changed)
+    } else if dst.root.to_u64() < tls.slots.len() && !tls.slots[dst.root.to_u64()] {
+        tls.slots[dst.root.to_u64()] = true
+        changed = true
+    }
+}
+
+@inline
+priv fn place_reads_tls(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode],
+    place: compiler.BirPlace, tls: TlsAnalysis,
+) -> bool {
+    let su = place.root.to_u64()
+    (su < tls.slots.len() && tls.slots[su])
+        || (tls.mem_tainted && !place_is_direct_in_slot(f, types, place))
+}
+
+priv fn taint_tls_inout_args(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], ps: ProvenanceState,
+    args: [compiler.BirCallArg], mut tls: TlsAnalysis, mut esc: TlsEscape,
+    mut bits: Vec<u32>, mut ch: bool,
+) {
+    for a in args {
+        if a is .ByPlace { place, convention: .Inout } {
+            write_tls_swap_side(f, types, place, place.root, mut tls, mut esc, mut ch)
+            if place_writes_external(f, types, place, false) {
+                taint_tls_prov_slots(
+                    ps, ps.slot_prov, place.root.to_u64(), mut tls.slots, mut bits, mut ch,
+                )
+            }
+        } else if a is .ByValue { reg, convention: .Inout } {
+            esc.reg = min_opt_u32(esc.reg, .Some(reg))
+            mark_tls_mem_tainted(mut tls, mut ch)
+            taint_tls_prov_slots(ps, ps.reg_prov, reg.to_u64(), mut tls.slots, mut bits, mut ch)
+        }
+    }
+}
+
+@inline
+priv fn tainted_if(cond: bool, dst: u32) -> Option<(u32, TlsRemat)> {
+    if cond { .Some((dst, .Tainted)) } else { .None }
+}
+
+/// Exhaustive single-instruction TLS taint and raw/global-escape transfer (no wildcard arm).
+/// Reading a scalar stored *inside* TLS (`RtLoadU64(tls_base, off)`) does not taint the result
+/// unless a TLS-derived address was written into memory or into a pointed-to local slot.
+priv fn propagate_tls_op(
+    m: compiler.BirModule, f: compiler.BirFunction, ps: ProvenanceState,
+    refs: [Option<blood.link.DefRef>], plan: StacklessPlan, ctx: LivenessContext,
+    op: compiler.BirOp, mut consts: Vec<Option<u64>>, mut tls: TlsAnalysis,
+    mut esc: TlsEscape, mut bits: Vec<u32>, mut wired: Vec<u32>,
+) -> bool {
+    let nr = tls.regs.len()
+    let ns = tls.slots.len()
+    let types = m.types.view_of()
+    let ch = false
+    let upd: Option<(u32, TlsRemat)> = match op {
+        .RtCellAddr { dst, ty, cell } =>
+            if cell is .Tls { .Some((dst, .BasePlusOffset { ty, offset: 0u64 })) } else { .None }
+        .Copy { dst, src } => if src.to_u64() < nr {
+            if consts.len() == nr && consts[src.to_u64()] is .Some(c)
+                && dst.to_u64() < nr && consts[dst.to_u64()] is .None
+            {
+                consts[dst.to_u64()] = .Some(c)
+                ch = true
+            }
+            .Some((dst, tls.regs[src.to_u64()]))
+        } else { .None }
+        .Cast { dst, dst_ty, src, .. } => if reg_has_tls(tls.regs.view_of(), src) {
+            let is_64 = dst_ty.to_u64() < types.len()
+                && types[dst_ty.to_u64()] is .Scalar { scalar: .U64 | .I64 }
+            .Some((dst, if is_64 { tls.regs[src.to_u64()] } else { .Tainted }))
+        } else { .None }
+        .Binary { dst, op: bop, lhs, rhs, .. } =>
+            if !binop_is_comparison(bop) && lhs.to_u64() < nr && rhs.to_u64() < nr {
+                let lc: Option<u64> = if consts.len() == nr { consts[lhs.to_u64()] } else { .None }
+                let rc: Option<u64> = if consts.len() == nr { consts[rhs.to_u64()] } else { .None }
+                .Some((dst, tls_binary_step(
+                    bop, tls.regs[lhs.to_u64()], tls.regs[rhs.to_u64()], lc, rc,
+                )))
+            } else { .None }
+        .Unary { dst, op: uop, src, .. } =>
+            tainted_if(!(uop is .BoolNot) && reg_has_tls(tls.regs.view_of(), src), dst)
+        .CarryArith { dst, lhs, rhs, .. } | .LaneBinary { dst, lhs, rhs, .. }
+        | .StrConcat { dst, lhs, rhs } | .Crc32Ieee { dst, crc: lhs, data: rhs } => tainted_if(
+            reg_has_tls(tls.regs.view_of(), lhs) || reg_has_tls(tls.regs.view_of(), rhs), dst,
+        )
+        .MathUnary { dst, src, .. } | .BlackBox { dst, src, .. }
+        | .LaneSplat { dst, src, .. } | .LaneGet { dst, src, .. }
+        | .ExtractField { dst, base: src, .. } | .ExtractEnumField { dst, src, .. }
+        | .StrSlice { dst, src, .. } | .StrByte { dst, src, .. } | .StrFromChar { dst, src }
+        | .StrFromUtf8Unchecked { dst, src } | .LoadLe { dst, src, .. }
+        | .SliceSub { dst, src, .. } | .BufIntoStr { dst, src, .. }
+        | .RtStrParts { dst, src } | .RtJobParts { dst, src } | .RtSlicePtr { dst, src }
+        | .MakeArrayRepeat { dst, elem: src, .. } | .BufFilled { dst, elem: src, .. } =>
+            tainted_if(reg_has_tls(tls.regs.view_of(), src), dst)
+        .MakeStruct { dst, fields, .. } | .MakeEnum { dst, fields, .. }
+        | .MakeTuple { dst, elems: fields, .. } | .ConstructRec { dst, fields, .. }
+        | .MakeFn { dst, captures: fields, .. } =>
+            tainted_if(any_reg_tls(fields.view_of(), tls.regs.view_of()), dst)
+        .MakeStackFn { dst, code, captures } => {
+            if callee_in_unit_set(f, refs, code, ctx.tls_inout_source_callees, mut wired) {
+                taint_tls_inout_args(
+                    f, types, ps, captures.view_of(), mut tls, mut esc, mut bits, mut ch,
+                )
+            }
+            tainted_if(for cap in captures {
+                if call_arg_has_tls(cap, tls.regs.view_of(), tls.slots.view_of()) { break true }
+            } else { false }, dst)
+        }
+        .RtSliceFromParts { dst, place, data, len, .. } => {
+            if reg_has_tls(tls.regs.view_of(), len) { esc.reg = min_opt_u32(esc.reg, .Some(len)) }
+            tainted_if(
+                reg_has_tls(tls.regs.view_of(), data) || reg_has_tls(tls.regs.view_of(), len)
+                    || place_reads_tls(f, types, place, tls), dst,
+            )
+        }
+        .RtStrFromParts { dst, data, len, owner } => {
+            if reg_has_tls(tls.regs.view_of(), len) { esc.reg = min_opt_u32(esc.reg, .Some(len)) }
+            tainted_if(any_reg_tls([data, len, owner], tls.regs.view_of()), dst)
+        }
+        .RtBufFromParts { dst, data, len, cap, .. } => {
+            if reg_has_tls(tls.regs.view_of(), len) { esc.reg = min_opt_u32(esc.reg, .Some(len)) }
+            if reg_has_tls(tls.regs.view_of(), cap) { esc.reg = min_opt_u32(esc.reg, .Some(cap)) }
+            tainted_if(any_reg_tls([data, len, cap], tls.regs.view_of()), dst)
+        }
+        .RtBindBorrow { dst, place, src } => tainted_if(
+            reg_has_tls(tls.regs.view_of(), src) || place_reads_tls(f, types, place, tls), dst,
+        )
+        .StorePlace { place, src } | .StrPush { place, src } => {
+            write_tls_place(f, types, ps, place, src, false, mut tls, mut esc, mut bits, mut ch)
+            .None
+        }
+        .StoreLe { place, value: src, .. } | .BufSet { place, elem: src, .. }
+        | .BufPush { place, elem: src } => {
+            write_tls_place(f, types, ps, place, src, true, mut tls, mut esc, mut bits, mut ch)
+            .None
+        }
+        .BufPushWithinCap { dst, place, elem, .. } => {
+            write_tls_place(f, types, ps, place, elem, true, mut tls, mut esc, mut bits, mut ch)
+            tainted_if(reg_has_tls(tls.regs.view_of(), elem), dst)
+        }
+        .BufCopyBytes { place, src, .. } => {
+            if src is .Some(s) {
+                write_tls_place(f, types, ps, place, s, true, mut tls, mut esc, mut bits, mut ch)
+            }
+            .None
+        }
+        .SwapPlaces { a, b } => {
+            let at = place_reads_tls(f, types, a, tls)
+            let bt = place_reads_tls(f, types, b, tls)
+            if bt { write_tls_swap_side(f, types, a, b.root, mut tls, mut esc, mut ch) }
+            if at { write_tls_swap_side(f, types, b, a.root, mut tls, mut esc, mut ch) }
+            .None
+        }
+        .LoadPlace { dst, place } | .BufPop { dst, place, .. }
+        | .BufGet { dst, source: .Place { place }, .. } | .LendPlace { dst, place }
+        | .BufSlice { dst, place, .. } | .BufStrView { dst, place, .. }
+        | .AtomicAddr { dst, place } | .AtomicLoad { dst, target: .Place { place }, .. } =>
+            tainted_if(place_reads_tls(f, types, place, tls), dst)
+        .TakeSlot { dst, slot } | .TakeRec { dst, owner: slot, .. } =>
+            tainted_if(slot.to_u64() < ns && tls.slots[slot.to_u64()], dst)
+        .RtLoadU8 { dst, base: addr, .. } | .RtLoadU64 { dst, base: addr, .. }
+        | .RtAtomicLoadU64 { dst, base: addr, .. } | .CellLoad { dst, addr }
+        | .VolatileLoad { dst, addr, .. } | .AtomicLoad { dst, target: .Addr { addr }, .. } =>
+            tainted_if(raw_addr_reads_tls(ps, addr, tls, mut bits), dst)
+        .RtStateGet { dst, .. } => tainted_if(tls.mem_tainted, dst)
+        .RtStoreU8 { base: addr, val, .. } | .RtStoreU64 { base: addr, val, .. }
+        | .RtAtomicStoreU64 { base: addr, val, .. } | .CellStore { addr, val }
+        | .VolatileStore { addr, val, .. } => {
+            record_tls_raw_store(ps, .Some(addr), val, mut tls, mut esc, mut bits, mut ch)
+            .None
+        }
+        .RtStateSet { val, .. } | .UnwindEnd { prev: val } => {
+            record_tls_raw_store(ps, .None, val, mut tls, mut esc, mut bits, mut ch)
+            .None
+        }
+        .ArenaAllocSlice { dst, init, .. } => {
+            record_tls_raw_store(ps, .None, init, mut tls, mut esc, mut bits, mut ch)
+            tainted_if(reg_has_tls(tls.regs.view_of(), init), dst)
+        }
+        .RtMemcpy { dst: daddr, src: saddr, .. } | .RtMemmove { dst: daddr, src: saddr, .. } => {
+            if raw_addr_reads_tls(ps, saddr, tls, mut bits) {
+                esc.reg = min_opt_u32(esc.reg, .Some(saddr))
+                mark_tls_mem_tainted(mut tls, mut ch)
+                taint_tls_prov_slots(
+                    ps, ps.reg_prov, daddr.to_u64(), mut tls.slots, mut bits, mut ch,
+                )
+            }
+            .None
+        }
+        .RtAtomicAddI64 { dst, base, delta, .. } => {
+            record_tls_raw_store(ps, .Some(base), delta, mut tls, mut esc, mut bits, mut ch)
+            tainted_if(raw_addr_reads_tls(ps, base, tls, mut bits), dst)
+        }
+        .AtomicStore { target, val, .. } => {
+            match target {
+                .Place { place } => write_tls_place(
+                    f, types, ps, place, val, true, mut tls, mut esc, mut bits, mut ch,
+                )
+                .Addr { addr } =>
+                    record_tls_raw_store(ps, .Some(addr), val, mut tls, mut esc, mut bits, mut ch)
+            }
+            .None
+        }
+        .AtomicRmw { dst, target, val, .. }
+        | .AtomicCmpXchg { dst, target, desired: val, .. } => match target {
+            .Place { place } => {
+                write_tls_place(f, types, ps, place, val, true, mut tls, mut esc, mut bits, mut ch)
+                tainted_if(place_reads_tls(f, types, place, tls), dst)
+            }
+            .Addr { addr } => {
+                record_tls_raw_store(ps, .Some(addr), val, mut tls, mut esc, mut bits, mut ch)
+                tainted_if(raw_addr_reads_tls(ps, addr, tls, mut bits), dst)
+            }
+        }
+        .LaneOp { dst, args, place, .. } => {
+            if place is .Some(p) {
+                for a in args {
+                    write_tls_place(f, types, ps, p, a, true, mut tls, mut esc, mut bits, mut ch)
+                }
+            }
+            if dst is .Some(d) { tainted_if(any_reg_tls(args.view_of(), tls.regs.view_of()), d) }
+            else { .None }
+        }
+        .CryptoAesCtrXor { dst, rk, iv_ctr, src, .. } => {
+            for r in [rk, iv_ctr, src] {
+                write_tls_place(f, types, ps, dst, r, true, mut tls, mut esc, mut bits, mut ch)
+            }
+            .None
+        }
+        .CryptoGhashBlocks { tag, h, blocks, .. } => {
+            for r in [h, blocks] {
+                write_tls_place(f, types, ps, tag, r, true, mut tls, mut esc, mut bits, mut ch)
+            }
+            .None
+        }
+        .CryptoSha256Blocks { state, blocks, .. } | .CryptoSha512Blocks { state, blocks, .. }
+        | .CryptoSha1Blocks { state, blocks, .. } => {
+            write_tls_place(f, types, ps, state, blocks, true, mut tls, mut esc, mut bits, mut ch)
+            .None
+        }
+        .HostIo { dst, args, .. } => {
+            for a in args { record_tls_raw_store(ps, .None, a, mut tls, mut esc, mut bits, mut ch) }
+            tainted_if(any_reg_tls(args.view_of(), tls.regs.view_of()), dst)
+        }
+        .Fork { step } => match step {
+            .Open { token: r, .. } | .Publish { outcome: .Value { reg: r }, .. } => {
+                record_tls_raw_store(ps, .None, r, mut tls, mut esc, mut bits, mut ch)
+                .None
+            }
+            .Seal { dst, raw_task, ticket, .. } =>
+                tainted_if(any_reg_tls([raw_task, ticket], tls.regs.view_of()), dst)
+            .ReadToken { dst, cell } => tainted_if(reg_has_tls(tls.regs.view_of(), cell), dst)
+            .Publish { outcome: .Interrupted, .. } | .DropBox => .None
+        }
+        .Frame { step } => match step {
+            .AddrAsMut { dst, addr } => tainted_if(reg_has_tls(tls.regs.view_of(), addr), dst)
+            .Load { dst, addr, .. } => tainted_if(raw_addr_reads_tls(ps, addr, tls, mut bits), dst)
+            .Store { addr, val, .. } => {
+                record_tls_raw_store(ps, .Some(addr), val, mut tls, mut esc, mut bits, mut ch)
+                .None
+            }
+        }
+        .Call { dst, callee, args } => {
+            let hit = callee_in_unit_set(f, refs, callee, ctx.tls_source_callees, mut wired)
+            if callee_in_unit_set(f, refs, callee, ctx.tls_inout_source_callees, mut wired) {
+                taint_tls_inout_args(
+                    f, types, ps, args.view_of(), mut tls, mut esc, mut bits, mut ch,
+                )
+            }
+            for ai in 0..args.len() {
+                if !call_arg_has_tls(args[ai], tls.regs.view_of(), tls.slots.view_of()) { continue }
+                match joined_callee_param_escape(f, refs, plan, callee, ai, mut wired) {
+                    .NoEscape => ()
+                    .ToReturn => { hit = true }
+                    .ToGlobal => {
+                        hit = true
+                        escape_tls_arg(args[ai], mut tls, mut esc, mut ch)
+                    }
+                }
+            }
+            tainted_if(hit, dst)
+        }
+        .CallFn { dst, callee, args } => {
+            let cb_hit = reg_has_tls(tls.regs.view_of(), callee)
+            if cb_hit {
+                record_tls_raw_store(ps, .None, callee, mut tls, mut esc, mut bits, mut ch)
+            }
+            if ctx.tls_inout_source_callees.len() > 0 {
+                taint_tls_inout_args(
+                    f, types, ps, args.view_of(), mut tls, mut esc, mut bits, mut ch,
+                )
+            }
+            let arg_hit = escape_tls_call_args(args.view_of(), mut tls, mut esc, mut ch)
+            tainted_if(cb_hit || arg_hit || ctx.tls_source_callees.len() > 0, dst)
+        }
+        .CCall { dst, args, .. } =>
+            tainted_if(escape_tls_call_args(args.view_of(), mut tls, mut esc, mut ch), dst)
+        .Const | .LoadConstDef | .QuoteDef | .ContractBegin | .ContractEnd | .UnwindBegin
+        | .TraceFail | .MonotonicNs | .WallNs | .PerfCounter | .TestCheck | .TargetLinux
+        | .SiteHere | .ExtractEnumTag | .ReadRecTag | .DropSlot | .CheckBounds | .StrConst
+        | .StrLen | .StrEq | .BufNew | .BufLen | .BufTruncate | .BufDropFrom | .BufGrowU8
+        | .SliceLen | .ArenaSave | .ArenaRestore | .ArenaEmptySlice | .RtMemcmp | .RtAlloc
+        | .RtFree | .RtFreeGuarded | .RtTrap | .AtomicFence | .Park
+        | .VolatileZero | .TypeSize | .CurrentTid | .TargetOs
+        | .InterruptTake | .CpuHas | .BufGet { source: .Const, .. } => .None
+    }
+    if upd is .Some((dst, val)) && dst.to_u64() < nr {
+        let du = dst.to_u64()
+        let joined = tls_remat_join(tls.regs[du], val)
+        if joined != tls.regs[du] {
+            tls.regs[du] = joined
+            ch = true
+        }
+    }
+    ch
+}
+
+priv fn compute_tls_remat(
+    m: compiler.BirModule, f: compiler.BirFunction, cfg: CfgGraph, ps: ProvenanceState,
+    refs: [Option<blood.link.DefRef>], plan: StacklessPlan, ctx: LivenessContext,
+) -> (TlsAnalysis, Vec<Option<u64>>) {
+    let nr = f.reg_types.len()
+    let ns = f.slots.len()
+    let check_src = ctx.tls_source_callees.len() > 0 || ctx.tls_inout_source_callees.len() > 0
+    let wired: Vec<u32> = []
+    let has_tls = for bi in 0..cfg.nb {
+        if !cfg.reachable[bi] { continue }
+        let hit = for inst in f.blocks[bi].insts {
+            if inst.op is .RtCellAddr { cell: .Tls, .. } { break true }
+            if check_src && inst.op is .CallFn { break true }
+            if check_src && inst.op is .Call { callee, .. } && (
+                callee_in_unit_set(f, refs, callee, ctx.tls_source_callees, mut wired)
+                || callee_in_unit_set(f, refs, callee, ctx.tls_inout_source_callees, mut wired)
+            ) { break true }
+            if check_src && inst.op is .MakeStackFn { code, .. }
+                && callee_in_unit_set(f, refs, code, ctx.tls_inout_source_callees, mut wired)
+            { break true }
+        } else { false }
+        if hit { break true }
+    } else { false }
+    let tls = TlsAnalysis {
+        has_tls, mem_tainted: false,
+        regs: Vec.filled(nr, .None), slots: Vec.filled(ns, false), esc_in: [],
+    }
+    if !has_tls { return (tls, []) }
+    let consts: Vec<Option<u64>> = Vec.filled(nr, .None)
+    for bi in 0..cfg.nb {
+        if !cfg.reachable[bi] { continue }
+        for inst in f.blocks[bi].insts {
+            if inst.op is .Const { dst, value: .Scalar { scalar, bits } }
+                && compiler.is_int(scalar) && dst.to_u64() < nr
+            { consts[dst.to_u64()] = .Some(bits) }
+        }
+    }
+    let bits: Vec<u32> = []
+    let scratch_esc = TlsEscape {}
+    let changed = true
+    while changed {
+        changed = false
+        for bi in 0..cfg.nb {
+            if !cfg.reachable[bi] { continue }
+            for inst in f.blocks[bi].insts {
+                if propagate_tls_op(
+                    m, f, ps, refs, plan, ctx, inst.op, mut consts, mut tls,
+                    mut scratch_esc, mut bits, mut wired,
+                ) { changed = true }
+            }
+        }
+    }
+    let gen_esc: Vec<TlsEscape> = Vec.filled(cfg.nb, TlsEscape {})
+    for bi in 0..cfg.nb {
+        if !cfg.reachable[bi] { continue }
+        let be = TlsEscape {}
+        for inst in f.blocks[bi].insts {
+            let _ = propagate_tls_op(
+                m, f, ps, refs, plan, ctx, inst.op, mut consts, mut tls,
+                mut be, mut bits, mut wired,
+            )
+        }
+        gen_esc[bi] = be
+    }
+    let esc_in: Vec<TlsEscape> = Vec.filled(cfg.nb, TlsEscape {})
+    let dirty = cfg.reachable.clone()
+    let more = true
+    while more {
+        more = false
+        for bi in 0..cfg.nb {
+            if !dirty[bi] { continue }
+            dirty[bi] = false
+            let out = join_tls_escape(esc_in[bi], gen_esc[bi])
+            for si in cfg.succs[bi] {
+                let next = join_tls_escape(esc_in[si], out)
+                if next != esc_in[si] {
+                    esc_in[si] = next
+                    dirty[si] = true
+                    more = true
+                }
+            }
+        }
+    }
+    tls.esc_in = move esc_in
+    (tls, consts)
+}
+
+priv fn tls_binary_step(
+    op: compiler.BirBinOp, lt: TlsRemat, rt: TlsRemat, lc: Option<u64>, rc: Option<u64>,
+) -> TlsRemat {
+    if lt is .None && rt is .None { return .None }
+    let is_add = op is .IntAddChecked | .IntAddWrap | .IntAddNoWrap
+    let is_sub = op is .IntSubChecked | .IntSubWrap | .IntSubNoWrap
+    if is_add && lt is .BasePlusOffset { ty, offset } && rc is .Some(c) {
+        return .BasePlusOffset { ty, offset: tls_offset_add(offset, c) }
+    }
+    if is_add && rt is .BasePlusOffset { ty, offset } && lc is .Some(c) {
+        return .BasePlusOffset { ty, offset: tls_offset_add(offset, c) }
+    }
+    if is_sub && lt is .BasePlusOffset { ty, offset } && rc is .Some(c) {
+        return .BasePlusOffset { ty, offset: tls_offset_sub(offset, c) }
+    }
+    .Tainted
+}
+
+/// Exhaustive fail-closed transfer for explicit `task_pin_enter`..`task_pin_leave` brackets (no
+/// wildcard arm): resets to `0` on any unknown call, owning `DropSlot` or drop-old `StorePlace`,
+/// `SwapPlaces`, atomic writes, `HostIo`, `Fork`, `RtStateSet`, or any indirect/raw memory write.
+priv fn step_strict_pin_depth(
+    d: u8, f: compiler.BirFunction, types: [compiler.BirTypeNode],
+    inst: compiler.BirInst, refs: [Option<blood.link.DefRef>], slot_needs_drop: [bool],
+) -> u8 {
+    match inst.op {
+        .Call { callee, .. } => match resolve_ref_unit_id(refs, callee) {
+            .Some(cid) if unit_id_matches_sym(cid, TASK_PIN_ENTER_SYM) =>
+                if d < 254u8 { d + 1u8 } else { 254u8 }
+            .Some(cid) if unit_id_matches_sym(cid, TASK_PIN_SAVE_SYM) => d
+            .Some(cid) if unit_id_matches_sym(cid, TASK_PIN_LEAVE_SYM) =>
+                if d > 0u8 { d - 1u8 } else { 0u8 }
+            _ => 0u8
+        }
+        .StorePlace { place, .. } => {
+            let su = place.root.to_u64()
+            let drops_old = (su >= slot_needs_drop.len() || slot_needs_drop[su])
+                && !(inst.ownership is .Some(.Fill))
+            if drops_old || place_writes_external(f, types, place, false) { 0u8 } else { d }
+        }
+        .StrPush { place, .. } =>
+            if place_writes_external(f, types, place, false) { 0u8 } else { d }
+        .DropSlot { slot } =>
+            if slot.to_u64() >= slot_needs_drop.len() || slot_needs_drop[slot.to_u64()] { 0u8 }
+            else { d }
+        .BufDropFrom { place, .. } | .BufTruncate { place, .. }
+        | .BufSet { place, .. } | .BufPop { place, .. } =>
+            if place.root.to_u64() >= slot_needs_drop.len() || slot_needs_drop[place.root.to_u64()]
+                || place_writes_external(f, types, place, true)
+            { 0u8 } else { d }
+        .StoreLe { place, .. } | .BufPush { place, .. } | .BufPushWithinCap { place, .. }
+        | .BufGrowU8 { place, .. } | .BufCopyBytes { place, .. } =>
+            if place_writes_external(f, types, place, true) { 0u8 } else { d }
+        .BufGet { source: .Place { place }, take, .. } =>
+            if take && place_writes_external(f, types, place, true) { 0u8 } else { d }
+        .LaneOp { place, .. } => if place is .Some { 0u8 } else { d }
+        .CallFn | .CCall | .HostIo | .Fork | .Park | .SwapPlaces | .VolatileZero
+        | .AtomicStore | .AtomicRmw | .AtomicCmpXchg
+        | .RtStateSet | .RtStoreU8 | .RtStoreU64 | .RtAtomicStoreU64 | .RtAtomicAddI64
+        | .CellStore | .VolatileStore | .RtMemcpy | .RtMemmove
+        | .Frame { step: .Store } | .UnwindBegin | .UnwindEnd | .ArenaRestore
+        | .RtTrap | .RtAlloc | .RtFree | .RtFreeGuarded
+        | .CryptoAesCtrXor | .CryptoGhashBlocks
+        | .CryptoSha256Blocks | .CryptoSha512Blocks | .CryptoSha1Blocks => 0u8
+        .Const | .LoadConstDef | .QuoteDef | .Copy | .Cast | .Unary | .Binary | .CarryArith
+        | .MathUnary | .BlackBox | .LaneSplat | .LaneGet | .LaneBinary
+        | .MakeStruct | .MakeEnum | .ConstructRec | .MakeTuple | .MakeArrayRepeat
+        | .MakeFn | .MakeStackFn | .ExtractField | .ExtractEnumField | .ExtractEnumTag
+        | .ReadRecTag | .LoadPlace | .LendPlace | .TakeSlot | .TakeRec
+        | .CheckBounds | .ContractBegin | .ContractEnd | .TraceFail
+        | .MonotonicNs | .WallNs | .PerfCounter | .TestCheck | .TargetLinux | .TargetOs
+        | .SiteHere | .StrConst | .StrLen | .StrEq | .StrSlice | .StrByte | .StrConcat
+        | .StrFromChar | .StrFromUtf8Unchecked | .LoadLe | .SliceSub | .SliceLen
+        | .BufNew | .BufFilled | .BufLen | .BufSlice | .BufStrView | .BufIntoStr
+        | .BufGet { source: .Const, .. } | .ArenaSave | .ArenaAllocSlice | .ArenaEmptySlice
+        | .RtMemcmp | .RtLoadU8 | .RtLoadU64 | .RtAtomicLoadU64 | .RtStateGet
+        | .RtStrParts | .RtStrFromParts | .RtSliceFromParts | .RtBufFromParts
+        | .RtJobParts | .RtSlicePtr | .RtBindBorrow | .RtCellAddr
+        | .CellLoad | .VolatileLoad | .AtomicLoad | .AtomicFence | .AtomicAddr
+        | .TypeSize | .CurrentTid | .Crc32Ieee | .InterruptTake | .CpuHas
+        | .Frame { step: .AddrAsMut | .Load } => d
+    }
+}
+
+priv fn compute_strict_pin_brackets(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], cfg: CfgGraph,
+    refs: [Option<blood.link.DefRef>], slot_needs_drop: [bool],
+) -> Vec<u8> {
+    let has_enter = for bi in 0..cfg.nb {
+        if cfg.reachable[bi] && f.blocks[bi].insts.any(|inst| inst.op is .Call { callee, .. }
+            && resolve_ref_unit_id(refs, callee) is .Some(cid)
+            && unit_id_matches_sym(cid, TASK_PIN_ENTER_SYM))
+        { break true }
+    } else { false }
+    if !has_enter || cfg.nb == 0 || !cfg.reachable[0] { return [] }
+    let entry = Vec.filled(cfg.nb, 255u8)
+    let dirty = Vec.filled(cfg.nb, false)
+    entry[0] = 0u8
+    dirty[0] = true
+    let changed = true
+    while changed {
+        changed = false
+        for bi in 0..cfg.nb {
+            if !dirty[bi] { continue }
+            dirty[bi] = false
+            let d = entry[bi]
+            for inst in f.blocks[bi].insts {
+                d = step_strict_pin_depth(d, f, types, inst, refs, slot_needs_drop)
+            }
+            for si in cfg.succs[bi] {
+                if d < entry[si] {
+                    entry[si] = d
+                    dirty[si] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    entry
+}

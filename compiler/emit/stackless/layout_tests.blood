@@ -1,0 +1,1325 @@
+/// Unit tests for Phase 2 stackless suspend liveness, forward provenance (`ParamEscape` +
+/// `holds_inline_str`), `TaskCapKind` / `AggregateByMovePtr` ephemeral parameters, `CallStage`
+/// pre-staging, `only_lent_by_value` `dead_uses`, `CurrentTid` vs `RtCellAddr(Tls)`,
+/// `ThreadPinned` (nested aggregates & closure captures), `ArenaState`, strict pin brackets,
+/// 512/513 B `LazyFrame` gate, `init_mask`, shared `ret_area`, disjoint-lifetime coloring,
+/// per-scope `cap_hd_s`, tail-park elision, depth weight, `spin_yield`, and `B1` 64 B layout.
+namespace blood.emit
+
+priv fn layout_hash_from_blood(h: blood.Hash) -> compiler.LayoutHash {
+    compiler.LayoutHash { a: h.a, b: h.b, c: h.c, d: h.d }
+}
+
+priv fn fixture_callee_ref(name: str) -> compiler.BirRef {
+    .Callee { sym: compiler.symbol_hash(compiler.public_symbol(name)) }
+}
+
+priv fn fixture_layout_ref(seed: u64) -> compiler.BirRef {
+    .Layout { id: layout_hash_from_blood(sample_blood_hash(seed)) }
+}
+
+priv fn fixture_layout_id(seed: u64) -> blood.link.LayoutId {
+    blood.link.layout_id_content(sample_blood_hash(seed))
+}
+
+priv fn fixture_place(root: u32) -> compiler.BirPlace {
+    compiler.BirPlace { root, projections: [] }
+}
+
+priv fn fixture_const_u64(dst: u32, bits: u64) -> compiler.BirInst {
+    make_bir_inst(.Const { dst, value: .Scalar { scalar: .U64, bits } })
+}
+
+priv fn fixture_const_u8(dst: u32, bits: u64) -> compiler.BirInst {
+    make_bir_inst(.Const { dst, value: .Scalar { scalar: .U8, bits } })
+}
+
+priv fn fixture_const_unit(dst: u32) -> compiler.BirInst {
+    make_bir_inst(.Const { dst, value: .Unit })
+}
+
+priv fn fixture_call(
+    dst: u32, callee: u32, move args: Vec<compiler.BirCallArg>,
+) -> compiler.BirInst {
+    make_bir_inst(.Call { dst, callee, args })
+}
+
+priv fn fixture_stub_fn(
+    def: u32, move param_specs: Vec<(u32, compiler.ParamConvention)>, ret: u32,
+    role: compiler.ForkRole = .Ordinary,
+) -> compiler.BirFunctionEntry {
+    let params: Vec<compiler.BirParam> = Vec.with_capacity(param_specs.len())
+    for i in 0..param_specs.len() {
+        let (ty, conv) = param_specs[i]
+        params.push(make_bir_param(i.to_u32(), ty, conv))
+    }
+    let f = compiler.BirFunction {
+        counted: .None, def, always_inline: false, budget: .None, overflow: .None,
+        params, return_type: ret, slots: [], reg_types: [], blocks: [],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], fork_role: role,
+    }
+    compiler.BirFunctionEntry { def, function: f }
+}
+
+priv fn fixture_struct(
+    def: u32, move fields: Vec<compiler.BirField>, align: u32 = 0u32,
+    interior_mut: bool = false, linear: bool = false, copy: bool = false,
+    repr: compiler.BirRepr = .Default,
+) -> compiler.BirStructDef {
+    let ranges: Vec<Option<compiler.WrappingRange>> = Vec.filled(fields.len(), .None)
+    compiler.BirStructDef {
+        def, fields, field_ranges: ranges, repr, align, linear, interior_mut, copy,
+    }
+}
+
+priv fn fixture_field(name: str, ty: u32, private: bool = false) -> compiler.BirField {
+    compiler.BirField { name: name.clone(), ty, align: 0u32, private }
+}
+
+priv fn fixture_module(
+    move types: Vec<compiler.BirTypeNode>, move refs: Vec<compiler.BirRef>,
+    move structs: Vec<compiler.BirStructDef> = [],
+    move enums: Vec<compiler.BirEnumDef> = [],
+    move functions: Vec<compiler.BirFunctionEntry> = [],
+) -> compiler.BirModule {
+    let m = compiler.empty_module()
+    m.struct_order = [s.def for s in structs]
+    m.enum_order = [e.def for e in enums]
+    m.types = move types
+    m.refs = move refs
+    m.structs = move structs
+    m.enums = move enums
+    m.functions = move functions
+    m
+}
+
+priv fn fixture_storage_end_drop(slot: u32) -> compiler.BirInst {
+    make_owned_bir_inst(
+        .DropSlot { slot },
+        .Drop { access: .Root { at: fixture_place(slot) }, flag: .None, reuse: .None },
+    )
+}
+
+priv fn fixture_set_reg_borrowed(mut f: compiler.BirFunction, reg: u32, borrowed: bool) {
+    if f.counted is .Some(own) {
+        let next = own.clone()
+        next.regs[reg.to_u64()].borrowed = borrowed
+        f.counted = .Some(move next)
+    }
+}
+
+priv fn fixture_set_inst_dead(
+    mut f: compiler.BirFunction, bi: u64, ii: u64,
+    move dead: Vec<u32>, move single: Vec<u32>, unused_def: Option<u32> = .None,
+) {
+    if f.counted is .Some(own) {
+        let next = own.clone()
+        next.blocks[bi].insts[ii].dead_uses = move dead
+        next.blocks[bi].insts[ii].single_use_dead = move single
+        next.blocks[bi].insts[ii].unused_def = unused_def
+        f.counted = .Some(move next)
+    }
+}
+
+/// Cross-checks a materialized `FrameStruct` against `compiler.struct_plan` byte for byte.
+priv fn assert_struct_plan_matches(
+    m: compiler.BirModule, plan: FramePlan, ptr_width: compiler.PtrWidth = .B64,
+) fails { compiler.BodyGap } {
+    assert plan.needs_frame
+    assert plan.fields.len() >= 1
+    assert plan.fields[0].kind is .Header
+    assert plan.fields[0].offset == 0u64
+    assert plan.fields[0].size == 32u64
+    let check_m = compiler.empty_module()
+    check_m.types = m.types.clone()
+    check_m.refs = m.refs.clone()
+    check_m.structs = m.structs.clone()
+    check_m.struct_order = m.struct_order.clone()
+    check_m.enums = m.enums.clone()
+    check_m.enum_order = m.enum_order.clone()
+    let def = check_m.refs.len().to_u32()
+    let usd = plan.materialize_struct(mut check_m.types, def, ptr_width)?
+    assert usd.repr is .C { nopad: false }
+    assert usd.interior_mut
+    assert !usd.linear
+    assert !usd.copy
+    check_m.refs.push(.Layout { id: usd.hash })
+    check_m.struct_order.push(def)
+    check_m.structs.push(compiler.BirStructDef {
+        def: usd.def, fields: usd.fields, field_ranges: usd.field_ranges,
+        repr: usd.repr, align: usd.align, linear: usd.linear,
+        interior_mut: usd.interior_mut, copy: usd.copy,
+    })
+    let memo = compiler.abi_memo_at(check_m, ptr_width)
+    let .Some(sp) = compiler.struct_plan(check_m, mut memo, def) else {
+        fail compiler.BodyGap { reason: "compiler.struct_plan returned None for FrameStruct" }
+    }
+    assert sp.total.size == plan.frame_size
+    assert sp.total.align == plan.frame_align
+    assert sp.offsets.len() == plan.struct_fields.len()
+    for i in 0..plan.struct_fields.len() {
+        let sf = plan.struct_fields[i]
+        assert sp.offsets[i] == sf.offset
+        assert sf.offset % sf.align == 0u64
+        if i > 0 {
+            let prev = plan.struct_fields[i - 1]
+            assert prev.offset + prev.size <= sf.offset
+        }
+        assert sf.offset + sf.size <= plan.frame_size
+    }
+    for fld in plan.fields {
+        let sfi = fld.struct_field_idx.to_u64()
+        assert fld.offset == sp.offsets[sfi]
+        assert fld.offset % fld.align == 0u64
+        assert fld.size <= plan.struct_fields[sfi].size
+    }
+}
+
+priv fn analyze_and_layout(
+    m: compiler.BirModule, f: compiler.BirFunction, mode: ParkMode, plan: StacklessPlan,
+    ctx: LivenessContext = LivenessContext {},
+    opts: FrameLayoutOptions = FrameLayoutOptions {},
+) -> (SuspendLiveness, FramePlan) fails { compiler.BodyGap } {
+    let memo = compiler.abi_memo_at(m, plan.ptr_width)
+    let live = analyze_suspend_liveness_with_memo(m, mut memo, f, mode, plan, ctx)
+    let fp = build_frame_layout(m, mut memo, f, live, "test_fn", opts)?
+    if fp.needs_frame { assert_struct_plan_matches(m, fp, plan.ptr_width)? }
+    (live, fp)
+}
+
+test "FrameHdr offsets, 16 slab classes, direct footprint, and depth weight rounding" {
+    assert STACKLESS_FRAME_HDR_BYTES == 32u64
+    assert FRAME_HDR_RESUME_FN_OFF == 0u64
+    assert FRAME_HDR_PARENT_OFF == 8u64
+    assert FRAME_HDR_RET_SLOT_OFF == 16u64
+    assert FRAME_HDR_STATE_OFF == 24u64
+    assert FRAME_HDR_SIZE_CLS_OFF == 28u64
+    assert FRAME_HDR_FLAGS_OFF == 30u64
+    assert FRAME_FLAG_HAS_RAW_BASE == 1u16
+    assert FRAME_FLAG_EAGER == 2u16
+    assert FRAME_FLAG_GUARDED == 4u16
+    assert FRAME_FLAG_HAS_CLEANUP == 8u16
+
+    assert select_frame_slab_class(32, 16) == .Some(0u16)
+    assert select_frame_slab_class(48, 16) == .Some(0u16)
+    assert select_frame_slab_class(48, 32) == .Some(1u16)
+    assert select_frame_slab_class(48, 64) == .Some(1u16)
+    assert select_frame_slab_class(64, 16) == .Some(1u16)
+    assert select_frame_slab_class(80, 16) == .Some(2u16)
+    assert select_frame_slab_class(96, 32) == .Some(2u16)
+    assert select_frame_slab_class(96, 64) == .Some(3u16)
+    assert select_frame_slab_class(512, 16) == .Some(8u16)
+    assert select_frame_slab_class(576, 64) == .Some(9u16)
+    assert select_frame_slab_class(4128, 64) == .Some(15u16)
+    assert select_frame_slab_class(4160, 64) == .Some(15u16)
+    assert select_frame_slab_class(4161, 16) is .None
+    assert select_frame_slab_class(128, 128) is .None
+    assert frame_alloc_footprint(0, 16) == 0u64
+    assert frame_alloc_footprint(32, 16) == 48u64
+    assert frame_alloc_footprint(128, 128) == 128u64 + 128u64 + 16u64
+    assert frame_alloc_footprint(4161, 8) == 4161u64 + 16u64 + 16u64
+
+    assert frame_depth_weight(0) == 1u64
+    assert frame_depth_weight(1) == 1u64
+    assert frame_depth_weight(4096) == 1u64
+    assert frame_depth_weight(4097) == 2u64
+    assert frame_depth_weight(8191) == 2u64
+    assert frame_depth_weight(8192) == 2u64
+    assert frame_depth_weight(8193) == 3u64
+    assert frame_depth_weight(std.u64.MAX) == ((std.u64.MAX - 1u64) / 4096u64) + 1u64
+}
+
+test "Class 1 Sync is NoFrame and spin_yield loop layout is exact 48 B LazyFrame" {
+    // 0=Unit, 1=u64, 2=bool
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U64 }, .Bool],
+        [fixture_callee_ref("app.spin_yield"), fixture_callee_ref("std.rt.task_suspend_now")],
+        [], [], [fixture_stub_fn(1, [], 0)],
+    )
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    // fn spin_yield(n: u64) { let i = 0; while i < n { task_suspend_now(); i += 1 } }
+    let (f, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read)], 0,
+        [make_bir_slot(0, 1, .ParamValue), make_bir_slot(1, 1, .Local)],
+        [1, 1, 1, 2, 0, 1, 1, 1, 0],
+        [
+            make_bir_block(0, [fixture_const_u64(0, 0), make_slot_store_inst(1, 0)],
+                .Jump { target: 1 }),
+            make_bir_block(1, [
+                make_slot_load_inst(1, 1), make_slot_load_inst(2, 0),
+                make_bir_inst(.Binary { dst: 3, operand_ty: 1, op: .Lt, lhs: 1, rhs: 2 }),
+            ], .Branch { cond: 3, then_bb: 2, else_bb: 3, weights: .None }),
+            make_bir_block(2, [
+                fixture_call(4, 1, []),
+                make_slot_load_inst(5, 1), fixture_const_u64(6, 1),
+                make_bir_inst(.Binary { dst: 7, operand_ty: 1, op: .IntAddWrap, lhs: 5, rhs: 6 }),
+                make_slot_store_inst(1, 7),
+            ], .Jump { target: 1 }),
+            make_bir_block(3, [fixture_const_unit(8)], .Return { value: 8, origin: .None }),
+        ],
+    )
+    let (sync_live, sync_fp) = analyze_and_layout(m, f, .Sync, plan)?
+    assert sync_live.sites.len() == 0 && sync_live.slot_used.len() == 0
+    assert sync_live.tls_remat.len() == 0 && sync_fp.slot_placements.len() == 0
+    assert sync_fp.reg_field.len() == 0 && sync_fp.mode is .NoFrame
+    assert !sync_fp.needs_frame && sync_fp.frame_size == 0u64
+
+    let live4 = analyze_suspend_liveness(m, f, .MayPark, plan)
+    assert live4.non_pinned_count == 1u32
+    let (live, fp) = analyze_and_layout(m, f, .MayPark, plan)?
+    assert live.non_pinned_count == 1u32
+    assert fp.mode is .LazyFrame
+    assert fp.frame_size == 48u64
+    assert fp.raw_payload_end == 48u64
+    assert fp.frame_align == 16u64
+    assert fp.slab_class == .Some(0u16)
+    assert fp.alloc_bytes == 48u64
+    assert fp.ret_area_offset is .None
+    assert !fp.sites[0].tail_elide_eligible
+}
+
+test "B1 worker is exact 64 B LazyFrame (incl. 16 B CancelToken), helper 48 B, fused <= 64/96 B" {
+    // Types: 0=Unit, 1=u64, 2=bool, 3=Atomic<u64>(def 10), 4=WaitFlag(def 11),
+    // 5=CancelToken(def 12, 16B), 6=Option<u64>(def 13)
+    let refs: Vec<compiler.BirRef> = [
+        fixture_callee_ref("app.b1_worker"),
+        fixture_callee_ref("std.sync.WaitFlag.wait_cancel"),
+        fixture_callee_ref("std.rt.task_wait_flag_cancel_untimed"),
+        fixture_callee_ref("std.rt.task_suspend_now"),
+        fixture_callee_ref("std.sync.Atomic.fetch_add"),
+        fixture_callee_ref("std.sync.WaitFlag.notify_all"),
+        fixture_callee_ref("std.tasks.scope_context"),
+        fixture_callee_ref("std.rt.reload_w_key"),
+        fixture_callee_ref("std.rt.arm_wait"),
+        fixture_callee_ref("std.rt.finish_wait"),
+        fixture_layout_ref(10), fixture_layout_ref(11),
+        fixture_layout_ref(12), fixture_layout_ref(13),
+    ]
+    let structs: Vec<compiler.BirStructDef> = [
+        fixture_struct(10, [fixture_field("v", 1)], 0, true, false, false),
+        fixture_struct(11, [fixture_field("s", 1), fixture_field("l", 1)], 0, true, false, false),
+        fixture_struct(12, [fixture_field("c", 1), fixture_field("p", 1)], 0, false, false, true),
+    ]
+    let enums: Vec<compiler.BirEnumDef> = [compiler.BirEnumDef {
+        def: 13, group: [], repr: .Default, align: 0, linear: false, copy: true,
+        variants: [
+            compiler.BirVariantDef { name: "None", fields: [], field_ranges: [] },
+            compiler.BirVariantDef {
+                name: "Some", fields: [fixture_field("value", 1)], field_ranges: [.None],
+            },
+        ],
+    }]
+    let stubs: Vec<compiler.BirFunctionEntry> = [
+        fixture_stub_fn(1, [(4, .Read), (6, .Read)], 2),
+        fixture_stub_fn(2, [(1, .Read)], 2),
+        fixture_stub_fn(3, [], 0),
+        fixture_stub_fn(4, [(3, .Read), (1, .Read)], 1),
+        fixture_stub_fn(5, [(4, .Read)], 0),
+        fixture_stub_fn(6, [(5, .Read)], 5),
+        fixture_stub_fn(7, [], 1),
+        fixture_stub_fn(8, [(1, .Read)], 0),
+        fixture_stub_fn(9, [(1, .Read)], 0),
+    ]
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U64 }, .Bool,
+         .Struct { def: 10 }, .Struct { def: 11 }, .Struct { def: 12 }, .Enum { def: 13 }],
+        refs, structs, enums, stubs,
+    )
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.sync.WaitFlag.wait_cancel"))
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_wait_flag_cancel_untimed"))
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    let no_esc = blood.link.EscapeKind.NoEscape
+    plan.param_escape_by_id.insert(public_unit_id("std.sync.Atomic.fetch_add"), [no_esc, no_esc])
+    plan.param_escape_by_id.insert(public_unit_id("std.sync.WaitFlag.notify_all"), [no_esc])
+    plan.param_escape_by_id.insert(public_unit_id("std.tasks.scope_context"), [no_esc])
+    plan.param_escape_by_id.insert(public_unit_id("std.rt.reload_w_key"), [])
+    plan.param_escape_by_id.insert(public_unit_id("std.rt.arm_wait"), [no_esc])
+    plan.param_escape_by_id.insert(public_unit_id("std.rt.finish_wait"), [no_esc])
+    plan.param_escape_by_id.insert(public_unit_id("std.rt.task_wait_flag_cancel_untimed"), [no_esc])
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+    plan.param_escape_by_id.insert(
+        public_unit_id("std.sync.WaitFlag.wait_cancel"), [no_esc, no_esc],
+    )
+
+    // 1. Unfused B1 worker: slots 0=cell, 1=parked, 2=n, 3=all_parked, 4=gate, 5=done, 6=saved_tok
+    let (worker, _) = make_plain_bir_fn(
+        0,
+        [make_bir_param(0, 1, .Read), make_bir_param(1, 3, .Read), make_bir_param(2, 1, .Read),
+         make_bir_param(3, 4, .Read), make_bir_param(4, 4, .Read), make_bir_param(5, 3, .Read)],
+        0,
+        [make_bir_slot(0, 1, .ParamValue), make_bir_slot(1, 3, .ParamBorrow),
+         make_bir_slot(2, 1, .ParamValue), make_bir_slot(3, 4, .ParamBorrow),
+         make_bir_slot(4, 4, .ParamBorrow), make_bir_slot(5, 3, .ParamBorrow),
+         make_bir_slot(6, 5, .Local)],
+        [1, 5, 5, 1, 1, 1, 0, 6, 2, 1, 1, 5, 5, 1, 0],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_bir_inst(.Fork { step: .ReadToken { dst: 1, cell: 0 } }),
+            fixture_call(2, 6, [.ByValue { reg: 1, convention: .Read }]),
+            make_slot_store_inst(6, 2),
+            fixture_const_u64(3, 1),
+            fixture_call(4, 4, [
+                .ByPlace { place: fixture_place(1), convention: .Read },
+                .ByValue { reg: 3, convention: .Read },
+            ]),
+            make_slot_load_inst(5, 2),
+            fixture_call(6, 5, [.ByPlace { place: fixture_place(3), convention: .Read }]),
+            make_bir_inst(.MakeEnum { dst: 7, enum_hash: 13, variant_idx: 0, fields: [] }),
+            // `let _ = gate.wait_cancel(.None)` (plain bool: `unused_def` is .None in reg_plan!).
+            fixture_call(8, 1, [
+                .ByPlace { place: fixture_place(4), convention: .Read },
+                .ByValue { reg: 7, convention: .Read },
+            ]),
+            fixture_const_u64(9, 1),
+            fixture_call(10, 4, [
+                .ByPlace { place: fixture_place(5), convention: .Read },
+                .ByValue { reg: 9, convention: .Read },
+            ]),
+            make_slot_load_inst(11, 6),
+            fixture_call(12, 6, [.ByValue { reg: 11, convention: .Read }]),
+            make_slot_load_inst(13, 0),
+            fixture_const_unit(14),
+            make_bir_inst(.Fork { step: .Publish {
+                cell: 13, payload_ty: 0, outcome: .Value { reg: 14 }, cleanup: .None,
+            } }),
+        ], .Return { value: 14, origin: .None })],
+    )
+    worker.fork_role = .Worker { payload_ty: 0 }
+    // 1a. Un-inlined `WaitFlag.wait_cancel(gate, timeout_ns: Option<u64>)` with `Read` convention:
+    // `reads_by_value_nominal_in` returns false for payload Copy enums, so `Option<u64>`
+    // `Read` is `ParamAbi.RefPtr` and `ByValue(.None)` MUST stage as `RegCellRef` (16 B) so no
+    // OS-stack `%areg_` crosses `Suspend`! (Requires inlining `wait_cancel`'s fast wrapper or
+    // passing `Option<u64>` by `Move`/`Coerced` to stay a 64 B `LazyFrame`.)
+    // `wait_cancel` is inserted after the `param_addr_escape_by_id` clone above (no addr proof).
+    let (raw_live, raw_fp) = analyze_and_layout(m, worker, .MayPark, plan)?
+    assert raw_live.sites[0].staged_args.len() == 1
+    assert raw_live.sites[0].staged_args[0].kind is .RegCellRef
+    assert raw_live.sites[0].staged_args[0].size == 16u64
+    assert raw_fp.mode is .EagerFrame
+
+    // 1b. Unfused B1 worker with `Coerced` (`Move`) `Option<u64>` -> exact 64 B LazyFrame!
+    let m_coerced = fixture_module(
+        m.types.clone(), m.refs.clone(), m.structs.clone(), m.enums.clone(),
+        [
+            fixture_stub_fn(1, [(4, .Read), (6, .Move)], 2),
+            fixture_stub_fn(2, [(1, .Read)], 2),
+            fixture_stub_fn(3, [], 0),
+            fixture_stub_fn(4, [(3, .Read), (1, .Read)], 1),
+            fixture_stub_fn(5, [(4, .Read)], 0),
+            fixture_stub_fn(6, [(5, .Read)], 5),
+            fixture_stub_fn(7, [], 1),
+            fixture_stub_fn(8, [(1, .Read)], 0),
+            fixture_stub_fn(9, [(1, .Read)], 0),
+        ],
+    )
+    let worker_c = worker.clone()
+    worker_c.blocks[0].insts[9] = fixture_call(8, 1, [
+        .ByPlace { place: fixture_place(4), convention: .Read },
+        .ByValue { reg: 7, convention: .Move },
+    ])
+    let (wlive, wfp) = analyze_and_layout(m_coerced, worker_c, .MayPark, plan)?
+    assert wlive.is_task_packet_entry
+    assert wlive.pinned_slots.len() == 0
+    assert wfp.mode is .LazyFrame
+    assert wfp.frame_size == 64u64
+    assert wfp.raw_payload_end == 64u64
+    assert wfp.slab_class == .Some(1u16)
+    assert wfp.alloc_bytes == 64u64
+    assert wfp.ret_area_offset is .None
+    assert wfp.sites[0].ret_off is .None
+    assert wfp.slot_placements[1] is .StackOnly
+    assert wfp.slot_placements[2] is .StackOnly
+    assert wfp.slot_placements[3] is .StackOnly
+    assert wfp.slot_placements[4] is .StackOnly
+    assert wfp.slot_placements[0] is .Spilled
+    assert wfp.slot_placements[5] is .Spilled
+    assert wfp.slot_placements[6] is .Spilled
+
+    // 1c. B1 worker calling `task_wait_flag_cancel_untimed(state_a: u64)` directly (after
+    // `wait_cancel` fast-wrapper inline, before helper fusion): also exact 64 B LazyFrame!
+    let worker_u = worker.clone()
+    worker_u.reg_types[7] = 1u32
+    worker_u.blocks[0].insts[8] = make_bir_inst(.AtomicAddr { dst: 7, place: fixture_place(4) })
+    worker_u.blocks[0].insts[9] = fixture_call(8, 2, [.ByValue { reg: 7, convention: .Read }])
+    let (_, wufp) = analyze_and_layout(m, worker_u, .MayPark, plan)?
+    assert wufp.mode is .LazyFrame && wufp.frame_size == 64u64 && wufp.alloc_bytes == 64u64
+
+    // 2. Unfused helper `task_wait_flag_cancel_untimed(state_a: u64) -> bool`: 32 + 8 = 40 -> 48 B.
+    let (helper, _) = make_plain_bir_fn(
+        2, [make_bir_param(0, 1, .Read)], 2, [make_bir_slot(0, 1, .ParamValue)],
+        [1, 0, 0, 1, 0, 2],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            fixture_call(1, 8, [.ByValue { reg: 0, convention: .Read }]),
+            fixture_call(2, 3, []),
+            make_slot_load_inst(3, 0),
+            fixture_call(4, 9, [.ByValue { reg: 3, convention: .Read }]),
+            make_bir_inst(.Const { dst: 5, value: .Bool { value: true } }),
+        ], .Return { value: 5, origin: .None })],
+    )
+    let (_, hfp) = analyze_and_layout(m, helper, .MayPark, plan)?
+    assert hfp.mode is .LazyFrame
+    assert hfp.raw_payload_end == 40u64
+    assert hfp.frame_size == 48u64
+    assert hfp.slab_class == .Some(0u16)
+
+    // 3. Fused B1 worker reloading `state_a` from `T.w_key`: exact 64 B.
+    let (fused_reload, _) = make_plain_bir_fn(
+        0,
+        [make_bir_param(0, 1, .Read), make_bir_param(1, 4, .Read), make_bir_param(2, 3, .Read)],
+        0,
+        [make_bir_slot(0, 1, .ParamValue), make_bir_slot(1, 4, .ParamBorrow),
+         make_bir_slot(2, 3, .ParamBorrow), make_bir_slot(3, 5, .Local)],
+        [1, 5, 5, 1, 0, 0, 1, 0, 1, 1, 5, 5, 1, 0],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_bir_inst(.Fork { step: .ReadToken { dst: 1, cell: 0 } }),
+            fixture_call(2, 6, [.ByValue { reg: 1, convention: .Read }]),
+            make_slot_store_inst(3, 2),
+            make_bir_inst(.AtomicAddr { dst: 3, place: fixture_place(1) }),
+            fixture_call(4, 8, [.ByValue { reg: 3, convention: .Read }]),
+            fixture_call(5, 3, []),
+            fixture_call(6, 7, []),
+            fixture_call(7, 9, [.ByValue { reg: 6, convention: .Read }]),
+            fixture_const_u64(8, 1),
+            fixture_call(9, 4, [
+                .ByPlace { place: fixture_place(2), convention: .Read },
+                .ByValue { reg: 8, convention: .Read },
+            ]),
+            make_slot_load_inst(10, 3),
+            fixture_call(11, 6, [.ByValue { reg: 10, convention: .Read }]),
+            make_slot_load_inst(12, 0),
+            fixture_const_unit(13),
+            make_bir_inst(.Fork { step: .Publish {
+                cell: 12, payload_ty: 0, outcome: .Value { reg: 13 }, cleanup: .None,
+            } }),
+        ], .Return { value: 13, origin: .None })],
+    )
+    fused_reload.fork_role = .Worker { payload_ty: 0 }
+    let (_, fr_fp) = analyze_and_layout(m, fused_reload, .MayPark, plan)?
+    assert fr_fp.mode is .LazyFrame
+    assert fr_fp.frame_size == 64u64
+    assert fr_fp.alloc_bytes == 64u64
+
+    // 4. Fused B1 worker spilling `state_a` (reg 3): 72 B raw -> 80 B struct -> 96 B slab.
+    let fused_spill = fused_reload.clone()
+    fused_spill.blocks[0].insts[8] = fixture_call(7, 9, [.ByValue { reg: 3, convention: .Read }])
+    let (_, fs_fp) = analyze_and_layout(m, fused_spill, .MayPark, plan)?
+    assert fs_fp.mode is .LazyFrame
+    assert fs_fp.raw_payload_end == 72u64
+    assert fs_fp.frame_size == 80u64
+    assert fs_fp.slab_class == .Some(2u16)
+    assert fs_fp.alloc_bytes == 96u64
+
+    // 5. `WaitFlag.wait_cancel` tail-forwarding wrapper: 0 B frame.
+    let (wc, _) = make_plain_bir_fn(
+        1, [make_bir_param(0, 4, .Read)], 2, [make_bir_slot(0, 4, .ParamBorrow)], [1, 2],
+        [make_bir_block(0, [
+            make_bir_inst(.AtomicAddr { dst: 0, place: fixture_place(0) }),
+            fixture_call(1, 2, [.ByValue { reg: 0, convention: .Read }]),
+        ], .Return { value: 1, origin: .None })],
+    )
+    let (_, wc_fp) = analyze_and_layout(m, wc, .MayPark, plan)?
+    assert wc_fp.mode is .LazyFrame
+    assert wc_fp.all_sites_tail_elided
+    assert !wc_fp.needs_frame
+    assert wc_fp.frame_size == 0u64
+}
+
+priv fn layout_single_live_array(
+    len: u32, with_pre_param: bool,
+) -> FramePlan fails { compiler.BodyGap } {
+    // 0=Unit, 1=u8, 2=u64, 3=[u8; len]
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U8 }, .Scalar { scalar: .U64 }, .Array { elem: 1, len }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.use_buf"), fixture_callee_ref("app.use_u64")],
+        [], [],
+        [fixture_stub_fn(1, [], 0), fixture_stub_fn(2, [(3, .Read)], 0),
+         fixture_stub_fn(3, [(2, .Read)], 0)],
+    )
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    plan.param_escape_by_id.insert(public_unit_id("app.use_buf"), [.NoEscape])
+    plan.param_escape_by_id.insert(public_unit_id("app.use_u64"), [.NoEscape])
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+    let params: Vec<compiler.BirParam> = if with_pre_param {
+        [make_bir_param(1, 2, .Read)]
+    } else { [] }
+    let slots: Vec<compiler.BirSlot> = if with_pre_param {
+        [make_bir_slot(0, 3, .Local), make_bir_slot(1, 2, .ParamValue)]
+    } else { [make_bir_slot(0, 3, .Local)] }
+    let insts: Vec<compiler.BirInst> = []
+    if with_pre_param {
+        insts.push(make_slot_load_inst(4, 1))
+        insts.push(fixture_call(5, 3, [.ByValue { reg: 4, convention: .Read }]))
+    }
+    insts.push(fixture_const_u8(0, 0))
+    insts.push(make_bir_inst(.MakeArrayRepeat { dst: 1, elem_ty: 1, len, elem: 0 }))
+    insts.push(make_slot_store_inst(0, 1))
+    insts.push(fixture_call(2, 1, []))
+    insts.push(fixture_call(3, 2, [.ByPlace { place: fixture_place(0), convention: .Read }]))
+    let (f, _) = make_plain_bir_fn(
+        0, params, 0, slots, [1, 3, 0, 0, 2, 0],
+        [make_bir_block(0, insts, .Return { value: 3, origin: .None })],
+    )
+    let (_, fp) = analyze_and_layout(m, f, .MayPark, plan)?
+    fp
+}
+
+test "512/513 B LazyFrame boundary, 4 KiB 64 B-aligned EagerFrame, and dead 64 KiB StackOnly" {
+    let fp512 = layout_single_live_array(480u32, false)?
+    assert fp512.mode is .LazyFrame
+    assert fp512.frame_size == 512u64
+    assert fp512.frame_align == 16u64
+    assert fp512.slab_class == .Some(8u16)
+    assert fp512.field_offset_of_slot(0) == .Some(32u64)
+
+    let fp513 = layout_single_live_array(481u32, false)?
+    assert fp513.mode is .EagerFrame
+    assert fp513.eager_reason_size
+    assert !fp513.eager_reason_pinned
+    assert fp513.frame_align == 64u64
+    assert fp513.field_offset_of_slot(0) == .Some(64u64)
+    assert fp513.frame_size == 576u64
+    assert fp513.slab_class == .Some(9u16)
+
+    // 4 KiB live local + pre-park-only EntryParam u64 in 32..40 stays in class 15 (4160 B).
+    let fp4k = layout_single_live_array(4096u32, true)?
+    assert fp4k.mode is .EagerFrame
+    assert fp4k.frame_align == 64u64
+    assert fp4k.field_offset_of_slot(1) == .Some(32u64)
+    assert fp4k.field_offset_of_slot(0) == .Some(64u64)
+    assert fp4k.frame_size == 4160u64
+    assert fp4k.slab_class == .Some(15u16)
+    let pfi = fp4k.slot_field(1) ?? 0u32
+    assert fp4k.fields[pfi.to_u64()].kind is .EntryParam { param: 0, slot: 1 }
+
+    // Dead 64 KiB pre-wait buffer (with plain storage-end DropSlot after park) stays StackOnly.
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U8 }, .Scalar { scalar: .U64 }, .Array { elem: 1, len: 65536 }],
+        [fixture_callee_ref("app.dead64"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.hash_buf")],
+        [], [], [fixture_stub_fn(1, [], 0), fixture_stub_fn(2, [(3, .Read)], 2)],
+    )
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    plan.param_escape_by_id.insert(public_unit_id("app.hash_buf"), [.NoEscape])
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+    let (f, _) = make_plain_bir_fn(
+        0, [], 2, [make_bir_slot(0, 3, .Local)], [1, 3, 2, 0],
+        [make_bir_block(0, [
+            fixture_const_u8(0, 7),
+            make_bir_inst(.MakeArrayRepeat { dst: 1, elem_ty: 1, len: 65536, elem: 0 }),
+            make_slot_store_inst(0, 1),
+            fixture_call(2, 2, [.ByPlace { place: fixture_place(0), convention: .Read }]),
+            fixture_call(3, 1, []),
+            fixture_storage_end_drop(0),
+        ], .Return { value: 2, origin: .None })],
+    )
+    let (_, fp64) = analyze_and_layout(m, f, .MayPark, plan)?
+    assert fp64.slot_placements[0] is .StackOnly
+    assert fp64.mode is .LazyFrame
+    assert fp64.frame_size == 48u64
+    assert fp64.slab_class == .Some(0u16)
+    assert fp64.stack_only_bytes == 65536u64
+}
+
+test "Provenance pins dead-before-park ByValue u64/tuple ToGlobal, ToReturn, loop, and rehome" {
+    // 0=Unit, 1=u64, 2=(u64, u64), 3=bool, 4=[u64], 5=str, 6=Wrap{s:str}(def 8)
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U64 }, .Tuple { items: [1, 1] }, .Bool,
+         .Slice { elem: 1 }, .Str, .Struct { def: 8 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.link_global"), fixture_callee_ref("app.id_u64"),
+         fixture_callee_ref("app.peek_u64"), fixture_callee_ref("app.link_tup"),
+         fixture_callee_ref("app.no_summary"), fixture_callee_ref("app.use_wrap"),
+         fixture_layout_ref(8)],
+        [fixture_struct(8, [fixture_field("s", 5)])], [],
+        [fixture_stub_fn(1, [], 0), fixture_stub_fn(2, [(1, .Read)], 0),
+         fixture_stub_fn(3, [(1, .Read)], 1), fixture_stub_fn(4, [(1, .Read)], 0),
+         fixture_stub_fn(5, [(2, .Read)], 0), fixture_stub_fn(6, [(1, .Read)], 0),
+         fixture_stub_fn(7, [(6, .Read)], 0)],
+    )
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    plan.param_escape_by_id.insert(public_unit_id("app.link_global"), [.ToGlobal])
+    plan.param_escape_by_id.insert(public_unit_id("app.id_u64"), [.ToReturn])
+    plan.param_escape_by_id.insert(public_unit_id("app.peek_u64"), [.NoEscape])
+    plan.param_escape_by_id.insert(public_unit_id("app.link_tup"), [.ToGlobal])
+    plan.param_escape_by_id.insert(public_unit_id("app.use_wrap"), [.NoEscape])
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+
+    // 1. Dead-before-park u64 arithmetic + ToGlobal -> Pinned + EagerFrame.
+    let (f_glob, _) = make_plain_bir_fn(
+        0, [], 0, [make_bir_slot(0, 1, .Local)], [1, 1, 1, 1, 1, 0, 0],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 0), make_slot_store_inst(0, 0),
+            make_bir_inst(.AtomicAddr { dst: 1, place: fixture_place(0) }),
+            fixture_const_u64(2, 16),
+            make_bir_inst(.Binary { dst: 3, operand_ty: 1, op: .IntAddWrap, lhs: 1, rhs: 2 }),
+            make_bir_inst(.Binary { dst: 4, operand_ty: 1, op: .BitOr, lhs: 3, rhs: 2 }),
+            fixture_call(5, 2, [.ByValue { reg: 4, convention: .Read }]),
+            fixture_call(6, 1, []),
+        ], .Return { value: 6, origin: .None })],
+    )
+    let (lg, fpg) = analyze_and_layout(m, f_glob, .MayPark, plan)?
+    assert lg.slot_pinned[0] && lg.slot_escaped_global[0]
+    assert fpg.mode is .EagerFrame && fpg.slot_placements[0] is .Pinned
+
+    // 2. Same with NoEscape -> StackOnly + LazyFrame; missing summary -> fail-closed Pinned.
+    let f_no = f_glob.clone()
+    f_no.blocks[0].insts[6] = fixture_call(5, 4, [.ByValue { reg: 4, convention: .Read }])
+    let (ln, fpn) = analyze_and_layout(m, f_no, .MayPark, plan)?
+    assert !ln.slot_pinned[0] && fpn.mode is .LazyFrame && fpn.slot_placements[0] is .StackOnly
+
+    let f_miss = f_glob.clone()
+    f_miss.blocks[0].insts[6] = fixture_call(5, 6, [.ByValue { reg: 4, convention: .Read }])
+    let (lm, _) = analyze_and_layout(m, f_miss, .MayPark, plan)?
+    assert lm.slot_pinned[0] && lm.slot_escaped_global[0]
+
+    // 3. Tuple carrier -> ToGlobal (dead before park) -> Pinned.
+    let (f_tup, _) = make_plain_bir_fn(
+        0, [], 0, [make_bir_slot(0, 1, .Local)], [1, 1, 2, 0, 0],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 0), make_slot_store_inst(0, 0),
+            make_bir_inst(.AtomicAddr { dst: 1, place: fixture_place(0) }),
+            make_bir_inst(.MakeTuple { dst: 2, ty: 2, elems: [1, 0] }),
+            fixture_call(3, 5, [.ByValue { reg: 2, convention: .Read }]),
+            fixture_call(4, 1, []),
+        ], .Return { value: 4, origin: .None })],
+    )
+    let (lt, _) = analyze_and_layout(m, f_tup, .MayPark, plan)?
+    assert lt.slot_pinned[0]
+
+    // 4. ToReturn stored in slot 1 live across park -> slot 0 Pinned, slot 1 Spilled (not Pinned).
+    let (f_ret, _) = make_plain_bir_fn(
+        0, [], 1, [make_bir_slot(0, 1, .Local), make_bir_slot(1, 1, .Local)], [1, 1, 1, 0, 1],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 0), make_slot_store_inst(0, 0),
+            make_bir_inst(.AtomicAddr { dst: 1, place: fixture_place(0) }),
+            fixture_call(2, 3, [.ByValue { reg: 1, convention: .Read }]),
+            make_slot_store_inst(1, 2),
+            fixture_call(3, 1, []),
+            make_slot_load_inst(4, 1),
+        ], .Return { value: 4, origin: .None })],
+    )
+    let (lr, fpr) = analyze_and_layout(m, f_ret, .MayPark, plan)?
+    assert lr.slot_pinned[0] && !lr.slot_pinned[1]
+    assert fpr.slot_placements[0] is .Pinned && fpr.slot_placements[1] is .Spilled
+
+    // 5. Post-park ToGlobal: StackOnly without loop, Pinned inside loop.
+    let (f_after, _) = make_plain_bir_fn(
+        0, [], 0, [make_bir_slot(0, 1, .Local)], [0, 1, 1, 0],
+        [make_bir_block(0, [
+            fixture_call(0, 1, []),
+            fixture_const_u64(1, 0), make_slot_store_inst(0, 1),
+            make_bir_inst(.AtomicAddr { dst: 2, place: fixture_place(0) }),
+            fixture_call(3, 2, [.ByValue { reg: 2, convention: .Read }]),
+        ], .Return { value: 3, origin: .None })],
+    )
+    let (la, fpa) = analyze_and_layout(m, f_after, .MayPark, plan)?
+    assert !la.slot_pinned[0] && fpa.mode is .LazyFrame
+
+    let (f_loop, _) = make_plain_bir_fn(
+        0, [], 0, [make_bir_slot(0, 1, .Local)], [0, 1, 1, 0, 3],
+        [
+            make_bir_block(0, [
+                fixture_call(0, 1, []),
+                fixture_const_u64(1, 0), make_slot_store_inst(0, 1),
+                make_bir_inst(.AtomicAddr { dst: 2, place: fixture_place(0) }),
+                fixture_call(3, 2, [.ByValue { reg: 2, convention: .Read }]),
+                make_bir_inst(.Const { dst: 4, value: .Bool { value: false } }),
+            ], .Branch { cond: 4, then_bb: 0, else_bb: 1, weights: .None }),
+            make_bir_block(1, [], .Return { value: 3, origin: .None }),
+        ],
+    )
+    let (ll, _) = analyze_and_layout(m, f_loop, .MayPark, plan)?
+    assert ll.slot_pinned[0]
+
+    // 6. Transitive escape: node (slot 0) escapes, then stores atomic_addr(other = slot 1).
+    let (f_tr, _) = make_plain_bir_fn(
+        0, [], 0, [make_bir_slot(0, 1, .Local), make_bir_slot(1, 1, .Local)], [1, 1, 0, 1, 0],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 0), make_slot_store_inst(0, 0), make_slot_store_inst(1, 0),
+            make_bir_inst(.AtomicAddr { dst: 1, place: fixture_place(0) }),
+            fixture_call(2, 2, [.ByValue { reg: 1, convention: .Read }]),
+            make_bir_inst(.AtomicAddr { dst: 3, place: fixture_place(1) }),
+            make_slot_store_inst(0, 3),
+            fixture_call(4, 1, []),
+        ], .Return { value: 4, origin: .None })],
+    )
+    let (ltr, _) = analyze_and_layout(m, f_tr, .MayPark, plan)?
+    assert ltr.slot_pinned[0] && ltr.slot_pinned[1]
+
+    // 7. `RtSliceFromParts` `len` smuggling `atomic_addr(slot 0)` -> Pinned.
+    let (f_len, _) = make_plain_bir_fn(
+        0, [], 0, [make_bir_slot(0, 1, .Local), make_bir_slot(1, 1, .Local)], [1, 1, 4, 0],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 0), make_slot_store_inst(0, 0), make_slot_store_inst(1, 0),
+            make_bir_inst(.AtomicAddr { dst: 1, place: fixture_place(0) }),
+            make_bir_inst(.RtSliceFromParts {
+                dst: 2, elem_ty: 1, place: fixture_place(1), data: 0, len: 1,
+            }),
+            fixture_call(3, 1, []),
+        ], .Return { value: 3, origin: .None })],
+    )
+    let (llen, _) = analyze_and_layout(m, f_len, .MayPark, plan)?
+    assert llen.slot_pinned[0] && !llen.slot_pinned[1]
+
+    // 8. Borrowed `LoadPlace` of `holds_inline_str` pins lender; `TakeSlot` does not.
+    let (f_str, _) = make_plain_bir_fn(
+        0, [], 0, [make_bir_slot(0, 6, .Local)], [5, 6, 6, 0, 0],
+        [make_bir_block(0, [
+            make_bir_inst(.StrConst { dst: 0, value: "hi" }),
+            make_bir_inst(.MakeStruct { dst: 1, struct_hash: 8, fields: [0] }),
+            make_slot_store_inst(0, 1),
+            make_owned_bir_inst(
+                .LoadPlace { dst: 2, place: fixture_place(0) },
+                .Read { dst: 2, access: .Root { at: fixture_place(0) }, loan: 0 },
+            ),
+            fixture_call(3, 1, []),
+            fixture_call(4, 7, [.ByValue { reg: 2, convention: .Read }]),
+        ], .Return { value: 4, origin: .None })],
+    )
+    fixture_set_reg_borrowed(mut f_str, 2, true)
+    let (ls, fps) = analyze_and_layout(m, f_str, .MayPark, plan)?
+    assert ls.slot_pinned[0] && fps.mode is .EagerFrame
+    assert ls.sites[0].active_loans.len() == 1
+    assert ls.sites[0].active_loans[0].0 == 2u32
+    assert ls.sites[0].active_loans[0].1 == .Slot { slot: 0u32 }
+
+    let f_take = f_str.clone()
+    fixture_set_reg_borrowed(mut f_take, 2, false)
+    f_take.blocks[0].insts[3] = make_owned_bir_inst(
+        .TakeSlot { dst: 2, slot: 0 },
+        .Take { dst: 2, access: .Root { at: fixture_place(0) } },
+    )
+    let (ltk, fptk) = analyze_and_layout(m, f_take, .MayPark, plan)?
+    assert !ltk.slot_pinned[0] && fptk.mode is .LazyFrame
+}
+
+test "All 7 TaskCapKind variants, ByValStr, @align(32/64/128), MovePtr, ParamInout, and B32" {
+    // 0=Unit, 1=u8, 2=u64, 3=str, 4=view str, 5=[u8], 6=view u64,
+    // 7=OptU64(def 10), 8=Align32(def 11), 9=Align64(def 12), 10=Align128(def 13),
+    // 11=Cell(14, interior_mut), 12=BigOwned(15, str+[u8;32]), 13=Handle(16, transparent u64)
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U8 }, .Scalar { scalar: .U64 }, .Str, .View { elem: 3 },
+         .Slice { elem: 1 }, .View { elem: 2 }, .Enum { def: 10 }, .Struct { def: 11 },
+         .Struct { def: 12 }, .Struct { def: 13 }, .Struct { def: 14 }, .Struct { def: 15 },
+         .Struct { def: 16 }, .Array { elem: 1, len: 32 }, .Array { elem: 1, len: 64 },
+         .Array { elem: 1, len: 128 }, .View { elem: 8 }, .View { elem: 12 }],
+        [fixture_callee_ref("app.w"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.use_vstr"), fixture_callee_ref("app.use_str"),
+         fixture_callee_ref("app.use_a32"), fixture_callee_ref("app.use_a64"),
+         fixture_callee_ref("app.use_a128"), fixture_callee_ref("app.use_big"),
+         fixture_callee_ref("app.use_u64"), fixture_callee_ref("app.use_h"),
+         fixture_layout_ref(10), fixture_layout_ref(11), fixture_layout_ref(12),
+         fixture_layout_ref(13), fixture_layout_ref(14), fixture_layout_ref(15),
+         fixture_layout_ref(16)],
+        [
+            fixture_struct(11, [fixture_field("b", 14)], 32, false, false, true),
+            fixture_struct(12, [fixture_field("b", 15)], 64, false, false, true),
+            fixture_struct(13, [fixture_field("b", 16)], 128, false, false, true),
+            fixture_struct(14, [fixture_field("v", 2)], 0, true, false, false),
+            fixture_struct(15, [fixture_field("s", 3), fixture_field("b", 14)]),
+            fixture_struct(
+                16, [fixture_field("raw", 2, true)], 0, false, false, true, .Transparent,
+            ),
+        ],
+        [compiler.BirEnumDef {
+            def: 10, group: [], repr: .Default, align: 0, linear: false, copy: true,
+            variants: [
+                compiler.BirVariantDef { name: "None", fields: [], field_ranges: [] },
+                compiler.BirVariantDef {
+                    name: "Some", fields: [fixture_field("v", 2)], field_ranges: [.None],
+                },
+            ],
+        }],
+        [fixture_stub_fn(1, [], 0), fixture_stub_fn(2, [(4, .Read)], 0),
+         fixture_stub_fn(3, [(3, .Read)], 0), fixture_stub_fn(4, [(8, .Read)], 0),
+         fixture_stub_fn(5, [(9, .Read)], 0), fixture_stub_fn(6, [(10, .Read)], 0),
+         fixture_stub_fn(7, [(12, .Read)], 0), fixture_stub_fn(8, [(2, .Read)], 0),
+         fixture_stub_fn(9, [(13, .Read)], 0)],
+    )
+    let plan = StacklessPlan { recoverable_unwind: true }
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    for nm in ["app.use_vstr", "app.use_str", "app.use_a32", "app.use_a64",
+               "app.use_a128", "app.use_big", "app.use_u64", "app.use_h"] {
+        plan.param_escape_by_id.insert(public_unit_id(nm), [.NoEscape])
+    }
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+
+    // 1. All 7 TaskCapKind variants + ByPtr(move_ptr).
+    let (f_all, _) = make_plain_bir_fn(
+        0,
+        [make_bir_param(0, 2, .Read), make_bir_param(1, 7, .Move), make_bir_param(2, 5, .Read),
+         make_bir_param(3, 6, .Read), make_bir_param(4, 3, .Read), make_bir_param(5, 8, .Read),
+         make_bir_param(6, 11, .Read), make_bir_param(7, 12, .Move)],
+        0,
+        [make_bir_slot(0, 2, .ParamValue), make_bir_slot(1, 7, .ParamSink),
+         make_bir_slot(2, 5, .ParamBorrow), make_bir_slot(3, 6, .ParamBorrow),
+         make_bir_slot(4, 3, .ParamBorrow), make_bir_slot(5, 8, .ParamBorrow),
+         make_bir_slot(6, 11, .ParamBorrow), make_bir_slot(7, 12, .ParamSink)],
+        [0], [make_bir_block(0, [fixture_const_unit(0)], .Return { value: 0, origin: .None })],
+    )
+    f_all.fork_role = .Worker { payload_ty: 0 }
+    let memo = compiler.abi_memo(m)
+    let (is_pkt, infos, _) = classify_function_params(m, mut memo, f_all, .None, .None, [])
+    assert is_pkt
+    assert infos[0].cap_class is .ByValScalar && infos[0].ephemeral is .None
+    assert infos[1].cap_class is .ByValCoerced && infos[1].ephemeral is .None
+    assert infos[2].cap_class is .ByValSlice && infos[2].ephemeral is .None
+    assert infos[3].cap_class is .ByValThinPtr && infos[3].ephemeral is .None
+    assert infos[4].cap_class is .ByValStr && infos[4].ephemeral is .Some(.ByValStr)
+    assert infos[5].cap_class is .ByValPlain { size: 32, align: 32, pkt_align: 16 }
+    assert infos[5].ephemeral is .Some(.ByValPlain { size: 32, align: 32, pkt_align: 16 })
+    assert infos[6].cap_class is .ByPtr { is_move_ptr: false } && infos[6].ephemeral is .None
+    assert infos[7].cap_class is .ByPtr { is_move_ptr: true }
+    assert infos[7].ephemeral is .Some(.AggregateByMovePtr)
+
+    // 2. ByValStr with pre-park view str -> EagerFrame borrowed 24 B, NO init_mask bit!
+    let (f_bvs, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 3, .Read)], 0, [make_bir_slot(0, 3, .ParamBorrow)], [4, 0, 0],
+        [make_bir_block(0, [
+            make_bir_inst(.LendPlace { dst: 0, place: fixture_place(0) }),
+            fixture_call(1, 1, []),
+            fixture_call(2, 2, [.ByValue { reg: 0, convention: .Read }]),
+        ], .Return { value: 2, origin: .None })],
+    )
+    f_bvs.fork_role = .Worker { payload_ty: 0 }
+    let (_, fp_bvs) = analyze_and_layout(m, f_bvs, .MayPark, plan)?
+    assert fp_bvs.mode is .EagerFrame && fp_bvs.eager_reason_pinned
+    assert fp_bvs.init_mask_words == 0u32
+    let bvs_fi = fp_bvs.slot_field(0) ?? 0u32
+    let bvs_f = fp_bvs.fields[bvs_fi.to_u64()]
+    assert bvs_f.pinned && bvs_f.borrowed && !bvs_f.owns_buf && bvs_f.copy_at_entry
+    assert bvs_f.size == 24u64 && bvs_f.align == 8u64 && bvs_f.init_bit is .None
+
+    // 3. ByValStr only read AFTER park -> LazyFrame, copied in park_k (not at entry).
+    let (f_bvs_late, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 3, .Read)], 0, [make_bir_slot(0, 3, .ParamBorrow)], [0, 0],
+        [make_bir_block(0, [
+            fixture_call(0, 1, []),
+            fixture_call(1, 3, [.ByPlace { place: fixture_place(0), convention: .Read }]),
+        ], .Return { value: 1, origin: .None })],
+    )
+    f_bvs_late.fork_role = .Worker { payload_ty: 0 }
+    let (_, fp_late) = analyze_and_layout(m, f_bvs_late, .MayPark, plan)?
+    assert fp_late.mode is .LazyFrame
+    let lf = fp_late.fields[(fp_late.slot_field(0) ?? 0u32).to_u64()]
+    assert !lf.pinned && !lf.copy_at_entry && lf.borrowed && lf.size == 24u64
+
+    // 4. ByValPlain @align(32), @align(64) (with u64 gap-fill), and @align(128) (direct 0xFFFF).
+    let (f_a32, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 8, .Read)], 0, [make_bir_slot(0, 8, .ParamBorrow)], [17, 0, 0],
+        [make_bir_block(0, [
+            make_bir_inst(.LendPlace { dst: 0, place: fixture_place(0) }),
+            fixture_call(1, 1, []),
+            fixture_call(2, 4, [.ByPlace { place: fixture_place(0), convention: .Read }]),
+        ], .Return { value: 2, origin: .None })],
+    )
+    let (_, fp_a32) = analyze_and_layout(m, f_a32, .MayPark, plan)?
+    assert fp_a32.mode is .EagerFrame && fp_a32.frame_align == 32u64
+    assert fp_a32.field_offset_of_slot(0) == .Some(32u64)
+    assert fp_a32.frame_size == 64u64 && fp_a32.slab_class == .Some(1u16)
+
+    let (f_a64, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 9, .Read), make_bir_param(1, 2, .Read)], 0,
+        [make_bir_slot(0, 9, .ParamBorrow), make_bir_slot(1, 2, .ParamValue)], [0, 0, 2, 0],
+        [make_bir_block(0, [
+            fixture_call(0, 1, []),
+            fixture_call(1, 5, [.ByPlace { place: fixture_place(0), convention: .Read }]),
+            make_slot_load_inst(2, 1),
+            fixture_call(3, 8, [.ByValue { reg: 2, convention: .Read }]),
+        ], .Return { value: 3, origin: .None })],
+    )
+    let (_, fp_a64) = analyze_and_layout(m, f_a64, .MayPark, plan)?
+    assert fp_a64.mode is .LazyFrame && fp_a64.frame_align == 64u64
+    assert fp_a64.field_offset_of_slot(1) == .Some(32u64)
+    assert fp_a64.field_offset_of_slot(0) == .Some(64u64)
+    assert fp_a64.frame_size == 128u64 && fp_a64.slab_class == .Some(3u16)
+
+    let (f_a128, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 10, .Read)], 0, [make_bir_slot(0, 10, .ParamBorrow)], [0, 0],
+        [make_bir_block(0, [
+            fixture_call(0, 1, []),
+            fixture_call(1, 6, [.ByPlace { place: fixture_place(0), convention: .Read }]),
+        ], .Return { value: 1, origin: .None })],
+    )
+    let (_, fp_a128) = analyze_and_layout(m, f_a128, .MayPark, plan)?
+    assert fp_a128.frame_align == 128u64 && fp_a128.slab_class is .None
+    assert fp_a128.slab_class_word() == FRAME_SLAB_DIRECT
+
+    // 5. AggregateByMovePtr in a NON-worker (`-> u64`) function: owned + init_mask bit!
+    let (f_mv, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 12, .Move)], 2, [make_bir_slot(0, 12, .ParamSink)], [18, 0, 0, 2],
+        [make_bir_block(0, [
+            make_bir_inst(.LendPlace { dst: 0, place: fixture_place(0) }),
+            fixture_call(1, 1, []),
+            fixture_call(2, 7, [.ByPlace { place: fixture_place(0), convention: .Read }]),
+            fixture_const_u64(3, 9),
+        ], .Return { value: 3, origin: .None })],
+    )
+    let (lmv, fp_mv) = analyze_and_layout(m, f_mv, .MayPark, plan)?
+    assert !lmv.is_task_packet_entry && fp_mv.mode is .EagerFrame
+    let mvf = fp_mv.fields[(fp_mv.slot_field(0) ?? 0u32).to_u64()]
+    assert !mvf.borrowed && mvf.owns_buf && mvf.copy_at_entry && mvf.init_bit == .Some(0u32)
+    assert fp_mv.init_mask_words == 1u32
+
+    // 6. ParamInout -> 8 B U64Addr, LazyFrame.
+    let (f_io, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 2, .Inout)], 2, [make_bir_slot(0, 2, .ParamInout)], [0, 2],
+        [make_bir_block(0, [
+            fixture_call(0, 1, []),
+            make_slot_load_inst(1, 0),
+        ], .Return { value: 1, origin: .None })],
+    )
+    let (_, fp_io) = analyze_and_layout(m, f_io, .MayPark, plan)?
+    assert fp_io.mode is .LazyFrame
+    let iof = fp_io.fields[(fp_io.slot_field(0) ?? 0u32).to_u64()]
+    assert iof.carrier is .U64Addr && iof.size == 8u64 && iof.borrowed
+
+    // 7. B32 transparent private-u64 handle keeps full 8 B (RawBytes) and matches struct_plan.
+    let plan32 = StacklessPlan { ptr_width: .B32 }
+    let _ = plan32.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    plan32.param_escape_by_id.insert(public_unit_id("app.use_h"), [.NoEscape])
+    plan32.param_addr_escape_by_id = plan32.param_escape_by_id.clone()
+    let (f_h, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 13, .Read)], 2, [make_bir_slot(0, 13, .ParamValue)], [0, 13, 0, 2],
+        [make_bir_block(0, [
+            fixture_call(0, 1, []),
+            make_slot_load_inst(1, 0),
+            fixture_call(2, 9, [.ByValue { reg: 1, convention: .Read }]),
+            fixture_const_u64(3, 1),
+        ], .Return { value: 3, origin: .None })],
+    )
+    let (_, fp_h) = analyze_and_layout(m, f_h, .MayPark, plan32)?
+    let hf = fp_h.fields[(fp_h.slot_field(0) ?? 0u32).to_u64()]
+    assert hf.size == 8u64 && hf.carrier is .RawBytes
+}
+
+test "init_mask (0/1/2 words), shared ret_area, and disjoint-lifetime slot coloring" {
+    // 0=Unit, 1=u8, 2=u64, 3=bool, 4=str, 5=[u8; 300], 6=Align64(def 10), 7=Lin(def 11)
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U8 }, .Scalar { scalar: .U64 }, .Bool, .Str,
+         .Array { elem: 1, len: 300 }, .Struct { def: 10 }, .Struct { def: 11 },
+         .Array { elem: 1, len: 64 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.ret_u64"), fixture_callee_ref("app.ret_a64"),
+         fixture_callee_ref("app.ret_bool"), fixture_callee_ref("app.ret_str"),
+         fixture_callee_ref("app.use_300"), fixture_callee_ref("app.use_u64"),
+         fixture_callee_ref("app.use_a64"), fixture_callee_ref("app.use_lin"),
+         fixture_layout_ref(10), fixture_layout_ref(11)],
+        [
+            fixture_struct(10, [fixture_field("b", 8)], 64, false, false, true),
+            fixture_struct(11, [fixture_field("fd", 2)], 0, false, true, false),
+        ], [],
+        [fixture_stub_fn(1, [], 0), fixture_stub_fn(2, [], 2), fixture_stub_fn(3, [], 6),
+         fixture_stub_fn(4, [], 3), fixture_stub_fn(5, [], 4), fixture_stub_fn(6, [(5, .Read)], 0),
+         fixture_stub_fn(7, [(2, .Read)], 0), fixture_stub_fn(8, [(6, .Read)], 0),
+         fixture_stub_fn(9, [(7, .Move)], 0)],
+    )
+    let plan = StacklessPlan {}
+    for nm in ["std.rt.task_suspend_now", "app.ret_u64", "app.ret_a64",
+               "app.ret_bool", "app.ret_str"] {
+        let _ = plan.may_park_ids.insert(public_unit_id(nm))
+    }
+    for nm in ["app.use_300", "app.use_u64", "app.use_a64", "app.use_lin"] {
+        plan.param_escape_by_id.insert(public_unit_id(nm), [.NoEscape])
+    }
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+
+    // 1. Shared ret_area: ZST=None, u64=Some, @align(64)=Some, discarded bool=None,
+    //    discarded owning str=Some + ret_drop_after_call!
+    let (f_ra, _) = make_plain_bir_fn(
+        0, [], 0, [], [0, 2, 0, 6, 0, 3, 4, 0],
+        [make_bir_block(0, [
+            fixture_call(0, 1, []),
+            fixture_call(1, 2, []),
+            fixture_call(2, 7, [.ByValue { reg: 1, convention: .Read }]),
+            fixture_call(3, 3, []),
+            fixture_call(4, 8, [.ByValue { reg: 3, convention: .Read }]),
+            fixture_call(5, 4, []),
+            fixture_call(6, 5, []),
+            fixture_const_unit(7),
+        ], .Return { value: 7, origin: .None })],
+    )
+    fixture_set_inst_dead(mut f_ra, 0, 6, [], [], .Some(6u32))
+    let (_, fp_ra) = analyze_and_layout(m, f_ra, .MayPark, plan)?
+    assert fp_ra.ret_area_size == 64u64 && fp_ra.ret_area_align == 64u64
+    assert fp_ra.ret_area_offset == .Some(64u64) && fp_ra.ret_area_owns_or_linear
+    assert fp_ra.sites[0].ret_off is .None
+    assert fp_ra.sites[1].ret_off == .Some(64u64)
+    assert fp_ra.sites[2].ret_off == .Some(64u64)
+    assert fp_ra.sites[3].ret_off is .None
+    assert fp_ra.sites[4].ret_off == .Some(64u64) && fp_ra.sites[4].ret_drop_after_call
+
+    // 2. Disjoint-lifetime coloring: two [u8; 300] locals share 1 bucket -> 336 B LazyFrame!
+    let (f_col, _) = make_plain_bir_fn(
+        0, [], 0, [make_bir_slot(0, 5, .Local), make_bir_slot(1, 5, .Local)],
+        [1, 5, 0, 0, 5, 0, 0],
+        [make_bir_block(0, [
+            fixture_const_u8(0, 0),
+            make_bir_inst(.MakeArrayRepeat { dst: 1, elem_ty: 1, len: 300, elem: 0 }),
+            make_slot_store_inst(0, 1),
+            fixture_call(2, 1, []),
+            fixture_call(3, 6, [.ByPlace { place: fixture_place(0), convention: .Read }]),
+            make_bir_inst(.MakeArrayRepeat { dst: 4, elem_ty: 1, len: 300, elem: 0 }),
+            make_slot_store_inst(1, 4),
+            fixture_call(5, 1, []),
+            fixture_call(6, 6, [.ByPlace { place: fixture_place(1), convention: .Read }]),
+        ], .Return { value: 6, origin: .None })],
+    )
+    let (_, fp_col) = analyze_and_layout(m, f_col, .MayPark, plan)?
+    assert fp_col.mode is .LazyFrame
+    assert fp_col.colored_reuses == 1u32
+    assert fp_col.field_offset_of_slot(0) == fp_col.field_offset_of_slot(1)
+    assert fp_col.frame_size <= 512u64
+
+    // 3. Disjoint owned/linear and address-taken slots NEVER share a bucket.
+    let (f_lin, _) = make_plain_bir_fn(
+        0, [], 0, [make_bir_slot(0, 7, .Local), make_bir_slot(1, 7, .Local),
+                   make_bir_slot(2, 2, .Local), make_bir_slot(3, 2, .Local)],
+        [2, 7, 0, 7, 0, 7, 0, 7, 0, 2, 0, 2, 0, 2],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 1),
+            make_bir_inst(.MakeStruct { dst: 1, struct_hash: 11, fields: [0] }),
+            make_slot_store_inst(0, 1),
+            make_slot_store_inst(2, 0),
+            make_bir_inst(.AtomicAddr { dst: 9, place: fixture_place(2) }),
+            fixture_call(10, 7, [.ByValue { reg: 9, convention: .Read }]),
+            fixture_call(2, 1, []),
+            make_bir_inst(.TakeSlot { dst: 3, slot: 0 }),
+            fixture_call(4, 9, [.ByValue { reg: 3, convention: .Move }]),
+            make_slot_load_inst(11, 2),
+            fixture_call(12, 7, [.ByValue { reg: 11, convention: .Read }]),
+            make_bir_inst(.MakeStruct { dst: 5, struct_hash: 11, fields: [0] }),
+            make_slot_store_inst(1, 5),
+            make_slot_store_inst(3, 0),
+            fixture_call(6, 1, []),
+            make_bir_inst(.TakeSlot { dst: 7, slot: 1 }),
+            fixture_call(8, 9, [.ByValue { reg: 7, convention: .Move }]),
+            make_slot_load_inst(13, 3),
+        ], .Return { value: 8, origin: .None })],
+    )
+    let (_, fp_lin) = analyze_and_layout(m, f_lin, .MayPark, plan)?
+    assert fp_lin.field_offset_of_slot(0) != fp_lin.field_offset_of_slot(1)
+    assert fp_lin.field_offset_of_slot(2) != fp_lin.field_offset_of_slot(3)
+    assert fp_lin.init_mask_words == 0u32
+
+    // 4. `init_mask`: 0 B in Program, 1 word for 64 owned, 2 words for 65 owned in cdylib.
+    for count in [64u64, 65u64] {
+        let slots: Vec<compiler.BirSlot> = []
+        let rts: Vec<u32> = [4u32, 0u32]
+        let insts: Vec<compiler.BirInst> = [make_bir_inst(.StrConst { dst: 0, value: "x" })]
+        for i in 0..count {
+            slots.push(make_bir_slot(i.to_u32(), 4, .Local))
+            insts.push(make_slot_store_inst(i.to_u32(), 0))
+        }
+        insts.push(fixture_call(1, 1, []))
+        let (fm, _) = make_plain_bir_fn(
+            0, [], 0, slots, rts, [make_bir_block(0, insts, .Return { value: 1, origin: .None })],
+        )
+        fixture_set_reg_borrowed(mut fm, 0u32, true)
+        let (_, fp_prog) = analyze_and_layout(m, fm, .MayPark, plan)?
+        assert fp_prog.init_mask_words == 0u32 && fp_prog.init_mask_offset is .None
+        let (_, fp_lib) = analyze_and_layout(
+            m, fm, .MayPark, plan, LivenessContext {},
+            FrameLayoutOptions { recoverable_unwind: .Some(true) },
+        )?
+        let want_words: u32 = if count == 64u64 { 1u32 } else { 2u32 }
+        assert fp_lib.owned_field_count == count.to_u32()
+        assert fp_lib.init_mask_words == want_words
+        assert fp_lib.init_mask_offset == .Some(32u64)
+        assert fp_lib.needs_cleanup_flag
+    }
+}
+
+test "Per-scope cap_hd_s, 16 B task-packet hoist, tail-elision negatives, and 8191 B weight 2" {
+    // 0=Unit, 1=u8, 2=u64, 3=str, 4=ScopeFrame(def 10), 5=Align16(def 11), 6=Closure()->()
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U8 }, .Scalar { scalar: .U64 }, .Str,
+         .Struct { def: 10 }, .Struct { def: 11 }, .Closure { params: [], ret: 0 },
+         .Array { elem: 1, len: 16 }, .Bool, .Tuple { items: [2, 2, 2, 2] }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("std.tasks.Tasks.scope_exit"), fixture_callee_ref("app.fork_sink"),
+         fixture_callee_ref("app.worker"), fixture_callee_ref("app.park_u64"),
+         fixture_callee_ref("app.park_hof"), fixture_callee_ref("app.d7"),
+         fixture_callee_ref("app.d8"), fixture_callee_ref("app.d9"),
+         fixture_layout_ref(10), fixture_layout_ref(11)],
+        [
+            fixture_struct(10, [fixture_field("v", 2)], 0, true),
+            fixture_struct(11, [fixture_field("b", 7)], 16, false, false, true),
+        ], [],
+        [
+            fixture_stub_fn(1, [], 0),
+            fixture_stub_fn(2, [(4, .Read)], 0),
+            fixture_stub_fn(3, [(4, .Read), (6, .Read)], 2, .Sink),
+            fixture_stub_fn(4, [(2, .Read), (5, .Read), (3, .Read)], 0, .Worker { payload_ty: 0 }),
+            fixture_stub_fn(5, [], 2),
+            fixture_stub_fn(6, [(6, .Read)], 0),
+        ],
+    )
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    let _ = plan.may_park_ids.insert(public_unit_id("std.tasks.Tasks.scope_exit"))
+    let _ = plan.may_park_ids.insert(public_unit_id("app.park_u64"))
+    let _ = plan.may_park_ids.insert(public_unit_id("app.park_hof"))
+    plan.param_escape_by_id.insert(public_unit_id("std.tasks.Tasks.scope_exit"), [.NoEscape])
+    plan.param_escape_by_id.insert(public_unit_id("app.fork_sink"), [.ToGlobal, .ToGlobal])
+    plan.param_escape_by_id.insert(public_unit_id("app.park_hof"), [.NoEscape])
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+
+    // 1. Two distinct scopes + 16 B-aligned hoisted task packet.
+    let (f_sc, _) = make_plain_bir_fn(
+        0, [], 0,
+        [make_bir_slot(0, 4, .Local), make_bir_slot(1, 4, .Local), make_bir_slot(2, 5, .Local)],
+        [2, 4, 1, 7, 5, 3, 6, 2, 0, 0, 9, 2, 2],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 0),
+            make_bir_inst(.MakeStruct { dst: 1, struct_hash: 10, fields: [0] }),
+            make_slot_store_inst(0, 1),
+            make_slot_store_inst(1, 1),
+            fixture_const_u8(2, 0),
+            make_bir_inst(.MakeArrayRepeat { dst: 3, elem_ty: 1, len: 16, elem: 2 }),
+            make_bir_inst(.MakeStruct { dst: 4, struct_hash: 11, fields: [3] }),
+            make_slot_store_inst(2, 4),
+            make_bir_inst(.StrConst { dst: 5, value: "msg" }),
+            make_bir_inst(.Fork { step: .Open {
+                dst: 10, payload_ty: 0, token: 0, cleanup: .None,
+            } }),
+            make_bir_inst(.ExtractField { dst: 11, base_ty: 9, base: 10, field_idx: 0 }),
+            make_bir_inst(.MakeStackFn {
+                dst: 6, code: 4,
+                captures: [
+                    .ByValue { reg: 11, convention: .Read },
+                    .ByPlace { place: fixture_place(2), convention: .Read },
+                    .ByValue { reg: 5, convention: .Read },
+                ],
+            }),
+            fixture_call(7, 3, [
+                .ByPlace { place: fixture_place(0), convention: .Read },
+                .ByValue { reg: 6, convention: .Read },
+            ]),
+            make_bir_inst(.Fork { step: .Seal {
+                dst: 12, payload_ty: 0, raw_task: 7, ticket: 10,
+            } }),
+            fixture_call(8, 2, [.ByPlace { place: fixture_place(0), convention: .Read }]),
+            fixture_call(9, 2, [.ByPlace { place: fixture_place(1), convention: .Read }]),
+        ], .Return { value: 9, origin: .None })],
+    )
+    let (lsc, fpsc) = analyze_and_layout(m, f_sc, .MayPark, plan)?
+    assert fpsc.mode is .EagerFrame && fpsc.needs_cleanup_flag
+    let off0 = fpsc.scope_cap_offset(0)
+    let off1 = fpsc.scope_cap_offset(1)
+    assert off0 is .Some && off1 is .Some && off0 != off1
+    assert lsc.scopes[0].has_owned_captures
+    let found_env = for fld in fpsc.fields {
+        if fld.kind is .ClosureEnv { is_task_packet: true, env_offset_in_field, pay_size, .. } {
+            assert env_offset_in_field == 16u64
+            assert fld.align == 16u64
+            assert fld.size == 16u64 + pay_size
+            break true
+        }
+    } else { false }
+    assert found_env && stack_fn_cap_offset(fpsc, 0, 0) is .Some
+    assert lsc.sites[0].fork_phase.span is .Sealed
+
+    // 2. Tail-park elision: rule (g) forbids `std.rt.task_suspend_now`, plus InterruptTake,
+    //    live owning slot, and non-empty `dead_uses`.
+    let (f_leaf, _) = make_plain_bir_fn(
+        0, [], 0, [], [0],
+        [make_bir_block(0, [fixture_call(0, 1, [])], .Return { value: 0, origin: .None })],
+    )
+    let (_, fp_leaf) = analyze_and_layout(m, f_leaf, .MayPark, plan)?
+    assert !fp_leaf.sites[0].tail_elide_eligible && fp_leaf.needs_frame
+
+    let (f_intr, _) = make_plain_bir_fn(
+        0, [], 2, [], [2, 8],
+        [make_bir_block(0, [
+            fixture_call(0, 5, []),
+            make_bir_inst(.InterruptTake { dst: 1 }),
+        ], .Return { value: 0, origin: .None })],
+    )
+    let (_, fp_intr) = analyze_and_layout(m, f_intr, .MayPark, plan)?
+    assert !fp_intr.sites[0].tail_elide_eligible
+
+    let (f_own_live, _) = make_plain_bir_fn(
+        0, [], 2, [make_bir_slot(0, 3, .Local)], [3, 2],
+        [make_bir_block(0, [
+            make_bir_inst(.StrConst { dst: 0, value: "keep" }),
+            make_slot_store_inst(0, 0),
+            fixture_call(1, 5, []),
+        ], .Return { value: 1, origin: .None })],
+    )
+    let (_, fp_ol) = analyze_and_layout(m, f_own_live, .MayPark, plan)?
+    assert !fp_ol.sites[0].tail_elide_eligible
+
+    // 3. Exact 8,191 B recursive-SCC activation gets weight 2 (not 1!) and needs_entry_shim.
+    let self_id = public_unit_id("app.f")
+    let _ = plan.recursive_may_park_ids.insert(self_id)
+    let (f_rec, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 2, .Read)], 2, [make_bir_slot(0, 2, .ParamValue)], [2, 2],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            fixture_call(1, 5, []),
+        ], .Return { value: 1, origin: .None })],
+    )
+    let ctx_rec = LivenessContext { self_id: .Some(self_id) }
+    let (_, fp_base) = analyze_and_layout(m, f_rec, .MayPark, plan, ctx_rec)?
+    assert fp_base.needs_frame && fp_base.is_recursive_scc
+    assert fp_base.slot_field(0) is .Some
+    let pad = 8191u64 - fp_base.physical_frame_bytes
+    let (_, fp_8191) = analyze_and_layout(
+        m, f_rec, .MayPark, plan, ctx_rec, FrameLayoutOptions { extra_stack_bytes: pad },
+    )?
+    assert fp_8191.physical_frame_bytes == 8191u64
+    assert fp_8191.depth_weight == 2u64
+    assert fp_8191.needs_entry_shim
+}
+
+test "ParamInout whole-slot store after park keeps caller pointer live" {
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U64 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now")],
+        [], [], [fixture_stub_fn(1, [], 0)],
+    )
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+
+    // fn f(mut x: u64) { park(); x = 42 } (no post-park load!).
+    let (f_io, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Inout)], 0, [make_bir_slot(0, 1, .ParamInout)], [0, 1, 0],
+        [make_bir_block(0, [
+            fixture_call(0, 1, []),
+            fixture_const_u64(1, 42),
+            make_slot_store_inst(0, 1),
+            fixture_const_unit(2),
+        ], .Return { value: 2, origin: .None })],
+    )
+    let (lio, fpio) = analyze_and_layout(m, f_io, .MayPark, plan)?
+    assert lio.sites[0].live_slots == [0u32]
+    assert fpio.mode is .LazyFrame
+    assert fpio.slot_placements[0] is .Spilled
+    let iof = fpio.fields[(fpio.slot_field(0) ?? 0u32).to_u64()]
+    assert iof.carrier is .U64Addr && iof.size == 8u64 && iof.borrowed
+
+    // Plain Local whole-slot store after park still kills the pre-park value.
+    let (f_loc, _) = make_plain_bir_fn(
+        0, [], 1, [make_bir_slot(0, 1, .Local)], [1, 0, 1, 1],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 1),
+            make_slot_store_inst(0, 0),
+            fixture_call(1, 1, []),
+            fixture_const_u64(2, 42),
+            make_slot_store_inst(0, 2),
+            make_slot_load_inst(3, 0),
+        ], .Return { value: 3, origin: .None })],
+    )
+    let (lloc, fploc) = analyze_and_layout(m, f_loc, .MayPark, plan)?
+    assert lloc.sites[0].live_slots.len() == 0
+    assert fploc.slot_placements[0] is .StackOnly
+}

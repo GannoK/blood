@@ -1,0 +1,1158 @@
+/// Tests for emit wiring: fail-closed capability gates (`caps.blood`), canonical `plan_digest`
+/// folding in shard row stamps and `held` stamp-cache reuse,
+/// `std_archive` cross-`cap_mask` / `MayPark` blocking, `UnitInput`/`UnitCallee.may_park` wiring,
+/// and end-to-end Phase 1 + Phase 2 direct-bucket emission (including cached `ParkScan` reuse,
+/// pruned `@inline` wrapper omission, and `StacklessRtSyms` liveness without `prog.rt_by_name`).
+namespace blood.emit
+
+priv fn stamp_test_rt_syms() -> blood.link.StacklessRtSyms {
+    blood.link.StacklessRtSyms {
+        task_suspend_now: public_unit_id("std.rt.task_suspend_now"),
+        frame_alloc: public_unit_id("std.rt.frame_alloc"),
+        frame_free: public_unit_id("std.rt.frame_free"),
+        frame_cap_push: public_unit_id("std.rt.frame_cap_push"),
+        frame_cap_mark_init: public_unit_id("std.rt.frame_cap_mark_init"),
+        frame_cap_drain: public_unit_id("std.rt.frame_cap_drain"),
+        frame_cap_drain_abort: .Some(public_unit_id("std.rt.frame_cap_drain_abort")),
+        cap_free: public_unit_id("std.rt.cap_free"),
+        task_resume_entry: public_unit_id("std.rt.task_resume_entry"),
+        task_bounce_now: public_unit_id("std.rt.task_bounce_now"),
+        task_pin_enter: public_unit_id("std.rt.task_pin_enter"),
+        task_pin_leave: public_unit_id("std.rt.task_pin_leave"),
+        stackless_compiler_cap: public_unit_id("std.rt.stackless_compiler_cap"),
+    }
+}
+
+priv fn stamp_test_base_plan(target: str, cap_mask: u32) -> StacklessPlan {
+    let rt = stamp_test_rt_syms()
+    let cap_id = rt.stackless_compiler_cap
+    StacklessPlan {
+        target: target.clone(),
+        ptr_width: .B64,
+        recoverable_unwind: false,
+        cap_mask,
+        cap_fn_id: .Some(cap_id),
+        stackless_rt: .Some(rt),
+    }
+}
+
+priv fn stamp_test_set_digest(
+    mut plan: StacklessPlan,
+    id: blood.link.UnitId,
+    move up: UnitLoweringPlan,
+) fails { EmitFault } {
+    plan.unit_plans.insert(id, move up)
+    match unit_lowering_plan_digest(id, plan)? {
+        .Some(d) => plan.plan_digest_by_id.insert(id, d)
+        .None => { let _ = plan.plan_digest_by_id.remove(id) }
+    }
+}
+
+priv fn stamp_test_table_with_plan(
+    target: str,
+    emitter: compiler.UnitEmitterId,
+    plan: Option<StacklessPlan>,
+) -> EmitFrozenTable {
+    let table = sat_empty_table(target, emitter)
+    table.stackless = plan.clone()
+    table
+}
+
+priv fn stamp_test_unit_callee(
+    id: blood.link.UnitId,
+    nocapture: bool,
+    memory: compiler.FnMemory,
+    willreturn: bool,
+) -> blood.link.CalleeAbi {
+    blood.link.CalleeAbi {
+        id,
+        params: [],
+        return_type: 0,
+        caller_site: false,
+        fork_role: .Ordinary,
+        body_nocapture: nocapture,
+        cold: false,
+        memory,
+        willreturn,
+        types: [.Unit],
+        defs: [],
+    }
+}
+
+/// Builds a minimal bundle with `app.main` calling `@inline` `app.wrap` (-> `task_suspend_now`)
+/// and pure `app.pure`, plus all mandatory `StacklessRtSyms` stubs. When `keep_rt_map` is `false`,
+/// clears `prog.rt_by_name` to mirror `close.blood`'s conditional rooting.
+priv fn stamp_test_wired_bundle(
+    target: str,
+    keep_rt_map: bool,
+) -> blood.query.ClosedBundle fails { std.Malformed } {
+    let h_main = public_symbol_content("app.main")
+    let h_wrap = public_symbol_content("app.wrap")
+    let h_pure = public_symbol_content("app.pure")
+    let h_leaf = public_symbol_content("std.rt.task_suspend_now")
+
+    let (f_leaf, fr_leaf) = make_noop_bir_fn()
+    f_leaf.inline_never = true
+    let (f_pure, fr_pure) = make_noop_bir_fn()
+    let (f_wrap, fr_wrap) = make_call_first_ref_fn()
+    f_wrap.inline_hint = true
+    let (f_main, fr_main) = make_plain_bir_fn(
+        0, [], 0, [], [0, 0],
+        [make_bir_block(
+            0,
+            [
+                make_bir_inst(.Call { dst: 0, callee: 1, args: [] }),
+                make_bir_inst(.Call { dst: 1, callee: 2, args: [] }),
+            ],
+            .Return { value: 1, origin: .None },
+        )],
+    )
+    let u_main = make_stackless_final_unit(
+        "app.main", [.Unit], [h_main, h_wrap, h_pure], f_main, fr_main,
+    )?
+    let u_wrap = make_stackless_final_unit(
+        "app.wrap", [.Unit], [h_wrap, h_leaf], f_wrap, fr_wrap,
+    )?
+    let u_pure = make_stackless_final_unit("app.pure", [.Unit], [h_pure], f_pure, fr_pure)?
+    let u_leaf = make_stackless_final_unit(
+        "std.rt.task_suspend_now", [.Unit], [h_leaf], f_leaf, fr_leaf,
+    )?
+    let prog = make_stackless_bundle(target, 0, [u_main, u_wrap, u_pure, u_leaf])
+    append_stackless_rt_stubs(mut prog, true)?
+    if !keep_rt_map {
+        prog.rt_by_name = Map.new()
+    }
+    prog
+}
+
+priv fn stamp_test_find_row_hash(
+    rows: [CachedFnRow],
+    id: blood.link.UnitId,
+) -> Option<blood.Hash> {
+    for r in rows {
+        if r.unit_id == id { return .Some(r.uhash) }
+    }
+    .None
+}
+
+priv fn stamp_test_has_fn_unit(
+    inp: DirectEmitInput,
+    id: blood.link.UnitId,
+) -> bool {
+    for fu in inp.fn_units.values_view() {
+        if fu.id == id { return true }
+    }
+    false
+}
+
+priv fn stamp_test_find_fn_unit(
+    inp: DirectEmitInput,
+    id: blood.link.UnitId,
+) -> Option<DirectFnUnit> {
+    for fu in inp.fn_units.values_view() {
+        if fu.id == id { return .Some(fu.clone()) }
+    }
+    .None
+}
+
+test "caps: only LLVM Program is active and stackless_cap_mask_with fails closed per matrix" {
+    assert ENABLE_CAP_LLVM
+    assert !ENABLE_CAP_DEVASM
+    assert !ENABLE_CAP_CDYLIB
+    assert !ENABLE_CAP_WASM
+
+    let targets: [compiler.LlvmTarget; 9] = [
+        .Aarch64MacOs, .X86_64MacOs, .X86_64Linux, .Aarch64Linux,
+        .X86_64Windows, .Aarch64Windows, .Wasm32Unknown, .Wasm32Wasi, .Aarch64Ios,
+    ]
+    let modes: [compiler.RtMode; 5] = [.Program, .Library, .HostExport, .Shared, .Resident]
+    let backends: [StacklessBackend; 3] = [.Llvm, .DevAsm, .Comptime]
+    for b in backends {
+        for t in targets {
+            for m in modes {
+                let want = if b is .Llvm && m is .Program && stackless_target_is_native_desktop(t) {
+                    STACKLESS_CAP_LLVM
+                } else {
+                    0u32
+                }
+                assert stackless_cap_mask_for(b, t, m) == want
+            }
+        }
+    }
+
+    let llvm_only = StacklessCapGates { llvm: true }
+    for t in [
+        compiler.LlvmTarget.Aarch64MacOs, .X86_64MacOs, .X86_64Linux,
+        .Aarch64Linux, .X86_64Windows, .Aarch64Windows,
+    ] {
+        assert stackless_cap_mask_with(.Llvm, t, .Program, llvm_only) == STACKLESS_CAP_LLVM
+        assert stackless_cap_mask_with(.Llvm, t, .Library, llvm_only) == 0u32
+        assert stackless_cap_mask_with(.Llvm, t, .HostExport, llvm_only) == 0u32
+        assert stackless_cap_mask_with(.Llvm, t, .Shared, llvm_only) == 0u32
+        assert stackless_cap_mask_with(.Llvm, t, .Resident, llvm_only) == 0u32
+        assert stackless_cap_mask_with(.DevAsm, t, .Program, llvm_only) == 0u32
+        assert stackless_cap_mask_with(.Comptime, t, .Program, llvm_only) == 0u32
+    }
+    assert stackless_cap_mask_with(.Llvm, .Wasm32Unknown, .Program, llvm_only) == 0u32
+    assert stackless_cap_mask_with(.Llvm, .Wasm32Wasi, .Program, llvm_only) == 0u32
+    assert stackless_cap_mask_with(.Llvm, .Aarch64Ios, .Program, llvm_only) == 0u32
+
+    let all_on = StacklessCapGates { llvm: true, devasm: true, cdylib: true, wasm: true }
+    let want_cdylib = STACKLESS_CAP_LLVM | STACKLESS_CAP_CDYLIB
+    assert stackless_cap_mask_with(.Llvm, .X86_64Linux, .Library, all_on) == want_cdylib
+    assert stackless_cap_mask_with(.Llvm, .Aarch64MacOs, .HostExport, all_on) == want_cdylib
+    assert stackless_cap_mask_with(.Llvm, .X86_64Linux, .Shared, all_on) == 0u32
+    assert stackless_cap_mask_with(.Llvm, .X86_64Linux, .Resident, all_on) == 0u32
+    assert stackless_cap_mask_with(.DevAsm, .Aarch64MacOs, .Program, all_on) == STACKLESS_CAP_DEVASM
+    assert stackless_cap_mask_with(.DevAsm, .Aarch64MacOs, .Library, all_on) == 0u32
+    assert stackless_cap_mask_with(.DevAsm, .Wasm32Wasi, .Program, all_on) == 0u32
+    assert stackless_cap_mask_with(.Llvm, .Wasm32Unknown, .Program, all_on) == STACKLESS_CAP_WASM
+    assert stackless_cap_mask_with(.Llvm, .Wasm32Wasi, .Program, all_on) == STACKLESS_CAP_WASM
+    assert stackless_cap_mask_with(.Llvm, .Wasm32Wasi, .Library, all_on) == 0u32
+    assert stackless_cap_mask_with(.Comptime, .Aarch64MacOs, .Program, all_on) == 0u32
+
+    // cdylib alone without llvm stays fail-closed.
+    let cdylib_only = StacklessCapGates { cdylib: true }
+    assert stackless_cap_mask_with(.Llvm, .X86_64Linux, .Library, cdylib_only) == 0u32
+}
+
+test "cache stamps: pure Class 1 identity and indirect-site-only flip misses held cache" {
+    let target = "x86_64-unknown-linux-gnu"
+    let em = sat_emitter(701u64, "")?
+    let (_, u_pure, _) = sat_fn_unit("app.pure_class1", 10u64, false)?
+    let (_, u_ind, _) = sat_fn_unit("app.indirect_caller", 11u64, false)?
+    let (_, u_other, _) = sat_fn_unit("app.other_park", 12u64, false)?
+    // Neither `u_pure` nor `u_ind` has any `fu.refs`, so `dirty` is always empty across flips.
+    let units: Vec<DirectFnUnit> = [u_pure.clone(), u_ind.clone()]
+
+    let t_none = stamp_test_table_with_plan(target, em, .None)
+    let dep_none = emit_shard_dep_index(t_none)
+    let (s_none, saved_none) = emit_plan_stamps_resolve(
+        dep_none, t_none, units.view_of(), 1u64, .None,
+    )
+    let .Some(cs0) = saved_none else {
+        assert false
+        return
+    }
+
+    // Active plan where an unrelated unit parks and `u_ind`'s indirect site is still Sync.
+    let p_sync = stamp_test_base_plan(target, STACKLESS_CAP_LLVM)
+    let _ = p_sync.may_park_ids.insert(u_other.id)
+    stamp_test_set_digest(mut p_sync, u_other.id, UnitLoweringPlan { self_mode: .MayPark })?
+    stamp_test_set_digest(mut p_sync, u_pure.id, UnitLoweringPlan {})?
+    stamp_test_set_digest(mut p_sync, u_ind.id, UnitLoweringPlan {
+        sites: [PlanSite {
+            bb_id: 0, inst_idx: 2, indirect_sig_hash: 0xABCD, indirect_may_park: false,
+        }],
+    })?
+    assert !p_sync.plan_digest_by_id.contains(u_pure.id)
+    assert !p_sync.plan_digest_by_id.contains(u_ind.id)
+    assert p_sync.plan_digest_by_id.contains(u_other.id)
+
+    let t_sync = stamp_test_table_with_plan(target, em, .Some(p_sync.clone()))
+    let dep_sync = emit_shard_dep_index(t_sync)
+    let (s_sync, saved_sync) = emit_plan_stamps_resolve(
+        dep_sync, t_sync, units.view_of(), 1u64, .Some(cs0.clone()),
+    )
+    assert s_sync[0] == s_none[0]
+    assert s_sync[1] == s_none[1]
+    assert saved_sync is .None
+
+    let nc = emit_refs_cache()
+    assert emit_row_stamp(dep_sync, u_pure.id, u_pure.unit.hash, u_pure.refs, mut nc) == s_none[0]
+    assert emit_row_stamp_for(dep_sync, u_pure, mut nc) == s_none[0]
+    assert std_archive_unit_stamp(dep_sync, u_pure, mut nc)
+        == std_archive_unit_stamp(dep_none, u_pure, mut nc)
+
+    // Flip ONLY `indirect_may_park` on `u_ind` (unchanged body, empty refs, empty dirty set).
+    let p_flip = p_sync.clone()
+    stamp_test_set_digest(mut p_flip, u_ind.id, UnitLoweringPlan {
+        sites: [PlanSite {
+            bb_id: 0, inst_idx: 2, indirect_sig_hash: 0xABCD, indirect_may_park: true,
+        }],
+    })?
+    assert p_flip.plan_digest_by_id.contains(u_ind.id)
+    let t_flip = stamp_test_table_with_plan(target, em, .Some(p_flip))
+    let dep_flip = emit_shard_dep_index(t_flip)
+
+    // Direct `emit_row_stamp_span` check with empty `dirty` must report `missed == true`.
+    let held = Map.new<blood.link.UnitId, (blood.Hash, blood.Hash)>()
+    for (id, rh, rd) in cs0.rows { held.insert(id, (rh, rd)) }
+    let (span_stamps, _, span_missed) = emit_row_stamp_span(
+        dep_flip, units.view_of(), held, Set.new(), true,
+        ChunkSpan { worker: 0u32, start: 0u32, end: 2u32 },
+    )
+    assert span_missed
+    assert span_stamps[0] == s_none[0]
+    assert span_stamps[1] != s_none[1]
+    assert span_stamps[1] == emit_row_stamp(dep_flip, u_ind.id, u_ind.unit.hash, u_ind.refs, mut nc)
+
+    // Full `emit_plan_stamps_resolve` must re-save on flip, hit on repeat, and miss on revert.
+    let (s_flip, saved_flip) = emit_plan_stamps_resolve(
+        dep_flip, t_flip, units.view_of(), 1u64, .Some(cs0),
+    )
+    let .Some(cs1) = saved_flip else {
+        assert false
+        return
+    }
+    assert s_flip[0] == s_none[0]
+    assert s_flip[1] == span_stamps[1]
+
+    let (s_hit, saved_hit) = emit_plan_stamps_resolve(
+        dep_flip, t_flip, units.view_of(), 1u64, .Some(cs1.clone()),
+    )
+    assert s_hit[1] == s_flip[1]
+    assert saved_hit is .None
+
+    let (s_rev, saved_rev) = emit_plan_stamps_resolve(
+        dep_sync, t_sync, units.view_of(), 1u64, .Some(cs1),
+    )
+    assert saved_rev is .Some
+    assert s_rev[0] == s_none[0]
+    assert s_rev[1] == s_none[1]
+}
+
+test "cache stamps: addr_taken HOF, ParamEscape, cap_mask, unwind, and impure callee flips" {
+    let target = "aarch64-apple-darwin"
+    let em = sat_emitter(702u64, "")?
+    let (_, u_hof, _) = sat_fn_unit("std.sync.with_lock", 20u64, false)?
+    let (_, u_cap, _) = sat_fn_unit("std.rt.stackless_compiler_cap", 21u64, false)?
+    let (_, u_mp, _) = sat_fn_unit("app.parker", 22u64, false)?
+    let (_, u_callee, _) = sat_fn_unit("app.impure_callee", 23u64, false)?
+    let (_, u_ref_caller, _) = sat_fn_unit("app.ref_caller", 24u64, false)?
+    u_ref_caller.refs = [.Some(.Unit { id: u_callee.id })]
+    let nc = emit_refs_cache()
+
+    let dep_none = emit_shard_dep_index(stamp_test_table_with_plan(target, em, .None))
+
+    // 1. addr_taken HOF flip: Sync-cb base -> Case A addr-taken HOF.
+    let p_hof0 = stamp_test_base_plan(target, STACKLESS_CAP_LLVM)
+    stamp_test_set_digest(mut p_hof0, u_hof.id, UnitLoweringPlan { is_addr_taken_hof: false })?
+    let p_hof1 = stamp_test_base_plan(target, STACKLESS_CAP_LLVM)
+    let _ = p_hof1.addr_taken_hof_ids.insert(u_hof.id)
+    let _ = p_hof1.may_park_ids.insert(u_hof.id)
+    let _ = p_hof1.res_cb_ids.insert(u_hof.id)
+    stamp_test_set_digest(mut p_hof1, u_hof.id, UnitLoweringPlan {
+        self_mode: .MayParkResCb, is_addr_taken_hof: true,
+    })?
+    let d_hof0 = emit_shard_dep_index(stamp_test_table_with_plan(target, em, .Some(p_hof0)))
+    let d_hof1 = emit_shard_dep_index(stamp_test_table_with_plan(target, em, .Some(p_hof1)))
+    assert emit_row_stamp_for(d_hof0, u_hof, mut nc) == emit_row_stamp_for(dep_none, u_hof, mut nc)
+    assert emit_row_stamp_for(d_hof1, u_hof, mut nc) != emit_row_stamp_for(d_hof0, u_hof, mut nc)
+    assert std_archive_unit_stamp(d_hof1, u_hof, mut nc)
+        != std_archive_unit_stamp(d_hof0, u_hof, mut nc)
+
+    // 2. cap_mask flip on std.rt.stackless_compiler_cap: 0 matches None; LLVM != DEVASM != 0.
+    let p_c0 = stamp_test_base_plan(target, 0u32)
+    stamp_test_set_digest(mut p_c0, u_cap.id, UnitLoweringPlan { is_cap_fn: true })?
+    let p_c1 = stamp_test_base_plan(target, STACKLESS_CAP_LLVM)
+    stamp_test_set_digest(mut p_c1, u_cap.id, UnitLoweringPlan { is_cap_fn: true })?
+    let p_c2 = stamp_test_base_plan(target, STACKLESS_CAP_DEVASM)
+    stamp_test_set_digest(mut p_c2, u_cap.id, UnitLoweringPlan { is_cap_fn: true })?
+    let sc_none = emit_row_stamp_for(dep_none, u_cap, mut nc)
+    let sc_0 = emit_row_stamp_for(
+        emit_shard_dep_index(stamp_test_table_with_plan(target, em, .Some(p_c0))), u_cap, mut nc,
+    )
+    let sc_1 = emit_row_stamp_for(
+        emit_shard_dep_index(stamp_test_table_with_plan(target, em, .Some(p_c1))), u_cap, mut nc,
+    )
+    let sc_2 = emit_row_stamp_for(
+        emit_shard_dep_index(stamp_test_table_with_plan(target, em, .Some(p_c2))), u_cap, mut nc,
+    )
+    assert sc_0 == sc_none
+    assert sc_1 != sc_0 && sc_2 != sc_0 && sc_1 != sc_2
+
+    // 3. Callee ParamEscape flip and recoverable_unwind flip on a MayPark unit.
+    let p_esc0 = stamp_test_base_plan(target, STACKLESS_CAP_LLVM)
+    let _ = p_esc0.may_park_ids.insert(u_mp.id)
+    stamp_test_set_digest(mut p_esc0, u_mp.id, UnitLoweringPlan {
+        self_mode: .MayPark,
+        sites: [PlanSite {
+            bb_id: 0, inst_idx: 0, site_kind: .Sync,
+            callee_param_escape_digest: .Some(param_escape_digest([.NoEscape])),
+        }],
+    })?
+    let p_esc1 = stamp_test_base_plan(target, STACKLESS_CAP_LLVM)
+    let _ = p_esc1.may_park_ids.insert(u_mp.id)
+    stamp_test_set_digest(mut p_esc1, u_mp.id, UnitLoweringPlan {
+        self_mode: .MayPark,
+        sites: [PlanSite {
+            bb_id: 0, inst_idx: 0, site_kind: .Sync,
+            callee_param_escape_digest: .Some(param_escape_digest([.ToGlobal])),
+        }],
+    })?
+    let p_uw = p_esc0.clone()
+    p_uw.recoverable_unwind = true
+    stamp_test_set_digest(mut p_uw, u_mp.id, UnitLoweringPlan {
+        self_mode: .MayPark,
+        sites: [PlanSite {
+            bb_id: 0, inst_idx: 0, site_kind: .Sync,
+            callee_param_escape_digest: .Some(param_escape_digest([.NoEscape])),
+        }],
+    })?
+    let se0 = emit_row_stamp_for(
+        emit_shard_dep_index(stamp_test_table_with_plan(target, em, .Some(p_esc0))), u_mp, mut nc,
+    )
+    let se1 = emit_row_stamp_for(
+        emit_shard_dep_index(stamp_test_table_with_plan(target, em, .Some(p_esc1))), u_mp, mut nc,
+    )
+    let suw = emit_row_stamp_for(
+        emit_shard_dep_index(stamp_test_table_with_plan(target, em, .Some(p_uw))), u_mp, mut nc,
+    )
+    assert se0 != se1
+    assert se0 != suw
+
+    // 4. Already-impure callee flipping may_park invalidates caller's callee_dig and row stamp.
+    let impure_entry = FrozenCalleeEntry {
+        id: u_callee.id,
+        abi: stamp_test_unit_callee(u_callee.id, false, .Impure, false),
+        failure: .None,
+    }
+    let t_cal0 = stamp_test_table_with_plan(target, em, .None)
+    t_cal0.callees = [impure_entry.clone()]
+    let p_cal1 = stamp_test_base_plan(target, STACKLESS_CAP_LLVM)
+    let _ = p_cal1.may_park_ids.insert(u_callee.id)
+    let t_cal1 = stamp_test_table_with_plan(target, em, .Some(p_cal1))
+    t_cal1.callees = [impure_entry]
+    let d_cal0 = emit_shard_dep_index(t_cal0)
+    let d_cal1 = emit_shard_dep_index(t_cal1)
+    assert d_cal0.callee_dig.get_cloned(u_callee.id) != d_cal1.callee_dig.get_cloned(u_callee.id)
+    assert emit_row_stamp_for(d_cal0, u_ref_caller, mut nc)
+        != emit_row_stamp_for(d_cal1, u_ref_caller, mut nc)
+}
+
+test "prepare_direct: populates UnitInput/UnitCallee may_park and strips stale attrs and leaves" {
+    let target = "x86_64-unknown-linux-gnu"
+    let .Some(lt) = compiler.target_from_triple(target) else {
+        assert false
+        return
+    }
+    let rt_table = compiler.runtime_decls_for_target(.Program, lt)
+    let (rt_index, rt_type_deps) = blood.link.direct_env_build_rt_index(rt_table)
+    let id_fwd = public_unit_id("app.fwd_adapter")
+    let id_mp = public_unit_id("app.mp_callee")
+    let id_sync = public_unit_id("app.sync_callee")
+    let id_cap = public_unit_id("std.rt.stackless_compiler_cap")
+
+    let env = blood.link.DirectEmitEnv { rt_index, rt_type_deps }
+    env.callee_by_id.insert(id_fwd, stamp_test_unit_callee(id_fwd, true, .None, true))
+    env.callee_by_id.insert(id_mp, stamp_test_unit_callee(id_mp, true, .None, true))
+    env.callee_by_id.insert(id_sync, stamp_test_unit_callee(id_sync, true, .None, true))
+    env.callee_by_id.insert(id_cap, stamp_test_unit_callee(id_cap, true, .None, true))
+    let _ = env.switch_arm_inline_ids.insert(id_mp)
+    let _ = env.switch_arm_inline_ids.insert(id_sync)
+    let _ = env.with_capacity_empty_ids.insert(id_mp)
+    let _ = env.with_capacity_empty_ids.insert(id_sync)
+
+    let plan = stamp_test_base_plan(target, STACKLESS_CAP_LLVM)
+    let _ = plan.may_park_ids.insert(id_fwd)
+    let _ = plan.may_park_ids.insert(id_mp)
+    stamp_test_set_digest(mut plan, id_fwd, UnitLoweringPlan { self_mode: .MayPark })?
+    stamp_test_set_digest(mut plan, id_mp, UnitLoweringPlan { self_mode: .MayPark })?
+    stamp_test_set_digest(mut plan, id_cap, UnitLoweringPlan { is_cap_fn: true })?
+    plan.apply_to_env(mut env)?
+
+    let (f_fwd, _) = make_plain_bir_fn(
+        0, [], 0, [], [0, 0, 0],
+        [make_bir_block(
+            0,
+            [
+                make_bir_inst(.Call { dst: 0, callee: 1, args: [] }),
+                make_bir_inst(.Call { dst: 1, callee: 2, args: [] }),
+                make_bir_inst(.Call { dst: 2, callee: 3, args: [] }),
+            ],
+            .Return { value: 2, origin: .None },
+        )],
+    )
+    let refs: Vec<Option<blood.link.DefRef>> = [
+        .Some(.Unit { id: id_fwd }),
+        .Some(.Unit { id: id_mp }),
+        .Some(.Unit { id: id_sync }),
+        .Some(.Unit { id: id_cap }),
+    ]
+    let (f_noop, _) = make_noop_bir_fn()
+    f_noop.inline_hint = true
+    let leaf_cands: Vec<blood.link.DirectLeafCandidate> = [
+        blood.link.DirectLeafCandidate {
+            id: id_mp, function: f_noop.clone(), refs: [.Some(.Unit { id: id_mp })], types: [.Unit],
+        },
+        blood.link.DirectLeafCandidate {
+            id: id_cap, function: f_noop.clone(), refs: [.Some(.Unit { id: id_cap })],
+            types: [.Unit],
+        },
+        blood.link.DirectLeafCandidate {
+            id: id_sync, function: f_noop.clone(), refs: [.Some(.Unit { id: id_sync })],
+            types: [.Unit],
+        },
+    ]
+    let opts = blood.link.UnitDirectOptions {
+        target: target.clone(), located: false, unchecked_bounds: false,
+        recoverable_handles: false, apple_objc: false, simd_isa: .Generic,
+        rt_mode: .Program, target_attrs: compiler.TargetCpuAttrs {},
+    }
+    let built = blood.link.direct_unit_input_with_leaves(
+        id_fwd, f_fwd, refs, [.Unit], .Off, opts, rt_table, env, leaf_cands, Set.new(),
+    )?
+    // Only the Sync callee may attach as a leaf; MayPark and stackless_compiler_cap are excluded.
+    assert built.leaf_ids.len() == 1
+    assert built.leaf_ids[0] == id_sync
+
+    let clean = Map.new<blood.link.UnitId, u64>()
+    clean.insert(id_mp, 1u64)
+    clean.insert(id_sync, 1u64)
+    let folded = built.defs.folded.clone()
+    let uin = blood.link.direct_unit_with_buf_facts(move built.defs, clean, 0u64)
+    assert uin.may_park
+    assert uin.decl_attrs == ""
+    assert uin.sym_hashes.len() >= 2
+
+    let saw_mp = false
+    let saw_sync = false
+    for c in uin.callees {
+        let .Unit { id: cid } = folded[c.def.to_u64()] else { continue }
+        if cid == id_mp {
+            saw_mp = true
+            assert c.may_park
+            assert !c.body_nocapture
+            assert c.memory is .Impure
+            assert !c.willreturn
+            assert !c.switch_arm_inline
+            assert !c.with_capacity_empty
+            assert c.clean_buf_params == 0u64
+        } else if cid == id_sync {
+            saw_sync = true
+            assert !c.may_park
+            assert c.body_nocapture
+            assert c.memory is .None
+            assert c.willreturn
+            assert c.switch_arm_inline
+            assert c.with_capacity_empty
+            assert c.clean_buf_params == 1u64
+        }
+    }
+    assert saw_mp && saw_sync
+
+    // Indirect CallFn forwarding adapter with no direct MayPark callee still gets may_park = true.
+    let id_ind = public_unit_id("app.ind_adapter")
+    let _ = env.res_cb_ids.insert(id_ind)
+    env.callee_by_id.insert(id_ind, stamp_test_unit_callee(id_ind, true, .None, true))
+    let (f_ind, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read)], 0, [make_bir_slot(0, 1, .ParamValue)], [1, 0],
+        [make_bir_block(
+            0,
+            [
+                make_slot_load_inst(0, 0),
+                make_bir_inst(.CallFn { dst: 1, callee: 0, args: [] }),
+            ],
+            .Return { value: 1, origin: .None },
+        )],
+    )
+    let ind_defs = blood.link.direct_unit_input_with_env(
+        id_ind, f_ind, [.Some(.Unit { id: id_ind })],
+        [.Unit, .Fn { params: [], ret: 0 }], .Off, opts, rt_table, env,
+    )?
+    assert ind_defs.input.may_park
+    assert ind_defs.input.decl_attrs == ""
+
+    // Pure Sync unit keeps may_park = false and its rendered decl_attrs.
+    let sync_defs = blood.link.direct_unit_input_with_env(
+        id_sync, f_noop, [.Some(.Unit { id: id_sync })], [.Unit], .Off, opts, rt_table, env,
+    )?
+    assert !sync_defs.input.may_park
+    assert sync_defs.input.decl_attrs != ""
+
+    // Bucket leaf pool also rejects MayPark and stackless_compiler_cap.
+    let pool = DirectLeafPool {}
+    for cid in [id_mp, id_cap, id_sync] {
+        let (fl, _) = make_noop_bir_fn()
+        fl.inline_hint = true
+        emit_direct_leaf_pool_push(mut pool, WorkerDecodedLeaf {
+            cand: blood.link.DirectLeafCandidate {
+                id: cid, function: fl, refs: [.Some(.Unit { id: cid })], types: [.Unit],
+            },
+            calls: [],
+        }, env)
+    }
+    assert !pool.fit[0] && !pool.fit[1] && pool.fit[2]
+}
+
+test "std_archive filter: blocks stale Sync MayPark and cap_mask members, keeps pure Class 1" {
+    provide { std.os.Libc } {
+        let target = "x86_64-unknown-linux-gnu"
+        let em = sat_emitter(703u64, "")?
+        let cc = CcIdentity { version: "clang 19", target: target.clone(), flags: sat_base_flags() }
+        let spec = emit_backing_spec_for_std_archive(cc, .Dev, false)
+        let (n_pure, u_pure, r_pure) = sat_fn_unit("std.text.pure_helper", 30u64, false)?
+        let (n_mp, u_mp, r_mp) = sat_fn_unit("std.sync.mutex_wait", 31u64, false)?
+        let (n_cap, u_cap, r_cap) = sat_fn_unit("std.rt.stackless_compiler_cap", 32u64, false)?
+        let (n_caller, u_caller, r_caller) = sat_fn_unit("std.sync.mutex_caller", 33u64, false)?
+
+        // Build a Sync (cap_mask == 0) archive index:
+        // member 0: pure, member 1: mutex_wait, member 2: stackless_compiler_cap,
+        // member 3: mutex_caller (depends on member 1).
+        let t_sync = sat_empty_table(target, em)
+        let dep_sync = emit_shard_dep_index(t_sync)
+        let nc = emit_refs_cache()
+        let digest = sat_hash(7030u64)
+        let index = StdArchiveIndex {
+            format_version: 1u8,
+            key: sat_hash(7031u64),
+            row_key: sat_row_key("stackless-filter"),
+            target: target.clone(),
+            archive_name: std_archive_file_name(digest),
+            archive_digest: digest,
+            shared_rt: dep_sync.shared_rt,
+            units: [
+                StdArchiveUnit {
+                    raw_sym: r_pure.clone(), content: u_pure.content, member: 0u32,
+                    unit_stamp: std_archive_unit_stamp(dep_sync, u_pure, mut nc),
+                },
+                StdArchiveUnit {
+                    raw_sym: r_mp.clone(), content: u_mp.content, member: 1u32,
+                    unit_stamp: std_archive_unit_stamp(dep_sync, u_mp, mut nc),
+                },
+                StdArchiveUnit {
+                    raw_sym: r_cap.clone(), content: u_cap.content, member: 2u32,
+                    unit_stamp: std_archive_unit_stamp(dep_sync, u_cap, mut nc),
+                },
+                StdArchiveUnit {
+                    raw_sym: r_caller.clone(), content: u_caller.content, member: 3u32,
+                    unit_stamp: std_archive_unit_stamp(dep_sync, u_caller, mut nc),
+                },
+            ],
+            members: [
+                StdArchiveMember { name: "fn_00.o", raw_syms: [r_pure], deps: [] },
+                StdArchiveMember { name: "fn_01.o", raw_syms: [r_mp], deps: [] },
+                StdArchiveMember { name: "fn_02.o", raw_syms: [r_cap], deps: [] },
+                StdArchiveMember { name: "fn_03.o", raw_syms: [r_caller], deps: [1u32] },
+            ],
+        }
+        let verified = VerifiedStdArchive {
+            dir: "/virtual", archive_path: "/virtual/libblood_std.a", index,
+        }
+
+        // Stackless consumer (cap_mask == STACKLESS_CAP_LLVM).
+        let sl = stamp_test_base_plan(target, STACKLESS_CAP_LLVM)
+        let _ = sl.may_park_ids.insert(u_mp.id)
+        stamp_test_set_digest(mut sl, u_mp.id, UnitLoweringPlan { self_mode: .MayPark })?
+        stamp_test_set_digest(mut sl, u_cap.id, UnitLoweringPlan { is_cap_fn: true })?
+        let t_sl = stamp_test_table_with_plan(target, em, .Some(sl.clone()))
+        let (plan, inp, _) = sat_make_plan_and_inp(target, cc, em, t_sl, [
+            (0u8, [(n_pure, u_pure.clone())]),
+            (1u8, [(n_mp, u_mp.clone())]),
+            (2u8, [(n_cap, u_cap.clone())]),
+            (3u8, [(n_caller, u_caller.clone())]),
+        ])
+        let applied = filter_std_archive_plan(
+            mut plan, mut inp, verified.clone(), .Executable, true, "", spec,
+        )
+        assert applied is .Some
+        // Pure Class 1 member matches and is skipped; MayPark, cap, and reverse caller stay kept.
+        assert !inp.fn_units.contains(n_pure)
+        assert inp.fn_units.contains(n_mp)
+        assert inp.fn_units.contains(n_cap)
+        assert inp.fn_units.contains(n_caller)
+
+        // Swapping `inp.table.stackless` after building `dep_index` (same map length, different
+        // cap_mask) must also rebuild `dep` rather than trusting stale `plan_digests`.
+        let sl_dev = stamp_test_base_plan(target, STACKLESS_CAP_DEVASM)
+        let _ = sl_dev.may_park_ids.insert(u_mp.id)
+        stamp_test_set_digest(mut sl_dev, u_mp.id, UnitLoweringPlan { self_mode: .MayPark })?
+        stamp_test_set_digest(mut sl_dev, u_cap.id, UnitLoweringPlan { is_cap_fn: true })?
+        assert !std_archive_plan_digests_match(sl.plan_digest_by_id, .Some(sl_dev))
+        assert std_archive_plan_digests_match(sl.plan_digest_by_id, .Some(sl.clone()))
+        assert !std_archive_plan_digests_match(sl.plan_digest_by_id, .None)
+    }
+}
+
+test "wired pipeline: DevAsm/cap 0 is Sync, default LLVM cap roots helpers and splits" {
+    let target = "aarch64-apple-darwin"
+    let em = sat_emitter(704u64, "")?
+    let cc = CcIdentity { version: "clang 19", target: target.clone(), flags: ["-O2"] }
+    let id_main = public_unit_id("app.main")
+    let id_wrap = public_unit_id("app.wrap")
+    let id_pure = public_unit_id("app.pure")
+    let id_leaf = public_unit_id("std.rt.task_suspend_now")
+    let id_cap = public_unit_id("std.rt.stackless_compiler_cap")
+    let id_alloc = public_unit_id("std.rt.frame_alloc")
+
+    let base_prog = stamp_test_wired_bundle(target, false)?
+    let orig_n = base_prog.units.len()
+
+    // 1. DevAsm backend (and explicit cap 0): zero stackless plan, wrapper preserved.
+    let (_, inp_dev, _, _) = emit_build_direct_input(
+        base_prog.clone(), .Dev, "clang", cc, "", em, 1u64, .None, .DevAsm,
+    )?
+    assert inp_dev.table.stackless is .None
+    assert stamp_test_has_fn_unit(inp_dev, id_wrap)
+    let (_, inp0, _, rows0) = emit_build_direct_input_prepared(
+        base_prog.clone(), orig_n, .Release, "clang", cc, "", em, 1u64, .None, Map.new(),
+        .Some(0u32),
+    )?
+    assert inp0.table.stackless is .None
+    assert stamp_test_has_fn_unit(inp0, id_wrap)
+    let .Some(pure_h0) = stamp_test_find_row_hash(rows0.view_of(), id_pure) else {
+        assert false
+        return
+    }
+    let .Some(cap_h0) = stamp_test_find_row_hash(rows0.view_of(), id_cap) else {
+        assert false
+        return
+    }
+
+    // 2. Default active LLVM cap (with empty `prog.rt_by_name`, mirroring `close.blood`).
+    let (plan1, inp1, _, rows1) = emit_build_direct_input_prepared(
+        base_prog.clone(), orig_n, .Release, "clang", cc, "", em, 1u64, .None, Map.new(),
+    )?
+    let .Some(sp1) = inp1.table.stackless.clone() else {
+        assert false
+        return
+    }
+    assert sp1.cap_mask == STACKLESS_CAP_LLVM
+    assert sp1.may_park_ids.contains(id_main)
+    assert sp1.may_park_ids.contains(id_leaf)
+    // Inlined unreachable wrapper is omitted from emitted shards.
+    assert !stamp_test_has_fn_unit(inp1, id_wrap)
+    // All mandatory StacklessRtSyms remain live even though `prog.rt_by_name` was empty.
+    let .Some(rt1) = sp1.stackless_rt else {
+        assert false
+        return
+    }
+    for hid in stackless_rt_helper_ids(rt1) {
+        assert stamp_test_has_fn_unit(inp1, hid)
+    }
+    // Pure Class 1 stamp stays bit-identical; cap unit stamp changes.
+    assert stamp_test_find_row_hash(rows1.view_of(), id_pure) == .Some(pure_h0)
+    assert stamp_test_find_row_hash(rows1.view_of(), id_cap) != .Some(cap_h0)
+    // leaf_cands excludes MayPark and stackless_compiler_cap.
+    if inp1.leaf_cands is .Some(lcs) {
+        for sm in lcs {
+            assert !stackless_is_excluded_leaf(sp1, sm.id)
+        }
+    }
+
+    // 3. Wave slimming retains `stackless` and seeds every `StacklessRtSyms` label.
+    let need = emit_direct_wave_seed(inp1.table)
+    let _ = need.insert(id_main)
+    let _ = need.insert(id_pure)
+    assert need.contains(id_alloc) && need.contains(id_cap)
+    let slim = emit_direct_wave_slim(inp1.table, need, Set.new())
+    assert slim.stackless is .Some
+
+    // 4. Direct bucket emission splits `app.main` into `start` + `step` in the same shard, leaves
+    //    `task_suspend_now` unsplit, and keeps `frame_alloc` out of `private_units` via
+    //    `emit_direct_rt_seeds` before shard digests are computed. Note: `CachedEntryUnit` is built
+    //    before `may_park` overrides and relies on `start` keeping `main`'s Sync symbol and ABI;
+    //    add a full executable `MayPark` `main` test when `ENABLE_CAP_LLVM` flips.
+    let .Some(fu_main) = stamp_test_find_fn_unit(inp1, id_main) else {
+        assert false
+        return
+    }
+    let .Some(fu_leaf) = stamp_test_find_fn_unit(inp1, id_leaf) else {
+        assert false
+        return
+    }
+    let .Some(fu_alloc) = stamp_test_find_fn_unit(inp1, id_alloc) else {
+        assert false
+        return
+    }
+    let .Some(fu_cap) = stamp_test_find_fn_unit(inp1, id_cap) else {
+        assert false
+        return
+    }
+    let wctx = emit_direct_worker_ctx_from_table(move slim)?
+    assert emit_direct_stackless_mode(wctx, id_main) is .MayPark
+    assert emit_direct_stackless_mode(wctx, id_leaf) is .Sync
+    assert emit_direct_stackless_mode(wctx, id_pure) is .Sync
+
+    let main_syms = emit_unit_syms(id_main, wctx.env.label_by_id)?
+    let main_step_syms = derive_step_fn_syms(main_syms)?
+    let leaf_syms = emit_unit_syms(id_leaf, wctx.env.label_by_id)?
+    let leaf_step_syms = derive_step_fn_syms(leaf_syms)?
+    let alloc_syms = emit_unit_syms(id_alloc, wctx.env.label_by_id)?
+
+    // Emit `app.main`, `task_suspend_now`, and `stackless_compiler_cap`. Keep `frame_alloc` in a
+    // separate bucket because its test stub is `() -> ()` rather than `(u64, u64) -> u64`.
+    let built_main = emit_direct_run_bucket(wctx, DirectBucketJob {
+        bucket: ShardBucket.body(0u8),
+        spec_digest: sat_hash(7040u64),
+        units: [fu_main, fu_leaf, fu_cap],
+    })?
+    assert built_main.ir.contains(compiler.unit_sym_text(main_syms.fn_sym))
+    assert built_main.ir.contains(compiler.unit_sym_text(main_step_syms.fn_sym))
+    assert built_main.ir.contains(compiler.unit_sym_text(leaf_syms.fn_sym))
+    assert !built_main.ir.contains(compiler.unit_sym_text(leaf_step_syms.fn_sym))
+    assert built_main.ir.contains("ret i32 1")
+
+    // Even without `std.rt.` labels, `emit_direct_rt_seeds` keeps every `StacklessRtSyms` helper
+    // in `rt_ids` so `emit_direct_private_eligible` excludes it before shard-digest packing.
+    let unlabelled = inp1.table.clone()
+    unlabelled.labels = []
+    let rt_ids = emit_direct_runtime_ids(unlabelled, inp1.fn_units)
+    assert rt_ids.contains(id_alloc)
+    assert !emit_direct_private_eligible(fu_alloc, Set.new(), Set.new(), rt_ids)
+    let built_alloc = emit_direct_run_bucket(wctx, DirectBucketJob {
+        bucket: ShardBucket.body(1u8),
+        spec_digest: sat_hash(7041u64),
+        units: [fu_alloc],
+    })?
+    let alloc_fn = compiler.unit_sym_text(alloc_syms.fn_sym)
+    assert built_alloc.ir.contains("define hidden fastcc")
+    assert !built_alloc.ir.contains("define internal fastcc")
+    assert built_alloc.ir.contains(alloc_fn)
+
+    // 5. Scanned path (cold + warm disk-cached `CachedParkScan`) matches uncached shard plan.
+    if !(std.os.target() is .Wasm) {
+        provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+            let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let dir = "$tmp/blood-stackless-scan-${std.rt.monotonic_ns()}"
+            std.sys.Fs.make_dir_all(dir)?
+            defer { let _ = (try std.sys.Fs.remove_tree(dir)).is_ok() }
+            let (sc_plan1, sc_inp1, st1) = emit_build_direct_input_scanned_labeled_for(
+                base_prog.clone(), .Release, "clang", cc, dir, em, 1u64, .None,
+                true, Map.new(), false, false, .Drop, .Some(STACKLESS_CAP_LLVM),
+            )?
+            let (sc_plan2, sc_inp2, st2) = emit_build_direct_input_scanned_labeled_for(
+                base_prog, .Release, "clang", cc, dir, em, 1u64, .None,
+                true, Map.new(), false, false, .Drop, .Some(STACKLESS_CAP_LLVM),
+            )?
+            assert st1.misses == orig_n
+            assert st2.hits == orig_n && st2.misses == 0u64
+            assert !stamp_test_has_fn_unit(sc_inp1, id_wrap)
+            assert !stamp_test_has_fn_unit(sc_inp2, id_wrap)
+            assert sc_plan1.shards.len() == plan1.shards.len()
+            assert sc_plan2.shards.len() == plan1.shards.len()
+            for si in 0..plan1.shards.len() {
+                assert sc_plan1.shards[si].spec_digest == plan1.shards[si].spec_digest
+                assert sc_plan2.shards[si].spec_digest == plan1.shards[si].spec_digest
+            }
+        }
+    }
+}
+
+test "bucket role guard: emit_direct_require_role classifies solely via explicit role maps" {
+    let target = "x86_64-unknown-linux-gnu"
+    let (f, _) = make_noop_bir_fn()
+    f.def = 7u32
+    let syms = compiler.symbol_fn_syms(
+        compiler.symbol_hash(compiler.public_symbol("app.arbitrary_name")), .Infallible,
+    )?
+    let uin = compiler.UnitInput {
+        target, self_sym: syms.clone(), function: f, steps: .Off,
+        located: false, unchecked_bounds: false, recoverable_handles: false,
+        types: [.Unit], structs: [], enums: [], callees: [], runtime: [],
+        services: [], consts: [], rt_decls: [], leaves: [], decl_attrs: "",
+        apple_objc: false, simd_isa: .Generic, rt_mode: .Program,
+        target_attrs: compiler.TargetCpuAttrs {},
+    }
+    let by_def = Map.new<u32, PhysicalRole>()
+    let by_name = Map.new<str, PhysicalRole>()
+    assert (try emit_direct_require_role(uin, by_def, by_name)).is_err()
+    by_def.insert(7u32, .CapDropThunk)
+    assert (try emit_direct_require_role(uin, by_def, by_name)).is_err()
+    by_name.insert(syms.unit_name.clone(), .Step)
+    assert (try emit_direct_require_role(uin, by_def, by_name)).is_err()
+    by_name.insert(syms.unit_name, .CapDropThunk)
+    assert emit_direct_require_role(uin, by_def, by_name)? is .CapDropThunk
+}
+
+test "bucket split prunes target-dead successor blocks before lower_unit_stackless" {
+    let target = "x86_64-unknown-linux-gnu"
+    let em = sat_emitter(705u64, "")?
+    let cc = CcIdentity { version: "clang 19", target: target.clone(), flags: ["-O2"] }
+    let h_main = public_symbol_content("app.main")
+    let h_work = public_symbol_content("app.worker")
+    let h_leaf = public_symbol_content("std.rt.task_suspend_now")
+    let types: Vec<compiler.BirTypeNode> = [.Unit, .Bool, .Scalar { scalar: .U64 }]
+    // On Linux, `TargetLinux` folds to true so `b2` (sentinel 987654321) is target-dead while
+    // `b1` suspends and returns 111111.
+    let (f_work, fr_work) = make_plain_bir_fn(
+        0, [], 2, [], [1, 0, 2, 2],
+        [
+            make_bir_block(
+                0,
+                [make_bir_inst(.TargetLinux { dst: 0 })],
+                .Branch { cond: 0, then_bb: 1, else_bb: 2, weights: .None },
+            ),
+            make_bir_block(
+                1,
+                [
+                    make_bir_inst(.Call { dst: 1, callee: 1, args: [] }),
+                    make_bir_inst(.Const { dst: 2, value: .Scalar { scalar: .U64, bits: 111111 } }),
+                ],
+                .Return { value: 2, origin: .None },
+            ),
+            make_bir_block(
+                2,
+                [make_bir_inst(.Const {
+                    dst: 3, value: .Scalar { scalar: .U64, bits: 987654321 },
+                })],
+                .Return { value: 3, origin: .None },
+            ),
+        ],
+    )
+    f_work.inline_never = true
+    let (f_main, fr_main) = make_plain_bir_fn(
+        0, [], 0, [], [2, 0],
+        [make_bir_block(
+            0,
+            [
+                make_bir_inst(.Call { dst: 0, callee: 1, args: [] }),
+                make_bir_inst(.Const { dst: 1, value: .Unit }),
+            ],
+            .Return { value: 1, origin: .None },
+        )],
+    )
+    let (f_leaf, fr_leaf) = make_noop_bir_fn()
+    f_leaf.inline_never = true
+    let u_main = make_stackless_final_unit(
+        "app.main", types.clone(), [h_main, h_work], f_main, fr_main,
+    )?
+    let u_work = make_stackless_final_unit("app.worker", types, [h_work, h_leaf], f_work, fr_work)?
+    let u_leaf = make_stackless_final_unit(
+        "std.rt.task_suspend_now", [.Unit], [h_leaf], f_leaf, fr_leaf,
+    )?
+    let id_work = u_work.id
+    let prog = make_stackless_bundle(target, 0, [u_main, u_work, u_leaf])
+    append_stackless_rt_stubs(mut prog, true)?
+    let orig_n = prog.units.len()
+    let (_, inp, _, _) = emit_build_direct_input_prepared(
+        prog, orig_n, .Release, "clang", cc, "", em, 1u64, .None, Map.new(),
+        .Some(STACKLESS_CAP_LLVM),
+    )?
+    let .Some(fu_work) = stamp_test_find_fn_unit(inp, id_work) else {
+        assert false
+        return
+    }
+    let wctx = emit_direct_worker_ctx_from_table(inp.table)?
+    assert emit_direct_stackless_mode(wctx, id_work) is .MayPark
+    let work_syms = emit_unit_syms(id_work, wctx.env.label_by_id)?
+    let step_syms = derive_step_fn_syms(work_syms)?
+    let built = emit_direct_run_bucket(wctx, DirectBucketJob {
+        bucket: ShardBucket.body(0u8),
+        spec_digest: sat_hash(7050u64),
+        units: [fu_work],
+    })?
+    assert built.ir.contains(compiler.unit_sym_text(work_syms.fn_sym))
+    assert built.ir.contains(compiler.unit_sym_text(step_syms.fn_sym))
+    assert built.ir.contains("111111")
+    assert !built.ir.contains("987654321")
+}
+
+test "emit_prepare_stackless_bundle is idempotent for std_archive double Phase 1" {
+    let target = "x86_64-unknown-linux-gnu"
+    let prog = stamp_test_wired_bundle(target, false)?
+    let p1 = emit_prepare_stackless_bundle(mut prog, STACKLESS_CAP_LLVM)?
+    let n1 = prog.units.len()
+    let ids1: Vec<blood.link.UnitId> = [u.id for u in prog.units]
+    let digs1: Vec<blood.Hash> = [u.content_digest for u in prog.units]
+    let p2 = emit_prepare_stackless_bundle(mut prog, STACKLESS_CAP_LLVM)?
+    assert prog.units.len() == n1
+    for i in 0..n1 {
+        assert prog.units[i].id == ids1[i]
+        assert prog.units[i].content_digest == digs1[i]
+        assert unit_lowering_plan_digest(ids1[i], p2)? == unit_lowering_plan_digest(ids1[i], p1)?
+    }
+    assert p2.may_park_ids.len() == p1.may_park_ids.len()
+    assert std_archive_plan_digests_match(p1.plan_digest_by_id, .Some(p2))
+}
+
+test "pinned param CallFn with zero MayPark peers drops readonly; pure Sync stays byte-identical" {
+    let target = "x86_64-unknown-linux-gnu"
+    let em = sat_emitter(706u64, "")?
+    let cc = CcIdentity { version: "clang 19", target: target.clone(), flags: ["-O2"] }
+    // 0: Unit, 1: u64, 2: [u64; 4] (32B RefPtr), 3: fn([u64; 4]) -> ()
+    let types: Vec<compiler.BirTypeNode> = [
+        .Unit,
+        .Scalar { scalar: .U64 },
+        .Array { elem: 1, len: 4 },
+        .Fn { params: [compiler.BirFnParam { ty: 2, convention: .Read }], ret: 0 },
+    ]
+    let h_main = public_symbol_content("app.main")
+    let h_leaf = public_symbol_content("std.rt.task_suspend_now")
+    let h_pinned = public_symbol_content("app.pinned_dispatch")
+    let h_pure = public_symbol_content("app.pure_dispatch")
+    let h_cb = public_symbol_content("app.sync_cb")
+    let h_enter = public_symbol_content("std.rt.task_pin_enter")
+    let h_leave = public_symbol_content("std.rt.task_pin_leave")
+
+    // Genuine pin bracket around a parameter-passed `CallFn`; references only `task_pin_enter` and
+    // `task_pin_leave` (zero `MayPark` peers or callees).
+    let (f_pinned, fr_pinned) = make_plain_bir_fn(
+        0,
+        [make_bir_param(0, 3, .Read), make_bir_param(1, 2, .Read)],
+        0,
+        [make_bir_slot(0, 3, .ParamBorrow), make_bir_slot(1, 2, .ParamBorrow)],
+        [0, 3, 0, 0],
+        [make_bir_block(
+            0,
+            [
+                make_bir_inst(.Call { dst: 0, callee: 1, args: [] }),
+                make_slot_load_inst(1, 0),
+                make_bir_inst(.CallFn {
+                    dst: 2,
+                    callee: 1,
+                    args: [.ByPlace {
+                        place: compiler.BirPlace { root: 1, projections: [] },
+                        convention: .Read,
+                    }],
+                }),
+                make_bir_inst(.Call { dst: 3, callee: 2, args: [] }),
+            ],
+            .Return { value: 2, origin: .None },
+        )],
+    )
+    // Unpinned `Sync` dispatcher called only with `app.sync_cb` (Class 1 untouched pure Sync).
+    let (f_pure, fr_pure) = make_plain_bir_fn(
+        0,
+        [make_bir_param(0, 3, .Read), make_bir_param(1, 2, .Read)],
+        0,
+        [make_bir_slot(0, 3, .ParamBorrow), make_bir_slot(1, 2, .ParamBorrow)],
+        [3, 0],
+        [make_bir_block(
+            0,
+            [
+                make_slot_load_inst(0, 0),
+                make_bir_inst(.CallFn {
+                    dst: 1,
+                    callee: 0,
+                    args: [.ByPlace {
+                        place: compiler.BirPlace { root: 1, projections: [] },
+                        convention: .Read,
+                    }],
+                }),
+            ],
+            .Return { value: 1, origin: .None },
+        )],
+    )
+    let (f_cb, fr_cb) = make_plain_bir_fn(
+        0,
+        [make_bir_param(0, 2, .Read)],
+        0,
+        [make_bir_slot(0, 2, .ParamBorrow)],
+        [0],
+        [make_bir_block(
+            0,
+            [make_bir_inst(.Const { dst: 0, value: .Unit })],
+            .Return { value: 0, origin: .None },
+        )],
+    )
+    // `app.main` keeps `task_suspend_now`, `app.pinned_dispatch`, and `app.pure_dispatch` live.
+    let (f_main, fr_main) = make_plain_bir_fn(
+        0,
+        [],
+        0,
+        [],
+        [0, 3, 1, 2, 0, 0],
+        [make_bir_block(
+            0,
+            [
+                make_bir_inst(.Call { dst: 0, callee: 1, args: [] }),
+                make_bir_inst(.MakeFn { dst: 1, code: 4, captures: [] }),
+                make_bir_inst(.Const { dst: 2, value: .Scalar { scalar: .U64, bits: 0 } }),
+                make_bir_inst(.MakeArrayRepeat { dst: 3, elem_ty: 1, len: 4, elem: 2 }),
+                make_bir_inst(.Call {
+                    dst: 4, callee: 2,
+                    args: [
+                        .ByValue { reg: 1, convention: .Read },
+                        .ByValue { reg: 3, convention: .Read },
+                    ],
+                }),
+                make_bir_inst(.Call {
+                    dst: 5, callee: 3,
+                    args: [
+                        .ByValue { reg: 1, convention: .Read },
+                        .ByValue { reg: 3, convention: .Read },
+                    ],
+                }),
+            ],
+            .Return { value: 5, origin: .None },
+        )],
+    )
+    let (f_leaf, fr_leaf) = make_noop_bir_fn()
+    f_leaf.inline_never = true
+    let u_main = make_stackless_final_unit(
+        "app.main", types.clone(), [h_main, h_leaf, h_pinned, h_pure, h_cb], f_main, fr_main,
+    )?
+    let u_leaf = make_stackless_final_unit(
+        "std.rt.task_suspend_now", [.Unit], [h_leaf], f_leaf, fr_leaf,
+    )?
+    let u_pinned = make_stackless_final_unit(
+        "app.pinned_dispatch", types.clone(), [h_pinned, h_enter, h_leave], f_pinned, fr_pinned,
+    )?
+    let u_pure = make_stackless_final_unit(
+        "app.pure_dispatch", types.clone(), [h_pure], f_pure, fr_pure,
+    )?
+    let u_cb = make_stackless_final_unit("app.sync_cb", types, [h_cb], f_cb, fr_cb)?
+    let id_pinned = u_pinned.id
+    let id_pure = u_pure.id
+    let prog = make_stackless_bundle(target, 0, [u_main, u_leaf, u_pinned, u_pure, u_cb])
+    append_stackless_rt_stubs(mut prog, true)?
+    let orig_n = prog.units.len()
+
+    let (_, inp0, _, _) = emit_build_direct_input_prepared(
+        prog.clone(), orig_n, .Release, "clang", cc, "", em, 1u64, .None, Map.new(),
+        .Some(0u32),
+    )?
+    let (_, inp1, _, _) = emit_build_direct_input_prepared(
+        prog, orig_n, .Release, "clang", cc, "", em, 1u64, .None, Map.new(),
+        .Some(STACKLESS_CAP_LLVM),
+    )?
+    let .Some(sp1) = inp1.table.stackless.clone() else {
+        assert false
+        return
+    }
+    assert sp1.mode_of(id_pinned) is .Sync
+    assert sp1.mode_of(id_pure) is .Sync
+    assert unit_lowering_plan_digest(id_pinned, sp1)? is .Some
+    assert unit_lowering_plan_digest(id_pure, sp1)? is .None
+    assert stackless_unit_indirect_may_park(sp1, id_pinned)
+    assert !stackless_unit_indirect_may_park(sp1, id_pure)
+    assert stackless_is_excluded_leaf(sp1, id_pinned)
+    assert !stackless_is_excluded_leaf(sp1, id_pure)
+
+    let .Some(pin0) = stamp_test_find_fn_unit(inp0, id_pinned) else {
+        assert false
+        return
+    }
+    let .Some(pin1) = stamp_test_find_fn_unit(inp1, id_pinned) else {
+        assert false
+        return
+    }
+    let .Some(pure0) = stamp_test_find_fn_unit(inp0, id_pure) else {
+        assert false
+        return
+    }
+    let .Some(pure1) = stamp_test_find_fn_unit(inp1, id_pure) else {
+        assert false
+        return
+    }
+    let wctx0 = emit_direct_worker_ctx_from_table(inp0.table)?
+    let wctx1 = emit_direct_worker_ctx_from_table(inp1.table)?
+
+    let ir_pin0 = emit_direct_run_bucket(wctx0, DirectBucketJob {
+        bucket: ShardBucket.body(0u8), spec_digest: sat_hash(7060u64), units: [pin0],
+    })?.ir
+    let ir_pin1 = emit_direct_run_bucket(wctx1, DirectBucketJob {
+        bucket: ShardBucket.body(0u8), spec_digest: sat_hash(7060u64), units: [pin1],
+    })?.ir
+    let ir_pure0 = emit_direct_run_bucket(wctx0, DirectBucketJob {
+        bucket: ShardBucket.body(1u8), spec_digest: sat_hash(7061u64), units: [pure0],
+    })?.ir
+    let ir_pure1 = emit_direct_run_bucket(wctx1, DirectBucketJob {
+        bucket: ShardBucket.body(1u8), spec_digest: sat_hash(7061u64), units: [pure1],
+    })?.ir
+
+    // Cap 0 keeps `readonly` on the pinned indirect call site.
+    assert ir_pin0.contains("call fastcc i8 %fct_")
+    assert ir_pin0.contains("(ptr nonnull readonly align 8")
+    // Active cap drops `readonly` on the pinned param-passed `CallFn` despite zero MayPark peers,
+    // while keeping `app.pinned_dispatch` unsplit and its own `define` `readonly`.
+    assert ir_pin1.contains("call fastcc i8 %fct_")
+    assert ir_pin1.contains("(ptr nonnull align 8")
+    assert !ir_pin1.contains("(ptr nonnull readonly align 8")
+    assert ir_pin1.contains("ptr noalias nonnull readonly")
+    // Untouched pure-Sync indirect caller stays byte-identical across cap 0 and active cap.
+    assert ir_pure1 == ir_pure0
+    assert ir_pure1.contains("(ptr nonnull readonly align 8")
+}

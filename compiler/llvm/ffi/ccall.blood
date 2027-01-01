@@ -984,6 +984,29 @@ priv fn c_check_slot_drift(fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: Emit
     if planned.next != filled { fail BodyGap { reason: "C call scratch slots drifted: planned ${planned.next}, filled $filled" } }
 }
 
+/// Whether `sig` needs a call-site lexical `TLS_PIN_DEPTH` bracket beyond `c_capture`: an indirect
+/// call or an Objective-C block argument that has no `CParam.Callback` already pinning the site.
+priv fn ccall_needs_site_pin(sig: CSignature) -> bool {
+    let has_block = false
+    for cp in sig.params {
+        if cp is CParam.Callback { return false }
+        if cp is CParam.Block { has_block = true }
+    }
+    sig.kind is FfiKind.Indirect || has_block
+}
+
+/// Emits a call-site lexical `TLS_PIN_DEPTH` save/saturating-increment and returns its matching
+/// masked restore IR so callers can place the restore after `c_release_blocks`.
+priv fn emit_ccall_pin_enter(mut out: str, mut fe: FnEmitter, c: FnCtx, id: u64) -> str {
+    if fe.signal_safe { return "" }
+    fe.traps.sites.push(rt_cell_row(c.rt_mode, c.target, .Tls))
+    let pfx = "cc$id"
+    for inst in tls_pin_enter_insts(c.rt_mode, c.target, pfx, .Ssa) {
+        inst_push(mut out, fe, "  $inst")
+    }
+    tls_pin_restore_ssa_ir(pfx, "r")
+}
+
 /// The c-call emitter. `res` names the result register: a fresh one when the call's strings or a
 /// fallible callback can fail, else the destination register `d`; a record result is the
 /// `%areg_<dst>` cell `c_agg_result` fills, and no phi joins one, so no arm reads a value C never
@@ -1029,6 +1052,17 @@ pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo:
     let call_id = fresh_tmp(mut fe)
     let callee_ctx = CCalleeCtx { c, m, sig, call_id, objc_sel, objc_super_sel, variadic }
     let spec = c_build_callee(mut out, mut fe, mut memo, mut s, callee_ctx, fn_ptr)?
+    // `c_capture` already pins `CParam.Callback` sites; pin `FfiKind.Indirect` and `CParam.Block`
+    // sites without a `CParam.Callback` here, before `c_string_guards`, so the SSA save dominates
+    // both normal and fallible NUL-guard exits. When owning Objective-C blocks are present, defer
+    // the restore past `c_release_blocks` (keeping `s.restores` slice-tag checks before writeback).
+    let site_pin = ccall_needs_site_pin(sig)
+    let post_block_restore: str = if site_pin && s.blocks.len() > 0 {
+        emit_ccall_pin_enter(mut out, mut fe, c, call_id)
+    } else {
+        if site_pin { c_push_pin_bracket(mut out, mut fe, c, mut s, call_id) }
+        ""
+    }
     let nul_fail_lbl: str = if s.strings.len() > 0 { "cnul_fail_$call_id" } else { "" }
     if s.guards.len() > 0 || s.strings.len() > 0 { c_string_guards(mut out, mut fe, s, nul_fail_lbl) }
     let cb_fail_dst = c_cb_fail_dst(c, m, s, dst, sig.ret)?
@@ -1068,7 +1102,16 @@ pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo:
     } else if has_writebacks {
         c_writeback_outs(mut out, mut fe, m, mut memo.abi, s)
     }
-    c_release_blocks(mut out, fe, s)
+    if !site_pin && s.blocks.len() > 0 {
+        // `CParam.Callback` restored its own pin in `s.restores`; re-pin strictly around block
+        // release to keep lexical pin restores LIFO.
+        let rel_restore = emit_ccall_pin_enter(mut out, mut fe, c, call_id)
+        c_release_blocks(mut out, fe, s)
+        out.push(rel_restore)
+    } else {
+        c_release_blocks(mut out, fe, s)
+        if post_block_restore.len() > 0 { out.push(post_block_restore) }
+    }
     if cb_fail_dst is Option.Some(dst_def) {
         let nul: str = if fallible_strings { "%ccnul_${call_id}" } else { "" }
         c_propagate_cb_fail(mut out, mut fe, m, mut memo, dst, dst_def, sig.ret, merged, nul, s.fail_cbs)?

@@ -1793,8 +1793,9 @@ test "tramp_alloca validates type ids, exact C aggregate carrier sizes, Wasm32 w
     begin_tracking(mut e_gl_a64.memo, LlvmTarget.Aarch64Linux)
     assert try { let _ = emit_export_wrapper_frame_at(m, mut e_gl_a64, LlvmTarget.Aarch64Linux, f7, abi7, "@f7", "u", "ex_gl_a64", StepCount.Off, [], RtMode.Library, ExportFrameNeed.Lean, false)?; false } catch { BodyGap { reason } => reason.contains("trampoline: stack frame size") }
     // Guarded-leaf +1 byte (16 MiB - 271) fails and skips recording export symbol; charge-order:
-    // framed leading 104B + 24B (align 1) = 128B aligns cleanly before an @align(64) (16 MiB - 192) union,
-    // while 25B crosses the 64B boundary (129 -> 192) and fails.
+    // framed leading 112B (96B xframe + 8B cs_save + 8B pin_save) + 16B (align 1) = 128B aligns
+    // cleanly before an @align(64) (16 MiB - 192) union, while 17B crosses 128B (129 -> 192) and
+    // fails (except on exempt carrier entries, whose leading size stays 104B).
     let mo = empty_module()
     mo.refs = [tcallee(0xC2A6), tcallee(0xC2A7), tcallee(0xC2A8), tlayout(0xC2A9), tlayout(0xC2AA), tlayout(0xC2AB), tlayout(0xC2AC)]
     mo.types = [
@@ -1802,10 +1803,10 @@ test "tramp_alloca validates type ids, exact C aggregate carrier sizes, Wasm32 w
         ty_scalar(BirScalar.U8),                         // 1
         BirTypeNode.Array { elem: 1, len: 16776945u32 }, // 2: 16 MiB - 271
         BirTypeNode.Struct { def: 3 },                   // 3: Union 16 MiB - 271
-        BirTypeNode.Array { elem: 1, len: 24u32 },       // 4: 24B
-        BirTypeNode.Struct { def: 4 },                   // 5: Union 24B align 1
-        BirTypeNode.Array { elem: 1, len: 25u32 },       // 6: 25B
-        BirTypeNode.Struct { def: 5 },                   // 7: Union 25B align 1
+        BirTypeNode.Array { elem: 1, len: 16u32 },       // 4: 16B
+        BirTypeNode.Struct { def: 4 },                   // 5: Union 16B align 1
+        BirTypeNode.Array { elem: 1, len: 17u32 },       // 6: 17B
+        BirTypeNode.Struct { def: 5 },                   // 7: Union 17B align 1
         BirTypeNode.Array { elem: 1, len: 16777024u32 }, // 8: 16 MiB - 192
         BirTypeNode.Struct { def: 6 },                   // 9: Union 16 MiB - 192 align 64
     ]
@@ -2473,4 +2474,752 @@ test "Objective-C encoding shares bool, scalar pointer, block, and C ABI arms" {
     }
     assert objc_type_encoding(m, mut memo, arm, cb_cstr_ret)? == "*@@?"
     assert objc_block_type_encoding(m, mut memo, arm, cb_cstr_ret)? == "*24@?0@8@?16"
+}
+
+/// Builds a minimal standalone LLVM module for `ir_judge` around a pinned export wrapper.
+priv fn pin_wrapper_judge_ir(
+    triple: str, target: LlvmTarget, callee_sym: str, wrapper: str, sites: Vec<EmitRow>,
+) -> str {
+    let ir = "target triple = \"$triple\"\n${DECL_TLS_ADDR}\n"
+    let pal = ptr_bytes(target_ptr_width(target))
+    ir.push("@__blood_arena_base = thread_local global ptr null, align $pal\n")
+    ir.push("@__blood_arena_wm = thread_local global i64 0, align 8\n")
+    ir.push("@__blood_arena_drops = thread_local global ptr null, align $pal\n")
+    let seen: Vec<str> = [
+        "@__blood_arena_base", "@__blood_arena_wm", "@__blood_arena_drops",
+        "@__blood_export_enter", "@__blood_export_leave", "@__blood_arena_restore",
+        "@__blood_arena_foreign_exit", "@__blood_arena_scratch_reset",
+    ]
+    push_trap_site_defs(mut ir, sites, mut seen)
+    ensure_rt_decl(
+        mut ir, "@__blood_export_enter",
+        "declare void @__blood_export_enter(ptr, ptr, i64) nounwind",
+    )
+    ensure_rt_decl(
+        mut ir, "@__blood_export_leave", "declare void @__blood_export_leave(ptr) nounwind",
+    )
+    ensure_rt_decl(
+        mut ir, "@__blood_arena_restore", "declare void @__blood_arena_restore(i64) nounwind",
+    )
+    ensure_rt_decl(
+        mut ir, "@__blood_arena_foreign_exit",
+        "declare void @__blood_arena_foreign_exit() nounwind",
+    )
+    ensure_rt_decl(
+        mut ir, "@__blood_arena_scratch_reset",
+        "declare void @__blood_arena_scratch_reset() nounwind",
+    )
+    ir.push("declare fastcc i64 $callee_sym()\n")
+    ir.push(wrapper)
+    ir.push("attributes #0 = { uwtable(sync) }\n")
+    ir
+}
+
+/// Builds a minimal standalone LLVM module for `ir_judge` around a void callback trampoline.
+priv fn pin_tramp_judge_ir(
+    triple: str, callee_sym: str, tramp_ir: str, sites: Vec<EmitRow>,
+) -> str {
+    let ir = "target triple = \"$triple\"\n${DECL_TLS_ADDR}\n"
+    ir.push("@__blood_arena_wm = thread_local global i64 0, align 8\n")
+    let seen: Vec<str> = ["@__blood_arena_wm"]
+    push_trap_site_defs(mut ir, sites, mut seen)
+    ir.push("declare fastcc i8 $callee_sym()\n")
+    ir.push(tramp_ir)
+    ir.push("attributes #0 = { uwtable(sync) }\n")
+    ir
+}
+
+test "export wrappers, callback trampolines, and callback CCalls pin TLS_PIN_DEPTH" {
+    let off = std.rt.TLS_PIN_DEPTH
+    let hi_mask = std.rt.TLS_PIN_HI_MASK
+    assert off == 408 && std.rt.TLS_PIN_LEX_MASK == 0xFFFF_FFFF
+    let gep64 = "getelementptr inbounds i8, ptr %exp_pin_tp, i64 ${off}"
+    let gep32 = "getelementptr inbounds i8, ptr %exp_pin_tp, i32 ${off}"
+    let mask_lo = "%exp_pin_lo = zext i32 %exp_pin_lo32 to i64"
+    let sat_lo = "%exp_pin_sat = icmp eq i32 %exp_pin_lo32, -1"
+
+    // Positive control: non-exempt framed exports (including spoofed Blood-side names) pin only
+    // bits 0..31 and masked-restore on normal exit, firewall trap_exit, and Darwin eh_cleanup.
+    for name in ["user_export", "pool_thread_entry", "pool_worker_main_win"] {
+        let (wp, _) = cont_probe_wrapper(
+            .X86_64Linux, .Program, false, "@impl_p", name, .Full,
+        )?
+        assert wp.contains("%pin_save = alloca i64, align 8")
+        assert wp.contains(gep64) && wp.contains(mask_lo) && wp.contains(sat_lo)
+        assert wp.contains("store volatile i64 %exp_pin_lo, ptr %pin_save, align 8")
+        assert wp.contains("store i64 %exp_pin_nx, ptr %exp_pin_p, align 8")
+        assert wp.contains("%n_pinr_hi = and i64 %n_pinr_cur, ${hi_mask}")
+        assert wp.contains("store i64 %n_pinr_nv, ptr %n_pinr_p, align 8")
+        assert !wp.contains("%t_pinr_sv")
+    }
+    let (wl, wl_s) = cont_probe_wrapper(
+        .X86_64Linux, .Library, false, "@impl_l", "user_lib", .Full,
+    )?
+    assert wl.contains(gep64)
+    assert wl.contains("store i64 %n_pinr_nv, ptr %n_pinr_p, align 8")
+    assert wl.contains("store i64 %t_pinr_nv, ptr %t_pinr_p, align 8")
+    let (wwin_p, wwin_ps) = cont_probe_wrapper(
+        .X86_64Windows, .Program, false, "@impl_wp", "user_win_p", .Full,
+    )?
+    let (wwin_l, wwin_ls) = cont_probe_wrapper(
+        .X86_64Windows, .Library, false, "@impl_wl", "user_win_l", .Full,
+    )?
+    assert wwin_p.contains(gep64) && wwin_p.contains("store i64 %n_pinr_nv, ptr %n_pinr_p")
+    assert wwin_l.contains(gep64) && wwin_l.contains("store i64 %t_pinr_nv, ptr %t_pinr_p")
+    assert wwin_l.contains("store i64 %n_pinr_nv, ptr %n_pinr_p")
+    let (ww, ww_s) = cont_probe_wrapper(
+        .Wasm32Unknown, .Program, false, "@impl_w", "user_wasm", .Full,
+    )?
+    assert ww.contains(gep32) && ww.contains("store i64 %n_pinr_nv, ptr %n_pinr_p, align 8")
+    for mode in [RtMode.Program, RtMode.Library, RtMode.HostExport, RtMode.Shared] {
+        let (wd, _) = cont_probe_wrapper(
+            .Aarch64MacOs, mode, true, "@impl_d", "user_dar", .Full,
+        )?
+        assert wd.contains(gep64)
+        assert wd.contains("store i64 %n_pinr_nv, ptr %n_pinr_p, align 8")
+        assert wd.contains("store i64 %e_pinr_nv, ptr %e_pinr_p, align 8")
+        if mode is .Library {
+            assert wd.contains("store i64 %t_pinr_nv, ptr %t_pinr_p, align 8")
+        }
+    }
+
+    // Both POSIX and Windows carrier entrypoints are exempt in every RtMode and target.
+    for (target, c_name) in [
+        (LlvmTarget.X86_64Linux, "blood_rt_pool_entry"),
+        (LlvmTarget.Aarch64MacOs, "blood_rt_pool_entry"),
+        (LlvmTarget.X86_64Windows, "blood_rt_pool_entry_win"),
+        (LlvmTarget.Aarch64Windows, "blood_rt_pool_entry_win"),
+        (LlvmTarget.X86_64Windows, "blood_rt_pool_entry"),
+    ] {
+        for mode in [RtMode.Program, RtMode.Library, RtMode.HostExport, RtMode.Shared] {
+            let (we, _) = cont_probe_wrapper(target, mode, false, "@impl_pool", c_name, .Full)?
+            assert !we.contains("%pin_save") && !we.contains("%exp_pin_")
+            assert !we.contains("_pinr_")
+        }
+    }
+
+    // Callback trampoline saves/increments low 32 bits once and restores with unique SSA tags on
+    // normal return and Darwin eh_cleanup (Program, Library, HostExport, Shared), plus Win64 and
+    // Wasm32.
+    let mc = empty_module()
+    mc.refs = [tcallee(0xC901)]
+    mc.types = [BirTypeNode.Unit]
+    mc.functions = [BirFunctionEntry { def: 0, function: tramp_test_fn(0, [], [], 0u32) }]
+    let cb0 = CCallback { params: [], ret: .Void, target: .Some(0), captures: 0 }
+    for mode in [RtMode.Program, RtMode.Library, RtMode.HostExport, RtMode.Shared] {
+        let memo_c = emit_memo_for(mc, .Aarch64MacOs)
+        begin_tracking(mut memo_c, .Aarch64MacOs)
+        let rows: Vec<EmitRow> = []
+        let traps = trap_table()
+        trampoline_for(
+            mut rows, mc, mut memo_c, mut traps, .Aarch64MacOs,
+            unit_flags(), 0, cb0, mode, true,
+        )?
+        let ir = rows[rows.len() - 1].text
+        assert ir.contains("getelementptr inbounds i8, ptr %cb_pin_tp, i64 ${off}")
+        assert ir.contains("%cb_pin_lo = zext i32 %cb_pin_lo32 to i64")
+        assert ir.contains("store i64 %cb_pin_nx, ptr %cb_pin_p, align 8")
+        assert ir.contains("store i64 %cb_pinr_ret_nv, ptr %cb_pin_p, align 8")
+        assert ir.contains("store i64 %cb_pinr_eh_nv, ptr %cb_pin_p, align 8")
+    }
+    let memo_w32 = emit_memo_for(mc, .Wasm32Unknown)
+    begin_tracking(mut memo_w32, .Wasm32Unknown)
+    let rows_w32: Vec<EmitRow> = []
+    let traps_w32 = trap_table()
+    trampoline_for(
+        mut rows_w32, mc, mut memo_w32, mut traps_w32, .Wasm32Unknown,
+        unit_flags(), 0, cb0, .Program, false,
+    )?
+    let ir_w32 = rows_w32[rows_w32.len() - 1].text.clone()
+    let sym_w32 = memo_fn_symbol(mc, memo_w32, 0)?
+    assert ir_w32.contains("getelementptr inbounds i8, ptr %cb_pin_tp, i32 ${off}")
+    assert ir_w32.contains("store i64 %cb_pinr_ret_nv, ptr %cb_pin_p, align 8")
+
+    let memo_win = emit_memo_for(mc, .X86_64Windows)
+    begin_tracking(mut memo_win, .X86_64Windows)
+    let rows_win: Vec<EmitRow> = []
+    let traps_win = trap_table()
+    trampoline_for(
+        mut rows_win, mc, mut memo_win, mut traps_win, .X86_64Windows,
+        unit_flags(), 0, cb0, .Library, false,
+    )?
+    let ir_win = rows_win[rows_win.len() - 1].text.clone()
+    let sym_win = memo_fn_symbol(mc, memo_win, 0)?
+    assert ir_win.contains("getelementptr inbounds i8, ptr %cb_pin_tp, i64 ${off}")
+    assert ir_win.contains("store i64 %cb_pinr_ret_nv, ptr %cb_pin_p, align 8")
+
+    // Fallible callback restores in cb_abort and never in cb_abort_pre.
+    let mf = ltf_cb_module()
+    let memo_f = emit_memo_for(mf, .X86_64Linux)
+    let traps_f = trap_table()
+    let fall_ir = ltf_tramp_ir(
+        mf, mut memo_f, mut traps_f, .X86_64Linux, unit_flags(), 4, ltf_cb_fall(), .Library,
+    )?
+    let ab_at = fall_ir.find("cb_abort:\n")?
+    let pre_at = fall_ir.find("cb_abort_pre:\n")?
+    assert fall_ir[ab_at..pre_at].contains("store i64 %cb_pinr_abort_nv, ptr %cb_pin_p, align 8")
+    assert !fall_ir[pre_at..].contains("_pinr_")
+
+    // ObjC block invoke pins on entry and restores on both normal return and cb_eh_cleanup.
+    let memo_b = emit_memo_for(mc, .Aarch64MacOs)
+    let traps_b = trap_table()
+    let rows_b: Vec<EmitRow> = []
+    let _ = emit_objc_block_helpers(
+        mut rows_b, mc, mut memo_b, mut traps_b, .Aarch64MacOs,
+        unit_flags(), 0, .Once, cb0, .Library, true,
+    )?
+    let blk_all = ""
+    push_rows_text(mut blk_all, rows_b)
+    let blk_inv = ltf_extract_fn(blk_all, "define internal void @__blood_blk_invoke_")
+    assert blk_inv.contains("getelementptr inbounds i8, ptr %blk_pin_tp, i64 ${off}")
+    assert blk_inv.contains("store i64 %blk_pinr_ret_nv, ptr %blk_pin_p, align 8")
+    assert blk_inv.contains("store i64 %blk_pinr_eh_nv, ptr %blk_pin_p, align 8")
+
+    // Callback-bearing CCall (c_capture) emits LIFO TLS_PIN_DEPTH pin/restore brackets even for
+    // zero-capture infallible callbacks, and registers @__blood_rt_tls in traps.sites.
+    let memo_k = emit_memo_for(mc, .X86_64Linux)
+    let fk = mc.functions[0].function.clone()
+    let abik = for_function(mc, mut memo_k.abi, fk)
+    let ownk = FnOwnership { slots: [], regs: [], blocks: [] }
+    let ck = FnCtx {
+        f: fk, abi: abik, ownership: ownk, target: .X86_64Linux,
+        strings: static_strings(), rt_mode: .Program,
+    }
+    let fek = plain_frame()
+    fek.target = .X86_64Linux
+    fek.rt_mode = .Program
+    let site = CSite { types: [], operands: [], guards: [], strings: [], copies: [] }
+    let sig = CSignature {
+        symbol: "run_two", kind: .Plain,
+        params: [.Callback { index: 0 }, .Callback { index: 1 }],
+        ret: .Void, errno: false, variadic_from: .None,
+        callbacks: [cb0.clone(), cb0.clone()],
+    }
+    let out = ""
+    let _ = c_capture(
+        mut out, mut fek, ck, mc, mut memo_k, mut site, sig, sig.callbacks[0], [], 0, false,
+    )?
+    let _ = c_capture(
+        mut out, mut fek, ck, mc, mut memo_k, mut site, sig, sig.callbacks[1], [], 0, false,
+    )?
+    assert out.contains("%cc0_pin_p = getelementptr inbounds i8, ptr %cc0_pin_tp, i64 ${off}")
+    assert out.contains("%cc1_pin_p = getelementptr inbounds i8, ptr %cc1_pin_tp, i64 ${off}")
+    let r1 = site.restores.find("store i64 %cc1_pinr_r_nv, ptr %cc1_pin_p, align 8")?
+    let r0 = site.restores.find("store i64 %cc0_pinr_r_nv, ptr %cc0_pin_p, align 8")?
+    assert r1 < r0
+    let has_tls = for r in fek.traps.sites {
+        if r.key == "@__blood_rt_tls" { break true }
+    } else {
+        false
+    }
+    assert has_tls
+
+    // FfiKind.Indirect and CParam.Block (without CParam.Callback) also pin TLS_PIN_DEPTH.
+    let (ci, fei, memoi, mi, sigi) = indirect_ctx()
+    let ind_body = ""
+    let ind_args = [BirCallArg.ByValue { reg: r, convention: .Read } for r: u32 in 1..4]
+    c_call(mut ind_body, mut fei, ci, mi, mut memoi, 0, .None, sigi, ind_args)?
+    assert ind_body.contains("_pin_lo = zext i32 %cc")
+    assert ind_body.contains("_pinr_r_nv, ptr %cc")
+    let sig_blk = CSignature {
+        symbol: "run_blk", kind: .Plain,
+        params: [.Block { index: 0, kind: .View }],
+        ret: .Void, errno: false, variadic_from: .None, callbacks: [cb0.clone()],
+    }
+    assert ccall_needs_site_pin(sig_blk)
+    assert !ccall_needs_site_pin(sig)
+    // Owning CParam.Block restores its site pin after `_Block_release` (not before in s.restores).
+    let sig_blk_once = CSignature {
+        symbol: "run_blk_once", kind: .Plain,
+        params: [.Block { index: 0, kind: .Once }],
+        ret: .Void, errno: false, variadic_from: .None, callbacks: [cb0.clone()],
+    }
+    let block_fe = plain_frame()
+    block_fe.target = .Aarch64MacOs
+    block_fe.rt_mode = .Program
+    block_fe.frame.regs = ["%r0"]
+    let block_fn = mc.functions[0].function.clone()
+    block_fn.reg_types = [0]
+    let block_memo = emit_memo_for(mc, .Aarch64MacOs)
+    let block_abi = for_function(mc, mut block_memo.abi, block_fn)
+    let block_flag = RcFlags { needs_zero: false, borrowed: false }
+    let block_ctx = FnCtx {
+        f: block_fn, abi: block_abi,
+        ownership: FnOwnership { slots: [], regs: [block_flag], blocks: [] },
+        target: .Aarch64MacOs, strings: static_strings(), rt_mode: .Program,
+    }
+    let block_body = ""
+    c_call(
+        mut block_body, mut block_fe, block_ctx, mc, mut block_memo,
+        0, .None, sig_blk_once, [],
+    )?
+    let block_rel = block_body.find("call void @_Block_release(")?
+    let block_rst = block_body.find("_pinr_r_nv, ptr %cc")?
+    assert block_rel < block_rst
+    // Callback + owning Block restores the callback pin first (LIFO), then takes a fresh pin
+    // strictly around `_Block_release`.
+    let sig_cb_blk = CSignature {
+        symbol: "run_cb_blk", kind: .Plain,
+        params: [.Callback { index: 0 }, .Block { index: 1, kind: .Once }],
+        ret: .Void, errno: false, variadic_from: .None,
+        callbacks: [cb0.clone(), cb0.clone()],
+    }
+    assert !ccall_needs_site_pin(sig_cb_blk)
+    let cb_blk_fe = plain_frame()
+    cb_blk_fe.target = .Aarch64MacOs
+    cb_blk_fe.rt_mode = .Program
+    cb_blk_fe.frame.regs = ["%r0"]
+    let cb_blk_memo = emit_memo_for(mc, .Aarch64MacOs)
+    let cb_blk_body = ""
+    c_call(
+        mut cb_blk_body, mut cb_blk_fe, block_ctx, mc, mut cb_blk_memo,
+        0, .None, sig_cb_blk, [],
+    )?
+    let cb_enter = cb_blk_body.find("%cc0_pin_lo = zext i32 %cc0_pin_lo32")?
+    let cb_call = cb_blk_body.find("@run_cb_blk(")?
+    let cb_rst = cb_blk_body.find("store i64 %cc0_pinr_r_nv, ptr %cc0_pin_p, align 8")?
+    assert cb_enter < cb_call && cb_call < cb_rst
+    let after_cb = cb_blk_body[cb_rst + 1..]
+    let repin_enter = after_cb.find("_pin_lo = zext i32 %cc")?
+    let repin_rel = after_cb.find("call void @_Block_release(")?
+    let after_rel = after_cb[repin_rel..]
+    let repin_rst = after_rel.find("_pinr_r_nv, ptr %cc")?
+    assert repin_enter < repin_rel && repin_rst > 0
+    let cb_blk_tag = memo_cb_tag(mc, cb_blk_memo, 0)?
+    let blk_tag = objc_block_tag(mc, cb_blk_memo, 0, .Once)?
+    let cb_blk_rows: Vec<EmitRow> = []
+    collect_ccall_decls(mc, mut cb_blk_memo, .Aarch64MacOs, sig_cb_blk, mut cb_blk_rows)?
+    let sig_ind_cb = CSignature {
+        symbol: "indirect:cb", kind: .Indirect,
+        params: [.Int { scalar: .U64 }, .Callback { index: 0 }],
+        ret: .Void, errno: false, variadic_from: .None, callbacks: [cb0],
+    }
+    assert !ccall_needs_site_pin(sig_ind_cb)
+
+    // Real clang IR-acceptance checks across Linux, Win64, Wasm32, and fallible cb_abort.
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let l_mod = pin_wrapper_judge_ir(
+            "x86_64-unknown-linux-gnu", .X86_64Linux, "@impl_l", wl, wl_s,
+        )
+        ir_judge(cc, "pin_wrap_linux_lib", l_mod)?
+        let wp_mod = pin_wrapper_judge_ir(
+            "x86_64-pc-windows-msvc", .X86_64Windows, "@impl_wp", wwin_p, wwin_ps,
+        )
+        ir_judge(cc, "pin_wrap_win64_prog", wp_mod)?
+        let wl_mod = pin_wrapper_judge_ir(
+            "x86_64-pc-windows-msvc", .X86_64Windows, "@impl_wl", wwin_l, wwin_ls,
+        )
+        ir_judge(cc, "pin_wrap_win64_lib", wl_mod)?
+        let ww_mod = pin_wrapper_judge_ir(
+            "wasm32-unknown-unknown", .Wasm32Unknown, "@impl_w", ww, ww_s,
+        )
+        ir_judge(cc, "pin_wrap_wasm32", ww_mod)?
+        let tw32 = pin_tramp_judge_ir(
+            "wasm32-unknown-unknown", sym_w32, ir_w32, traps_w32.sites,
+        )
+        ir_judge(cc, "pin_tramp_wasm32", tw32)?
+        let twin = pin_tramp_judge_ir(
+            "x86_64-pc-windows-msvc", sym_win, ir_win, traps_win.sites,
+        )
+        ir_judge(cc, "pin_tramp_win64", twin)?
+        let sym_f = memo_fn_symbol(mf, memo_f, 4)?
+        let res5_ety = enum_type_name(require_tagged(mf, mut memo_f, 5, "cb res")?)
+        let res5_v0 = enum_variant_type_name(require_tagged(mf, mut memo_f, 5, "cb res")?, 0)
+        let res5_v1 = enum_variant_type_name(require_tagged(mf, mut memo_f, 5, "cb res")?, 1)
+        let f_mod = "target triple = \"x86_64-unknown-linux-gnu\"\n${DECL_TLS_ADDR}\n"
+        f_mod.push("$res5_ety = type { i8, [1 x i64] }\n")
+        f_mod.push("$res5_v0 = type { i32 }\n$res5_v1 = type { i64 }\n")
+        let f_seen: Vec<str> = []
+        push_trap_site_defs(mut f_mod, traps_f.sites, mut f_seen)
+        f_mod.push("declare void @__blood_trap_callback_off_thread(ptr) cold noreturn nounwind\n")
+        f_mod.push("declare fastcc void $sym_f(ptr sret($res5_ety) align 8, i64, ptr, ptr)\n")
+        f_mod.push(fall_ir)
+        f_mod.push(UNIT_ATTRS)
+        ir_judge(cc, "pin_tramp_fallible", f_mod)?
+        let ind_mod = "target triple = \"x86_64-unknown-linux-gnu\"\n${DECL_TLS_ADDR}\n"
+        ind_mod.push("${fe_blame_sym(fei)} = private constant [2 x i8] c\"f\\00\"\n")
+        let i_seen: Vec<str> = []
+        push_trap_site_defs(mut ind_mod, fei.traps.sites, mut i_seen)
+        ind_mod.push("declare void @__blood_trap_assertion_failed(ptr) cold noreturn nounwind\n")
+        ind_mod.push("define i64 @probe_ind(i64 %r1, i64 %r2, i64 %r3) #0 {\nentry:\n")
+        ind_mod.push(ind_body)
+        ind_mod.push("  ret i64 %r0\n}\n${UNIT_ATTRS}")
+        ir_judge(cc, "pin_ccall_indirect", ind_mod)?
+        let cb_blk_mod = "target triple = \"aarch64-apple-darwin\"\n${DECL_TLS_ADDR}\n"
+        push_rows_text(mut cb_blk_mod, cb_blk_rows)
+        cb_blk_mod.push("${fe_blame_sym(cb_blk_fe)} = private constant [2 x i8] c\"f\\00\"\n")
+        let cb_blk_seen: Vec<str> = []
+        push_trap_site_defs(mut cb_blk_mod, cb_blk_fe.traps.sites, mut cb_blk_seen)
+        for r in rows_b {
+            if r.text.starts_with("%ObjcBlock_") {
+                cb_blk_mod.push(r.text)
+                if !r.text.ends_with("\n") { cb_blk_mod.push("\n") }
+            }
+        }
+        cb_blk_mod.push("@__blood_blk_desc_${blk_tag} = external constant i8\n")
+        cb_blk_mod.push("declare void @__blood_blk_invoke_${blk_tag}(ptr)\n")
+        cb_blk_mod.push("declare void @__blood_cb_${cb_blk_tag}()\n")
+        cb_blk_mod.push(
+            "declare void @__blood_trap_arena_out_of_memory(ptr) cold noreturn nounwind\n",
+        )
+        cb_blk_mod.push("define void @probe_cb_blk() #0 {\nentry:\n")
+        push_ir_allocas(mut cb_blk_mod, take_entry_allocas(mut cb_blk_fe))
+        cb_blk_mod.push(cb_blk_body)
+        cb_blk_mod.push("  ret void\n}\n${UNIT_ATTRS}")
+        ir_judge(cc, "pin_ccall_cb_block", cb_blk_mod)?
+    }
+}
+
+test "Darwin non-ObjC HostExport personality restores lexical TLS_PIN_DEPTH on foreign throw" {
+    let target = LlvmTarget.Aarch64MacOs
+    let (w_host, _) = cont_probe_wrapper(
+        target, .HostExport, false, "@impl_plain_host", "plain_host_wrap", .Full,
+    )?
+    let mc = empty_module()
+    mc.refs = [tcallee(0xC902)]
+    mc.types = [BirTypeNode.Unit]
+    mc.functions = [BirFunctionEntry { def: 0, function: tramp_test_fn(0, [], [], 0u32) }]
+    let cb0 = CCallback { params: [], ret: .Void, target: .Some(0), captures: 0 }
+    let memo_c = emit_memo_for(mc, target)
+    begin_tracking(mut memo_c, target)
+    let rows_c: Vec<EmitRow> = []
+    let traps_c = trap_table()
+    trampoline_for(
+        mut rows_c, mc, mut memo_c, mut traps_c, target, unit_flags(), 0, cb0, .HostExport, false,
+    )?
+    let cb_ir = rows_c[rows_c.len() - 1].text.clone()
+    let cb_tag = memo_cb_tag(mc, memo_c, 0)?
+    let cb_sym = memo_fn_symbol(mc, memo_c, 0)?
+    let pers_ir = ""
+    push_objc_try_thunk(mut pers_ir, target, false, .HostExport)
+    assert pers_ir.contains("@__gcc_personality_v0") && !pers_ir.contains("objc_")
+    assert w_host.contains("store i64 %e_pinr_nv, ptr %e_pinr_p, align 8")
+    assert cb_ir.contains("store i64 %cb_pinr_eh_nv, ptr %cb_pin_p, align 8")
+
+    if !std.os.macos() || !(std.os.host_cpu() is std.os.CpuArch.Aarch64) { return }
+    provide { std.os.Libc } {
+        let off = std.rt.TLS_PIN_DEPTH
+        let mod_ir = std.text.join([
+            "target triple = \"arm64-apple-darwin\"",
+            DECL_TLS_ADDR,
+            "@__blood_rt_tls = thread_local global [512 x i8] zeroinitializer, align 16",
+            "@__blood_arena_base = thread_local global ptr null, align 8",
+            "@__blood_arena_wm = thread_local global i64 0, align 8",
+            "@__blood_arena_drops = thread_local global ptr null, align 8",
+            "@__blood_export_jmp = thread_local global ptr null, align 8",
+            "@__blood_ctx_restore_head = thread_local global ptr null, align 8",
+            "@__blood_stack_cap_head = thread_local global ptr null, align 8",
+            "declare void @__blood_export_unwind_frame() cold noinline nounwind",
+            "declare void @__blood_export_enter(ptr, ptr, i64) nounwind",
+            "declare void @__blood_export_leave(ptr) nounwind",
+            "declare void @__blood_arena_restore(i64) nounwind",
+            "declare void @__blood_arena_foreign_exit() nounwind",
+            "declare void @c_foreign_body()",
+            "define i64 @c_get_pin() nounwind {",
+            "  %t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+            "  %p = getelementptr inbounds i8, ptr %t, i64 $off",
+            "  %v = load i64, ptr %p, align 8",
+            "  ret i64 %v",
+            "}",
+            "define void @c_set_pin(i64 %v) nounwind {",
+            "  %t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+            "  %p = getelementptr inbounds i8, ptr %t, i64 $off",
+            "  store i64 %v, ptr %p, align 8",
+            "  ret void",
+            "}",
+            "define internal fastcc i64 @impl_plain_host() #0 {",
+            "  call void @c_foreign_body()",
+            "  ret i64 11",
+            "}",
+            "define internal fastcc i8 $cb_sym() #0 {",
+            "  call void @c_foreign_body()",
+            "  ret i8 0",
+            "}",
+            "define void @call_plain_cb() #0 {",
+            "  call void @__blood_cb_$cb_tag()",
+            "  ret void",
+            "}",
+            pers_ir,
+            w_host,
+            cb_ir,
+            "attributes #0 = { uwtable(sync) }",
+            "",
+        ], "\n")
+        let cpp = """
+            #include <cstdint>
+            #include <cstdio>
+            extern "C" uint64_t c_get_pin(void);
+            extern "C" void c_set_pin(uint64_t v);
+            extern "C" int64_t plain_host_wrap(void);
+            extern "C" void call_plain_cb(void);
+            static int g_uw = 0;
+            static int g_throw = 0;
+            static uint64_t g_seen = 0;
+            static uint64_t g_uw_pin = 0;
+            static uint64_t g_new_hi = 0;
+            extern "C" void __blood_export_enter(void *, void *, int64_t) {}
+            extern "C" void __blood_export_leave(void *) {}
+            extern "C" void __blood_arena_restore(int64_t) {}
+            extern "C" void __blood_arena_foreign_exit(void) {}
+            extern "C" void __blood_export_unwind_frame(void) {
+                g_uw++;
+                g_uw_pin = c_get_pin();
+            }
+            extern "C" void c_foreign_body(void) {
+                g_seen = c_get_pin();
+                c_set_pin((g_seen & 0xffffffffULL) | g_new_hi);
+                if (g_throw) throw 42;
+            }
+            static int run_case(int is_cb, uint64_t init, uint64_t want_seen, uint64_t hi, int th) {
+                g_uw = 0;
+                g_throw = th;
+                g_seen = 0;
+                g_uw_pin = 0;
+                g_new_hi = hi;
+                c_set_pin(init);
+                int caught = 0;
+                try {
+                    if (is_cb) {
+                        call_plain_cb();
+                    } else {
+                        (void)plain_host_wrap();
+                    }
+                } catch (int x) { caught = x; }
+                if (g_seen != want_seen) return 1;
+                if (th && (caught != 42 || g_uw != 1)) return 2;
+                if (th && g_uw_pin != ((want_seen & 0xffffffffULL) | hi)) return 3;
+                if (!th && (caught != 0 || g_uw != 0)) return 4;
+                if (c_get_pin() != (hi | (init & 0xffffffffULL))) return 5;
+                return 0;
+            }
+            int main() {
+                const uint64_t STEP = 1ULL << 32;
+                const uint64_t HOT = 1ULL << 63;
+                for (int cb = 0; cb < 2; cb++) {
+                    if (int r = run_case(cb, (3 * STEP) | 7, (3 * STEP) | 8, HOT | (4 * STEP), 1))
+                        return 10 + cb * 10 + r;
+                    if (int r = run_case(cb, (2 * STEP) | 0xffffffffULL,
+                                         (2 * STEP) | 0xffffffffULL, HOT | STEP, 1))
+                        return 30 + cb * 10 + r;
+                    if (int r = run_case(cb, 0, 1, HOT | STEP, 0))
+                        return 50 + cb * 10 + r;
+                }
+                std::puts("OK");
+                return 0;
+            }
+            """
+        let dir = std.os.temp_dir("/tmp", "blood-plain-pers")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/mod.ll", mod_ir)?
+        shard_test_write("$dir/main.cpp", cpp)?
+        let cmd = "/usr/bin/clang -O2 -Wno-override-module -c \"$$1/mod.ll\" -o \"$$1/mod.o\""
+        let link = "/usr/bin/clang++ -std=c++17 -O2 \"$$1/mod.o\" \"$$1/main.cpp\" -o \"$$1/run\""
+        let out = shard_test_command(["-c", "$cmd && $link && \"$$1/run\"", "sh", dir.clone()])?
+        assert out.contains("OK")
+    }
+}
+
+test "export_leave reparents escaped cleanup nodes across real blood_rt_run_job longjmp" {
+    let head_w = std.rt.TLS_UNWIND_CLEANUP_HEAD / 8
+    for mode in [ExportFrameMode.Embedded, ExportFrameMode.Host] {
+        let rt_src = ""
+        write_export_frame_runtime(mut rt_src, "hidden ", mode, .X86_64Linux)
+        let leave = ltf_extract_fn(rt_src, "define hidden void @__blood_export_leave(")
+        assert leave.contains("i64 0, i64 ${head_w}")
+        assert leave.contains("br i1 %cl_has, label %cl_init, label %cl_done, !prof ")
+        assert leave.contains("store i64 %cl_td, ptr %cl_dp, align 8")
+        assert leave.contains("call void @llvm.trap()")
+    }
+    if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let lir = unit_rt_ir(RtInput {
+            target: "x86_64-unknown-linux-gnu",
+            arena_capacity_bytes: 65536,
+            unchecked_bounds: false,
+            mode: RtMode.Library,
+        })?
+        let shim = std.text.join([
+            "define i64 @reparent_get_tls(i64 %off) nounwind {",
+            "  %t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+            "  %p = getelementptr inbounds i8, ptr %t, i64 %off",
+            "  %v = load i64, ptr %p, align 8",
+            "  ret i64 %v",
+            "}",
+            "define void @reparent_set_tls(i64 %off, i64 %v) nounwind {",
+            "  %t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+            "  %p = getelementptr inbounds i8, ptr %t, i64 %off",
+            "  store i64 %v, ptr %p, align 8",
+            "  ret void",
+            "}",
+            "declare void @reparent_job_body(ptr)",
+            "define fastcc i8 @reparent_job_shim(ptr %env) #0 {",
+            "  call void @reparent_job_body(ptr %env)",
+            "  ret i8 0",
+            "}",
+            "declare void @reparent_cleanup_body(ptr)",
+            "define fastcc i8 @reparent_cleanup_shim(ptr %env) #0 {",
+            "  call void @reparent_cleanup_body(ptr %env)",
+            "  ret i8 0",
+            "}",
+            "",
+        ], "\n")
+        let off_depth = std.sync.TLS_EXPORT_DEPTH
+        let off_head = std.rt.TLS_UNWIND_CLEANUP_HEAD
+        let off_trap = std.rt.TLS_JOB_TRAP_CODE
+        let drv = """
+            #define _GNU_SOURCE
+            #include <stdint.h>
+            #include <stdio.h>
+            #include <sys/wait.h>
+            #include <unistd.h>
+            enum {
+                OFF_DEPTH = ${off_depth},
+                OFF_HEAD = ${off_head},
+                OFF_TRAP = ${off_trap},
+            };
+            typedef struct {
+                uint64_t prev;
+                uint64_t code;
+                uint64_t env;
+                uint64_t depth;
+            } CleanupNode;
+            extern void blood_rt_run_job(uint64_t code, uint64_t env);
+            extern void __blood_rt_trap(uint8_t kind, uint64_t site);
+            extern uint64_t reparent_get_tls(uint64_t off);
+            extern void reparent_set_tls(uint64_t off, uint64_t val);
+            extern void reparent_job_shim(void);
+            extern void reparent_cleanup_shim(void);
+            static CleanupNode outer_node;
+            static CleanupNode escaped_node;
+            static CleanupNode sibling_node;
+            static CleanupNode root_node;
+            static CleanupNode later_node;
+            static int outer_fired = 0;
+            static int escaped_fired = 0;
+            static int sibling_fired = 0;
+            static int root_fired = 0;
+            static int later_fired = 0;
+            static int fail_code = 0;
+            static void push_node(CleanupNode *n, int *counter) {
+                n->prev = reparent_get_tls(OFF_HEAD);
+                n->code = (uint64_t)(uintptr_t)&reparent_cleanup_shim;
+                n->env = (uint64_t)(uintptr_t)counter;
+                n->depth = reparent_get_tls(OFF_DEPTH);
+                reparent_set_tls(OFF_HEAD, (uint64_t)(uintptr_t)n);
+            }
+            static void run_step(int step) {
+                uint64_t code = (uint64_t)(uintptr_t)&reparent_job_shim;
+                blood_rt_run_job(code, (uint64_t)(uintptr_t)&step);
+            }
+            void reparent_cleanup_body(void *env) {
+                int *counter = (int *)env;
+                *counter += 1;
+            }
+            void reparent_job_body(void *env) {
+                int step = *(int *)env;
+                if (step == 0) {
+                    return;
+                }
+                if (step == 1) {
+                    if (reparent_get_tls(OFF_DEPTH) != 2) fail_code = 11;
+                    push_node(&escaped_node, &escaped_fired);
+                    return;
+                }
+                if (step == 2) {
+                    if (reparent_get_tls(OFF_DEPTH) != 2) fail_code = 12;
+                    push_node(&sibling_node, &sibling_fired);
+                    __blood_rt_trap(18, 0);
+                    fail_code = 13;
+                    return;
+                }
+                if (step == 3) {
+                    if (reparent_get_tls(OFF_DEPTH) != 1) fail_code = 10;
+                    push_node(&outer_node, &outer_fired);
+                    run_step(1);
+                    if (reparent_get_tls(OFF_TRAP) != 0) fail_code = 14;
+                    if (reparent_get_tls(OFF_DEPTH) != 1) fail_code = 15;
+                    if (escaped_node.depth != 1) fail_code = 16;
+                    if (outer_node.depth != 1) fail_code = 17;
+                    if (escaped_fired != 0 || outer_fired != 0) fail_code = 18;
+                    run_step(2);
+                    if (reparent_get_tls(OFF_TRAP) != 18) fail_code = 19;
+                    if (reparent_get_tls(OFF_DEPTH) != 1) fail_code = 20;
+                    if (sibling_fired != 1) fail_code = 21;
+                    if (escaped_fired != 0 || outer_fired != 0) fail_code = 22;
+                    if (reparent_get_tls(OFF_HEAD) != (uint64_t)(uintptr_t)&escaped_node) {
+                        fail_code = 23;
+                    }
+                    __blood_rt_trap(19, 0);
+                    fail_code = 24;
+                    return;
+                }
+                if (step == 4) {
+                    push_node(&root_node, &root_fired);
+                    return;
+                }
+                if (step == 5) {
+                    push_node(&later_node, &later_fired);
+                    __blood_rt_trap(20, 0);
+                    fail_code = 25;
+                    return;
+                }
+                if (step == 6) {
+                    push_node(&root_node, &root_fired);
+                    root_node.prev = (uint64_t)(uintptr_t)&root_node;
+                    return;
+                }
+                if (step == 7) {
+                    push_node(&outer_node, &outer_fired);
+                    push_node(&root_node, &root_fired);
+                    outer_node.prev = (uint64_t)(uintptr_t)&root_node;
+                    return;
+                }
+            }
+            static int expect_cycle_trap(int step) {
+                pid_t pid = fork();
+                if (pid == 0) {
+                    reparent_set_tls(OFF_HEAD, 0);
+                    run_step(step);
+                    _exit(0);
+                }
+                int status = 0;
+                if (waitpid(pid, &status, 0) != pid) return 0;
+                return WIFSIGNALED(status);
+            }
+            int main(void) {
+                run_step(0);
+                if (reparent_get_tls(OFF_DEPTH) != 0) return 1;
+                if (reparent_get_tls(OFF_HEAD) != 0) return 2;
+                run_step(3);
+                if (fail_code != 0) return fail_code;
+                if (reparent_get_tls(OFF_TRAP) != 19) return 3;
+                if (reparent_get_tls(OFF_DEPTH) != 0) return 4;
+                if (escaped_fired != 1 || outer_fired != 1) return 5;
+                if (reparent_get_tls(OFF_HEAD) != 0) return 6;
+                run_step(4);
+                if (root_node.depth != 0) return 7;
+                run_step(5);
+                if (reparent_get_tls(OFF_TRAP) != 20) return 8;
+                if (later_fired != 1 || root_fired != 0) return 9;
+                if (reparent_get_tls(OFF_HEAD) != (uint64_t)(uintptr_t)&root_node) return 30;
+                reparent_set_tls(OFF_HEAD, 0);
+                if (!expect_cycle_trap(6)) return 31;
+                if (!expect_cycle_trap(7)) return 32;
+                puts("OK");
+                return 0;
+            }
+            """
+        let dir = std.os.temp_dir("/tmp", "blood-export-reparent")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/rt.ll", "${lir}\n${shim}")?
+        shard_test_write("$dir/main.c", drv)?
+        let flags = "-std=c11 -Wall -Wextra -Werror -Wno-override-module -O2 -pthread"
+        let cmd = "$cc $flags \"$$1/rt.ll\" \"$$1/main.c\" -o \"$$1/run\" && \"$$1/run\""
+        let out = shard_test_command(["-c", cmd, "sh", dir.clone()])?
+        assert out.contains("OK")
+    }
 }

@@ -1,0 +1,1061 @@
+/// Size-gated `FrameStruct` layout: compact 32 B `FrameHdr`, 16 header-aware slab classes,
+/// 512 B `LazyFrame` gate (64 B-aligned `EagerFrame` payload above 512 B), disjoint-lifetime
+/// coloring of plain non-owned/non-address-taken items, shared `ret_area`, per-scope `cap_hd_s`,
+/// `init_mask` under `recoverable_unwind`, and conservative recursive-SCC depth weight.
+namespace blood.emit
+
+/// Exact byte offsets inside the 32 B `FrameHdr` (`[u64; 4]`, field 0 of every `FrameStruct`).
+pub const FRAME_HDR_RESUME_FN_OFF: u64 = 0
+pub const FRAME_HDR_PARENT_OFF: u64 = 8
+pub const FRAME_HDR_RET_SLOT_OFF: u64 = 16
+pub const FRAME_HDR_STATE_OFF: u64 = 24
+pub const FRAME_HDR_SIZE_CLS_OFF: u64 = 28
+pub const FRAME_HDR_FLAGS_OFF: u64 = 30
+
+/// `FrameHdr.flags` bit assignments (at `+30`, `u16`).
+pub const FRAME_FLAG_HAS_RAW_BASE: u16 = 1
+pub const FRAME_FLAG_EAGER: u16 = 2
+pub const FRAME_FLAG_GUARDED: u16 = 4
+pub const FRAME_FLAG_HAS_CLEANUP: u16 = 8
+
+/// `FrameHdr.size_cls` sentinel for direct/over-aligned/nocache/guarded allocations.
+pub const FRAME_SLAB_DIRECT: u16 = 0xFFFF
+pub const FRAME_SLAB_CLASS_COUNT: u64 = 16
+pub const FRAME_MIN_ALIGN: u64 = 16
+pub const FRAME_LARGE_ALIGN: u64 = 64
+pub const FRAME_DIRECT_META_BYTES: u64 = 16
+pub const FRAME_MAX_ALIGN: u64 = 0x8000_0000
+
+/// Recursive `MayPark` SCC native-stack depth constants.
+pub const FRAME_DEPTH_PAGE_BYTES: u64 = 4096
+pub const FRAME_SHIM_MAX_BYTES: u64 = 256
+pub const STACKLESS_MAX_NATIVE_DEPTH: u64 = 128
+pub const STACKLESS_MAX_PINNED_DEPTH: u64 = 1024
+
+/// Conservative callee-save/ABI spill/shadow-space overhead charged per physical activation.
+pub const FRAME_ABI_SPILL_OVERHEAD_BYTES: u64 = 256
+/// Conservative `EagerFrame` `start_uin` wrapper + step/closure thunk overhead.
+pub const FRAME_STEP_THUNK_OVERHEAD_BYTES: u64 = 128
+
+/// 16 header-aware quarter-step slab class sizes (bytes).
+pub const FRAME_SLAB_SIZES: [u64; 16] = [
+    48, 64, 96, 128, 192, 256, 320, 384,
+    512, 576, 768, 1088, 1536, 2112, 3072, 4160,
+]
+
+/// Native slot alignment of each slab class (64 B chunk header + page-aligned origin).
+pub const FRAME_SLAB_ALIGNS: [u64; 16] = [
+    16, 64, 32, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64,
+]
+
+/// Selects the smallest header-aware slab class `0..=15` fitting `(size, align)`, skipping class 0
+/// for `align == 32` and classes 0 and 2 for `align == 64`. Returns `.None` for the direct path.
+pub fn select_frame_slab_class(size: u64, align: u64) -> Option<u16> {
+    if align > FRAME_LARGE_ALIGN || size > FRAME_SLAB_SIZES[15] { return .None }
+    for i in 0..FRAME_SLAB_CLASS_COUNT {
+        if FRAME_SLAB_SIZES[i] >= size && FRAME_SLAB_ALIGNS[i] >= align {
+            return .Some(i.to_u16())
+        }
+    }
+    .None
+}
+
+@inline
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+/// Returns the slab slot size (or `size + max(16, align) + 16` on the direct path) for a frame.
+pub fn frame_alloc_footprint(size: u64, align: u64) -> u64 {
+    if size == 0 { return 0u64 }
+    if select_frame_slab_class(size, align) is .Some(cls) {
+        return FRAME_SLAB_SIZES[cls.to_u64()]
+    }
+    let eff = std.num.max<u64>(FRAME_MIN_ALIGN, align)
+    saturating_add(saturating_add(size, eff), FRAME_DIRECT_META_BYTES)
+}
+
+/// Overflow-free `max(1, ceil(physical_frame_bytes / 4096))` recursive-SCC depth weight.
+@inline
+pub fn frame_depth_weight(physical_frame_bytes: u64) -> u64 {
+    if physical_frame_bytes == 0 { return 1u64 }
+    ((physical_frame_bytes - 1u64) / FRAME_DEPTH_PAGE_BYTES) + 1u64
+}
+
+/// Frame allocation mode selected for a unit.
+@derive(Copy, Eq)
+pub enum FrameMode {
+    /// Class 1 `Sync`, or a `MayPark` unit whose every suspend site is pinned (and non-recursive).
+    NoFrame,
+    /// Class 3a: `Pinned == {}` and `sizeof(FrameStruct) <= 512` (0 allocs on 0%-park fast path).
+    LazyFrame,
+    /// Class 3b: `Pinned` non-empty OR `sizeof(FrameStruct) > 512` (64 B-aligned when `> 512 B`).
+    EagerFrame,
+}
+
+/// Placement decision for one `BirSlot` of `f`.
+@derive(Copy, Eq)
+pub enum SlotPlacement {
+    StackOnly,
+    ZeroSized,
+    Spilled { field_idx: u32 },
+    Pinned { field_idx: u32 },
+}
+
+/// Physical BIR representation of a `FrameStruct` field.
+@derive(bind.Pack, Copy, Eq)
+pub enum FrameCarrier {
+    Typed { ty: u32 },
+    U64Addr,
+    ThinPtr,
+    U64Array { len: u32 },
+    RawBytes,
+}
+
+/// Logical role of one entry in [[FramePlan.fields]].
+@derive(bind.Pack, Copy, Eq)
+pub enum FrameFieldKind {
+    Header,
+    InitMask { words: u32 },
+    ScopeCapHead { scope_id: u32, owner: ScopeCapOwner },
+    RetArea,
+    Slot { slot: u32 },
+    /// Used parameter dead across suspend sites, carried from `start_uin` into `step_uin` on
+    /// `EagerFrame` entry (or saved at the recursive-SCC entry bounce site `0_b`).
+    EntryParam { param: u32, slot: u32 },
+    Reg { reg: u32 },
+    /// Permanent, non-colorable frame home for `reg`, indexed by `FramePlan.reg_field[reg]`
+    /// (replacing `Reg { reg }` when also live across a site). Either address-pinned
+    /// (`pinned == true`, for `%areg_` or materialized `ByValue` refs whose derived pointer
+    /// crosses or enters a non-pinned suspend site; stored before forming its address) or an
+    /// unpinned recoverable-unwind owner cell (`pinned == false`, `init_bit` tracked so trapping
+    /// synthesized drops cannot strand surviving owners).
+    RegCell { reg: u32 },
+    StagedArg { site_idx: u32, arg_idx: u32, stage: CallArgStageKind, reg: Option<u32> },
+    StagedCallee { site_idx: u32, reg: u32 },
+    ClosureEnv {
+        stack_fn_idx: u32, dst_reg: u32, is_task_packet: bool,
+        env_offset_in_field: u64, pay_size: u64,
+    },
+    /// `Pinned` stable backing for one capture of a hoisted `MakeStackFn` (replaces OS-stack
+    /// `%ecap_`/`%areg_` for non-owning `ByValue` captures, or `%ecpv_`/`%etv_`/`%etc_`/
+    /// `SsaSlice`/thin-view-wrap scratch when `is_adapter` is `true`).
+    StackFnCapVal {
+        stack_fn_idx: u32, cap_idx: u32, reg: Option<u32>, is_adapter: bool,
+    },
+}
+
+/// One logical `FrameStruct` field (shares `struct_field_idx` iff `is_shared` is `true`).
+pub struct FrameField {
+    pub index: u32,
+    pub name: str,
+    pub kind: FrameFieldKind,
+    pub carrier: FrameCarrier,
+    pub struct_field_idx: u32,
+    pub offset: u64,
+    pub size: u64,
+    pub align: u64,
+    pub pinned: bool,
+    /// Save-area only, never an in-place home: coloring inspects at-site suspend liveness only, so
+    /// two items sharing a slot may overlap between suspend sites. Spill on `park_k` and reload
+    /// into a local/register on `res_k`; never take the address of or home a variable here.
+    pub is_shared: bool,
+    pub borrowed: bool,
+    pub owns_buf: bool,
+    pub linear: bool,
+    pub maybe_init: bool,
+    pub copy_at_entry: bool,
+    pub drop_after_call: bool,
+    pub ephemeral: Option<EphemeralParamKind>,
+    pub init_bit: Option<u32>,
+    pub initial_state: FieldInit,
+}
+
+/// One physical, non-overlapping `BirField` in the synthesized `@repr(C)` `FrameStruct`.
+pub struct FrameStructSlot {
+    pub name: str,
+    pub offset: u64,
+    pub size: u64,
+    pub align: u64,
+    pub carrier: FrameCarrier,
+    /// Save-area only, never an in-place home (see [[FrameField.is_shared]]).
+    pub is_shared: bool,
+}
+
+/// Finalized per-site layout decision (parallel to `SuspendLiveness.sites`).
+@derive(Copy, Eq)
+pub struct FrameSitePlan {
+    pub state_id: u32,
+    pub bb_id: u32,
+    pub inst_idx: u32,
+    pub is_pinned: bool,
+    pub pin_reason: SitePinReason,
+    pub tail_elide_eligible: bool,
+    pub ret_off: Option<u64>,
+    pub ret_drop_after_call: bool,
+}
+
+/// Optional tuning/override knobs for [[build_frame_layout]].
+pub struct FrameLayoutOptions {
+    pub recoverable_unwind: Option<bool> = .None,
+    pub enable_slot_coloring: bool = true,
+    pub extra_stack_bytes: u64 = 0,
+    pub extra_scope_slots: Vec<u32> = [],
+    /// True only when the backend keeps per-call argument scratch alive for the whole function
+    /// (LLVM entry-block allocas); defaults to false for backends that release it after invoke.
+    pub stable_call_arg_scratch: bool = false,
+}
+
+/// Complete, verified-geometry `FrameStruct` layout plan for one `MayPark` unit.
+pub struct FramePlan {
+    pub self_sym: str,
+    pub mode: FrameMode,
+    pub needs_frame: bool,
+    pub all_sites_tail_elided: bool,
+    pub eager_reason_pinned: bool,
+    pub eager_reason_size: bool,
+    pub frame_size: u64,
+    pub raw_payload_end: u64,
+    pub frame_align: u64,
+    pub payload_align: u64,
+    pub slab_class: Option<u16>,
+    pub alloc_bytes: u64,
+    pub ret_area_offset: Option<u64>,
+    pub ret_area_size: u64,
+    pub ret_area_align: u64,
+    pub ret_area_owns_or_linear: bool,
+    pub ret_area_init_bit: Option<u32> = .None,
+    pub recoverable_unwind: bool,
+    pub owned_field_count: u32,
+    pub init_mask_offset: Option<u64>,
+    pub init_mask_words: u32,
+    pub needs_cleanup_flag: bool,
+    pub stack_only_bytes: u64,
+    pub physical_frame_bytes: u64,
+    pub depth_weight: u64,
+    pub is_recursive_scc: bool,
+    pub needs_entry_shim: bool,
+    pub exceeds_native_depth: bool,
+    pub exceeds_pinned_depth: bool,
+    pub colored_reuses: u32,
+    pub slot_placements: Vec<SlotPlacement>,
+    pub reg_field: Vec<Option<u32>>,
+    pub cap_head_fields: Vec<u32>,
+    pub fields: Vec<FrameField>,
+    pub struct_fields: Vec<FrameStructSlot>,
+    pub sites: Vec<FrameSitePlan>,
+    /// Canonical structural/nominal `FrameStruct` layout hash (independent of local `types`/`def`
+    /// numbering); `.None` when `needs_frame` is `false`.
+    pub layout_hash: Option<compiler.LayoutHash> = .None,
+    pub layout_ptr_width: compiler.PtrWidth = .B64,
+}
+
+@inline
+pub fn FramePlan.slab_class_word(plan: FramePlan) -> u16 { plan.slab_class ?? FRAME_SLAB_DIRECT }
+
+@inline
+pub fn FramePlan.slot_field(plan: FramePlan, slot: u32) -> Option<u32> {
+    let su = slot.to_u64()
+    if su >= plan.slot_placements.len() { return .None }
+    match plan.slot_placements[su] {
+        .Spilled { field_idx } | .Pinned { field_idx } => .Some(field_idx)
+        .StackOnly | .ZeroSized => .None
+    }
+}
+
+@inline
+pub fn FramePlan.field_offset_of_slot(plan: FramePlan, slot: u32) -> Option<u64> {
+    let fi = plan.slot_field(slot) ?? return .None
+    .Some(plan.fields[fi.to_u64()].offset)
+}
+
+@inline
+pub fn FramePlan.field_offset_of_reg(plan: FramePlan, reg: u32) -> Option<u64> {
+    let ru = reg.to_u64()
+    if ru >= plan.reg_field.len() { return .None }
+    let fi = plan.reg_field[ru] ?? return .None
+    .Some(plan.fields[fi.to_u64()].offset)
+}
+
+pub fn FramePlan.scope_cap_offset(plan: FramePlan, scope_slot: u32) -> Option<u64> {
+    for fi in plan.cap_head_fields {
+        let fld = plan.fields[fi.to_u64()]
+        if fld.kind is .ScopeCapHead { owner: .Scope { slot }, .. } && slot == scope_slot {
+            return .Some(fld.offset)
+        }
+    }
+    .None
+}
+
+/// Returns the frame offset of the `StackFnCapVal` field (value cell when `is_adapter == false`,
+/// or `%ecpv_`/`%etv_`/`%etc_`/`SsaSlice` adapter cell when `is_adapter == true`).
+priv fn stack_fn_cap_offset(
+    plan: FramePlan, stack_fn_idx: u32, cap_idx: u32, is_adapter: bool = false,
+) -> Option<u64> {
+    for fld in plan.fields {
+        if fld.kind is .StackFnCapVal {
+            stack_fn_idx: sfi, cap_idx: ci, is_adapter: ad, ..
+        } && sfi == stack_fn_idx && ci == cap_idx && ad == is_adapter {
+            return .Some(fld.offset)
+        }
+    }
+    .None
+}
+
+priv fn intern_frame_type(
+    mut types: Vec<compiler.BirTypeNode>, move node: compiler.BirTypeNode,
+) -> u32 {
+    for i in 0..types.len() {
+        if types[i] == node { return i.to_u32() }
+    }
+    let id = types.len().to_u32()
+    types.push(move node)
+    id
+}
+
+/// Canonical `LayoutHash` for a materialized `FrameStruct`, folding symbol, total size/align,
+/// pointer width, and every physical and logical field using canonical (index-free) type identity.
+priv fn frame_layout_hash(
+    m: compiler.BirModule, self_sym: str, frame_size: u64, frame_align: u64,
+    struct_fields: [FrameStructSlot], fields: [FrameField], ptr_width: compiler.PtrWidth,
+) -> compiler.LayoutHash {
+    let out: Vec<u8> = Vec.with_capacity(128 + struct_fields.len() * 48)
+    let refs = derive_module_refs(m)
+    let filled_nom = false
+    bind.Pack.pack("stackless_frame", mut out.items)
+    bind.Pack.pack(2u32, mut out.items)
+    bind.Pack.pack(self_sym, mut out.items)
+    bind.Pack.pack((frame_size, frame_align), mut out.items)
+    out.push(if ptr_width is .B32 { 1u8 } else { 0u8 })
+    bind.Pack.pack(struct_fields.len(), mut out.items)
+    for sf in struct_fields {
+        bind.Pack.pack((sf.offset, sf.size, sf.align), mut out.items)
+        bind.Pack.pack(sf.is_shared, mut out.items)
+        pack_canonical_carrier(m, sf.carrier, mut refs, mut filled_nom, mut out)
+    }
+    bind.Pack.pack(fields.len(), mut out.items)
+    for fld in fields {
+        bind.Pack.pack((fld.struct_field_idx, fld.offset, fld.size), mut out.items)
+        bind.Pack.pack((fld.align, fld.kind), mut out.items)
+        pack_canonical_carrier(m, fld.carrier, mut refs, mut filled_nom, mut out)
+    }
+    compiler.layout_hash_bytes(out.view_of())
+}
+
+/// Materializes `plan.struct_fields` as a `@repr(C) @interior_mut` `UnitStructDef` whose
+/// `compiler.struct_plan` offsets and total `(size, align)` match `plan` byte for byte.
+pub fn FramePlan.materialize_struct(
+    plan: FramePlan, mut types: Vec<compiler.BirTypeNode>, def: u32, ptr_width: compiler.PtrWidth,
+) -> compiler.UnitStructDef fails { compiler.BodyGap } {
+    if !plan.needs_frame {
+        fail compiler.BodyGap { reason: "cannot materialize FrameStruct when needs_frame is false" }
+    }
+    if plan.frame_align > FRAME_MAX_ALIGN {
+        fail compiler.BodyGap { reason: "FrameStruct alignment exceeds u32 power-of-two limit" }
+    }
+    let u8_ty = intern_frame_type(mut types, .Scalar { scalar: .U8 })
+    let u64_ty = intern_frame_type(mut types, .Scalar { scalar: .U64 })
+    let ptr_scalar: compiler.BirScalar = if ptr_width is .B32 { .U32 } else { .U64 }
+    let fields: Vec<compiler.BirField> = Vec.with_capacity(plan.struct_fields.len())
+    let ranges: Vec<Option<compiler.WrappingRange>> = Vec.filled(plan.struct_fields.len(), .None)
+    for sf in plan.struct_fields {
+        let ty = match sf.carrier {
+            .Typed { ty } => ty
+            .U64Addr => u64_ty
+            .ThinPtr => intern_frame_type(mut types, .Scalar { scalar: ptr_scalar })
+            .U64Array { len } => intern_frame_type(mut types, .Array { elem: u64_ty, len })
+            .RawBytes => {
+                if sf.size > std.u32.MAX.to_u64() {
+                    fail compiler.BodyGap { reason: "FrameStruct raw field exceeds u32 length" }
+                }
+                intern_frame_type(mut types, .Array { elem: u8_ty, len: sf.size.to_u32() })
+            }
+        }
+        fields.push(compiler.BirField {
+            name: sf.name.clone(), ty, align: sf.align.to_u32(), private: false,
+        })
+    }
+    let base_hash = plan.layout_hash ?? fail compiler.BodyGap {
+        reason: "FramePlan is missing canonical layout_hash",
+    }
+    let hash = if ptr_width == plan.layout_ptr_width {
+        base_hash
+    } else {
+        let hb: Vec<u8> = Vec.with_capacity(40)
+        bind.Pack.pack(base_hash, mut hb.items)
+        hb.push(if ptr_width is .B32 { 1u8 } else { 0u8 })
+        compiler.layout_hash_bytes(hb.view_of())
+    }
+    compiler.UnitStructDef {
+        def, hash, fields, field_ranges: ranges, repr: .C { nopad: false },
+        align: plan.frame_align.to_u32(), linear: false, interior_mut: true, copy: false,
+        label: "frame_${plan.self_sym}",
+    }
+}
+
+priv fn make_empty_frame_plan(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    live: SuspendLiveness, self_sym: str, mode: FrameMode, all_tail: bool,
+    rec_unwind: bool, extra_stack: u64,
+) -> FramePlan {
+    let is_mp = live.mode.may_park()
+    let placements: Vec<SlotPlacement> = if is_mp {
+        Vec.filled(f.slots.len(), SlotPlacement.StackOnly)
+    } else { [] }
+    let reg_field: Vec<Option<u32>> = if is_mp { Vec.filled(f.reg_types.len(), .None) } else { [] }
+    let empty_fields: Vec<FrameField> = []
+    let (so_bytes, phys) = if is_mp {
+        estimate_physical_frame_bytes(
+            m, mut memo, f, live, mode, placements.view_of(), empty_fields.view_of(), extra_stack,
+        )
+    } else { (0u64, 0u64) }
+    let weight = frame_depth_weight(phys)
+    let sites: Vec<FrameSitePlan> = if is_mp {
+        [
+            FrameSitePlan {
+                state_id: st.state_id, bb_id: st.bb_id, inst_idx: st.inst_idx,
+                is_pinned: st.is_pinned(), pin_reason: st.pin_reason,
+                tail_elide_eligible: all_tail && !st.is_pinned() && st.tail_elide_candidate,
+                ret_off: .None, ret_drop_after_call: false,
+            } for st in live.sites
+        ]
+    } else { [] }
+    FramePlan {
+        self_sym: if is_mp { self_sym.clone() } else { "" },
+        mode, needs_frame: false, all_sites_tail_elided: all_tail,
+        eager_reason_pinned: false, eager_reason_size: false, frame_size: 0u64,
+        raw_payload_end: 0u64, frame_align: FRAME_MIN_ALIGN, payload_align: FRAME_MIN_ALIGN,
+        slab_class: .None, alloc_bytes: 0u64, ret_area_offset: .None, ret_area_size: 0u64,
+        ret_area_align: 1u64, ret_area_owns_or_linear: false, ret_area_init_bit: .None,
+        recoverable_unwind: rec_unwind, owned_field_count: 0u32, init_mask_offset: .None,
+        init_mask_words: 0u32, needs_cleanup_flag: false, stack_only_bytes: so_bytes,
+        physical_frame_bytes: phys, depth_weight: weight, is_recursive_scc: live.is_recursive_scc,
+        needs_entry_shim: live.is_recursive_scc && weight > 1u64,
+        exceeds_native_depth: weight > STACKLESS_MAX_NATIVE_DEPTH,
+        exceeds_pinned_depth: weight > STACKLESS_MAX_PINNED_DEPTH,
+        colored_reuses: 0u32, slot_placements: placements, reg_field, cap_head_fields: [],
+        fields: empty_fields, struct_fields: [], sites,
+    }
+}
+
+priv fn collect_pending_items(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    fn_index: Map<u32, u64>, live: SuspendLiveness, opts: FrameLayoutOptions,
+    rec_unwind: bool, include_entry_params: bool, allow_tail_elide: bool,
+    slot_in_frame: [bool], reg_in_frame: [bool],
+) -> CollectedItems fails { compiler.BodyGap } {
+    let ns = f.slots.len()
+    let items: Vec<PendingItem> = []
+    let seen_scopes: Vec<u32> = []
+    for sc in live.scopes {
+        if sc.owner is .Scope { slot } { seen_scopes.push(slot) }
+        items.push(PendingItem {
+            name: "cap_hd_${sc.scope_id}",
+            kind: .ScopeCapHead { scope_id: sc.scope_id, owner: sc.owner },
+            carrier: .U64Addr, size: 8u64, align: 8u64, is_meta: true, pinned: true,
+            maybe_init: true,
+        })
+    }
+    for es in opts.extra_scope_slots {
+        if seen_scopes.contains(es) { continue }
+        seen_scopes.push(es)
+        let sid = (live.scopes.len() + seen_scopes.len()).to_u32()
+        items.push(PendingItem {
+            name: "cap_hd_s$es", kind: .ScopeCapHead { scope_id: sid, owner: .Scope { slot: es } },
+            carrier: .U64Addr, size: 8u64, align: 8u64, is_meta: true, pinned: true,
+            maybe_init: true,
+        })
+    }
+    for s in 0..ns {
+        let is_pin = live.slot_pinned[s]
+        let is_live = slot_in_frame[s]
+        let param_opt = live.param_of_slot[s]
+        let is_entry = include_entry_params && param_opt is .Some && live.slot_used[s]
+            && !is_pin && !is_live
+        // Under recoverable_unwind, home owning/linear local slots in FrameStruct so an earlier
+        // trapping exit drop cannot strand later post-park owners on the unwound OS stack.
+        let is_rec_own = rec_unwind && !is_pin && !is_live && !is_entry
+            && param_opt is .None && live.slot_used[s]
+            && !(f.slots[s].kind is .ParamInout | .ParamBorrow)
+            && !slot_is_borrowed(f, s.to_u32())
+            && compiler.owns_buf_or_linear(m, f.slots[s].ty, mut memo)
+        if !is_pin && !is_live && !is_entry && !is_rec_own { continue }
+        let spec = describe_slot_storage(m, mut memo, f, live, s.to_u32())?
+        if spec.size == 0 && !is_pin { continue }
+        let is_param = param_opt is .Some
+        let colorable = !is_pin && !is_entry && !is_param && !live.slot_addr_taken[s]
+            && !spec.owns_buf && !spec.linear && !spec.holds_str && spec.ephemeral is .None
+            && !f.slots[s].guarded && spec.size <= STACKLESS_LAZY_FRAME_MAX_BYTES
+        let kind: FrameFieldKind = if is_entry && param_opt is .Some(pi) {
+            .EntryParam { param: pi, slot: s.to_u32() }
+        } else { .Slot { slot: s.to_u32() } }
+        items.push(PendingItem {
+            name: "s$s", kind, carrier: spec.carrier, size: spec.size, align: spec.align,
+            pinned: is_pin, colorable, borrowed: spec.borrowed, owns_buf: spec.owns_buf,
+            linear: spec.linear, maybe_init: live.slot_maybe_init[s],
+            copy_at_entry: is_entry || (is_param && (include_entry_params || is_pin)),
+            ephemeral: spec.ephemeral, live_row: if is_live && !is_pin { .Some(s) } else { .None },
+        })
+    }
+    // Under recoverable_unwind, keep every defined, non-discarded owning/linear register
+    // frame-homed as an unpinned RegCell with init_mask tracking, so a trapping dead_on_entry,
+    // deferred RegCell release, or exit drop cannot strand a surviving owner in a direct SSA
+    // register or OS-stack bridge slot.
+    let rec_def = if rec_unwind { collect_rec_unwind_def_regs(f, live) } else { [] }
+    for r in 0..f.reg_types.len() {
+        let is_pin = r < live.reg_cell_pinned.len() && live.reg_cell_pinned[r]
+        let is_live = reg_in_frame[r]
+        let is_rec_def = rec_unwind && rec_def[r]
+        if !is_live && !is_pin && !is_rec_def { continue }
+        let ty = f.reg_types[r]
+        let sa = checked_type_layout(m, mut memo, ty)?
+        if sa.size == 0 && !is_pin { continue }
+        let borrowed = compiler.reg_is_borrowed(f, r.to_u32())
+        let raw_owns = compiler.owns_buf_or_unknown(m, ty, mut memo)
+        let raw_lin = compiler.type_is_linear_in(m, memo, ty)
+        let is_rec_own = rec_unwind && !borrowed && (raw_owns || raw_lin)
+        if !is_live && !is_pin && !is_rec_own { continue }
+        let holds_str = raw_owns || compiler.holds_inline_str(m, ty, mut memo)
+        // A pinned `view str` register may have been materialized as a 24 B borrowed `str` handle
+        // (`ViewStrAsStr`) for a synchronous `ToReturn`/`ToGlobal` call; widen its raw cell.
+        let widen_vstr = is_pin && !compiler.uses_reg_cell(m, mut memo, ty)
+            && compiler.peels_to_view_str(m, ty) && sa.size < 24u64
+        let (sz, al, carrier) = if widen_vstr {
+            (24u64, std.num.max<u64>(sa.align, 8u64), FrameCarrier.RawBytes)
+        } else {
+            (sa.size, sa.align, typed_or_raw_carrier(m, memo, ty))
+        }
+        let is_cell = is_pin || is_rec_own
+        let kind: FrameFieldKind = if is_cell {
+            .RegCell { reg: r.to_u32() }
+        } else { .Reg { reg: r.to_u32() } }
+        let cell_owns = !borrowed && raw_owns
+        let cell_lin = !borrowed && raw_lin
+        items.push(PendingItem {
+            name: if is_cell { "rc$r" } else { "r$r" }, kind, carrier, size: sz, align: al,
+            pinned: is_pin, colorable: !is_cell && !raw_owns && !raw_lin && !holds_str,
+            borrowed, owns_buf: cell_owns, linear: cell_lin,
+            // Applies to owning RegCells in both .Program (pinned cells) and .Library (including
+            // owns_buf && linear; verify keeps maybe_ok strict for linear). Unpinned .Program
+            // owners keep their old .Reg / direct-SSA homes.
+            maybe_init: is_cell && cell_owns,
+            live_row: if is_live && !is_pin { .Some(ns + r) } else { .None },
+        })
+    }
+    let ret_size: u64 = 0u64
+    let ret_align: u64 = 1u64
+    let ret_owns = false
+    let ret_owns_buf = false
+    let ret_linear = false
+    for si in 0..live.sites.len() {
+        let st = live.sites[si]
+        if st.is_pinned() || (allow_tail_elide && st.tail_elide_candidate) { continue }
+        if st.ret_needs_slot {
+            let rsa = checked_type_layout(m, mut memo, st.ret_ty)?
+            if rsa.size > 0 {
+                ret_size = std.num.max<u64>(ret_size, rsa.size)
+                ret_align = std.num.max<u64>(ret_align, rsa.align)
+                if st.ret_owns_or_linear {
+                    ret_owns = true
+                    if compiler.owns_buf_or_unknown(m, st.ret_ty, mut memo) { ret_owns_buf = true }
+                    if compiler.type_is_linear_in(m, memo, st.ret_ty) { ret_linear = true }
+                }
+            }
+        }
+        for sa in st.staged_args {
+            let al = check_valid_align(sa.align)?
+            let is_cb = sa.kind is .CalleeClosure
+            let kind: FrameFieldKind = if is_cb {
+                .StagedCallee { site_idx: si.to_u32(), reg: sa.reg ?? 0u32 }
+            } else {
+                .StagedArg {
+                    site_idx: si.to_u32(), arg_idx: sa.arg_idx, stage: sa.kind, reg: sa.reg,
+                }
+            }
+            let car: FrameCarrier = match sa.kind {
+                .ViewPairDeref | .ThinDepth => .RawBytes
+                .ViewStrAsStr => if sa.stage_ty.to_u64() < m.types.len()
+                    && m.types[sa.stage_ty.to_u64()] is .Str
+                { .Typed { ty: sa.stage_ty } } else { .RawBytes }
+                _ => typed_or_raw_carrier(m, memo, sa.stage_ty)
+            }
+            items.push(PendingItem {
+                name: if is_cb { "stg_cb_$si" } else { "stg_${si}_${sa.arg_idx}" },
+                kind, carrier: car, size: sa.size, align: al, pinned: true,
+                borrowed: sa.borrowed, owns_buf: sa.owns_buf, linear: sa.linear,
+                drop_after_call: sa.drop_after_call,
+            })
+        }
+    }
+    // Under recoverable_unwind, StepReturnOk parks an owned/linear return value in RetArea across
+    // potentially trapping exit slot drops and CapNode drains so FRAME_STATE_ABORT can reclaim it.
+    if rec_unwind && compiler.owns_buf_or_linear(m, f.return_type, mut memo) {
+        let frsa = checked_type_layout(m, mut memo, f.return_type)?
+        if frsa.size > 0 {
+            ret_size = std.num.max<u64>(ret_size, frsa.size)
+            ret_align = std.num.max<u64>(ret_align, frsa.align)
+            ret_owns = true
+            if compiler.owns_buf_or_unknown(m, f.return_type, mut memo) { ret_owns_buf = true }
+            if compiler.type_is_linear_in(m, memo, f.return_type) { ret_linear = true }
+        }
+    }
+    if ret_size > 0 {
+        items.push(PendingItem {
+            name: "ret_area", kind: .RetArea, carrier: .RawBytes,
+            size: ret_size, align: check_valid_align(ret_align)?,
+            borrowed: !ret_owns,
+            owns_buf: ret_owns_buf || (ret_owns && !ret_linear),
+            linear: ret_linear,
+        })
+    }
+    let pb = compiler.ptr_bytes(memo.ptr)
+    for fi in 0..live.stack_fns.len() {
+        let sf = live.stack_fns[fi]
+        if !sf.needs_env_hoist || sf.ncaps == 0 { continue }
+        let (sz, al, env_off, pay_sz) = if sf.is_task_packet {
+            let .Some(ci) = fn_index.get_cloned(sf.code) else {
+                fail compiler.BodyGap {
+                    reason: "missing callee signature for hoisted task-packet MakeStackFn",
+                }
+            }
+            let cf = m.functions[ci].function
+            let cabi = compiler.for_function(m, mut memo, cf)
+            let pkt = compiler.plan_task_packet_layout(m, mut memo, cf, cabi, sf.ncaps.to_u64())?
+            let hdr = std.num.max<u64>(8u64, pkt.align)
+            let total = compiler.checked_add(hdr, pkt.pay_size)
+                ?? fail compiler.BodyGap { reason: "hoisted task-packet size overflows u64" }
+            (total, hdr, hdr, pkt.pay_size)
+        } else {
+            let total = sf.ncaps.to_u64() * pb
+            (total, pb, 0u64, total)
+        }
+        items.push(PendingItem {
+            name: "env_$fi",
+            kind: .ClosureEnv {
+                stack_fn_idx: fi.to_u32(), dst_reg: sf.dst, is_task_packet: sf.is_task_packet,
+                env_offset_in_field: env_off, pay_size: pay_sz,
+            },
+            carrier: .RawBytes, size: sz, align: check_valid_align(al)?, pinned: true,
+        })
+        collect_closure_capture_items(m, mut memo, f, fn_index, live, fi, sf, mut items)?
+    }
+    let owned_count: u32 = 0u32
+    for it in items {
+        if !it.borrowed && (it.owns_buf || it.linear) { owned_count += 1u32 }
+    }
+    let mask_words: u32 = if rec_unwind && owned_count > 0 {
+        ((owned_count - 1u32) / 64u32) + 1u32
+    } else { 0u32 }
+    if mask_words > 0 {
+        let with_mask: Vec<PendingItem> = Vec.with_capacity(items.len() + 1)
+        with_mask.push(PendingItem {
+            name: "init_mask", kind: .InitMask { words: mask_words },
+            carrier: .U64Array { len: mask_words }, size: mask_words.to_u64() * 8u64,
+            align: 8u64, is_meta: true, pinned: true, maybe_init: true,
+        })
+        for it in move items { with_mask.push(move it) }
+        return CollectedItems {
+            items: with_mask, owned_count, mask_words, ret_size, ret_align, ret_owns,
+        }
+    }
+    CollectedItems { items, owned_count, mask_words, ret_size, ret_align, ret_owns }
+}
+
+/// Builds the size-gated `FrameStruct` layout plan (`LazyFrame` iff `Pinned == {}` and
+/// `sizeof(FrameStruct) <= 512`; `EagerFrame` with `max(64, max_align)` above `512 B`).
+pub fn build_frame_layout(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    live: SuspendLiveness, self_sym: str, opts: FrameLayoutOptions = FrameLayoutOptions {},
+) -> FramePlan fails { compiler.BodyGap } {
+    if live.illegal_tls_regs.len() > 0 || live.illegal_tls_slots.len() > 0 {
+        fail compiler.BodyGap {
+            reason: "TLS-derived pointer cannot be spilled across a stackless suspend site",
+        }
+    }
+    if live.has_sync_adapter_pin && !opts.stable_call_arg_scratch {
+        fail compiler.BodyGap {
+            reason: "escaping view str call adapter requires stable call-argument scratch",
+        }
+    }
+    let rec_unwind = opts.recoverable_unwind ?? live.recoverable_unwind
+    if !live.mode.may_park() || (live.non_pinned_count == 0 && !live.is_recursive_scc) {
+        return make_empty_frame_plan(
+            m, mut memo, f, live, self_sym, .NoFrame, false, rec_unwind, opts.extra_stack_bytes,
+        )
+    }
+    let eager_pinned = live.has_any_pinned() || live.scopes.len() > 0
+        || opts.extra_scope_slots.len() > 0
+    let all_tail = !eager_pinned && live.non_pinned_count > 0 && for st in live.sites {
+        if !st.is_pinned() && !st.tail_elide_candidate { break false }
+    } else { true }
+    if all_tail && !live.is_recursive_scc {
+        return make_empty_frame_plan(
+            m, mut memo, f, live, self_sym, .LazyFrame, true, rec_unwind, opts.extra_stack_bytes,
+        )
+    }
+
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    let num_sites = live.non_pinned_count.to_u64()
+    let slot_in_frame = Vec.filled(ns, false)
+    let reg_in_frame = Vec.filled(nr, false)
+    let masks = bitset_new(ns + nr, num_sites)
+    for st in live.sites {
+        if st.is_pinned() || st.state_id == 0 { continue }
+        let bit = (st.state_id - 1u32).to_u64()
+        for s in st.live_slots {
+            if s.to_u64() < ns {
+                slot_in_frame[s.to_u64()] = true
+                let _ = bitset_set(mut masks, s.to_u64(), bit)
+            }
+        }
+        for r in st.live_regs {
+            if r.to_u64() < nr {
+                reg_in_frame[r.to_u64()] = true
+                let _ = bitset_set(mut masks, ns + r.to_u64(), bit)
+            }
+        }
+    }
+    let fn_index = build_module_fn_index(m)
+    let eager_size = false
+    let is_eager = eager_pinned
+    let col = collect_pending_items(
+        m, mut memo, f, fn_index, live, opts, rec_unwind,
+        is_eager || live.is_recursive_scc, !is_eager,
+        slot_in_frame.view_of(), reg_in_frame.view_of(),
+    )?
+    let (buckets, reuses) = color_into_buckets(
+        col.items.view_of(), masks, num_sites, opts.enable_slot_coloring,
+    )
+    let placed = place_buckets(buckets.view_of(), false, memo.ptr)?
+    if placed.frame_size > STACKLESS_LAZY_FRAME_MAX_BYTES {
+        eager_size = true
+        if !is_eager {
+            is_eager = true
+            col = collect_pending_items(
+                m, mut memo, f, fn_index, live, opts, rec_unwind, true, false,
+                slot_in_frame.view_of(), reg_in_frame.view_of(),
+            )?
+            let (b2, r2) = color_into_buckets(
+                col.items.view_of(), masks, num_sites, opts.enable_slot_coloring,
+            )
+            buckets = move b2
+            reuses = r2
+        }
+        placed = place_buckets(buckets.view_of(), true, memo.ptr)?
+    }
+
+    let item_bucket = Vec.filled(col.items.len(), 0u64)
+    for bi in 0..buckets.len() {
+        for mi in buckets[bi].members { item_bucket[mi] = bi }
+    }
+    let fields: Vec<FrameField> = Vec.with_capacity(col.items.len() + 1)
+    fields.push(FrameField {
+        index: 0u32, name: "hdr", kind: .Header, carrier: .U64Array { len: 4u32 },
+        struct_field_idx: 0u32, offset: 0u64, size: STACKLESS_FRAME_HDR_BYTES, align: 8u64,
+        pinned: true, is_shared: false, borrowed: true, owns_buf: false, linear: false,
+        maybe_init: false, copy_at_entry: false, drop_after_call: false,
+        ephemeral: .None, init_bit: .None, initial_state: .Zeroed,
+    })
+    let placements = Vec.filled(ns, SlotPlacement.StackOnly)
+    for s in 0..ns {
+        if slot_in_frame[s] && !live.slot_pinned[s] { placements[s] = .ZeroSized }
+    }
+    let reg_field: Vec<Option<u32>> = Vec.filled(nr, .None)
+    let cap_head_fields: Vec<u32> = []
+    let init_mask_offset: Option<u64> = .None
+    let ret_area_offset: Option<u64> = .None
+    let ret_area_init_bit: Option<u32> = .None
+    let next_bit: u32 = 0u32
+    for ii in 0..col.items.len() {
+        let it = col.items[ii]
+        let bi = item_bucket[ii]
+        let off = placed.bucket_offset[bi]
+        let is_shared = buckets[bi].members.len() > 1
+        if is_shared && (it.pinned || it.owns_buf || it.linear) {
+            fail compiler.BodyGap {
+                reason: "shared FrameStruct save-area slot cannot hold pinned or owned storage",
+            }
+        }
+        let init_bit: Option<u32> = if rec_unwind && !it.borrowed && (it.owns_buf || it.linear) {
+            let b = next_bit
+            next_bit += 1u32
+            .Some(b)
+        } else { .None }
+        let initial_state: FieldInit = if it.is_meta { .Zeroed }
+            else if it.copy_at_entry {
+                if it.linear { .InitLinear }
+                else if it.owns_buf { .InitOwned }
+                else { .InitBorrowed }
+            } else if it.maybe_init { .Zeroed }
+            else { .Uninit }
+        let fidx = fields.len().to_u32()
+        match it.kind {
+            .InitMask => { init_mask_offset = .Some(off) }
+            .ScopeCapHead => cap_head_fields.push(fidx)
+            .RetArea => {
+                ret_area_offset = .Some(off)
+                ret_area_init_bit = init_bit
+            }
+            .Slot { slot } => {
+                placements[slot.to_u64()] = if it.pinned {
+                    .Pinned { field_idx: fidx }
+                } else { .Spilled { field_idx: fidx } }
+            }
+            .EntryParam { slot, .. } => { placements[slot.to_u64()] = .Spilled { field_idx: fidx } }
+            .Reg { reg } | .RegCell { reg } => { reg_field[reg.to_u64()] = .Some(fidx) }
+            .Header | .StagedArg | .StagedCallee | .ClosureEnv | .StackFnCapVal => ()
+        }
+        fields.push(FrameField {
+            index: fidx, name: it.name.clone(), kind: it.kind, carrier: it.carrier,
+            struct_field_idx: placed.bucket_struct_idx[bi], offset: off,
+            size: it.size, align: it.align, pinned: it.pinned, is_shared,
+            borrowed: it.borrowed, owns_buf: it.owns_buf, linear: it.linear,
+            maybe_init: it.maybe_init, copy_at_entry: it.copy_at_entry,
+            drop_after_call: it.drop_after_call, ephemeral: it.ephemeral,
+            init_bit, initial_state,
+        })
+    }
+
+    let mode: FrameMode = if is_eager { .EagerFrame } else { .LazyFrame }
+    let sites: Vec<FrameSitePlan> = Vec.with_capacity(live.sites.len())
+    for st in live.sites {
+        let tail_ok = !is_eager && !st.is_pinned() && st.tail_elide_candidate
+        let roff: Option<u64> = if !st.is_pinned() && !tail_ok && st.ret_needs_slot {
+            ret_area_offset
+        } else { .None }
+        sites.push(FrameSitePlan {
+            state_id: st.state_id, bb_id: st.bb_id, inst_idx: st.inst_idx,
+            is_pinned: st.is_pinned(), pin_reason: st.pin_reason,
+            tail_elide_eligible: tail_ok, ret_off: roff,
+            ret_drop_after_call: !st.is_pinned() && !tail_ok && st.ret_drop_after_call,
+        })
+    }
+    let slab_class = select_frame_slab_class(placed.frame_size, placed.frame_align)
+    let alloc_bytes = frame_alloc_footprint(placed.frame_size, placed.frame_align)
+    let (so_bytes, phys) = estimate_physical_frame_bytes(
+        m, mut memo, f, live, mode, placements.view_of(), fields.view_of(), opts.extra_stack_bytes,
+    )
+    let weight = frame_depth_weight(phys)
+    let needs_cleanup = col.mask_words > 0 || cap_head_fields.len() > 0
+    let layout_hash = frame_layout_hash(
+        m, self_sym, placed.frame_size, placed.frame_align,
+        placed.struct_fields.view_of(), fields.view_of(), memo.ptr,
+    )
+    FramePlan {
+        self_sym: self_sym.clone(), mode, needs_frame: true, all_sites_tail_elided: all_tail,
+        eager_reason_pinned: eager_pinned, eager_reason_size: eager_size,
+        frame_size: placed.frame_size, raw_payload_end: placed.raw_end,
+        frame_align: placed.frame_align, payload_align: placed.payload_align,
+        slab_class, alloc_bytes, ret_area_offset, ret_area_size: col.ret_size,
+        ret_area_align: col.ret_align, ret_area_owns_or_linear: col.ret_owns,
+        ret_area_init_bit, recoverable_unwind: rec_unwind, owned_field_count: col.owned_count,
+        init_mask_offset, init_mask_words: col.mask_words, needs_cleanup_flag: needs_cleanup,
+        stack_only_bytes: so_bytes, physical_frame_bytes: phys, depth_weight: weight,
+        is_recursive_scc: live.is_recursive_scc,
+        needs_entry_shim: live.is_recursive_scc && weight > 1u64,
+        exceeds_native_depth: weight > STACKLESS_MAX_NATIVE_DEPTH,
+        exceeds_pinned_depth: weight > STACKLESS_MAX_PINNED_DEPTH,
+        colored_reuses: reuses, slot_placements: placements, reg_field,
+        cap_head_fields, fields, struct_fields: placed.struct_fields, sites,
+        layout_hash: .Some(layout_hash), layout_ptr_width: memo.ptr,
+    }
+}
+
+/// Complete 7-variant `TaskCapKind` classification of one parameter (plus `Ordinary`).
+@derive(Copy, Eq)
+pub enum ParamCapClass {
+    Ordinary,
+    ByValScalar { align: u64 },
+    ByValCoerced,
+    ByValSlice,
+    ByValThinPtr,
+    ByValStr,
+    ByValPlain { size: u64, align: u64, pkt_align: u64 },
+    ByPtr { is_move_ptr: bool },
+}
+
+/// Ephemeral incoming parameter storage whose pointer must never be retained across `Suspend`.
+@derive(Copy, Eq)
+pub enum EphemeralParamKind {
+    /// `TaskCapKind.ByValStr`: 24 B borrowed copy (raw `AtomicAddr` + `RtMemcpy`, never dropped).
+    ByValStr,
+    /// `TaskCapKind.ByValPlain`: `size` B borrowed copy aligned to `align` (not `pkt_align`).
+    ByValPlain { size: u64, align: u64, pkt_align: u64 },
+    /// `ParamAbi.AggregateByMovePtr` (all `MayPark` functions, incl. thunk `%vw_$i`): owned copy.
+    AggregateByMovePtr { size: u64, align: u64 },
+}
+
+/// Per-parameter ABI and task-packet capture storage summary.
+@derive(Eq)
+pub struct ParamStorageInfo {
+    pub param_idx: u32,
+    pub slot: u32,
+    pub ty: u32,
+    pub cap_class: ParamCapClass,
+    pub ephemeral: Option<EphemeralParamKind>,
+    pub is_ssa_slice: bool,
+    pub is_ssa_view: bool,
+    pub is_coerced: bool,
+    /// True when the incoming parameter is a parent-stable `RefPtr { via: Place }` pointer.
+    pub is_stable_place_ptr: bool,
+}
+
+/// Maximum byte size of a plain non-escaping, address-insensitive `Read` `RefPtr { via: Place }`
+/// parameter that a `MayPark` callee copies into its own frame on suspend instead of forcing
+/// caller-side staging. Set to one 64 B cache line to bound callee-side copy cost and keep
+/// `LazyFrame` growth well below `STACKLESS_LAZY_FRAME_MAX_BYTES` (512 B).
+pub const STACKLESS_PLAIN_REF_COPY_MAX_BYTES: u64 = 64u64
+
+/// True when `ty` passed via `pa` is a small, plain, immutable, non-owning, non-linear,
+/// non-`holds_inline_str` `RefPtr { via: Place, access: Read }` value with a typed
+/// (non-`.RawBytes`) frame carrier. When the callee's `param_addr_escape` is proven `NoEscape`
+/// (neither escaping nor address-identity-observed), the callee copies it into its own frame if
+/// live/borrowed across a suspend and the caller skips `Pinned` `EagerFrame` staging.
+pub fn is_callee_copied_plain_ref(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, ty: u32, pa: compiler.ParamAbi,
+) -> bool {
+    if !(pa is .RefPtr { via: .Place, access: .Read, .. }) { return false }
+    let tu = ty.to_u64()
+    if tu >= m.types.len() { return false }
+    if m.types[tu] is .View | .Mut | .Slice { return false }
+    if compiler.view_is_pair(m, ty) || compiler.thin_depth(m, ty) > 0 { return false }
+    if compiler.owns_buf_or_unknown(m, ty, mut memo) { return false }
+    if compiler.type_is_linear_in(m, memo, ty) { return false }
+    if compiler.holds_inline_str_or_unknown(m, ty, mut memo) { return false }
+    if compiler.interior_mut(m, mut memo, ty) { return false }
+    // B32 `.RawBytes` carriers receive a step-local home even when `.Pinned`, so exclude them
+    // until pinned raw storage has an in-place addressable frame home.
+    if typed_or_raw_carrier(m, memo, ty) is .RawBytes { return false }
+    let sa = compiler.type_size_align(m, mut memo, ty)
+    sa.size <= STACKLESS_PLAIN_REF_COPY_MAX_BYTES && sa.align <= 16u64
+}
+
+/// Classifies all parameters of `f` using `compiler.task_packet_cap_kind` and
+/// `TaskCapLayoutKind.is_ephemeral` as the single source of truth, plus `AggregateByMovePtr`
+/// across all `MayPark` functions.
+pub fn classify_function_params(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    entry_override: Option<bool>, ncaps_override: Option<u64>,
+    self_addr_escape: [blood.link.EscapeKind],
+) -> (bool, Vec<ParamStorageInfo>, Vec<Option<u32>>) {
+    let np = f.params.len()
+    let is_pkt = match entry_override {
+        .Some(b) => b
+        .None => f.fork_role is .Worker
+            || compiler.is_task_packet_closure(m, 0u64, f.return_type, np)
+    }
+    let ncaps = if is_pkt { std.num.min<u64>(np, ncaps_override ?? np) } else { 0u64 }
+    let cap_start = np - ncaps
+    let infos: Vec<ParamStorageInfo> = Vec.with_capacity(np)
+    let param_of_slot: Vec<Option<u32>> = Vec.filled(f.slots.len(), .None)
+    for i in 0..np {
+        let p = f.params[i]
+        let pa = compiler.param_abi(m, mut memo, p.ty, p.convention)
+        let is_move_ptr = pa is .AggregateByMovePtr
+        let (cap_class, cap_eph): (ParamCapClass, bool) = if is_pkt && i >= cap_start {
+            let k = compiler.task_packet_cap_kind(m, mut memo, p, pa)
+            let eph = k.is_ephemeral(pa)
+            let cls: ParamCapClass = match k {
+                .Scalar { align, .. } => .ByValScalar { align }
+                .Coerced => .ByValCoerced
+                .Slice => .ByValSlice
+                .ThinPtr => .ByValThinPtr
+                .Str => .ByValStr
+                .Plain { size, align, pkt_align } => .ByValPlain { size, align, pkt_align }
+                .Ptr => .ByPtr { is_move_ptr }
+            }
+            (cls, eph)
+        } else { (.Ordinary, is_move_ptr) }
+        let ephemeral: Option<EphemeralParamKind> = if !cap_eph && !is_move_ptr {
+            .None
+        } else {
+            match pa {
+                .AggregateByMovePtr { size, align, .. } => {
+                    let sa = compiler.type_size_align(m, mut memo, p.ty)
+                    let sz = std.num.max<u64>(sa.size, size)
+                    let al = std.num.max<u64>(1u64, std.num.max<u64>(sa.align, align))
+                    .Some(.AggregateByMovePtr { size: sz, align: al })
+                }
+                _ => match cap_class {
+                    .ByValStr => .Some(.ByValStr)
+                    .ByValPlain { size, align, pkt_align } =>
+                        .Some(.ByValPlain { size, align, pkt_align })
+                    _ => .None
+                }
+            }
+        }
+        let su = p.slot.to_u64()
+        let is_by_ref = su < f.slots.len() && f.slots[su].kind is .ParamBorrow | .ParamInout
+        let is_slice_ty = p.ty.to_u64() < m.types.len() && m.types[p.ty.to_u64()] is .Slice
+        let is_ssa_slice = (is_by_ref && pa is .UnpackedSlice) || (!is_by_ref && is_slice_ty)
+        let is_ssa_view = is_by_ref && pa is .RefPtr { via: .ThinView, .. }
+        let callee_copied_plain = su < f.slots.len() && f.slots[su].kind is .ParamBorrow
+            && self_addr_escape.len() == np && self_addr_escape[i] is .NoEscape
+            && is_callee_copied_plain_ref(m, mut memo, p.ty, pa)
+        let is_stable_place_ptr = is_by_ref && ephemeral is .None
+            && !callee_copied_plain
+            && pa is .RefPtr { via: .Place, .. }
+        if su < param_of_slot.len() { param_of_slot[su] = .Some(i.to_u32()) }
+        infos.push(ParamStorageInfo {
+            param_idx: i.to_u32(), slot: p.slot, ty: p.ty, cap_class, ephemeral,
+            is_ssa_slice, is_ssa_view, is_coerced: pa is .Coerced, is_stable_place_ptr,
+        })
+    }
+    (is_pkt, infos, param_of_slot)
+}
+
+/// Checks tail-park forwarding-frame elision rules (a)-(g), including rule (g)
+/// forbidding elision of a direct call to `std.rt.task_suspend_now`.
+priv fn check_tail_elide_candidate(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    fn_index: Map<u32, u64>, site: SuspendSiteInfo, any_unknown_callee: bool,
+    slot_needs_drop: [bool], init_at_site: BitTable, has_stack_caps: bool,
+) -> bool {
+    if site.is_pinned() || site.is_indirect || site.is_suspend_leaf || any_unknown_callee {
+        return false
+    }
+    if has_stack_caps || f.fork_role is .Worker { return false }
+    if site.staged_args.len() > 0 || site.lent_dead_regs.len() > 0 || site.has_unused_def {
+        return false
+    }
+    let blk = f.blocks[site.bb_idx.to_u64()]
+    let ii = site.inst_idx.to_u64()
+    for k in (ii + 1)..blk.insts.len() {
+        if !compiler.ownership_row_storage_end(m, mut memo, f, blk.insts[k]) { return false }
+    }
+    let .Return { value, .. } = blk.term else { return false }
+    if value != site.dst || site.ret_ty != f.return_type { return false }
+    let self_ret = compiler.return_abi(m, mut memo, f.return_type)
+    let call_ret = compiler.return_abi(m, mut memo, site.ret_ty)
+    if !compiler.ret_abi_matches(m, call_ret, self_ret) { return false }
+    let .Call { callee, args, .. } = blk.insts[ii].op else { return false }
+    if fn_index.get_cloned(callee) is .Some(ci) {
+        let cf = m.functions[ci].function
+        let cf_ret = compiler.return_abi(m, mut memo, cf.return_type)
+        if cf.return_type != f.return_type || !compiler.ret_abi_matches(m, cf_ret, self_ret) {
+            return false
+        }
+    }
+    for r in site.live_regs {
+        if r.to_u64() < f.reg_types.len() && !compiler.reg_is_borrowed(f, r)
+            && compiler.owns_buf_or_linear(m, f.reg_types[r.to_u64()], mut memo)
+        { return false }
+    }
+    for s in 0..f.slots.len() {
+        if slot_needs_drop[s] && bitset_get(init_at_site, 0, s) { return false }
+    }
+    if f.counted is .Some(own) && site.bb_idx.to_u64() < own.blocks.len() {
+        let ob = own.blocks[site.bb_idx.to_u64()]
+        if ii < ob.insts.len() {
+            let io = ob.insts[ii]
+            for d in io.dead_uses {
+                if !io.single_use_dead.contains(d) || compiler.only_lent_by_value(args, d) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}

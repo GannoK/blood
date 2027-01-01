@@ -29,12 +29,13 @@ pub fn write_export_frame_runtime(mut out: str, link: str, mode: ExportFrameMode
         "  store i64 %cs_sv, ptr %cs_lw, align 8",
         "",
     ], "\n")
+    let depth_load = "${tls_ptr}${cs_restore}${depth_gep}  %mdd = load i64, ptr %mdw, align 8\n"
     let depth_drop = std.text.join([
-        "${tls_ptr}${cs_restore}${depth_gep}  %mdd = load i64, ptr %mdw, align 8",
         "  %mdo = icmp ugt i64 %mdd, 0",
         "  %mds = sub i64 %mdd, 1",
         "  %mdv = select i1 %mdo, i64 %mds, i64 0",
         "  store i64 %mdv, ptr %mdw, align 8",
+        "  ret void",
         "",
     ], "\n")
     let rt_mode = if mode is ExportFrameMode.Embedded { RtMode.Library } else { RtMode.HostExport }
@@ -66,7 +67,17 @@ pub fn write_export_frame_runtime(mut out: str, link: str, mode: ExportFrameMode
         "",
     ], "\n"))
     out.push("  %f3 = getelementptr inbounds $ty, ptr %f, i64 0, i64 3\n  store i64 %wm, ptr %f3, align 8\n  %f4 = getelementptr inbounds $ty, ptr %f, i64 0, i64 4\n  store ptr %owned, ptr %f4, align $pal\n  store ptr %f, ptr %hp, align $pal\n$depth_bump  ret void\n}\n\n")
-    out.push("define ${link}void @__blood_export_leave(ptr %f) #0 {\nentry:\n  %hp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_frame)\n  %prev = load ptr, ptr %f, align $pal\n  store ptr %prev, ptr %hp, align $pal\n$depth_drop  ret void\n}\n\n")
+    let reparent = export_leave_reparent_ir()
+    out.push(std.text.join([
+        "define ${link}void @__blood_export_leave(ptr %f) #0 {",
+        "entry:",
+        "  %hp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_frame)",
+        "  %prev = load ptr, ptr %f, align $pal",
+        "  store ptr %prev, ptr %hp, align $pal",
+        "${depth_load}${reparent}${depth_drop}}",
+        "",
+        "",
+    ], "\n"))
     write_scope_unwind(mut out, link, target)
     ensure_in_trap_global(mut out)
     write_hot_unwind(mut out, link, target)
@@ -480,14 +491,65 @@ priv fn unwind_budget_restore_ir(prefix: str) -> str {
     ], "\n")
 }
 
+/// Normal-exit depth clamp for `@__blood_export_leave` (expects `%mdp` = `@__blood_rt_tls` and
+/// `%mdd` = current `TLS_EXPORT_DEPTH`; leaves `cl_done:` open for the depth-drop store and
+/// `ret void`). Runs before lowering `TLS_EXPORT_DEPTH` so no surviving node ever outlives a depth
+/// drop with `CNODE_DEPTH > TLS_EXPORT_DEPTH`. A single predicted-not-taken load of
+/// `TLS_UNWIND_CLEANUP_HEAD` skips the walk when empty; otherwise clamps surviving nodes (such as
+/// an escaped `IoSlot` binding) above `sat_sub(%mdd, 1)` down to it, stopping at the first node at
+/// or below it and trapping on a self/head cycle or past [[std.rt.UNWIND_CLEANUP_MAX_STEPS]].
+priv fn export_leave_reparent_ir() -> str {
+    let head_w = std.rt.TLS_UNWIND_CLEANUP_HEAD / 8
+    let c_prev = std.rt.CNODE_PREV
+    let c_depth = std.rt.CNODE_DEPTH
+    let max_steps = std.rt.UNWIND_CLEANUP_MAX_STEPS
+    std.text.join([
+        "  %cl_hw = getelementptr inbounds [64 x i64], ptr %mdp, i64 0, i64 ${head_w}",
+        "  %cl_h0 = load i64, ptr %cl_hw, align 8",
+        "  %cl_has = icmp ne i64 %cl_h0, 0",
+        "  br i1 %cl_has, label %cl_init, label %cl_done, !prof ${COLD_PROF_WEIGHTS}",
+        "cl_init:",
+        "  %cl_nz = icmp ugt i64 %mdd, 0",
+        "  %cl_sub = sub i64 %mdd, 1",
+        "  %cl_td = select i1 %cl_nz, i64 %cl_sub, i64 0",
+        "  br label %cl_loop",
+        "cl_loop:",
+        "  %cl_cur = phi i64 [ %cl_h0, %cl_init ], [ %cl_pv, %cl_clamp ]",
+        "  %cl_steps = phi i64 [ 0, %cl_init ], [ %cl_steps_n, %cl_clamp ]",
+        "  %cl_np = inttoptr i64 %cl_cur to ptr",
+        "  %cl_dp = getelementptr inbounds i8, ptr %cl_np, i64 ${c_depth}",
+        "  %cl_d = load i64, ptr %cl_dp, align 8",
+        "  %cl_gt = icmp ugt i64 %cl_d, %cl_td",
+        "  br i1 %cl_gt, label %cl_chk, label %cl_done",
+        "cl_chk:",
+        "  %cl_pp = getelementptr inbounds i8, ptr %cl_np, i64 ${c_prev}",
+        "  %cl_pv = load i64, ptr %cl_pp, align 8",
+        "  %cl_self = icmp eq i64 %cl_pv, %cl_cur",
+        "  %cl_head = icmp eq i64 %cl_pv, %cl_h0",
+        "  %cl_cyc = or i1 %cl_self, %cl_head",
+        "  %cl_over = icmp uge i64 %cl_steps, ${max_steps}",
+        "  %cl_bad = or i1 %cl_cyc, %cl_over",
+        "  br i1 %cl_bad, label %cl_trap, label %cl_clamp",
+        "cl_trap:",
+        "  store i64 0, ptr %cl_hw, align 8",
+        "  call void @llvm.trap()",
+        "  unreachable",
+        "cl_clamp:",
+        "  store i64 %cl_td, ptr %cl_dp, align 8",
+        "  %cl_steps_n = add i64 %cl_steps, 1",
+        "  %cl_more = icmp ne i64 %cl_pv, 0",
+        "  br i1 %cl_more, label %cl_loop, label %cl_done",
+        "cl_done:",
+        "",
+    ], "\n")
+}
+
 /// LIFO drain of `TLS_UNWIND_CLEANUP_HEAD` above `TLS_EXPORT_DEPTH` for the fallback scope unwind.
 priv fn scope_unwind_cleanup_ir(call_pre: str, call_post: str) -> str {
     let depth_w = std.sync.TLS_EXPORT_DEPTH / 8
     let head_w = std.rt.TLS_UNWIND_CLEANUP_HEAD / 8
     let pb_w = std.rt.TLS_PENDING_BOX / 8
     let pd_w = std.rt.TLS_PENDING_DROP / 8
-    let njl_w = std.rt.TLS_NATIVE_JOIN_LIVE / 8
-    let njc_w = std.rt.TLS_NATIVE_JOIN_CELL / 8
     let pcw_w = std.rt.TLS_POLL_CANCEL_WAKE / 8
     let c_prev = std.rt.CNODE_PREV
     let c_code = std.rt.CNODE_CODE
@@ -497,10 +559,6 @@ priv fn scope_unwind_cleanup_ir(call_pre: str, call_post: str) -> str {
     std.text.join([
         "cl_init:",
         "  %cl_tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
-        "  %cl_njl = getelementptr inbounds [64 x i64], ptr %cl_tp, i64 0, i64 ${njl_w}",
-        "  store i64 0, ptr %cl_njl, align 8",
-        "  %cl_njc = getelementptr inbounds [64 x i64], ptr %cl_tp, i64 0, i64 ${njc_w}",
-        "  store i64 0, ptr %cl_njc, align 8",
         "  %cl_pcw = getelementptr inbounds [64 x i64], ptr %cl_tp, i64 0, i64 ${pcw_w}",
         "  store i64 0, ptr %cl_pcw, align 8",
         "  %cl_dw = getelementptr inbounds [64 x i64], ptr %cl_tp, i64 0, i64 ${depth_w}",

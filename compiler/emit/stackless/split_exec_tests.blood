@@ -1,0 +1,1342 @@
+/// Real compiled execution tests for `split_may_park_unit`: compiles unsplit BIR -> split
+/// `start_uin` + `step_uin` (verified by `verify_split_unit`) with BOTH LLVM `-O3` AND `dev_arm64`
+/// Mach-O and executes against a C trampoline harness with 64 KiB stack clobbering and sentinel
+/// `FrameHdr.{size_cls, flags}` checks.
+namespace blood.emit
+
+priv fn strip_at_prefix(raw: str) -> str {
+    if raw.starts_with("@") { raw[1..raw.len()].clone() } else { raw.clone() }
+}
+
+priv fn common_rt_shim_ir(
+    prefix: str, blame_syms: [str],
+    ffree_c: str = "c_ffree", cdrain_c: str = "c_cdrain", cdabort_c: str = "c_cdabort",
+) -> str {
+    let s = """
+    declare void @c_leaf()
+    declare i64 @c_falloc(i64, i64)
+    declare void @c_ffree(i64)
+    declare void @c_bounce(i64)
+    declare i8 @c_cdabort(i64)
+    declare void @c_cdrain(i64)
+    declare void @c_trap()
+    define fastcc i8 @qfn_${prefix}_leaf() { call void @c_leaf() ret i8 0 }
+    define fastcc i64 @qfn_${prefix}_falloc(i64 %sz, i64 %al) {
+      %r = call i64 @c_falloc(i64 %sz, i64 %al)
+      ret i64 %r
+    }
+    define fastcc i8 @qfn_${prefix}_ffree(i64 %p) { call void @${ffree_c}(i64 %p) ret i8 0 }
+    define fastcc i8 @qfn_${prefix}_bounce(i64 %d) { call void @c_bounce(i64 %d) ret i8 0 }
+    define fastcc i8 @qfn_${prefix}_cdabort(i64 %h) {
+      %r = call i8 @${cdabort_c}(i64 %h)
+      ret i8 %r
+    }
+    define fastcc i8 @qfn_${prefix}_cdrain(i64 %h) { call void @${cdrain_c}(i64 %h) ret i8 0 }
+    define void @__blood_trap_assertion_failed(ptr %s) cold noreturn {
+      call void @c_trap()
+      unreachable
+    }
+    define void @__blood_trap_host_depth_limit(ptr %s) cold noreturn {
+      call void @c_trap()
+      unreachable
+    }
+    @.str_nl = hidden unnamed_addr constant [1 x i8] zeroinitializer, align 1
+    define void @call_step_code(i64 %code) noinline {
+      %fp = inttoptr i64 %code to ptr
+      %r = call fastcc i8 %fp(ptr null)
+      ret void
+    }
+    """
+    s.push("\n")
+    for bs in blame_syms {
+        s.push("$bs = hidden unnamed_addr constant [1 x i8] zeroinitializer, align 1\n")
+    }
+    s
+}
+
+priv fn common_c_runtime() -> str {
+    let o_st = STACKLESS_TLS_CONT_STATE
+    let o_fr = STACKLESS_TLS_CONT_FRAME
+    let o_lf = STACKLESS_TLS_CONT_LEAF
+    let o_ch = STACKLESS_TLS_CONT_CHILD
+    let o_cd = STACKLESS_TLS_CALL_DEPTH
+    let k_park = STACKLESS_CONT_PARKING
+    let k_irq = STACKLESS_CONT_INTERRUPTED
+    let s = spk_c_head()
+    s.push("""
+    #include <setjmp.h>
+    enum { O_ST = $o_st, O_FR = $o_fr, O_LF = $o_lf, O_CH = $o_ch, O_CD = $o_cd };
+    static const uint64_t K_PARK = ${k_park}ULL;
+    static const uint64_t K_IRQ = ${k_irq}ULL;
+    static const uint16_t K_CLS = 0xBEEF;
+    static const uint16_t K_BASE_FLAGS = 0x0005;
+    static _Alignas(16) uint8_t g_tls[512];
+    void *blood_dev_rt_tls_address(void) { return g_tls; }
+    extern uint64_t probe_tls_rd(uint64_t);
+    extern void probe_tls_wr(uint64_t, uint64_t);
+    extern uint64_t probe_rd_state(void), probe_rd_frame(void);
+    extern uint64_t probe_rd_leaf(void), probe_rd_child(void);
+    extern void call_step_code(uint64_t);
+    static int g_should_park = 0, g_falloc = 0, g_ffree = 0, g_bounces = 0;
+    static int g_cdabort = 0, g_cdrain = 0;
+    static uint64_t g_last_fp = 0, g_last_align = 0, g_last_bounce_d = 0;
+    static uint64_t g_seen_depth_in_leaf = 0;
+    static void reset_tls(void) {
+        probe_tls_wr(O_ST, 0);
+        probe_tls_wr(O_FR, 0);
+        probe_tls_wr(O_LF, 0);
+        probe_tls_wr(O_CH, 0);
+        probe_tls_wr(O_CD, 0);
+    }
+    static void check_hdr_meta(uint64_t fp, uint16_t want_extra_flags) {
+        const void *p = (const void *)(uintptr_t)fp;
+        assert(rd_u16(p, 28) == K_CLS);
+        uint16_t fl = rd_u16(p, 30);
+        assert((fl & K_BASE_FLAGS) == K_BASE_FLAGS);
+        assert((fl & want_extra_flags) == want_extra_flags);
+    }
+    void c_leaf(void) {
+        g_seen_depth_in_leaf = probe_tls_rd(O_CD);
+        if (g_should_park) probe_tls_wr(O_ST, K_PARK);
+    }
+    uint64_t c_falloc(uint64_t sz, uint64_t al) {
+        size_t a = al < 16 ? 16 : (size_t)al;
+        void *p = NULL;
+        assert(posix_memalign(&p, a, (size_t)sz) == 0 && p != NULL);
+        memset(p, 0xCC, (size_t)sz);
+        wr_u16(p, 28, K_CLS);
+        wr_u16(p, 30, K_BASE_FLAGS);
+        g_falloc++;
+        g_last_fp = (uint64_t)(uintptr_t)p;
+        g_last_align = al;
+        return g_last_fp;
+    }
+    void c_ffree(uint64_t fp) {
+        check_hdr_meta(fp, 0);
+        free((void *)(uintptr_t)fp);
+        g_ffree++;
+    }
+    void c_bounce(uint64_t d) {
+        g_bounces++;
+        g_last_bounce_d = d;
+        uint64_t cur = probe_tls_rd(O_CD);
+        if ((cur & 0xFFFFFFFFULL) > 0) {
+            // Set park_reason = 0x07 in bits [40..47], keeping ready_budget [32..39] & low 32.
+            uint64_t cleared = cur & ~(0xFFULL << 40);
+            probe_tls_wr(O_CD, cleared | (0x07ULL << 40));
+            probe_tls_wr(O_ST, K_PARK);
+        }
+    }
+    uint8_t c_cdabort(uint64_t hd) {
+        g_cdabort++;
+        wr_u64((void *)(uintptr_t)hd, 0, 0);
+        return 7;
+    }
+    void c_cdrain(uint64_t hd) {
+        g_cdrain++;
+        wr_u64((void *)(uintptr_t)hd, 0, 0);
+    }
+    void c_trap(void);
+    void blood_dev_trap_assertion_failed(void) { c_trap(); }
+    void blood_dev_trap_host_depth_limit(void) { c_trap(); }
+    void c_trap(void) { fprintf(stderr, "unexpected trap\\n"); abort(); }
+    __attribute__((noinline)) static void clobber_stack(void) {
+        volatile uint8_t buf[65536];
+        for (size_t i = 0; i < sizeof(buf); i++) buf[i] = 0xAA;
+    }
+    static uint64_t pump_once(uint64_t leaf) {
+        probe_tls_wr(O_FR, leaf);
+        probe_tls_wr(O_LF, 0);
+        probe_tls_wr(O_CH, 0);
+        probe_tls_wr(O_ST, 0);
+        while (probe_rd_frame() != 0) {
+            uint64_t f = probe_rd_frame();
+            check_hdr_meta(f, 0);
+            uint64_t code = rd_u64((const void *)(uintptr_t)f, 0);
+            assert(code != 0);
+            call_step_code(code);
+            if (probe_rd_state() == K_PARK) return K_PARK;
+        }
+        return probe_rd_state();
+    }
+    """)
+    s.push("\n")
+    s
+}
+
+priv fn execute_both_backends(
+    tag: str, units: Vec<compiler.UnitInput>, step_syms: Vec<str>,
+    glue_tags: Vec<(u32, str)>, inline_str_tys: Vec<u32>,
+    shim: str, drv: str, asm_drv_extra: str, want: str,
+) fails {
+    std.Malformed, compiler.BodyGap, compiler.NativeGap, compiler.ObjError,
+    std.os.Errno, std.sys.IoError, std.sys.Nonzero,
+} {
+    let tr = spk_triple()
+    let ir = probe_shard(tag, units.clone(), tr)?
+    if !spk_is_posix() {
+        assert !probe_env_required("BLOOD_TEST_REQUIRE_POSIX_EXEC")
+        assert !probe_env_required("BLOOD_TEST_REQUIRE_DEV_ARM64")
+        return
+    }
+    let lshim = shim.clone()
+    lshim.push(probe_tls_shim_llvm())
+    let ashim = shim.clone()
+    ashim.push(probe_tls_shim_asm())
+    provide { std.os.Libc } {
+        let cc = compiler.ir_judge_cc()
+        assert cc != ""
+        let lout = spk_run_ir(cc, "$tag-llvm", ir, lshim, drv)?
+        if !lout.contains(want) {
+            let _ = dbg("[$tag-llvm] got '$lout', want '$want'")
+            assert false
+        }
+        if spk_is_macos_arm64() {
+            let objs: Vec<Vec<u8>> = []
+            for ui in 0..units.len() {
+                let u = units[ui]
+                let um = compiler.unit_input_module(u, u.function)
+                let syms: Vec<compiler.AsmSymbol> = [compiler.AsmSymbol {
+                    def: u.function.def,
+                    symbol: strip_at_prefix(compiler.unit_sym_text(u.self_sym.fn_sym)),
+                }]
+                let prog = compiler.NativeProgram { owner: "${tag}_$ui" }
+                for (ty, gt) in glue_tags {
+                    if ty.to_u64() < u.types.len() { prog.glue.insert(ty, gt.clone()) }
+                }
+                for ty in inline_str_tys {
+                    if ty.to_u64() < u.types.len() { let _ = prog.inline_strings.insert(ty) }
+                }
+                for c in u.callees {
+                    let bare = strip_at_prefix(compiler.unit_sym_text(c.syms.fn_sym))
+                    syms.push(compiler.AsmSymbol { def: c.def, symbol: bare.clone() })
+                    if step_syms.contains(bare) {
+                        prog.thunks.insert(c.def, .Tail("_$bare"))
+                    }
+                }
+                let img = compiler.lower_dev_arm64(um, u.function.def, syms, prog)?
+                objs.push(compiler.macho64_object_bytes(img)?)
+            }
+            let adrv = drv.clone()
+            adrv.push(asm_drv_extra)
+            let aout = spk_run_objs(cc, "$tag-arm64", objs, ashim, adrv)?
+            if !aout.contains(want) {
+                let _ = dbg("[$tag-arm64] got '$aout', want '$want'")
+                assert false
+            }
+        } else {
+            assert !probe_env_required("BLOOD_TEST_REQUIRE_DEV_ARM64")
+        }
+    }
+}
+
+test "exec: 0%-park fast path (0 allocs), loop-park reusing 1 frame, nested loop, ParamInout" {
+    let h = create_test_rt_env("ex1")?
+    let m = create_scalar_module()
+    let tr = spk_triple()
+    let u_loop = build_loop_park_unit(h, "ex1_loop")?
+    let out_loop = split_checked(move u_loop, .MayPark, h.env, default_split_options(h))?
+    assert out_loop.frame_plan.frame_size == 48 && out_loop.frame_plan.mode is .LazyFrame
+
+    // Nested loop: sum = 0; for i in 0..n { for j in 0..n { park(); sum += i*10 + j } } return sum
+    let f_nl = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 1,
+        [
+            spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .Local),
+            spk_sl(2, 1, .Local), spk_sl(3, 1, .Local),
+        ],
+        [1, 1, 1, 2, 1, 1, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [
+            spk_b(0, [spk_u(0, 0), spk_st(1, 0), spk_st(3, 0)], .Jump { target: 1 }),
+            spk_b(1, [spk_ld(1, 1), spk_ld(2, 0), spk_bin(3, .Lt, 1, 2)], probe_branch(3, 2, 6)),
+            spk_b(2, [spk_u(4, 0), spk_st(2, 4)], .Jump { target: 3 }),
+            spk_b(3, [spk_ld(5, 2), spk_ld(6, 0), spk_bin(7, .Lt, 5, 6)], probe_branch(7, 4, 5)),
+            spk_b(4, [
+                spk_i(.Call { dst: 8, callee: 1, args: [] }),
+                spk_ld(9, 1), spk_u(10, 10), spk_bin(11, .IntMulWrap, 9, 10),
+                spk_ld(12, 2), spk_bin(13, .IntAddWrap, 11, 12),
+                spk_ld(14, 3), spk_bin(15, .IntAddWrap, 14, 13), spk_st(3, 15),
+                spk_u(16, 1), spk_bin(17, .IntAddWrap, 12, 16), spk_st(2, 17),
+            ], .Jump { target: 3 }),
+            spk_b(5, [
+                spk_ld(18, 1), spk_u(19, 1), spk_bin(20, .IntAddWrap, 18, 19), spk_st(1, 20),
+            ], .Jump { target: 1 }),
+            spk_b(6, [spk_ld(21, 3)], .Return { value: 21, origin: .None }),
+        ],
+        [.Init, .Init, .Init, .Init],
+    )
+    let onl = spk_own(f_nl, [.Init, .Init, .Init, .Init])
+    onl.blocks[0].entry = [.Init, .Uninit, .Uninit, .Uninit]
+    onl.blocks[0].insts[1].changes = [probe_slot_change(1, .Init)]
+    onl.blocks[0].insts[2].changes = [probe_slot_change(3, .Init)]
+    onl.blocks[2].insts[1].changes = [probe_slot_change(2, .Init)]
+    f_nl.counted = .Some(onl)
+    let u_nl = spk_unit(
+        m, f_nl, spk_syms("ex1_nl")?, tr, .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut u_nl, 1, h.leaf_sym)
+    let out_nl = split_checked(move u_nl, .MayPark, h.env, default_split_options(h))?
+
+    // ParamInout across park(); x = 42 (write-only after park!).
+    let f_io = spk_fn(
+        0, [spk_pm(0, 1, .Inout)], 0, [spk_sl(0, 1, .ParamInout)], [0, 1, 0],
+        [spk_b(0, [
+            spk_i(.Call { dst: 0, callee: 1, args: [] }),
+            spk_u(1, 42), spk_st(0, 1),
+            spk_i(.Const { dst: 2, value: .Unit }),
+        ], .Return { value: 2, origin: .None })],
+        [.Init],
+    )
+    let u_io = spk_unit(
+        m, f_io, spk_syms("ex1_io")?, tr, .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut u_io, 1, h.leaf_sym)
+    let out_io = split_checked(move u_io, .MayPark, h.env, default_split_options(h))?
+
+    let step_syms: Vec<str> = [
+        strip_at_prefix(compiler.unit_sym_text(out_loop.step.self_sym.fn_sym)),
+        strip_at_prefix(compiler.unit_sym_text(out_nl.step.self_sym.fn_sym)),
+        strip_at_prefix(compiler.unit_sym_text(out_io.step.self_sym.fn_sym)),
+    ]
+    let shim = common_rt_shim_ir("ex1", ["@.fn_ex1_loop", "@.fn_ex1_nl", "@.fn_ex1_io"])
+    shim.push("""
+    declare fastcc i64 @qfn_ex1_loop(i64)
+    declare fastcc i64 @qfn_ex1_nl(i64)
+    declare fastcc i8 @qfn_ex1_io(ptr)
+    define i64 @call_loop(i64 %n) noinline { %r = call fastcc i64 @qfn_ex1_loop(i64 %n) ret i64 %r }
+    define i64 @call_nl(i64 %n) noinline { %r = call fastcc i64 @qfn_ex1_nl(i64 %n) ret i64 %r }
+    define void @call_io(ptr %p) noinline { %r = call fastcc i8 @qfn_ex1_io(ptr %p) ret void }
+    """)
+    let drv = common_c_runtime()
+    drv.push("""
+    extern uint64_t call_loop(uint64_t), call_nl(uint64_t);
+    extern void call_io(uint64_t *);
+    int main(void) {
+        // 1. 0%-park fast path: 0 frame allocations!
+        reset_tls();
+        g_should_park = 0;
+        assert(call_loop(7) == 7 && g_falloc == 0 && g_ffree == 0);
+        // 2. Loop-park 5 iterations: allocates EXACTLY 1 frame and reuses it across all 5 parks!
+        reset_tls();
+        g_should_park = 1;
+        uint64_t ret_box = 0xDEAD;
+        assert(call_loop(5) == 0 && probe_rd_state() == K_PARK);
+        uint64_t fp0 = probe_rd_leaf();
+        assert(fp0 != 0 && g_falloc == 1);
+        wr_u64((void *)(uintptr_t)fp0, 16, (uint64_t)(uintptr_t)&ret_box);
+        int parks = 1;
+        for (;;) {
+            check_hdr_meta(fp0, 0);
+            clobber_stack();
+            uint64_t st = pump_once(fp0);
+            if (st != K_PARK) { assert(st == 0); break; }
+            assert(probe_rd_leaf() == fp0 && g_falloc == 1);
+            parks++;
+        }
+        assert(parks == 5 && ret_box == 5 && g_falloc == 1 && g_ffree == 1);
+        // 3. Nested 3x3 loop: sum = (0+1+2)+(10+11+12)+(20+21+22) = 99, 9 parks, 1 frame!
+        reset_tls();
+        uint64_t nl_ret = 0;
+        assert(call_nl(3) == 0 && probe_rd_state() == K_PARK);
+        uint64_t fpn = probe_rd_leaf();
+        wr_u64((void *)(uintptr_t)fpn, 16, (uint64_t)(uintptr_t)&nl_ret);
+        int nparks = 1;
+        for (;;) {
+            clobber_stack();
+            uint64_t st = pump_once(fpn);
+            if (st != K_PARK) { assert(st == 0); break; }
+            assert(probe_rd_leaf() == fpn);
+            nparks++;
+        }
+        assert(nparks == 9 && nl_ret == 99 && g_falloc == 2 && g_ffree == 2);
+        // 4. ParamInout write-only after park: x becomes 42.
+        reset_tls();
+        uint64_t inout_x = 9;
+        call_io(&inout_x);
+        assert(probe_rd_state() == K_PARK && inout_x == 9);
+        uint64_t fpi = probe_rd_leaf();
+        clobber_stack();
+        assert(pump_once(fpi) == 0 && inout_x == 42 && g_falloc == 3 && g_ffree == 3);
+        printf("EX1_OK parks=%d nl=%llu x=%llu\\n", parks, (unsigned long long)nl_ret,
+            (unsigned long long)inout_x);
+        return 0;
+    }
+    """)
+    execute_both_backends(
+        "ex1",
+        [out_loop.start, out_loop.step, out_nl.start, out_nl.step, out_io.start, out_io.step],
+        step_syms, [], [], shim, drv, "", "EX1_OK parks=5 nl=99 x=42",
+    )?
+}
+
+test "exec: nested A->B->C park/re-park, tail-elide W->C, Interrupt -1 zeroing ret_slot" {
+    let h = create_test_rt_env("ex2")?
+    let m = create_scalar_module()
+    let tr = spk_triple()
+    let sym_a = compiler.tsym(0xA200)
+    let sym_b = compiler.tsym(0xA201)
+    let sym_c = compiler.tsym(0xA202)
+    let sym_w = compiler.tsym(0xA203)
+    for sy in [sym_a, sym_b, sym_c, sym_w] {
+        let _ = h.env.may_park_ids.insert(blood.link.unit_id_symbol(sy))
+    }
+    let up = probe_fn_param(1, .Read)
+    let s_a = spk_syms("ex2_a")?
+    let s_b = spk_syms("ex2_b")?
+    let s_c = spk_syms("ex2_c")?
+    let s_w = spk_syms("ex2_w")?
+    // C(v, irq): park(); if irq != 0 { Interrupt } else { return v + 100 }
+    let f_c = spk_fn(
+        0, [spk_pm(0, 1, .Read), spk_pm(1, 1, .Read)], 1,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .ParamValue)],
+        [0, 1, 1, 2, 1, 1, 1],
+        [
+            spk_b(0, [
+                spk_i(.Call { dst: 0, callee: 1, args: [] }),
+                spk_ld(1, 1), spk_u(2, 0), spk_bin(3, .Ne, 1, 2),
+            ], probe_branch(3, 1, 2)),
+            spk_b(1, [], .Interrupt { origin: .None }),
+            spk_b(2, [spk_ld(4, 0), spk_u(5, 100), spk_bin(6, .IntAddWrap, 4, 5)],
+                .Return { value: 6, origin: .None }),
+        ],
+        [.Init, .Init],
+    )
+    let u_c = spk_unit(m, f_c, s_c, tr, .Program, [suspend_leaf_callee(h, 1)?], [])?
+    stamp_unit_hash(mut u_c, 0, sym_c)
+    stamp_unit_hash(mut u_c, 1, h.leaf_sym)
+    let out_c = split_checked(move u_c, .MayPark, h.env, default_split_options(h))?
+
+    // W(v, irq): return C(v, irq)  (tail-elided: 0 frame allocs for W!)
+    let c_c = spk_cal(2, s_c, [up, up], 1)
+    c_c.may_park = true
+    let f_w = spk_fn(
+        0, [spk_pm(0, 1, .Read), spk_pm(1, 1, .Read)], 1,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .ParamValue)], [1, 1, 1],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_ld(1, 1),
+            spk_i(.Call { dst: 2, callee: 2, args: [
+                .ByValue { reg: 0, convention: .Read }, .ByValue { reg: 1, convention: .Read },
+            ] }),
+        ], .Return { value: 2, origin: .None })],
+        [.Init, .Init],
+    )
+    let u_w = spk_unit(m, f_w, s_w, tr, .Program, [c_c.clone()], [])?
+    stamp_unit_hash(mut u_w, 0, sym_w)
+    stamp_unit_hash(mut u_w, 2, sym_c)
+    let out_w = split_checked(move u_w, .MayPark, h.env, default_split_options(h))?
+    assert !out_w.frame_plan.needs_frame
+
+    // B(x, irq): r1 = C(x, irq); if irq != 0 { return r1 }; r2 = C(x + 1, 0); return r1 + r2
+    // Note: when irq != 0, B returns r1 (must be 0!) via StepReturnOk, preserving -1 in TLS!
+    let f_b = spk_fn(
+        0, [spk_pm(0, 1, .Read), spk_pm(1, 1, .Read)], 1,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .ParamValue)],
+        [1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1],
+        [
+            spk_b(0, [
+                spk_ld(0, 0), spk_ld(1, 1),
+                spk_i(.Call { dst: 2, callee: 2, args: [
+                    .ByValue { reg: 0, convention: .Read }, .ByValue { reg: 1, convention: .Read },
+                ] }),
+                spk_ld(3, 1), spk_u(4, 0), spk_bin(5, .Ne, 3, 4),
+            ], probe_branch(5, 1, 2)),
+            spk_b(1, [], .Return { value: 2, origin: .None }),
+            spk_b(2, [
+                spk_ld(6, 0), spk_u(7, 1), spk_bin(8, .IntAddWrap, 6, 7), spk_u(9, 0),
+                spk_i(.Call { dst: 10, callee: 2, args: [
+                    .ByValue { reg: 8, convention: .Read }, .ByValue { reg: 9, convention: .Read },
+                ] }),
+                spk_bin(11, .IntAddWrap, 2, 10),
+            ], .Return { value: 11, origin: .None }),
+        ],
+        [.Init, .Init],
+    )
+    let u_b = spk_unit(m, f_b, s_b, tr, .Program, [c_c], [])?
+    stamp_unit_hash(mut u_b, 0, sym_b)
+    stamp_unit_hash(mut u_b, 2, sym_c)
+    let out_b = split_checked(move u_b, .MayPark, h.env, default_split_options(h))?
+
+    // A(x, irq): r = B(x, irq); took = InterruptTake(); if took { return r + 9000 } else { r + 7 }
+    let c_b = spk_cal(2, s_b, [up, up], 1)
+    c_b.may_park = true
+    let f_a = spk_fn(
+        0, [spk_pm(0, 1, .Read), spk_pm(1, 1, .Read)], 1,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .ParamValue)],
+        [1, 1, 1, 2, 1, 1, 1, 1],
+        [
+            spk_b(0, [
+                spk_ld(0, 0), spk_ld(1, 1),
+                spk_i(.Call { dst: 2, callee: 2, args: [
+                    .ByValue { reg: 0, convention: .Read }, .ByValue { reg: 1, convention: .Read },
+                ] }),
+                spk_i(.InterruptTake { dst: 3 }),
+            ], probe_branch(3, 1, 2)),
+            spk_b(1, [spk_u(4, 9000), spk_bin(5, .IntAddWrap, 2, 4)],
+                .Return { value: 5, origin: .None }),
+            spk_b(2, [spk_u(6, 7), spk_bin(7, .IntAddWrap, 2, 6)],
+                .Return { value: 7, origin: .None }),
+        ],
+        [.Init, .Init],
+    )
+    let u_a = spk_unit(m, f_a, s_a, tr, .Program, [c_b], [])?
+    stamp_unit_hash(mut u_a, 0, sym_a)
+    stamp_unit_hash(mut u_a, 2, sym_b)
+    let out_a = split_checked(move u_a, .MayPark, h.env, default_split_options(h))?
+
+    let step_syms: Vec<str> = [
+        strip_at_prefix(compiler.unit_sym_text(out_a.step.self_sym.fn_sym)),
+        strip_at_prefix(compiler.unit_sym_text(out_b.step.self_sym.fn_sym)),
+        strip_at_prefix(compiler.unit_sym_text(out_c.step.self_sym.fn_sym)),
+    ]
+    let shim = common_rt_shim_ir("ex2", ["@.fn_ex2_a", "@.fn_ex2_b", "@.fn_ex2_c", "@.fn_ex2_w"])
+    shim.push("""
+    declare fastcc i64 @qfn_ex2_a(i64, i64)
+    declare fastcc i64 @qfn_ex2_w(i64, i64)
+    define i64 @call_a(i64 %x, i64 %i) noinline {
+      %r = call fastcc i64 @qfn_ex2_a(i64 %x, i64 %i)
+      ret i64 %r
+    }
+    define i64 @call_w(i64 %x, i64 %i) noinline {
+      %r = call fastcc i64 @qfn_ex2_w(i64 %x, i64 %i)
+      ret i64 %r
+    }
+    """)
+    let drv = common_c_runtime()
+    drv.push("""
+    extern uint64_t call_a(uint64_t, uint64_t), call_w(uint64_t, uint64_t);
+    int main(void) {
+        // 1. Nested A->B->C park + B re-park (C(10)=110, C(11)=111, B=221, A=228).
+        reset_tls();
+        g_should_park = 1;
+        uint64_t a_ret = 0;
+        assert(call_a(10, 0) == 0 && probe_rd_state() == K_PARK);
+        uint64_t fc1 = probe_rd_leaf();
+        uint64_t fb = rd_u64((const void *)(uintptr_t)fc1, 8);
+        uint64_t fa = rd_u64((const void *)(uintptr_t)fb, 8);
+        uint64_t fb_rs = rd_u64((const void *)(uintptr_t)fb, 16);
+        assert(fa != 0 && rd_u64((const void *)(uintptr_t)fa, 8) == 0 && g_falloc == 3);
+        wr_u64((void *)(uintptr_t)fa, 16, (uint64_t)(uintptr_t)&a_ret);
+        clobber_stack();
+        assert(pump_once(fc1) == K_PARK);
+        uint64_t fc2 = probe_rd_leaf();
+        assert(rd_u64((const void *)(uintptr_t)fc2, 8) == fb);
+        // LinkRepark preserved B.parent and B.ret_slot!
+        assert(rd_u64((const void *)(uintptr_t)fb, 8) == fa);
+        assert(rd_u64((const void *)(uintptr_t)fb, 16) == fb_rs);
+        assert(g_falloc == 4 && g_ffree == 1);
+        clobber_stack();
+        assert(pump_once(fc2) == 0 && a_ret == 228 && g_ffree == 4);
+
+        // 2. Interrupt -1: C zeroes B's ret_slot (pre-filled 0xEE), sets -1; B preserves -1;
+        //    A's InterruptTake sees -1 and returns 0 + 9000 = 9000!
+        reset_tls();
+        uint64_t irq_ret = 0;
+        assert(call_a(10, 1) == 0 && probe_rd_state() == K_PARK);
+        uint64_t fci = probe_rd_leaf();
+        uint64_t c_rs = rd_u64((const void *)(uintptr_t)fci, 16);
+        assert(c_rs != 0);
+        wr_u64((void *)(uintptr_t)c_rs, 0, 0xEEEEEEEEEEEEEEEEULL);
+        uint64_t fbi = rd_u64((const void *)(uintptr_t)fci, 8);
+        uint64_t fai = rd_u64((const void *)(uintptr_t)fbi, 8);
+        wr_u64((void *)(uintptr_t)fai, 16, (uint64_t)(uintptr_t)&irq_ret);
+        clobber_stack();
+        assert(pump_once(fci) == 0 && irq_ret == 9000 && probe_rd_state() == 0);
+        assert(g_falloc == 7 && g_ffree == 7);
+
+        // 3. Tail-elided W->C allocates ONLY C's frame (1 alloc, not 2!).
+        reset_tls();
+        uint64_t w_ret = 0;
+        assert(call_w(5, 0) == 0 && probe_rd_state() == K_PARK);
+        assert(g_falloc == 8);
+        uint64_t fcw = probe_rd_leaf();
+        wr_u64((void *)(uintptr_t)fcw, 16, (uint64_t)(uintptr_t)&w_ret);
+        clobber_stack();
+        assert(pump_once(fcw) == 0 && w_ret == 105 && g_ffree == 8);
+        printf("EX2_OK a=%llu irq=%llu w=%llu\\n", (unsigned long long)a_ret,
+            (unsigned long long)irq_ret, (unsigned long long)w_ret);
+        return 0;
+    }
+    """)
+    execute_both_backends(
+        "ex2",
+        [out_a.start, out_a.step, out_b.start, out_b.step, out_c.start, out_c.step, out_w.start],
+        step_syms, [], [], shim, drv, "", "EX2_OK a=228 irq=9000 w=105",
+    )?
+}
+
+test "exec: EagerFrame >512B (64B align, ret_slot=0) and TLS_CALL_DEPTH upper-bit preservation" {
+    let h = create_test_rt_env("ex3")?
+    let m = compiler.empty_module()
+    m.refs = [compiler.tcallee(0xA300), compiler.tcallee(0xA301)]
+    // 0=Unit 1=u64 2=Bool 3=[u64; 128] (1024 B) 4=[u64; 1024] (8192 B dead StackOnly)
+    m.types = [
+        .Unit, compiler.ty_scalar(.U64), .Bool,
+        .Array { elem: 1, len: 128 }, .Array { elem: 1, len: 1024 },
+    ]
+    let tr = spk_triple()
+    // big(x): buf = [x; 128]; buf[127] = x + 99; park(); return buf[0] + buf[127]
+    let p0 = compiler.BirPlace {
+        root: 1, projections: [.Index { index: 6, elem_ty: 1, bounds: .Proved }],
+    }
+    let p127 = compiler.BirPlace {
+        root: 1, projections: [.Index { index: 2, elem_ty: 1, bounds: .Proved }],
+    }
+    let p127_r = compiler.BirPlace {
+        root: 1, projections: [.Index { index: 7, elem_ty: 1, bounds: .Proved }],
+    }
+    let f_big = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 1,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 3, .Local)],
+        [1, 3, 1, 1, 1, 0, 1, 1, 1, 1, 1],
+        [spk_b(0, [
+            spk_ld(0, 0),
+            spk_i(.MakeArrayRepeat { dst: 1, elem_ty: 1, len: 128, elem: 0 }),
+            spk_st(1, 1),
+            spk_u(2, 127), spk_u(3, 99), spk_bin(4, .IntAddWrap, 0, 3),
+            spk_i(.StorePlace { place: p127, src: 4 }),
+            spk_i(.Call { dst: 5, callee: 1, args: [] }),
+            spk_u(6, 0), spk_u(7, 127),
+            spk_ldp(8, p0), spk_ldp(9, p127_r),
+            spk_bin(10, .IntAddWrap, 8, 9),
+        ], .Return { value: 10, origin: .None })],
+        [.Init, .Uninit],
+    )
+    let ob = spk_own(f_big, [.Init, .Uninit])
+    ob.blocks[0].insts[2].changes = [probe_slot_change(1, .Init)]
+    f_big.counted = .Some(ob)
+    let u_big = spk_unit(
+        m, f_big, spk_syms("ex3_big")?, tr, .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut u_big, 1, h.leaf_sym)
+    let out_big = split_checked(move u_big, .MayPark, h.env, default_split_options(h))?
+    assert out_big.frame_plan.mode is .EagerFrame
+    assert out_big.frame_plan.frame_size > 1024 && out_big.frame_plan.frame_align == 64
+
+    // Recursive weight > 1 shim (8 KiB dead StackOnly local -> weight == 3).
+    let rec_sym = compiler.tsym(0xA302)
+    let rec_id = blood.link.unit_id_symbol(rec_sym)
+    let _ = h.env.may_park_ids.insert(rec_id)
+    let _ = h.env.recursive_may_park_ids.insert(rec_id)
+    let f_rec = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 1,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 4, .Local)],
+        [0, 1, 1, 1],
+        [spk_b(0, [
+            spk_i(.Call { dst: 0, callee: 1, args: [] }),
+            spk_ld(1, 0), spk_u(2, 5), spk_bin(3, .IntAddWrap, 1, 2),
+        ], .Return { value: 3, origin: .None })],
+        [.Init, .Uninit],
+    )
+    let u_rec = spk_unit(
+        m, f_rec, spk_syms("ex3_rec")?, tr, .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut u_rec, 0, rec_sym)
+    stamp_unit_hash(mut u_rec, 1, h.leaf_sym)
+    let out_rec = split_checked(move u_rec, .MayPark, h.env, default_split_options(h))?
+    let wt = out_rec.frame_plan.depth_weight
+    assert wt == 3 && out_rec.frame_plan.needs_entry_shim
+    if spk_is_macos_arm64() {
+        let rec_ir = probe_shard("ex3-shim", [out_rec.start.clone()], tr)?
+        provide { std.os.Libc } {
+            let cc = compiler.ir_judge_cc()
+            if cc != "" {
+                let asm = spk_clang_asm(cc, tr, "ex3-shim-asm", rec_ir)?
+                assert !asm.contains("lsl #12")
+            }
+        }
+    }
+
+    let step_syms: Vec<str> = [
+        strip_at_prefix(compiler.unit_sym_text(out_big.step.self_sym.fn_sym)),
+        strip_at_prefix(compiler.unit_sym_text(out_rec.step.self_sym.fn_sym)),
+    ]
+    let shim = common_rt_shim_ir("ex3", ["@.fn_ex3_big", "@.fn_ex3_rec"])
+    shim.push("""
+    declare fastcc i64 @qfn_ex3_big(i64)
+    declare fastcc i64 @qfn_ex3_rec(i64)
+    define i64 @call_big(i64 %x) noinline { %r = call fastcc i64 @qfn_ex3_big(i64 %x) ret i64 %r }
+    define i64 @call_rec(i64 %x) noinline { %r = call fastcc i64 @qfn_ex3_rec(i64 %x) ret i64 %r }
+    """)
+    let drv = common_c_runtime()
+    drv.push("""
+    extern uint64_t call_big(uint64_t), call_rec(uint64_t);
+    int main(void) {
+        // 1. EagerFrame >512B ready path + parked path (ret_slot cleared to 0, 64B aligned).
+        reset_tls();
+        g_should_park = 0;
+        assert(call_big(10) == 119 && g_falloc == 1 && g_ffree == 1 && g_last_align == 64);
+        reset_tls();
+        g_should_park = 1;
+        assert(call_big(20) == 0 && probe_rd_state() == K_PARK);
+        uint64_t fp = probe_rd_leaf();
+        assert((fp & 63ULL) == 0);
+        check_hdr_meta(fp, 0); // K_BASE_FLAGS & K_CLS preserved; LinkEagerFirst clears EAGER!
+        assert((rd_u16((const void *)(uintptr_t)fp, 30) & 2U) == 0U);
+        assert(rd_u64((const void *)(uintptr_t)fp, 16) == 0); // local_ret cleared!
+        uint64_t bret = 0;
+        wr_u64((void *)(uintptr_t)fp, 16, (uint64_t)(uintptr_t)&bret);
+        clobber_stack();
+        assert(pump_once(fp) == 0 && bret == 139 && g_ffree == 2);
+
+        // 2. Recursive weight=3 shim: preserves upper bits [32..63] on ready, park, and bounce!
+        const uint64_t HI = (0x3AULL << 32) | (0x05ULL << 40) | (0x01ULL << 50);
+        reset_tls();
+        g_should_park = 0;
+        probe_tls_wr(O_CD, HI | 10ULL);
+        assert(call_rec(40) == 45);
+        assert(g_seen_depth_in_leaf == (HI | (10ULL + ${wt}ULL)));
+        assert(probe_tls_rd(O_CD) == (HI | 10ULL) && g_bounces == 0);
+
+        // 2b. Park inside body restores low 32 and keeps upper bits [32..63] intact.
+        reset_tls();
+        g_should_park = 1;
+        probe_tls_wr(O_CD, HI | 10ULL);
+        assert(call_rec(50) == 0 && probe_rd_state() == K_PARK);
+        assert(probe_tls_rd(O_CD) == (HI | 10ULL));
+        uint64_t fpr = probe_rd_leaf();
+        uint64_t rret = 0;
+        wr_u64((void *)(uintptr_t)fpr, 16, (uint64_t)(uintptr_t)&rret);
+        assert(pump_once(fpr) == 0 && rret == 55);
+
+        // 2c. Bounce at cur_d = 126 (126 + 3 = 129 >= 128): preserves ready_budget & park_reason!
+        reset_tls();
+        g_should_park = 0;
+        probe_tls_wr(O_CD, (0x3AULL << 32) | 126ULL);
+        assert(call_rec(70) == 0 && probe_rd_state() == K_PARK);
+        assert(g_bounces == 1 && g_last_bounce_d == 129);
+        assert(probe_tls_rd(O_CD) == ((0x3AULL << 32) | (0x07ULL << 40) | 126ULL));
+        uint64_t fpb = probe_rd_leaf();
+        uint64_t boret = 0;
+        wr_u64((void *)(uintptr_t)fpb, 16, (uint64_t)(uintptr_t)&boret);
+        probe_tls_wr(O_CD, 0x3AULL << 32);
+        g_seen_depth_in_leaf = 0;
+        clobber_stack();
+        assert(pump_once(fpb) == 0 && boret == 75);
+        assert(g_seen_depth_in_leaf == ((0x3AULL << 32) | ${wt}ULL));
+        assert(probe_tls_rd(O_CD) == (0x3AULL << 32));
+        assert(g_falloc == g_ffree);
+        printf("EX3_OK big=%llu rec=%llu bounce=%llu\\n", (unsigned long long)bret,
+            (unsigned long long)rret, (unsigned long long)boret);
+        return 0;
+    }
+    """)
+    execute_both_backends(
+        "ex3", [out_big.start, out_big.step, out_rec.start, out_rec.step],
+        step_syms, [], [], shim, drv, "", "EX3_OK big=139 rec=55 bounce=75",
+    )?
+}
+
+test "exec: owned str/Vec + ByValStr SSO view across park, and FRAME_STATE_ABORT trapping drop" {
+    let h = create_test_rt_env("ex4")?
+    let m = compiler.empty_module()
+    m.refs = [
+        compiler.tcallee(0xA400), compiler.tcallee(0xA401), compiler.tcallee(0xA402),
+        compiler.tcallee(0xA403), compiler.tcallee(0xA404), compiler.tcallee(0xA405),
+        compiler.tcallee(0xA406), compiler.tlayout(0xA410),
+    ]
+    // 0=Unit 1=u64 2=u8 3=str 4=view str 5=buf<u8> 6=VecU8
+    m.types = [
+        .Unit, compiler.ty_scalar(.U64), compiler.ty_scalar(.U8),
+        .Str, .View { elem: 3 }, .Buf { elem: 2 }, .Struct { def: 7 },
+    ]
+    m.structs = [compiler.BirStructDef {
+        def: 7, fields: compiler.fields([("items", 5)]), field_ranges: [.None],
+    }]
+    m.struct_order = [7]
+    let tr = spk_triple()
+    let up = probe_fn_param(1, .Read)
+    let c_rec = spk_cal(2, spk_syms("ex4_rec")?, [up, up], 0)
+    let c_sf = spk_cal(3, spk_syms("ex4_sf")?, [up, up], 0)
+    let c_sc = spk_cal(4, spk_syms("ex4_sc")?, [up, up, up], 3)
+    let c_bf = spk_cal(5, spk_syms("ex4_bf")?, [up, up, up], 0)
+    let c_bc = spk_cal(6, spk_syms("ex4_bc")?, [up, up, up, up, up, up], 0)
+    let rtn: Vec<compiler.BirName> = [
+        compiler.BirName { def: 3, name: "std.rt.str_free_val" },
+        compiler.BirName { def: 4, name: "std.rt.str_clone_val" },
+        compiler.BirName { def: 5, name: "std.rt.buf_free_sized" },
+        compiler.BirName { def: 6, name: "std.rt.buf_copy_val_aligned" },
+    ]
+    // wrk(sso: str, vptr: u64, sptr: u64) -> (): task-packet entry!
+    // Copies ByValStr via raw 24B RtMemcpy, takes `view str` BEFORE park, owns VecU8 + heap str
+    // across park, records view (ptr, len) after park, drops VecU8 + heap str (NOT sso!).
+    let f_wrk = spk_fn(
+        0, [spk_pm(0, 3, .Read), spk_pm(1, 1, .Read), spk_pm(2, 1, .Read)], 0,
+        [
+            spk_sl(0, 3, .ParamBorrow), spk_sl(1, 1, .ParamValue), spk_sl(2, 1, .ParamValue),
+            spk_sl(3, 4, .Local), spk_sl(4, 6, .Local), spk_sl(5, 3, .Local),
+        ],
+        [4, 1, 1, 1, 5, 6, 1, 1, 1, 3, 0, 1, 1, 1, 1, 1, 0, 0],
+        [spk_b(0, [
+            spk_i(.LendPlace { dst: 0, place: spk_r(0) }),
+            spk_st(3, 0),
+            spk_ld(1, 1), spk_u(2, 4), spk_u(3, 16),
+            spk_i(.RtBufFromParts { dst: 4, elem_ty: 2, elem_size: 1, data: 1, len: 2, cap: 3 }),
+            spk_i(.MakeStruct { dst: 5, struct_hash: 7, fields: [4] }),
+            spk_fill(spk_r(4), 5, .Consume { reg: 5 }),
+            spk_ld(6, 2), spk_u(7, 32), spk_u(8, 40),
+            spk_i(.RtStrFromParts { dst: 9, data: 6, len: 7, owner: 8 }),
+            spk_fill(spk_r(5), 9, .Consume { reg: 9 }),
+            spk_i(.Call { dst: 10, callee: 1, args: [] }),
+            spk_i(.AtomicAddr { dst: 11, place: spk_r(3) }),
+            spk_u(12, 0), spk_u(13, 8),
+            spk_i(.RtLoadU64 { dst: 14, base: 11, off: 12 }),
+            spk_i(.RtLoadU64 { dst: 15, base: 11, off: 13 }),
+            spk_i(.Call { dst: 16, callee: 2, args: [
+                .ByValue { reg: 14, convention: .Read }, .ByValue { reg: 15, convention: .Read },
+            ] }),
+            probe_drop_slot(4),
+            probe_drop_slot(5),
+            spk_i(.Const { dst: 17, value: .Unit }),
+        ], .Return { value: 17, origin: .None })],
+        [.Init, .Init, .Init, .Uninit, .Uninit, .Uninit],
+    )
+    let ow = spk_own(f_wrk, [.Init, .Init, .Init, .Uninit, .Uninit, .Uninit])
+    ow.slots[0].borrowed = true
+    ow.blocks[0].insts[1].changes = [probe_slot_change(3, .Init)]
+    probe_mark_dead(mut ow, 0, 6, 4)
+    probe_mark_dead(mut ow, 0, 7, 5)
+    ow.blocks[0].insts[7].changes = [probe_slot_change(4, .Init)]
+    probe_mark_dead(mut ow, 0, 12, 9)
+    ow.blocks[0].insts[12].changes = [probe_slot_change(5, .Init)]
+    ow.blocks[0].insts[20].changes = [probe_slot_change(4, .Uninit)]
+    ow.blocks[0].insts[21].changes = [probe_slot_change(5, .Uninit)]
+    f_wrk.counted = .Some(ow)
+    let u_wrk = spk_unit(
+        m, f_wrk, spk_syms("ex4_wrk")?, tr, .Program,
+        [suspend_leaf_callee(h, 1)?, c_rec, c_sf.clone(), c_sc.clone(), c_bf.clone(), c_bc.clone()],
+        rtn.clone(),
+    )?
+    stamp_unit_hash(mut u_wrk, 1, h.leaf_sym)
+    stamp_unit_hash(mut u_wrk, 2, compiler.tsym(0xA402))
+    let w_known = Set.new<blood.link.UnitId>()
+    let _ = w_known.insert(blood.link.unit_id_symbol(compiler.tsym(0xA402)))
+    let w_opts = SplitOptions {
+        liveness: LivenessContext {
+            known_ids: w_known, is_task_packet_entry: .Some(true),
+        },
+        rt_fn_syms: h.rt_fn_syms.clone(),
+    }
+    let out_wrk = split_checked(move u_wrk, .MayPark, h.env, w_opts)?
+    assert out_wrk.cert.is_eager
+    // Confirm start_uin copied ByValStr with RtMemcpy (no LoadPlace on param slot 0).
+    let saw_memcpy = false
+    for blk in out_wrk.start.function.blocks {
+        for inst in blk.insts {
+            if inst.op is .RtMemcpy { saw_memcpy = true }
+            if inst.op is .LoadPlace { place, .. } && place.root == 0 { assert false }
+        }
+    }
+    assert saw_memcpy
+
+    // abt(p0: u64, p1: u64) -> (): owns two VecU8 slots + 1 cap_hd, recoverable_unwind = true!
+    let f_abt = spk_fn(
+        0, [spk_pm(0, 1, .Read), spk_pm(1, 1, .Read)], 0,
+        [
+            spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .ParamValue),
+            spk_sl(2, 6, .Local), spk_sl(3, 6, .Local),
+        ],
+        [1, 1, 1, 5, 6, 1, 5, 6, 0, 0],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_u(1, 4), spk_u(2, 16),
+            spk_i(.RtBufFromParts { dst: 3, elem_ty: 2, elem_size: 1, data: 0, len: 1, cap: 2 }),
+            spk_i(.MakeStruct { dst: 4, struct_hash: 7, fields: [3] }),
+            spk_fill(spk_r(2), 4, .Consume { reg: 4 }),
+            spk_ld(5, 1),
+            spk_i(.RtBufFromParts { dst: 6, elem_ty: 2, elem_size: 1, data: 5, len: 1, cap: 2 }),
+            spk_i(.MakeStruct { dst: 7, struct_hash: 7, fields: [6] }),
+            spk_fill(spk_r(3), 7, .Consume { reg: 7 }),
+            spk_i(.Call { dst: 8, callee: 1, args: [] }),
+            probe_drop_slot(2),
+            probe_drop_slot(3),
+            spk_i(.Const { dst: 9, value: .Unit }),
+        ], .Return { value: 9, origin: .None })],
+        [.Init, .Init, .Uninit, .Uninit],
+    )
+    let oa = spk_own(f_abt, [.Init, .Init, .Uninit, .Uninit])
+    probe_mark_dead(mut oa, 0, 4, 3)
+    probe_mark_dead(mut oa, 0, 5, 4)
+    oa.blocks[0].insts[5].changes = [probe_slot_change(2, .Init)]
+    probe_mark_dead(mut oa, 0, 8, 6)
+    probe_mark_dead(mut oa, 0, 9, 7)
+    oa.blocks[0].insts[9].changes = [probe_slot_change(3, .Init)]
+    oa.blocks[0].insts[11].changes = [probe_slot_change(2, .Uninit)]
+    oa.blocks[0].insts[12].changes = [probe_slot_change(3, .Uninit)]
+    f_abt.counted = .Some(oa)
+    let u_abt = spk_unit(
+        m, f_abt, spk_syms("ex4_abt")?, tr, .Program,
+        [suspend_leaf_callee(h, 1)?, c_sf, c_sc, c_bf, c_bc], rtn,
+    )?
+    stamp_unit_hash(mut u_abt, 1, h.leaf_sym)
+    let a_opts = SplitOptions {
+        layout: FrameLayoutOptions { recoverable_unwind: .Some(true), extra_scope_slots: [99] },
+        rt_fn_syms: h.rt_fn_syms.clone(),
+    }
+    let out_abt = split_checked(move u_abt, .MayPark, h.env, a_opts)?
+    let mask_off = out_abt.frame_plan.init_mask_offset ?? return assert false
+    let wrk_sz = out_wrk.frame_plan.frame_size
+
+    let step_syms: Vec<str> = [
+        strip_at_prefix(compiler.unit_sym_text(out_wrk.step.self_sym.fn_sym)),
+        strip_at_prefix(compiler.unit_sym_text(out_abt.step.self_sym.fn_sym)),
+    ]
+    let shim = common_rt_shim_ir("ex4", ["@.fn_ex4_wrk", "@.fn_ex4_abt"])
+    shim.push("""
+    declare fastcc i8 @qfn_ex4_wrk(ptr, i64, i64)
+    declare fastcc i8 @qfn_ex4_abt(i64, i64)
+    declare void @c_rec(i64, i64)
+    declare void @c_sf(i64, i64)
+    declare void @c_bf(i64, i64, i64)
+    define fastcc i8 @qfn_ex4_rec(i64 %a, i64 %b) { call void @c_rec(i64 %a, i64 %b) ret i8 0 }
+    define fastcc i8 @qfn_ex4_sf(i64 %d, i64 %c) { call void @c_sf(i64 %d, i64 %c) ret i8 0 }
+    define fastcc i8 @qfn_ex4_bf(i64 %d, i64 %c, i64 %e) {
+      call void @c_bf(i64 %d, i64 %c, i64 %e)
+      ret i8 0
+    }
+    define void @call_wrk(ptr %s, i64 %v, i64 %h) noinline {
+      %r = call fastcc i8 @qfn_ex4_wrk(ptr %s, i64 %v, i64 %h)
+      ret void
+    }
+    define void @call_abt(i64 %p0, i64 %p1) noinline {
+      %r = call fastcc i8 @qfn_ex4_abt(i64 %p0, i64 %p1)
+      ret void
+    }
+    """)
+    let drv = common_c_runtime()
+    drv.push("""
+    static uint64_t g_vp = 0, g_vl = 0;
+    static int g_sf = 0, g_bf = 0, g_trap_first_drop = 0, g_drop_p0 = 0, g_drop_p1 = 0;
+    static uint64_t g_p0 = 0, g_p1 = 0, g_hs = 0, g_vb = 0;
+    static jmp_buf g_jb;
+    void c_rec(uint64_t p, uint64_t l) {
+        g_vp = p;
+        g_vl = l;
+        assert(l == 11 && memcmp((const void *)(uintptr_t)p, "hello_sso!!", 11) == 0);
+    }
+    void c_sf(uint64_t d, uint64_t c) {
+        if (!d || (int64_t)c <= 0) return;
+        assert(d == g_hs && c == 40);
+        free((void *)(uintptr_t)d);
+        g_hs = 0;
+        g_sf++;
+    }
+    void c_bf(uint64_t d, uint64_t c, uint64_t e) {
+        if (!d || !c) return;
+        assert(c == 16 && e == 1);
+        g_bf++;
+        if (d == g_vb) { free((void *)(uintptr_t)d); g_vb = 0; return; }
+        if (d == g_p0) { g_drop_p0++; free((void *)(uintptr_t)d); g_p0 = 0; }
+        else if (d == g_p1) { g_drop_p1++; free((void *)(uintptr_t)d); g_p1 = 0; }
+        else { abort(); }
+        if (g_trap_first_drop) { g_trap_first_drop = 0; longjmp(g_jb, 1); }
+    }
+    extern void call_wrk(void *, uint64_t, uint64_t);
+    extern void call_abt(uint64_t, uint64_t);
+    int main(void) {
+        // 1. ByValStr SSO view + owned VecU8 + owned heap str across park.
+        _Alignas(8) uint8_t job_env[24];
+        memset(job_env, 0, sizeof(job_env));
+        memcpy(job_env, "hello_sso!!", 11);
+        wr_u64(job_env, 16, (0x80ULL | 11ULL) << 56);
+        g_vb = (uint64_t)(uintptr_t)malloc(16);
+        g_hs = (uint64_t)(uintptr_t)malloc(40);
+        reset_tls();
+        g_should_park = 1;
+        call_wrk(job_env, g_vb, g_hs);
+        assert(probe_rd_state() == K_PARK);
+        uint64_t fpw = probe_rd_leaf();
+        // Destroy ephemeral JobEnv and clobber 64 KiB OS stack before resuming!
+        vol_fill(job_env, sizeof(job_env), 0xAA);
+        clobber_stack();
+        assert(pump_once(fpw) == 0);
+        assert(g_vl == 11 && g_vp >= fpw && g_vp + 11 <= fpw + ${wrk_sz}ULL);
+        assert(g_sf == 1 && g_bf == 1 && g_hs == 0 && g_vb == 0 && g_ffree == 1);
+
+        // 2. FRAME_STATE_ABORT with trapping first drop + retry loop!
+        g_p0 = (uint64_t)(uintptr_t)malloc(16);
+        g_p1 = (uint64_t)(uintptr_t)malloc(16);
+        reset_tls();
+        g_should_park = 1;
+        call_abt(g_p0, g_p1);
+        assert(probe_rd_state() == K_PARK);
+        uint64_t fpa = probe_rd_leaf();
+        check_hdr_meta(fpa, 8); // FRAME_FLAG_HAS_CLEANUP == 8
+        assert(rd_u64((const void *)(uintptr_t)fpa, ${mask_off}) == 3ULL);
+        uint32_t ab_state = 0xFFFFFFFFU;
+        memcpy((uint8_t *)(uintptr_t)fpa + 24, &ab_state, 4);
+        uint64_t code = rd_u64((const void *)(uintptr_t)fpa, 0);
+        int ffree_before = g_ffree;
+        volatile int traps = 0;
+        g_trap_first_drop = 1;
+        for (;;) {
+            probe_tls_wr(O_FR, fpa);
+            probe_tls_wr(O_ST, 0);
+            if (setjmp(g_jb) != 0) { traps++; continue; }
+            call_step_code(code);
+            break;
+        }
+        assert(traps == 1 && g_drop_p0 == 1 && g_drop_p1 == 1);
+        assert(g_cdabort >= 1 && g_ffree == ffree_before); // abort arm does NOT free F!
+        assert(rd_u64((const void *)(uintptr_t)fpa, ${mask_off}) == 0ULL);
+        c_ffree(fpa);
+        printf("EX4_OK sf=%d bf=%d traps=%d d0=%d d1=%d cda=%d\\n",
+            g_sf, g_bf, (int)traps, g_drop_p0, g_drop_p1, g_cdabort);
+        return 0;
+    }
+    """)
+    let asm_extra = """
+    void __blood_drop_str(const void *h) { c_sf(rd_u64(h, 0), rd_u64(h, 16)); }
+    void __blood_drop_buf_u8(const void *h) { c_bf(rd_u64(h, 0), rd_u64(h, 16), 1); }
+    void __blood_drop_vec_u8(const void *h) { c_bf(rd_u64(h, 0), rd_u64(h, 16), 1); }
+    """
+    execute_both_backends(
+        "ex4", [out_wrk.start, out_wrk.step, out_abt.start, out_abt.step],
+        step_syms, [(3u32, "str"), (5u32, "buf_u8"), (6u32, "vec_u8")], [],
+        shim, drv, asm_extra, "EX4_OK sf=1 bf=3 traps=1 d0=1 d1=1 cda=2",
+    )?
+}
+
+priv fn build_u8_buf_inst(dst: u32, data: u32, len: u32, cap: u32) -> compiler.BirInst {
+    spk_i(.RtBufFromParts { dst, elem_ty: 2, elem_size: 1, data, len, cap })
+}
+
+priv fn build_vec_str_module(base: u64) -> compiler.BirModule {
+    let m = compiler.empty_module()
+    m.refs = [
+        compiler.tcallee(base), compiler.tcallee(base + 1), compiler.tcallee(base + 2),
+        compiler.tcallee(base + 3), compiler.tcallee(base + 4), compiler.tcallee(base + 5),
+        compiler.tcallee(base + 6), compiler.tlayout(base + 0x10), compiler.tlayout(base + 0x11),
+        compiler.tcallee(base + 7),
+    ]
+    // 0=Unit 1=u64 2=u8 3=str 4=view str 5=buf<u8> 6=VecU8 7=Bool 8=Pair{a,b} 9=u32
+    m.types = [
+        .Unit, compiler.ty_scalar(.U64), compiler.ty_scalar(.U8), .Str, .View { elem: 3 },
+        .Buf { elem: 2 }, .Struct { def: 7 }, .Bool, .Struct { def: 8 },
+        compiler.ty_scalar(.U32),
+    ]
+    m.structs = [
+        compiler.BirStructDef {
+            def: 7, fields: compiler.fields([("items", 5)]), field_ranges: [.None],
+            repr: .C { nopad: false },
+        },
+        compiler.BirStructDef {
+            def: 8, fields: compiler.fields([("a", 1), ("b", 1)]),
+            field_ranges: [.None, .None], repr: .C { nopad: false }, copy: true,
+        },
+    ]
+    m.struct_order = [7, 8]
+    m
+}
+
+priv fn build_vec_str_rt(
+    prefix: str,
+) -> (Vec<compiler.UnitCallee>, Vec<compiler.BirName>) fails { compiler.BodyGap } {
+    let up = probe_fn_param(1, .Read)
+    let c_sf = spk_cal(3, spk_syms("${prefix}_sf")?, [up, up], 0)
+    let c_sc = spk_cal(4, spk_syms("${prefix}_sc")?, [up, up, up], 3)
+    let c_bf = spk_cal(5, spk_syms("${prefix}_bf")?, [up, up, up], 0)
+    let c_bc = spk_cal(6, spk_syms("${prefix}_bc")?, [up, up, up, up, up, up], 0)
+    let rtn: Vec<compiler.BirName> = [
+        compiler.BirName { def: 3, name: "std.rt.str_free_val" },
+        compiler.BirName { def: 4, name: "std.rt.str_clone_val" },
+        compiler.BirName { def: 5, name: "std.rt.buf_free_sized" },
+        compiler.BirName { def: 6, name: "std.rt.buf_copy_val_aligned" },
+    ]
+    ([c_sf, c_sc, c_bf, c_bc], rtn)
+}
+
+priv fn build_park_then_loop_unit(
+    h: TestHarnessEnv, tag: str, eager: bool,
+) -> compiler.UnitInput fails { compiler.BodyGap } {
+    let m = create_scalar_module()
+    // 5 = [u64; 72] (576 B, forces EagerFrame when live across park)
+    m.types.push(.Array { elem: 1, len: 72 })
+    let slots: Vec<compiler.BirSlot> = [
+        spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .Local), spk_sl(2, 1, .Local),
+    ]
+    let init_s: Vec<compiler.SlotState> = [.Init, .Init, .Init]
+    if eager {
+        slots.push(spk_sl(3, 5, .Local))
+        init_s.push(.Init)
+    }
+    let regs: Vec<u32> = [0, 1, 1, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    let b0: Vec<compiler.BirInst> = [
+        // Park OUTSIDE the loop first (state 1), then enter a suspending loop (state 2).
+        spk_i(.Call { dst: 0, callee: 1, args: [] }),
+        spk_u(1, 0), spk_st(1, 1), spk_st(2, 1),
+    ]
+    let b3: Vec<compiler.BirInst> = [
+        spk_ld(11, 2),
+        probe_tls_addr(12), spk_u(13, 8),
+        spk_i(.RtLoadU64 { dst: 14, base: 12, off: 13 }),
+        spk_bin(15, .IntAddWrap, 11, 14),
+    ]
+    let ret_r: u32 = 15
+    if eager {
+        regs.push(5)
+        regs.push(1)
+        b0.push(spk_i(.MakeArrayRepeat { dst: 17, elem_ty: 1, len: 72, elem: 1 }))
+        b0.push(spk_st(3, 17))
+        let idx_p = compiler.BirPlace {
+            root: 3, projections: [.Index { index: 13, elem_ty: 1, bounds: .Proved }],
+        }
+        b3.push(spk_ldp(18, idx_p))
+        b3.push(spk_bin(16, .IntAddWrap, 15, 18))
+        ret_r = 16
+    }
+    let f = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 1, slots, regs,
+        [
+            spk_b(0, b0, .Jump { target: 1 }),
+            spk_b(1, [spk_ld(2, 1), spk_ld(3, 0), spk_bin(4, .Lt, 2, 3)], probe_branch(4, 2, 3)),
+            spk_b(2, [
+                spk_i(.Call { dst: 5, callee: 1, args: [] }),
+                spk_ld(6, 1), spk_u(7, 1), spk_bin(8, .IntAddWrap, 6, 7), spk_st(1, 8),
+                spk_ld(9, 2), spk_bin(10, .IntAddWrap, 9, 8), spk_st(2, 10),
+            ], .Jump { target: 1 }),
+            spk_b(3, b3, .Return { value: ret_r, origin: .None }),
+        ],
+        init_s,
+    )
+    let own = spk_own(f, init_s)
+    own.blocks[0].entry = if eager { [.Init, .Uninit, .Uninit, .Uninit] }
+        else { [.Init, .Uninit, .Uninit] }
+    own.blocks[0].insts[2].changes = [probe_slot_change(1, .Init)]
+    own.blocks[0].insts[3].changes = [probe_slot_change(2, .Init)]
+    if eager { own.blocks[0].insts[5].changes = [probe_slot_change(3, .Init)] }
+    f.counted = .Some(own)
+    let uin = spk_unit(
+        m, f, spk_syms(tag)?, spk_triple(), .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut uin, 0, compiler.tsym(if eager { 0xB102 } else { 0xB101 }))
+    stamp_unit_hash(mut uin, 1, h.leaf_sym)
+    uin
+}
+
+test "exec: park then loop park clears resume_tag in Lazy and Eager with single TLS base" {
+    let h = create_test_rt_env("pl")?
+    let u_lazy = build_park_then_loop_unit(h, "pl_lazy", false)?
+    let u_eager = build_park_then_loop_unit(h, "pl_eager", true)?
+    let out_l = split_checked(u_lazy.clone(), .MayPark, h.env, default_split_options(h))?
+    let out_e = split_checked(u_eager.clone(), .MayPark, h.env, default_split_options(h))?
+    assert !out_l.cert.is_eager && out_e.cert.is_eager
+    // Original RtCellAddr(Tls) reuses the single activation-cached TLS base in both units.
+    assert count_tls_cell_addrs(out_l.start.function) == 1
+    assert count_tls_cell_addrs(out_l.step.function) == 1
+    assert count_tls_cell_addrs(out_e.start.function) == 1
+    assert count_tls_cell_addrs(out_e.step.function) == 1
+
+    // Mutant: strip resume_tag = 0 from out-of-loop res_1 -> verifier must reject!
+    let plan = stackless_plan_from_env(u_lazy, h.env)
+    let bad = out_l.step.clone()
+    let r1 = (out_l.cert.sites[0].step_res_bb ?? return assert false).to_u64()
+    let stripped = false
+    for ii in 0..bad.function.blocks[r1].insts.len() {
+        if bad.function.blocks[r1].insts[ii].op is .StorePlace {
+            let _ = bad.function.blocks[r1].insts.remove(ii)?
+            if bad.function.counted is .Some(co) {
+                let no = co.clone()
+                let _ = no.blocks[r1].insts.remove(ii)?
+                bad.function.counted = .Some(no)
+            }
+            stripped = true
+            break
+        }
+    }
+    assert stripped
+    expect_verify_reject(u_lazy, out_l.start, bad, plan, out_l.cert, "resume_tag = 0")
+
+    let step_syms: Vec<str> = [
+        strip_at_prefix(compiler.unit_sym_text(out_l.step.self_sym.fn_sym)),
+        strip_at_prefix(compiler.unit_sym_text(out_e.step.self_sym.fn_sym)),
+    ]
+    let shim = common_rt_shim_ir("pl", ["@.fn_pl_lazy", "@.fn_pl_eager"])
+    shim.push("""
+    declare fastcc i64 @qfn_pl_lazy(i64)
+    declare fastcc i64 @qfn_pl_eager(i64)
+    define i64 @call_lazy(i64 %n) noinline { %r = call fastcc i64 @qfn_pl_lazy(i64 %n) ret i64 %r }
+    define i64 @call_eager(i64 %n) noinline {
+      %r = call fastcc i64 @qfn_pl_eager(i64 %n)
+      ret i64 %r
+    }
+    """)
+    let drv = common_c_runtime()
+    drv.push("""
+    extern uint64_t call_lazy(uint64_t), call_eager(uint64_t);
+    static uint64_t run_to_done(uint64_t (*fn)(uint64_t), uint64_t n, uint64_t tag, int *parks) {
+        reset_tls();
+        probe_tls_wr(8, 999);
+        g_should_park = 1;
+        assert(fn(n) == 0 && probe_rd_state() == K_PARK);
+        *parks = 1;
+        uint64_t fp = probe_rd_leaf();
+        uint64_t ret = 0;
+        wr_u64((void *)(uintptr_t)fp, 16, (uint64_t)(uintptr_t)&ret);
+        for (;;) {
+            clobber_stack();
+            probe_tls_wr(8, tag);
+            uint64_t st = pump_once(fp);
+            if (st != K_PARK) { assert(st == 0); return ret; }
+            (*parks)++;
+            fp = probe_rd_leaf();
+        }
+    }
+    int main(void) {
+        int pl = 0, pe = 0;
+        uint64_t rl = run_to_done(call_lazy, 3, 100, &pl);
+        uint64_t re = run_to_done(call_eager, 3, 200, &pe);
+        assert(pl == 4 && rl == 106 && pe == 4 && re == 206);
+        assert(g_falloc == 2 && g_ffree == 2);
+        printf("PL_OK l=%llu e=%llu\\n", (unsigned long long)rl, (unsigned long long)re);
+        return 0;
+    }
+    """)
+    execute_both_backends(
+        "pl", [out_l.start, out_l.step, out_e.start, out_e.step],
+        step_syms, [], [], shim, drv, "", "PL_OK l=106 e=206",
+    )?
+}
+
+test "exec: RegCell SSO StrSlice across park and RegCell+StagedArg single drop" {
+    let h = create_test_rt_env("rc")?
+    let m = build_vec_str_module(0xB500)
+    let (rt_cals, rtn) = build_vec_str_rt("rc")?
+    let tr = spk_triple()
+    let rec_sym = compiler.tsym(0xB502)
+    let use_sym = compiler.tsym(0xB507)
+    let _ = h.env.may_park_ids.insert(blood.link.unit_id_symbol(use_sym))
+    let up = probe_fn_param(1, .Read)
+    let c_rec = spk_cal(2, spk_syms("rc_rec")?, [up, up], 0)
+    let c_use = spk_cal(9, spk_syms("rc_use")?, [probe_fn_param(3, .Read)], 0)
+    c_use.may_park = true
+    let known = Set.new<blood.link.UnitId>()
+    let _ = known.insert(blood.link.unit_id_symbol(rec_sym))
+    let opts = SplitOptions {
+        liveness: LivenessContext { known_ids: known }, rt_fn_syms: h.rt_fn_syms.clone(),
+    }
+    let cals: Vec<compiler.UnitCallee> = [suspend_leaf_callee(h, 1)?, c_rec, c_use]
+    for c in rt_cals { cals.push(c.clone()) }
+
+    // rc_f(w0, w1, w2): r = RtStrFromParts(w0, w1, w2) (SSA reg, NOT a slot!);
+    // v = StrSlice(r, 2, 7); park(); rec(v.ptr, v.len); mp_use(r [dead_use!]); return ().
+    // Covers BOTH RegCell SSO StrSlice AND RegCell+StagedArg(drop_after_call) borrowing in place!
+    let f = spk_fn(
+        0, [spk_pm(0, 1, .Read), spk_pm(1, 1, .Read), spk_pm(2, 1, .Read)], 0,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .ParamValue),
+         spk_sl(2, 1, .ParamValue), spk_sl(3, 4, .Local)],
+        [1, 1, 1, 3, 1, 1, 4, 0, 1, 1, 1, 1, 1, 0, 0, 0],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_ld(1, 1), spk_ld(2, 2),
+            spk_i(.RtStrFromParts { dst: 3, data: 0, len: 1, owner: 2 }),
+            spk_u(4, 2), spk_u(5, 7),
+            spk_i(.StrSlice { dst: 6, src: 3, start: 4, end: 5, bounds: .Proved }),
+            spk_st(3, 6),
+            spk_i(.Call { dst: 7, callee: 1, args: [] }),
+            spk_i(.AtomicAddr { dst: 8, place: spk_r(3) }),
+            spk_u(9, 0), spk_u(10, 8),
+            spk_i(.RtLoadU64 { dst: 11, base: 8, off: 9 }),
+            spk_i(.RtLoadU64 { dst: 12, base: 8, off: 10 }),
+            spk_i(.Call { dst: 13, callee: 2, args: [
+                .ByValue { reg: 11, convention: .Read }, .ByValue { reg: 12, convention: .Read },
+            ] }),
+            spk_i(.Call { dst: 14, callee: 9, args: [.ByValue { reg: 3, convention: .Read }] }),
+            spk_i(.Const { dst: 15, value: .Unit }),
+        ], .Return { value: 15, origin: .None })],
+        [.Init, .Init, .Init, .Uninit],
+    )
+    let own = spk_own(f, [.Init, .Init, .Init, .Uninit])
+    own.regs[6].borrowed = true
+    own.blocks[0].insts[7].changes = [probe_slot_change(3, .Init)]
+    probe_mark_dead(mut own, 0, 15, 3)
+    f.counted = .Some(own)
+    let uin = spk_unit(m, f, spk_syms("rc_f")?, tr, .Library, cals, rtn)?
+    stamp_unit_hash(mut uin, 1, h.leaf_sym)
+    stamp_unit_hash(mut uin, 2, rec_sym)
+    stamp_unit_hash(mut uin, 9, use_sym)
+    let out = split_checked(move uin, .MayPark, h.env, opts)?
+    let rfi = out.frame_plan.reg_field[3] ?? return assert false
+    assert out.frame_plan.fields[rfi.to_u64()].kind is .RegCell
+    let fsz = out.frame_plan.frame_size
+
+    let step_syms: Vec<str> = [strip_at_prefix(compiler.unit_sym_text(out.step.self_sym.fn_sym))]
+    let shim = common_rt_shim_ir("rc", ["@.fn_rc_f"])
+    shim.push("""
+    declare void @c_rec(i64, i64)
+    declare void @c_use(ptr)
+    declare void @c_sf(i64, i64)
+    declare fastcc i8 @qfn_rc_f(i64, i64, i64)
+    define fastcc i8 @qfn_rc_rec(i64 %p, i64 %l) { call void @c_rec(i64 %p, i64 %l) ret i8 0 }
+    define fastcc i8 @qfn_rc_use(ptr %s) { call void @c_use(ptr %s) ret i8 0 }
+    define fastcc i8 @qfn_rc_sf(i64 %d, i64 %c) { call void @c_sf(i64 %d, i64 %c) ret i8 0 }
+    define void @__blood_trap_utf8_boundary(ptr %s) cold noreturn {
+      call void @c_trap()
+      unreachable
+    }
+    define void @call_rc(i64 %a, i64 %b, i64 %c) noinline {
+      %r = call fastcc i8 @qfn_rc_f(i64 %a, i64 %b, i64 %c)
+      ret void
+    }
+    """)
+    let drv = common_c_runtime()
+    drv.push("""
+    static uint64_t g_vp = 0, g_vl = 0, g_hs = 0;
+    static int g_sf = 0, g_used = 0;
+    void blood_dev_trap_utf8_boundary(void) { c_trap(); }
+    void c_rec(uint64_t p, uint64_t l) {
+        g_vp = p; g_vl = l;
+        assert(l == 5 && memcmp((const void *)(uintptr_t)p, "llo_s", 5) == 0);
+    }
+    void c_use(const void *s) {
+        (void)s; g_used++;
+        if (g_should_park) probe_tls_wr(O_ST, K_PARK);
+    }
+    void c_sf(uint64_t d, uint64_t c) {
+        if (!d || (int64_t)c <= 0) return;
+        assert(d == g_hs && c == 40);
+        free((void *)(uintptr_t)d); g_hs = 0; g_sf++;
+    }
+    extern void call_rc(uint64_t, uint64_t, uint64_t);
+    int main(void) {
+        // 1. SSO str in RegCell: StrSlice points into FrameStruct, survives 64 KiB stack clobber!
+        _Alignas(8) uint8_t sso[24] = {0};
+        memcpy(sso, "hello_sso!!", 11);
+        wr_u64(sso, 16, (0x80ULL | 11ULL) << 56);
+        reset_tls(); g_should_park = 1;
+        call_rc(rd_u64(sso, 0), rd_u64(sso, 8), rd_u64(sso, 16));
+        uint64_t fp = probe_rd_leaf();
+        clobber_stack();
+        assert(pump_once(fp) == K_PARK);
+        assert(g_vl == 5 && g_vp >= fp && g_vp + 5 <= fp + ${fsz}ULL);
+        clobber_stack();
+        assert(pump_once(probe_rd_leaf()) == 0 && g_sf == 0 && g_used == 1);
+
+        // 2. Heap str in RegCell + StagedArg(drop_after_call): borrowed in place, dropped ONCE!
+        g_hs = (uint64_t)(uintptr_t)malloc(40);
+        memcpy((void *)(uintptr_t)g_hs, "hello_sso_heap_string_0123456789", 32);
+        reset_tls(); g_should_park = 1;
+        call_rc(g_hs, 32, 40);
+        fp = probe_rd_leaf();
+        assert(pump_once(fp) == K_PARK && g_sf == 0);
+        assert(pump_once(probe_rd_leaf()) == 0 && g_sf == 1 && g_hs == 0);
+        assert(g_falloc == g_ffree);
+        printf("RC_OK sf=%d used=%d\\n", g_sf, g_used);
+        return 0;
+    }
+    """)
+    let cap_bor = std.rt.STR_CAP_BORROWED
+    let asm_extra = """
+    void __blood_drop_str(const void *h) { c_sf(rd_u64(h, 0), rd_u64(h, 16)); }
+    void __blood_rehome_str(void *dst, const void *src) {
+        uint64_t cap = rd_u64(src, 16);
+        if ((int64_t)cap < (int64_t)0xC000000000000000ULL) {
+            uint64_t len = (cap >> 56) & 0x3FULL;
+            wr_u64(dst, 0, (uint64_t)(uintptr_t)src);
+            wr_u64(dst, 8, len);
+            wr_u64(dst, 16, ${cap_bor}ULL);
+        }
+    }
+    """
+    execute_both_backends(
+        "rc", [out.start, out.step], step_syms,
+        [(3u32, "str")], [3u32], shim, drv, asm_extra, "RC_OK sf=1 used=2",
+    )?
+}

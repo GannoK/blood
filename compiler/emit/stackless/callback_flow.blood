@@ -1,0 +1,998 @@
+/// Canonical callable signature hashing, intraprocedural callback value-flow (`CallbackFlow`),
+/// and `ForkRole.Sink` / `JobOnce` closure-confinement checks for stackless scanning.
+namespace blood.emit
+
+/// BLAKE3 derive-key domain for canonical cross-unit callable signature hashes.
+priv const STACKLESS_FN_SIG_DOMAIN: str = "blood.emit.stackless-fn-sig.v1"
+
+/// Sentinel `sig_hash` inside `ParkScan.addr_taken_targets` for an unresolvable callable type.
+/// [[canonical_fn_sig_hash]] never returns `0`.
+priv const UNKNOWN_FN_SIG_HASH: u64 = 0
+
+/// Maximum recursion depth when canonicalizing a `BirTypeNode` signature.
+priv const FN_SIG_MAX_DEPTH: u32 = 64
+
+/// Maximum tracked `(variant, field)` entries per register or slot before collapsing the owner to
+/// `Unknown` (bounds per-owner copy and scan work to O(1)).
+priv const MAX_FIELDS_PER_OWNER: u64 = 64
+
+/// Maximum instruction visits during intraprocedural callback flow or closure-confinement
+/// propagation before failing closed.
+priv const CALLBACK_FLOW_MAX_STEPS: u64 = 262_144
+
+@derive(Copy, Eq)
+priv enum SigMemoEntry {
+    Visiting,
+    Valid { hash: blood.Hash, height: u32 },
+    Invalid,
+    TooDeepAt { min_depth: u32 },
+}
+
+@derive(Copy)
+priv enum SigNodeResult {
+    Ok { hash: blood.Hash, height: u32 },
+    Invalid,
+    TooDeep,
+}
+
+/// Per-unit memo table for canonical structural `BirTypeNode` hashing. Shared type DAGs hash each
+/// reachable node once instead of expanding into exponential trees.
+priv struct TypeSigMemo {
+    priv entries: Map<u32, SigMemoEntry>,
+}
+
+priv fn type_sig_memo_new() -> TypeSigMemo {
+    TypeSigMemo { entries: Map.new() }
+}
+
+priv fn record_sig_child(
+    types: [compiler.BirTypeNode], refs: [Option<blood.link.DefRef>], child: u32, depth: u32,
+    mut memo: TypeSigMemo, mut out: Vec<u8>, mut max_h: u32, mut has_child: bool,
+) -> Option<SigNodeResult> {
+    match hash_canonical_type(types, refs, child, depth + 1, mut memo) {
+        .Ok { hash, height } => {
+            bind.Pack.pack(hash, mut out.items)
+            if !has_child || height > max_h { max_h = height }
+            has_child = true
+            .None
+        }
+        .Invalid => .Some(.Invalid)
+        .TooDeep => .Some(.TooDeep)
+    }
+}
+
+/// Structurally hashes `ty` with memoization, resolving nominal refs to `LayoutId` hashes and
+/// folding `BirTypeNode.Fn` and `BirTypeNode.Closure` to the same tag. Returns `.Invalid` on any
+/// unresolved ref, out-of-range index, or cycle, and `.TooDeep` past [[FN_SIG_MAX_DEPTH]].
+priv fn hash_canonical_type(
+    types: [compiler.BirTypeNode],
+    refs: [Option<blood.link.DefRef>],
+    ty: u32,
+    depth: u32,
+    mut memo: TypeSigMemo,
+) -> SigNodeResult {
+    if depth > FN_SIG_MAX_DEPTH { return .TooDeep }
+    let tu = ty.to_u64()
+    if tu >= types.len() { return .Invalid }
+    match memo.entries.get_cloned(ty) {
+        .Some(.Visiting) | .Some(.Invalid) => return .Invalid
+        .Some(.Valid { hash, height }) => {
+            if depth + height > FN_SIG_MAX_DEPTH { return .TooDeep }
+            return .Ok { hash, height }
+        }
+        .Some(.TooDeepAt { min_depth }) => {
+            if depth >= min_depth { return .TooDeep }
+        }
+        .None => ()
+    }
+    memo.entries.insert(ty, .Visiting)
+    let out: Vec<u8> = Vec.with_capacity(40)
+    let max_h: u32 = 0
+    let has_child = false
+    let err: Option<SigNodeResult> = .None
+    match types[tu] {
+        .Unit => out.push(1u8)
+        .Bool => out.push(2u8)
+        .Str => out.push(3u8)
+        .Scalar { scalar } => {
+            out.push(4u8)
+            bind.Pack.pack(scalar, mut out.items)
+        }
+        .Simd { lane, width } => {
+            out.push(5u8)
+            bind.Pack.pack(lane, mut out.items)
+            bind.Pack.pack(width, mut out.items)
+        }
+        .Struct { def } | .Enum { def } => {
+            let tag = if types[tu] is .Struct { 6u8 } else { 7u8 }
+            let du = def.to_u64()
+            if du < refs.len() && refs[du] is .Some(.Layout { id }) {
+                out.push(tag)
+                bind.Pack.pack(id.hash, mut out.items)
+            } else {
+                err = .Some(.Invalid)
+            }
+        }
+        .Tuple { items } => {
+            out.push(8u8)
+            bind.Pack.pack(items.len(), mut out.items)
+            for it in items {
+                err = record_sig_child(
+                    types, refs, it, depth, mut memo, mut out, mut max_h, mut has_child,
+                )
+                if err is .Some { break }
+            }
+        }
+        .Array { elem, len } => {
+            out.push(9u8)
+            bind.Pack.pack(len, mut out.items)
+            err = record_sig_child(
+                types, refs, elem, depth, mut memo, mut out, mut max_h, mut has_child,
+            )
+        }
+        .Slice { elem } | .Buf { elem } | .View { elem } | .Mut { elem } => {
+            let tag = match types[tu] {
+                .Slice => 10u8
+                .Buf => 11u8
+                .View => 12u8
+                _ => 13u8
+            }
+            out.push(tag)
+            err = record_sig_child(
+                types, refs, elem, depth, mut memo, mut out, mut max_h, mut has_child,
+            )
+        }
+        .RuntimeCell { kind, elem } => {
+            out.push(14u8)
+            bind.Pack.pack(kind, mut out.items)
+            err = record_sig_child(
+                types, refs, elem, depth, mut memo, mut out, mut max_h, mut has_child,
+            )
+        }
+        .Fn { params, ret } | .Closure { params, ret, .. } => {
+            out.push(15u8)
+            bind.Pack.pack(params.len(), mut out.items)
+            for p in params {
+                bind.Pack.pack(p.convention, mut out.items)
+                err = record_sig_child(
+                    types, refs, p.ty, depth, mut memo, mut out, mut max_h, mut has_child,
+                )
+                if err is .Some { break }
+            }
+            if err is .None {
+                err = record_sig_child(
+                    types, refs, ret, depth, mut memo, mut out, mut max_h, mut has_child,
+                )
+            }
+        }
+    }
+    if err is .Some(bad) {
+        let entry = match bad {
+            .TooDeep => SigMemoEntry.TooDeepAt { min_depth: depth }
+            .Invalid | .Ok => SigMemoEntry.Invalid
+        }
+        memo.entries.insert(ty, entry)
+        return bad
+    }
+    let height = if has_child { max_h + 1 } else { 0u32 }
+    let hash = blood.digest(STACKLESS_FN_SIG_DOMAIN, out.view_of())
+    memo.entries.insert(ty, .Valid { hash, height })
+    .Ok { hash, height }
+}
+
+priv fn memo_fn_sig_hash(
+    mut memo: TypeSigMemo,
+    types: [compiler.BirTypeNode],
+    refs: [Option<blood.link.DefRef>],
+    ty: u32,
+) -> Option<u64> {
+    let tu = ty.to_u64()
+    if tu >= types.len() || !(types[tu] is .Fn | .Closure) { return .None }
+    match hash_canonical_type(types, refs, ty, 0, mut memo) {
+        .Ok { hash, .. } => .Some(if hash.a == UNKNOWN_FN_SIG_HASH { 1u64 } else { hash.a })
+        .Invalid | .TooDeep => .None
+    }
+}
+
+/// Canonical non-zero 64-bit `(params, ret)` signature hash shared by `BirTypeNode.Fn` and
+/// `BirTypeNode.Closure`. Returns `.None` when `ty` is not callable, exceeds [[FN_SIG_MAX_DEPTH]],
+/// is cyclic, or contains an unresolved nominal reference.
+priv fn canonical_fn_sig_hash(
+    types: [compiler.BirTypeNode],
+    refs: [Option<blood.link.DefRef>],
+    ty: u32,
+) -> Option<u64> {
+    let tu = ty.to_u64()
+    if tu >= types.len() || !(types[tu] is .Fn | .Closure) { return .None }
+    let memo = type_sig_memo_new()
+    memo_fn_sig_hash(mut memo, types, refs, ty)
+}
+
+/// How a call-argument or capture type relates to a callable formal across `Read` thin-`View`
+/// boundaries (matching `compiler/prove/bir/calls.blood`).
+@derive(Copy, Eq)
+priv enum CallableActualKind {
+    NotCallable,
+    Direct,
+    WrappedOrInvalid,
+}
+
+/// Classifies `ty` as a direct `Fn`/`Closure`, a `View`/`Mut`-wrapped (or out-of-bounds, cyclic,
+/// or over-deep) callable that must fail closed to `Unknown`, or a non-callable value.
+priv fn classify_callable_actual(
+    types: [compiler.BirTypeNode],
+    ty: u32,
+) -> CallableActualKind {
+    let cur = ty
+    let depth: u64 = 0
+    while depth <= compiler.MAX_THIN_VIEW_DEPTH {
+        let cu = cur.to_u64()
+        if cu >= types.len() { return .WrappedOrInvalid }
+        match types[cu] {
+            .Fn | .Closure => return if depth == 0 { .Direct } else { .WrappedOrInvalid }
+            .View { elem } | .Mut { elem } => {
+                let eu = elem.to_u64()
+                if eu >= types.len() { return .WrappedOrInvalid }
+                if types[eu] is .Str | .Slice { return .NotCallable }
+                if depth == compiler.MAX_THIN_VIEW_DEPTH { return .WrappedOrInvalid }
+                cur = elem
+                depth += 1
+            }
+            _ => return .NotCallable
+        }
+    }
+    .WrappedOrInvalid
+}
+
+/// Returns the user-visible parameter count `np` of a `Fn` or `Closure` type (so capture `i` binds
+/// the lifted body's formal `np + i`).
+@inline
+priv fn callable_param_arity(types: [compiler.BirTypeNode], ty: u32) -> Option<u32> {
+    let tu = ty.to_u64()
+    if tu >= types.len() { return .None }
+    match types[tu] {
+        .Fn { params, .. } | .Closure { params, .. } =>
+            if params.len() <= std.u32.MAX.to_u64() { .Some(params.len().to_u32()) } else { .None }
+        _ => .None
+    }
+}
+
+@inline
+priv fn is_callable_type(types: [compiler.BirTypeNode], ty: u32) -> bool {
+    let tu = ty.to_u64()
+    tu < types.len() && types[tu] is .Fn | .Closure
+}
+
+@inline
+priv fn is_aggregate_carrier_type(types: [compiler.BirTypeNode], ty: u32) -> bool {
+    let tu = ty.to_u64()
+    tu < types.len() && types[tu] is .Struct | .Enum | .Tuple | .Array | .View | .Mut
+        | .Slice | .Buf | .RuntimeCell
+}
+
+@inline
+priv fn type_may_carry_callable(types: [compiler.BirTypeNode], ty: u32) -> bool {
+    let budget: u32 = 64
+    type_may_carry_callable_rec(types, ty, mut budget)
+}
+
+@inline
+priv fn memo_reg_sig_hash(
+    mut memo: TypeSigMemo,
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    refs: [Option<blood.link.DefRef>],
+    reg: u32,
+) -> Option<u64> {
+    let ru = reg.to_u64()
+    if ru < f.reg_types.len() {
+        memo_fn_sig_hash(mut memo, types, refs, f.reg_types[ru])
+    } else {
+        .None
+    }
+}
+
+@inline
+priv fn place_result_type(f: compiler.BirFunction, place: compiler.BirPlace) -> Option<u32> {
+    let pn = place.projections.len()
+    if pn > 0 {
+        return match place.projections[pn - 1] {
+            .Field { field_ty, .. }
+            | .Variant { field_ty, .. }
+            | .UnionField { field_ty, .. } => .Some(field_ty)
+            .Index { elem_ty, .. } | .Deref { elem_ty, .. } => .Some(elem_ty)
+        }
+    }
+    let ru = place.root.to_u64()
+    if ru < f.slots.len() { .Some(f.slots[ru].ty) } else { .None }
+}
+
+@inline
+priv fn call_arg_type(f: compiler.BirFunction, arg: compiler.BirCallArg) -> Option<u32> {
+    match arg {
+        .ByValue { reg, .. } => {
+            let ru = reg.to_u64()
+            if ru < f.reg_types.len() { .Some(f.reg_types[ru]) } else { .None }
+        }
+        .ByPlace { place, .. } => place_result_type(f, place)
+    }
+}
+
+/// Abstract callable value in `Empty < { Param(i) | Target(u) } < Opaque < AnySig(s) < Unknown`.
+/// `Opaque` represents a typed non-raw aggregate whose callable sub-fields resolve to `AnySig` of
+/// the extracted field's canonical signature; `Unknown` represents raw memory/FFI, mutable
+/// captures, untracked stores, or merged params.
+@derive(Copy, Eq)
+priv enum CallbackValue {
+    Empty,
+    Param { idx: u32 },
+    Target { id: blood.link.UnitId },
+    Opaque,
+    AnySig { sig_hash: u64 },
+    Unknown,
+}
+
+/// One tracked single-level struct/tuple (`variant == u32.MAX`) or enum (`variant < u32.MAX`)
+/// field entry belonging to a single register or slot owner.
+@derive(Copy, Eq)
+priv struct FieldEntry {
+    priv variant: u32,
+    priv field: u32,
+    priv val: CallbackValue,
+}
+
+/// Owner-indexed sparse field table so per-owner reads, copies, summaries, and invalidations
+/// touch only that owner's bucket (at most [[MAX_FIELDS_PER_OWNER]] entries).
+priv struct OwnerFields {
+    priv bucket_by_owner: Map<u32, u64>,
+    priv buckets: Vec<Vec<FieldEntry>>,
+}
+
+priv fn OwnerFields.new() -> OwnerFields {
+    OwnerFields { bucket_by_owner: Map.new(), buckets: [] }
+}
+
+priv fn OwnerFields.get(
+    table: OwnerFields, owner: u32, variant: u32, field: u32,
+) -> CallbackValue {
+    let .Some(bi) = table.bucket_by_owner.get_cloned(owner) else { return .Empty }
+    for e in table.buckets[bi] {
+        if e.variant == variant && e.field == field { return e.val }
+    }
+    .Empty
+}
+
+/// Joins `val` into `(owner, variant, field)`. Returns `(changed, overflowed)`.
+priv fn OwnerFields.join(
+    mut table: OwnerFields, owner: u32, variant: u32, field: u32,
+    val: CallbackValue, sig: Option<u64>,
+) -> (bool, bool) {
+    if val is .Empty { return (false, false) }
+    let bi = match table.bucket_by_owner.get_cloned(owner) {
+        .Some(idx) => idx
+        .None => {
+            let idx = table.buckets.len()
+            table.bucket_by_owner.insert(owner, idx)
+            table.buckets.push([FieldEntry { variant, field, val }])
+            return (true, false)
+        }
+    }
+    for i in 0..table.buckets[bi].len() {
+        let e = table.buckets[bi][i]
+        if e.variant == variant && e.field == field {
+            let next = callback_join(e.val, val, sig)
+            if next == e.val { return (false, false) }
+            table.buckets[bi][i].val = next
+            return (true, false)
+        }
+    }
+    if table.buckets[bi].len() >= MAX_FIELDS_PER_OWNER {
+        return (false, true)
+    }
+    table.buckets[bi].push(FieldEntry { variant, field, val })
+    (true, false)
+}
+
+/// Collapses all tracked fields of `owner` into a single conservative summary when `owner` is
+/// nested inside another aggregate or swapped across places.
+priv fn OwnerFields.summarize(table: OwnerFields, owner: u32) -> CallbackValue {
+    let .Some(bi) = table.bucket_by_owner.get_cloned(owner) else { return .Empty }
+    let acc = CallbackValue.Empty
+    for e in table.buckets[bi] {
+        match e.val {
+            .Empty => ()
+            .Param | .Unknown => return .Unknown
+            .Target | .Opaque | .AnySig => { acc = .Opaque }
+        }
+    }
+    acc
+}
+
+/// Widens every currently tracked field of `owner` to `Unknown`.
+priv fn OwnerFields.invalidate_unknown(mut table: OwnerFields, owner: u32) -> bool {
+    let .Some(bi) = table.bucket_by_owner.get_cloned(owner) else { return false }
+    let changed = false
+    for i in 0..table.buckets[bi].len() {
+        if !(table.buckets[bi][i].val is .Unknown) {
+            table.buckets[bi][i].val = .Unknown
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Copies `src_owner`'s tracked fields from `src` into `dst_owner` in `dst`.
+/// Returns `(changed, overflowed)`.
+priv fn copy_owner_fields(
+    src: OwnerFields,
+    src_owner: u32,
+    mut dst: OwnerFields,
+    dst_owner: u32,
+) -> (bool, bool) {
+    let .Some(sbi) = src.bucket_by_owner.get_cloned(src_owner) else { return (false, false) }
+    let changed = false
+    let overflow = false
+    for e in src.buckets[sbi] {
+        let (c, ov) = dst.join(dst_owner, e.variant, e.field, e.val, .None)
+        if c { changed = true }
+        if ov { overflow = true }
+    }
+    (changed, overflow)
+}
+
+/// Copies `src_owner`'s tracked fields to `dst_owner` within the same table, cloning only
+/// `src_owner`'s bounded bucket. Returns `(changed, overflowed)`.
+priv fn copy_owner_fields_within(
+    mut table: OwnerFields,
+    src_owner: u32,
+    dst_owner: u32,
+) -> (bool, bool) {
+    if src_owner == dst_owner { return (false, false) }
+    let .Some(sbi) = table.bucket_by_owner.get_cloned(src_owner) else { return (false, false) }
+    let snap = table.buckets[sbi].clone()
+    let changed = false
+    let overflow = false
+    for e in snap {
+        let (c, ov) = table.join(dst_owner, e.variant, e.field, e.val, .None)
+        if c { changed = true }
+        if ov { overflow = true }
+    }
+    (changed, overflow)
+}
+
+/// Joins two `CallbackValue`s. Merging a `Param` with any distinct value widens to `Unknown` so a
+/// caller-supplied callback can never hide behind a `Sync`-only `sig_targets[s]`.
+priv fn callback_join(a: CallbackValue, b: CallbackValue, sig: Option<u64>) -> CallbackValue {
+    match (a, b) {
+        (.Empty, x) | (x, .Empty) => x
+        (.Unknown, _) | (_, .Unknown) => .Unknown
+        (.Param { idx: i }, .Param { idx: j }) => if i == j { a } else { .Unknown }
+        (.Param, _) | (_, .Param) => .Unknown
+        (.Opaque, .Opaque) => .Opaque
+        (.Opaque, .Target) | (.Target, .Opaque) => match sig {
+            .Some(sig_hash) => .AnySig { sig_hash }
+            .None => .Opaque
+        }
+        (.Opaque, .AnySig { sig_hash }) | (.AnySig { sig_hash }, .Opaque) =>
+            .AnySig { sig_hash }
+        (.Target { id: u }, .Target { id: v }) => {
+            if u == v { a }
+            else if sig is .Some(sig_hash) { .AnySig { sig_hash } }
+            else { .Opaque }
+        }
+        (.AnySig { sig_hash: s1 }, .AnySig { sig_hash: s2 }) =>
+            if s1 == s2 { a } else { .Unknown }
+        (.Target, .AnySig { sig_hash }) | (.AnySig { sig_hash }, .Target) =>
+            if sig is .Some(s) && s == sig_hash { .AnySig { sig_hash } } else { .Unknown }
+    }
+}
+
+priv fn callback_to_arg(v: CallbackValue, sig: Option<u64>) -> ClosureArg {
+    match v {
+        .Empty | .Unknown => .Unknown
+        .Opaque => match sig {
+            .Some(sig_hash) => .AnySig { sig_hash }
+            .None => .Unknown
+        }
+        .Param { idx } => .Param { idx }
+        .Target { id } => .Target { id }
+        .AnySig { sig_hash } => .AnySig { sig_hash }
+    }
+}
+
+/// Intraprocedural callback value-flow table over a unit's target-live blocks.
+priv struct CallbackFlow {
+    priv regs: Vec<CallbackValue>,
+    priv slots: Vec<CallbackValue>,
+    priv reg_fields: OwnerFields,
+    priv slot_fields: OwnerFields,
+    priv has_deref_raw_addr: bool = false,
+}
+
+priv fn CallbackFlow.join_reg(
+    mut cf: CallbackFlow, reg: u32, val: CallbackValue, sig: Option<u64>,
+) -> bool {
+    let ru = reg.to_u64()
+    if ru >= cf.regs.len() || val is .Empty { return false }
+    let next = callback_join(cf.regs[ru], val, sig)
+    if next == cf.regs[ru] { return false }
+    cf.regs[ru] = next
+    true
+}
+
+priv fn CallbackFlow.join_slot(
+    mut cf: CallbackFlow, slot: u32, val: CallbackValue, sig: Option<u64>,
+) -> bool {
+    let su = slot.to_u64()
+    if su >= cf.slots.len() || val is .Empty { return false }
+    let next = callback_join(cf.slots[su], val, sig)
+    if next == cf.slots[su] { return false }
+    cf.slots[su] = next
+    true
+}
+
+/// Fail-closed invalidation of a slot root and all of its tracked field summaries when it may hold
+/// a callable or aggregate carrier.
+priv fn CallbackFlow.invalidate_slot_if_carrier(
+    mut cf: CallbackFlow, f: compiler.BirFunction, types: [compiler.BirTypeNode], slot: u32,
+) -> bool {
+    let su = slot.to_u64()
+    if su >= cf.slots.len() || su >= f.slots.len() { return false }
+    if !type_may_carry_callable(types, f.slots[su].ty) { return false }
+    let c1 = cf.join_slot(slot, .Unknown, .None)
+    let c2 = cf.slot_fields.invalidate_unknown(slot)
+    c1 || c2
+}
+
+priv fn invalidate_carrier_slot(
+    mut cf: CallbackFlow, f: compiler.BirFunction, types: [compiler.BirTypeNode], slot: u32,
+) -> bool {
+    cf.invalidate_slot_if_carrier(f, types, slot)
+}
+
+priv fn CallbackFlow.invalidate_inout_args(
+    mut cf: CallbackFlow,
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    args: [compiler.BirCallArg],
+) -> bool {
+    let changed = false
+    for arg in args {
+        if arg is .ByPlace { place, convention }
+            && (convention is .Inout
+                || (convention is .Read && slot_may_contain_nominal(f, types, place.root)))
+            && cf.invalidate_slot_if_carrier(f, types, place.root)
+        {
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn single_proj_field(place: compiler.BirPlace) -> Option<(u32, u32)> {
+    if place.projections.len() != 1 { return .None }
+    match place.projections[0] {
+        .Field { field_idx, .. } if field_idx < 64 => .Some((std.u32.MAX, field_idx.to_u32()))
+        .Variant { variant_idx, field_idx, .. } if field_idx < 64 && variant_idx < std.u32.MAX =>
+            .Some((variant_idx, field_idx.to_u32()))
+        _ => .None
+    }
+}
+
+priv fn CallbackFlow.reg_nested_value(cf: CallbackFlow, reg: u32) -> CallbackValue {
+    let ru = reg.to_u64()
+    if ru >= cf.regs.len() { return .Unknown }
+    callback_join(cf.regs[ru], cf.reg_fields.summarize(reg), .None)
+}
+
+priv fn CallbackFlow.record_fields(
+    mut cf: CallbackFlow, dst: u32, variant: u32, fields: [u32],
+) -> bool {
+    let changed = false
+    for fi in 0..fields.len() {
+        let rv = cf.reg_nested_value(fields[fi])
+        if rv is .Empty { continue }
+        if fi < 64 {
+            let (c, ov) = cf.reg_fields.join(dst, variant, fi.to_u32(), rv, .None)
+            if c { changed = true }
+            if ov && cf.join_reg(dst, .Unknown, .None) { changed = true }
+        } else {
+            let collapsed = if rv is .Param | .Unknown {
+                CallbackValue.Unknown
+            } else { CallbackValue.Opaque }
+            if cf.join_reg(dst, collapsed, .None) { changed = true }
+        }
+    }
+    changed
+}
+
+priv fn CallbackFlow.extract_field(
+    mut cf: CallbackFlow, f: compiler.BirFunction, types: [compiler.BirTypeNode],
+    refs: [Option<blood.link.DefRef>], mut memo: TypeSigMemo,
+    dst: u32, base: u32, variant: u32, field_idx: u64,
+) -> bool {
+    let dty: Option<u32> = if dst.to_u64() < f.reg_types.len() {
+        .Some(f.reg_types[dst.to_u64()])
+    } else { .None }
+    if dty is .Some(ty) && !type_may_carry_callable(types, ty) { return false }
+    let sig: Option<u64> = match dty {
+        .Some(ty) => memo_fn_sig_hash(mut memo, types, refs, ty)
+        .None => .None
+    }
+    let fv: CallbackValue = if field_idx < 64 {
+        cf.reg_fields.get(base, variant, field_idx.to_u32())
+    } else { .Empty }
+    let bv: CallbackValue = if base.to_u64() < cf.regs.len() {
+        cf.regs[base.to_u64()]
+    } else { .Unknown }
+    let merged = callback_join(fv, bv, sig)
+    let eff: CallbackValue = if merged is .Empty | .Opaque
+        && dty is .Some(ty) && is_callable_type(types, ty)
+    {
+        match sig { .Some(sig_hash) => .AnySig { sig_hash }, .None => .Unknown }
+    } else { merged }
+    cf.join_reg(dst, eff, sig)
+}
+
+priv fn CallbackFlow.widen_unmodeled_def(
+    mut cf: CallbackFlow, f: compiler.BirFunction, types: [compiler.BirTypeNode], dst: u32,
+) -> bool {
+    let du = dst.to_u64()
+    if du >= f.reg_types.len() || !type_may_carry_callable(types, f.reg_types[du]) {
+        return false
+    }
+    cf.join_reg(dst, .Unknown, .None)
+}
+
+priv fn CallbackFlow.seed_typed_reg(
+    mut cf: CallbackFlow,
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    refs: [Option<blood.link.DefRef>],
+    mut memo: TypeSigMemo,
+    dst: u32,
+) -> bool {
+    if dst.to_u64() >= f.reg_types.len() { return false }
+    let dty = f.reg_types[dst.to_u64()]
+    if is_callable_type(types, dty) {
+        let sig = memo_fn_sig_hash(mut memo, types, refs, dty)
+        let val: CallbackValue = match sig {
+            .Some(sig_hash) => .AnySig { sig_hash }
+            .None => .Unknown
+        }
+        return cf.join_reg(dst, val, sig)
+    }
+    if type_may_carry_callable(types, dty) {
+        return cf.join_reg(dst, .Opaque, .None)
+    }
+    false
+}
+
+priv fn callback_flow_of_place(
+    cf: CallbackFlow,
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    refs: [Option<blood.link.DefRef>],
+    place: compiler.BirPlace,
+    mut memo: TypeSigMemo,
+) -> CallbackValue {
+    let ru = place.root.to_u64()
+    if ru >= cf.slots.len() { return .Unknown }
+    if place.projections.len() == 0 { return cf.slots[ru] }
+    let ty_opt = place_result_type(f, place)
+    let sig: Option<u64> = match ty_opt {
+        .Some(ty) => memo_fn_sig_hash(mut memo, types, refs, ty)
+        .None => .None
+    }
+    let callable = ty_opt is .Some(ty) && is_callable_type(types, ty)
+    if single_proj_field(place) is .Some((variant, field)) {
+        let fv = cf.slot_fields.get(place.root, variant, field)
+        let merged = callback_join(fv, cf.slots[ru], sig)
+        if callable && merged is .Empty | .Opaque {
+            return match sig { .Some(sig_hash) => .AnySig { sig_hash }, .None => .Unknown }
+        }
+        return merged
+    }
+    let root_val = callback_join(cf.slots[ru], cf.slot_fields.summarize(place.root), .None)
+    if root_val is .Unknown | .Param { return .Unknown }
+    if callable {
+        match sig { .Some(sig_hash) => .AnySig { sig_hash }, .None => .Unknown }
+    } else { .Opaque }
+}
+
+/// Resolves the `ClosureArg` flowing into one `BirCallArg` using a solved [[CallbackFlow]].
+priv fn callback_flow_arg(
+    cf: CallbackFlow,
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    refs: [Option<blood.link.DefRef>],
+    arg: compiler.BirCallArg,
+    mut memo: TypeSigMemo,
+) -> ClosureArg {
+    let sig: Option<u64> = match call_arg_type(f, arg) {
+        .Some(ty) => memo_fn_sig_hash(mut memo, types, refs, ty)
+        .None => .None
+    }
+    let val: CallbackValue = match arg {
+        .ByValue { reg, .. } => {
+            let ru = reg.to_u64()
+            if ru < cf.regs.len() { cf.regs[ru] } else { .Unknown }
+        }
+        .ByPlace { place, .. } => callback_flow_of_place(cf, f, types, refs, place, mut memo)
+    }
+    callback_to_arg(val, sig)
+}
+
+/// Resolves the `ClosureArg` of a `CallFn` callee or `MakeFn` capture register.
+priv fn callback_flow_reg(
+    cf: CallbackFlow,
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    refs: [Option<blood.link.DefRef>],
+    reg: u32,
+    mut memo: TypeSigMemo,
+) -> ClosureArg {
+    let ru = reg.to_u64()
+    if ru >= cf.regs.len() { return .Unknown }
+    callback_to_arg(cf.regs[ru], memo_reg_sig_hash(mut memo, f, types, refs, reg))
+}
+
+priv fn CallbackFlow.step_op(
+    mut cf: CallbackFlow,
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    refs: [Option<blood.link.DefRef>],
+    mut memo: TypeSigMemo,
+    op: compiler.BirOp,
+) -> bool {
+    let changed = false
+    match op {
+        .MakeFn { dst, code, .. } => {
+            let val = match resolve_ref_unit_id(refs, code) {
+                .Some(id) => CallbackValue.Target { id }
+                .None => CallbackValue.Unknown
+            }
+            changed = cf.join_reg(dst, val, memo_reg_sig_hash(mut memo, f, types, refs, dst))
+        }
+        .MakeStackFn { dst, code, captures } => {
+            let val = match resolve_ref_unit_id(refs, code) {
+                .Some(id) => CallbackValue.Target { id }
+                .None => CallbackValue.Unknown
+            }
+            if cf.join_reg(dst, val, memo_reg_sig_hash(mut memo, f, types, refs, dst)) {
+                changed = true
+            }
+            // Flow-insensitive monotone join: invalidating `ByPlace Inout` captured roots and
+            // their field summaries to `Unknown` keeps them `Unknown` across any subsequent
+            // `CallFn` (even after an earlier or later `StorePlace` of a sync callback).
+            if cf.invalidate_inout_args(f, types, captures.view_of()) { changed = true }
+        }
+        .Copy { dst, src } | .BlackBox { dst, src, .. } | .RtBindBorrow { dst, src, .. } => {
+            if !reg_may_carry_callable(f, types, dst) { return false }
+            let sv: CallbackValue = if src.to_u64() < cf.regs.len() {
+                cf.regs[src.to_u64()]
+            } else { .Unknown }
+            if cf.join_reg(dst, sv, memo_reg_sig_hash(mut memo, f, types, refs, dst)) {
+                changed = true
+            }
+            let (fc, ov) = copy_owner_fields_within(mut cf.reg_fields, src, dst)
+            if fc { changed = true }
+            if ov && cf.join_reg(dst, .Unknown, .None) { changed = true }
+        }
+        .MakeStruct { dst, fields, .. } | .MakeTuple { dst, elems: fields, .. } => {
+            changed = cf.record_fields(dst, std.u32.MAX, fields.view_of())
+        }
+        .MakeEnum { dst, variant_idx, fields, .. } => {
+            if variant_idx < std.u32.MAX {
+                changed = cf.record_fields(dst, variant_idx, fields.view_of())
+            } else {
+                changed = cf.join_reg(dst, .Unknown, .None)
+            }
+        }
+        .ExtractField { dst, base, field_idx, .. } => {
+            changed = cf.extract_field(
+                f, types, refs, mut memo, dst, base, std.u32.MAX, field_idx,
+            )
+        }
+        .ExtractEnumField { dst, variant_idx, field_idx, src, .. } => {
+            if variant_idx < std.u32.MAX {
+                changed = cf.extract_field(
+                    f, types, refs, mut memo, dst, src, variant_idx, field_idx,
+                )
+            } else {
+                changed = cf.join_reg(dst, .Unknown, .None)
+            }
+        }
+        .StorePlace { place, src } => {
+            if place.projections.len() == 0 {
+                let sv: CallbackValue = if src.to_u64() < cf.regs.len() {
+                    cf.regs[src.to_u64()]
+                } else { .Unknown }
+                let sig: Option<u64> = if place.root.to_u64() < f.slots.len() {
+                    memo_fn_sig_hash(mut memo, types, refs, f.slots[place.root.to_u64()].ty)
+                } else { .None }
+                if cf.join_slot(place.root, sv, sig) { changed = true }
+                let (fc, ov) = copy_owner_fields(cf.reg_fields, src, mut cf.slot_fields, place.root)
+                if fc { changed = true }
+                if ov && cf.invalidate_slot_if_carrier(f, types, place.root) { changed = true }
+            } else if single_proj_field(place) is .Some((variant, field)) {
+                let sv = cf.reg_nested_value(src)
+                let sig: Option<u64> = match place_result_type(f, place) {
+                    .Some(ty) => memo_fn_sig_hash(mut memo, types, refs, ty)
+                    .None => .None
+                }
+                let (fc, ov) = cf.slot_fields.join(place.root, variant, field, sv, sig)
+                if fc { changed = true }
+                if ov && cf.invalidate_slot_if_carrier(f, types, place.root) { changed = true }
+            } else {
+                // `>= 2` projections, `Index`, `Deref`, `UnionField`, or `field_idx >= 64`:
+                // fail closed by widening the root slot and its field summaries to `Unknown`.
+                changed = cf.invalidate_slot_if_carrier(f, types, place.root)
+            }
+        }
+        .LoadPlace { dst, place } => {
+            if !reg_may_carry_callable(f, types, dst) { return false }
+            let val = callback_flow_of_place(cf, f, types, refs, place, mut memo)
+            if cf.join_reg(dst, val, memo_reg_sig_hash(mut memo, f, types, refs, dst)) {
+                changed = true
+            }
+            if place.projections.len() == 0 {
+                let (fc, ov) = copy_owner_fields(cf.slot_fields, place.root, mut cf.reg_fields, dst)
+                if fc { changed = true }
+                if ov && cf.join_reg(dst, .Unknown, .None) { changed = true }
+            }
+        }
+        .TakeSlot { dst, slot } => {
+            let sv: CallbackValue = if slot.to_u64() < cf.slots.len() {
+                cf.slots[slot.to_u64()]
+            } else { .Unknown }
+            if cf.join_reg(dst, sv, memo_reg_sig_hash(mut memo, f, types, refs, dst)) {
+                changed = true
+            }
+            let (fc, ov) = copy_owner_fields(cf.slot_fields, slot, mut cf.reg_fields, dst)
+            if fc { changed = true }
+            if ov && cf.join_reg(dst, .Unknown, .None) { changed = true }
+        }
+        .SwapPlaces { a, b } => {
+            let av = callback_join(
+                callback_flow_of_place(cf, f, types, refs, a, mut memo),
+                cf.slot_fields.summarize(a.root),
+                .None,
+            )
+            let bv = callback_join(
+                callback_flow_of_place(cf, f, types, refs, b, mut memo),
+                cf.slot_fields.summarize(b.root),
+                .None,
+            )
+            if cf.join_slot(a.root, bv, .None) { changed = true }
+            if cf.join_slot(b.root, av, .None) { changed = true }
+        }
+        // Raw memory/FFI loads (including `CellLoad<StepFn>`) fail closed to `Unknown` on carriers.
+        .CellLoad { dst, .. } | .VolatileLoad { dst, .. }
+        | .Frame { step: .Load { dst, .. } } => {
+            changed = cf.widen_unmodeled_def(f, types, dst)
+        }
+        .CCall { dst, args, .. } => {
+            if cf.widen_unmodeled_def(f, types, dst) { changed = true }
+            if cf.invalidate_inout_args(f, types, args.view_of()) { changed = true }
+        }
+        .Call { dst, args, .. } | .CallFn { dst, args, .. } => {
+            if cf.seed_typed_reg(f, types, refs, mut memo, dst) { changed = true }
+            if cf.invalidate_inout_args(f, types, args.view_of()) { changed = true }
+        }
+        .LendPlace { dst, place } => {
+            let du = dst.to_u64()
+            let is_mut_loan = du >= f.reg_types.len()
+                || f.reg_types[du].to_u64() >= types.len()
+                || types[f.reg_types[du].to_u64()] is .Mut
+                || slot_may_contain_nominal(f, types, place.root)
+            if is_mut_loan && cf.invalidate_slot_if_carrier(f, types, place.root) {
+                changed = true
+            }
+            let pv = callback_join(
+                callback_flow_of_place(cf, f, types, refs, place, mut memo),
+                cf.slot_fields.summarize(place.root),
+                .None,
+            )
+            if pv is .Unknown | .Param {
+                if cf.join_reg(dst, .Unknown, .None) { changed = true }
+            } else if cf.seed_typed_reg(f, types, refs, mut memo, dst) {
+                changed = true
+            }
+        }
+        // Taking a raw address exposes the slot (or any local carrier slot on `Deref`) to raw
+        // writes; shared `ByPlace(Read)`/`LendPlace` also widen nominal (`@interior_mut`) slots.
+        .AtomicAddr { place, .. } | .VolatileZero { place }
+        | .AtomicStore { target: .Place { place }, .. }
+        | .AtomicRmw { target: .Place { place }, .. }
+        | .AtomicCmpXchg { target: .Place { place }, .. } => {
+            if invalidate_raw_place(mut cf, f, types, place) { changed = true }
+            let (d0, d1) = compiler.op_defs(op)
+            if d0 is .Some(d) && cf.widen_unmodeled_def(f, types, d) { changed = true }
+            if d1 is .Some(d) && cf.widen_unmodeled_def(f, types, d) { changed = true }
+        }
+        .BufGet { dst, .. } | .BufPop { dst, .. } | .TakeRec { dst, .. }
+        | .LoadConstDef { dst, .. } | .MakeArrayRepeat { dst, .. } | .ConstructRec { dst, .. }
+        | .BufNew { dst, .. } | .ArenaEmptySlice { dst, .. }
+        | .TargetOs { dst } | .HostIo { dst, .. } => {
+            changed = cf.seed_typed_reg(f, types, refs, mut memo, dst)
+        }
+        _ => {
+            let (d0, d1) = compiler.op_defs(op)
+            if d0 is .Some(d) && cf.widen_unmodeled_def(f, types, d) { changed = true }
+            if d1 is .Some(d) && cf.widen_unmodeled_def(f, types, d) { changed = true }
+        }
+    }
+    changed
+}
+
+priv fn has_callable_type_node(types: [compiler.BirTypeNode]) -> bool {
+    for t in types {
+        if t is .Fn | .Closure { return true }
+    }
+    false
+}
+
+/// Solves monotone intraprocedural callback value-flow over `f`'s target-live blocks.
+/// Returns an empty table (every query fails closed to `Unknown`) when `types` contains no
+/// `Fn`/`Closure` node, and widens all entries to `Unknown` if [[CALLBACK_FLOW_MAX_STEPS]] expires.
+priv fn compute_callback_flow(
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    refs: [Option<blood.link.DefRef>],
+    live: Option<Vec<bool>>,
+    mut memo: TypeSigMemo,
+) -> CallbackFlow {
+    if !has_callable_type_node(types) {
+        return CallbackFlow {
+            regs: [],
+            slots: [],
+            reg_fields: OwnerFields.new(),
+            slot_fields: OwnerFields.new(),
+        }
+    }
+    let cf = CallbackFlow {
+        regs: Vec.filled(f.reg_types.len(), CallbackValue.Empty),
+        slots: Vec.filled(f.slots.len(), CallbackValue.Empty),
+        reg_fields: OwnerFields.new(),
+        slot_fields: OwnerFields.new(),
+    }
+    for pi in 0..f.params.len() {
+        let p = f.params[pi]
+        let su = p.slot.to_u64()
+        if su >= cf.slots.len() { continue }
+        if is_callable_type(types, p.ty) {
+            cf.slots[su] = .Param { idx: pi.to_u32() }
+        } else if is_aggregate_carrier_type(types, p.ty) {
+            cf.slots[su] = .Opaque
+        }
+    }
+    let budget: u64 = CALLBACK_FLOW_MAX_STEPS
+    let exhausted = false
+    let changed = true
+    while changed && !exhausted {
+        changed = false
+        for bi in 0..f.blocks.len() {
+            if !is_block_target_live(live, bi) { continue }
+            for inst in f.blocks[bi].insts {
+                if budget == 0 {
+                    exhausted = true
+                    break
+                }
+                budget -= 1
+                if cf.step_op(f, types, refs, mut memo, inst.op) { changed = true }
+            }
+            if exhausted { break }
+        }
+        if !exhausted && cf.has_deref_raw_addr && invalidate_all_carrier_slots(mut cf, f, types) {
+            changed = true
+        }
+    }
+    if exhausted {
+        for i in 0..cf.regs.len() { cf.regs[i] = .Unknown }
+        for i in 0..cf.slots.len() { cf.slots[i] = .Unknown }
+        cf.reg_fields = OwnerFields.new()
+        cf.slot_fields = OwnerFields.new()
+    }
+    cf
+}

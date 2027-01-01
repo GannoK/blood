@@ -1,0 +1,1342 @@
+/// Unit, pattern, and negative-mutant tests for Phase 2 stackless splitting (`split.blood`,
+/// `split_step.blood`, `resume.blood`, `captures.blood`, `builder.blood`) and the independent
+/// 7-part `SplitCert` verifier (`verify.blood`, `correspondence.blood`, `protocol.blood`).
+namespace blood.emit
+
+priv struct TestHarnessEnv {
+    priv env: blood.link.DirectEmitEnv,
+    priv rt: blood.link.StacklessRtSyms,
+    priv rt_fn_syms: Map<blood.link.UnitId, compiler.UnitFnSyms>,
+    priv leaf_sym: compiler.SymbolHash,
+    priv leaf_id: blood.link.UnitId,
+}
+
+priv fn create_test_rt_env(prefix: str) -> TestHarnessEnv fails { compiler.BodyGap } {
+    let leaf_sym = compiler.symbol_hash(compiler.public_symbol("std.rt.task_suspend_now"))
+    let leaf_id = blood.link.unit_id_symbol(leaf_sym)
+    let rt = blood.link.StacklessRtSyms {
+        task_suspend_now: leaf_id,
+        frame_alloc: public_unit_id("std.rt.frame_alloc"),
+        frame_free: public_unit_id("std.rt.frame_free"),
+        frame_cap_push: public_unit_id("std.rt.frame_cap_push"),
+        frame_cap_mark_init: public_unit_id("std.rt.frame_cap_mark_init"),
+        frame_cap_drain: public_unit_id("std.rt.frame_cap_drain"),
+        frame_cap_drain_abort: .Some(public_unit_id("std.rt.frame_cap_drain_abort")),
+        cap_free: public_unit_id("std.rt.cap_free"),
+        task_resume_entry: public_unit_id("std.rt.task_resume_entry"),
+        task_bounce_now: public_unit_id("std.rt.task_bounce_now"),
+        task_pin_enter: public_unit_id("std.rt.task_pin_enter"),
+        task_pin_leave: public_unit_id("std.rt.task_pin_leave"),
+        stackless_compiler_cap: public_unit_id("std.rt.stackless_compiler_cap"),
+    }
+    let rt_fn_syms = Map.new<blood.link.UnitId, compiler.UnitFnSyms>()
+    rt_fn_syms.insert(rt.task_suspend_now, spk_syms("${prefix}_leaf")?)
+    rt_fn_syms.insert(rt.frame_alloc, spk_syms("${prefix}_falloc")?)
+    rt_fn_syms.insert(rt.frame_free, spk_syms("${prefix}_ffree")?)
+    rt_fn_syms.insert(rt.frame_cap_push, spk_syms("${prefix}_cpush")?)
+    rt_fn_syms.insert(rt.frame_cap_mark_init, spk_syms("${prefix}_cmark")?)
+    rt_fn_syms.insert(rt.frame_cap_drain, spk_syms("${prefix}_cdrain")?)
+    if rt.frame_cap_drain_abort is .Some(aid) {
+        rt_fn_syms.insert(aid, spk_syms("${prefix}_cdabort")?)
+    }
+    rt_fn_syms.insert(rt.task_bounce_now, spk_syms("${prefix}_bounce")?)
+    rt_fn_syms.insert(rt.task_pin_enter, spk_syms("${prefix}_pin_in")?)
+    rt_fn_syms.insert(rt.task_pin_leave, spk_syms("${prefix}_pin_out")?)
+    let env = blood.link.DirectEmitEnv {}
+    env.stackless_rt = .Some(rt.clone())
+    let _ = env.may_park_ids.insert(leaf_id)
+    TestHarnessEnv { env, rt, rt_fn_syms, leaf_sym, leaf_id }
+}
+
+priv fn stamp_unit_hash(
+    mut uin: compiler.UnitInput, def: u32, sym: compiler.SymbolHash,
+) {
+    uin.sym_hashes.push((def, sym))
+}
+
+priv fn split_checked(
+    move uin: compiler.UnitInput, mode: ParkMode, env: blood.link.DirectEmitEnv,
+    opts: SplitOptions,
+) -> SplitOutput fails { compiler.BodyGap } {
+    let name = uin.self_sym.unit_name.clone()
+    split_may_park_unit_full(move uin, mode, env, opts) catch {
+        compiler.BodyGap { reason } => {
+            let _ = dbg("split_checked [$name] BodyGap: $reason")
+            fail compiler.BodyGap { reason }
+        }
+    }
+}
+
+priv fn default_split_options(h: TestHarnessEnv) -> SplitOptions {
+    SplitOptions { rt_fn_syms: h.rt_fn_syms.clone() }
+}
+
+priv fn expect_verify_reject(
+    orig: compiler.UnitInput, start: compiler.UnitInput, step: compiler.UnitInput,
+    plan: StacklessPlan, cert: SplitCert, needle: str,
+    opts: VerifySplitOptions = VerifySplitOptions {},
+) {
+    let res = try {
+        verify_split_unit(orig, start, step, plan, cert, opts)?
+        ""
+    } catch { compiler.BodyGap { reason } => reason }
+    if res == "" || !res.contains(needle) {
+        let _ = dbg("expected reject containing '$needle', got: '$res'")
+        assert false
+    }
+}
+
+priv fn count_tls_cell_addrs(f: compiler.BirFunction) -> u64 {
+    let n: u64 = 0
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst.op is .RtCellAddr { cell: .Tls, .. } { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn function_calls_sym(uin: compiler.UnitInput, sym_raw: str) -> bool {
+    let want: Option<u32> = for c in uin.callees {
+        if compiler.unit_sym_text(c.syms.fn_sym) == sym_raw { break .Some(c.def) }
+    } else { .None }
+    let .Some(d) = want else { return false }
+    for blk in uin.function.blocks {
+        for inst in blk.insts {
+            if inst.op is .Call { callee, .. } && callee == d { return true }
+        }
+    }
+    false
+}
+
+priv fn create_scalar_module() -> compiler.BirModule {
+    let m = compiler.empty_module()
+    m.refs = [
+        compiler.tcallee(0x9000), compiler.tcallee(0x9001),
+        compiler.tcallee(0x9002), compiler.tcallee(0x9003),
+    ]
+    // 0=Unit 1=u64 2=Bool 3=u32 4=u8
+    m.types = [
+        .Unit, compiler.ty_scalar(.U64), .Bool,
+        compiler.ty_scalar(.U32), compiler.ty_scalar(.U8),
+    ]
+    m
+}
+
+priv fn suspend_leaf_callee(
+    h: TestHarnessEnv, def: u32,
+) -> compiler.UnitCallee fails { compiler.BodyGap } {
+    let syms = h.rt_fn_syms.get_cloned(h.leaf_id)
+        ?? fail compiler.BodyGap { reason: "missing leaf syms" }
+    let c = spk_cal(def, syms, [], 0)
+    c.may_park = true
+    c
+}
+
+/// Builds `fn branch_switch_sub(x: u64, y: u64) -> u64` that parks once, computes `x - y`,
+/// branches on `x == 0`, and switches on `y` (used for correspondence negative mutants).
+priv fn build_branch_switch_unit(
+    h: TestHarnessEnv, tag: str,
+) -> compiler.UnitInput fails { compiler.BodyGap } {
+    let m = create_scalar_module()
+    // 0=x 1=y 2=lp 3=diff 4=c0 5=is0 6=c10 7=c20 8=c30 9=r1 10=r2
+    let f = spk_fn(
+        0, [spk_pm(0, 1, .Read), spk_pm(1, 1, .Read)], 1,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .ParamValue)],
+        [1, 1, 0, 1, 1, 2, 1, 1, 1, 1, 1],
+        [
+            spk_b(0, [
+                spk_ld(0, 0), spk_ld(1, 1),
+                spk_i(.Call { dst: 2, callee: 1, args: [] }),
+                spk_bin(3, .IntSubWrap, 0, 1),
+                spk_u(4, 0), spk_bin(5, .Eq, 0, 4),
+            ], probe_branch(5, 1, 2)),
+            spk_b(1, [spk_u(6, 10)], .Return { value: 6, origin: .None }),
+            spk_b(2, [], .Switch {
+                discr: 1, discr_ty: .U64,
+                cases: [
+                    compiler.BirSwitchCase { case: 1, block: 3 },
+                    compiler.BirSwitchCase { case: 2, block: 4 },
+                ],
+                default_bb: 5,
+            }),
+            spk_b(3, [spk_u(7, 20), spk_bin(9, .IntAddWrap, 3, 7)],
+                .Return { value: 9, origin: .None }),
+            spk_b(4, [spk_u(8, 30), spk_bin(10, .IntAddWrap, 3, 8)],
+                .Return { value: 10, origin: .None }),
+            spk_b(5, [], .Return { value: 3, origin: .None }),
+        ],
+        [.Init, .Init],
+    )
+    let uin = spk_unit(
+        m, f, spk_syms(tag)?, spk_triple(), .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut uin, 0, compiler.tsym(0x9100))
+    stamp_unit_hash(mut uin, 1, h.leaf_sym)
+    uin
+}
+
+/// Builds `fn spin_yield(n: u64) -> u64` (single loop parking every iteration).
+priv fn build_loop_park_unit(
+    h: TestHarnessEnv, tag: str,
+) -> compiler.UnitInput fails { compiler.BodyGap } {
+    let m = create_scalar_module()
+    // slots: 0=n 1=i; regs: 0=z 1=iv 2=nv 3=lt 4=lp 5=iv2 6=c1 7=nxt 8=ret
+    let f = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 1,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .Local)],
+        [1, 1, 1, 2, 0, 1, 1, 1, 1],
+        [
+            spk_b(0, [spk_u(0, 0), spk_st(1, 0)], .Jump { target: 1 }),
+            spk_b(1, [spk_ld(1, 1), spk_ld(2, 0), spk_bin(3, .Lt, 1, 2)], probe_branch(3, 2, 3)),
+            spk_b(2, [
+                spk_i(.Call { dst: 4, callee: 1, args: [] }),
+                spk_ld(5, 1), spk_u(6, 1), spk_bin(7, .IntAddWrap, 5, 6), spk_st(1, 7),
+            ], .Jump { target: 1 }),
+            spk_b(3, [spk_ld(8, 1)], .Return { value: 8, origin: .None }),
+        ],
+        [.Init, .Init],
+    )
+    let ol = spk_own(f, [.Init, .Init])
+    ol.blocks[0].entry = [.Init, .Uninit]
+    ol.blocks[0].insts[1].changes = [probe_slot_change(1, .Init)]
+    f.counted = .Some(ol)
+    let uin = spk_unit(
+        m, f, spk_syms(tag)?, spk_triple(), .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut uin, 0, compiler.tsym(0x9101))
+    stamp_unit_hash(mut uin, 1, h.leaf_sym)
+    uin
+}
+
+test "stackless TLS constants match std.rt and derived step symbols have zero dollar signs" {
+    assert STACKLESS_TLS_CONT_STATE == std.rt.TLS_CONT_STATE
+    assert STACKLESS_TLS_CONT_FRAME == std.rt.TLS_CONT_FRAME
+    assert STACKLESS_TLS_CONT_LEAF == std.rt.TLS_CONT_LEAF
+    assert STACKLESS_TLS_CONT_CHILD == std.rt.TLS_CONT_CHILD
+    assert STACKLESS_TLS_PIN_DEPTH == std.rt.TLS_PIN_DEPTH
+    assert STACKLESS_TLS_CALL_DEPTH == std.rt.TLS_CALL_DEPTH
+    assert STACKLESS_CONT_RUNNING == std.rt.CONT_STATE_RUNNING
+    assert STACKLESS_CONT_INTERRUPTED == std.rt.CONT_STATE_INTERRUPTED
+    assert STACKLESS_CONT_PARKING == std.rt.CONT_STATE_PARKING
+
+    let base = compiler.symbol_fn_syms(compiler.tsym(0x9001), .Infallible)?
+    let step = derive_step_fn_syms(base)?
+    assert compiler.unit_name_ok(step.unit_name)
+    assert !step.unit_name.contains(r"$")
+    assert !compiler.unit_sym_text(step.fn_sym).contains(r"$")
+    assert !compiler.unit_sym_text(step.closure_thunk_sym).contains(r"$")
+    assert compiler.unit_sym_text(step.blame_sym) == compiler.unit_sym_text(base.blame_sym)
+
+    let h = create_test_rt_env("t_sym")?
+    let uin = build_loop_park_unit(h, "t_sym_lp")?
+    let bad = compiler.UnitFnSyms {
+        fn_sym: compiler.unit_sym(r"@qfn_bad$$step")?, ..step.clone()
+    }
+    let opts = SplitOptions { rt_fn_syms: h.rt_fn_syms.clone(), step_syms: .Some(bad) }
+    let rejected = try {
+        let _ = split_may_park_unit(move uin, .MayPark, h.env, opts)?
+        false
+    } catch { compiler.BodyGap => true }
+    assert rejected
+}
+
+test "Class 1 Sync unit passes through lower_unit_stackless byte-identically" {
+    let h = create_test_rt_env("t_sync")?
+    let m = create_scalar_module()
+    let f = spk_fn(
+        0, [spk_pm(0, 1, .Read), spk_pm(1, 1, .Read)], 1,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .ParamValue)],
+        [1, 1, 1],
+        [spk_b(0, [spk_ld(0, 0), spk_ld(1, 1), spk_bin(2, .IntAddWrap, 0, 1)],
+            .Return { value: 2, origin: .None })],
+        [.Init, .Init],
+    )
+    let tr = spk_triple()
+    let uin = spk_unit(m, f, spk_syms("t_sync_add")?, tr, .Program, [], [])?
+    let before_bytes: Vec<u8> = []
+    bind.Pack.pack(uin, mut before_bytes.items)
+    let before_ir = probe_shard("sync-before", [uin.clone()], tr)?
+    let lowered = lower_unit_stackless(uin.clone(), .Sync, h.env, default_split_options(h))?
+    let .Unchanged { unit: after } = lowered else { return assert false }
+    let after_bytes: Vec<u8> = []
+    bind.Pack.pack(after, mut after_bytes.items)
+    assert before_bytes == after_bytes
+    let after_ir = probe_shard("sync-after", [after], tr)?
+    assert before_ir == after_ir
+
+    // Direct split_may_park_unit refuses Sync and signal_safe.
+    let sync_err = try {
+        let _ = split_may_park_unit(uin.clone(), .Sync, h.env, default_split_options(h))?
+        false
+    } catch { compiler.BodyGap => true }
+    assert sync_err
+    let sig_u = uin
+    sig_u.function.signal_safe = true
+    let sig_err = try {
+        let _ = split_may_park_unit(move sig_u, .MayPark, h.env, default_split_options(h))?
+        false
+    } catch { compiler.BodyGap => true }
+    assert sig_err
+}
+
+test "tail-park elision elides non-leaf forwarding and refuses std.rt.task_suspend_now (rule g)" {
+    let h = create_test_rt_env("t_tail")?
+    let m = create_scalar_module()
+    let g_sym = compiler.tsym(0x9202)
+    let g_id = blood.link.unit_id_symbol(g_sym)
+    let _ = h.env.may_park_ids.insert(g_id)
+    let g_cal = spk_cal(2, spk_syms("t_tail_g")?, [probe_fn_param(1, .Read)], 1)
+    g_cal.may_park = true
+
+    // Positive: f(x) { return g(x) } -> tail-elided, 0 frame_alloc, needs_frame == false.
+    let f_ok = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 1, [spk_sl(0, 1, .ParamValue)], [1, 1],
+        [spk_b(0, [
+            spk_ld(0, 0),
+            spk_i(.Call { dst: 1, callee: 2, args: [.ByValue { reg: 0, convention: .Read }] }),
+        ], .Return { value: 1, origin: .None })],
+        [.Init],
+    )
+    let u_ok = spk_unit(m, f_ok, spk_syms("t_tail_ok")?, spk_triple(), .Program, [g_cal], [])?
+    stamp_unit_hash(mut u_ok, 0, compiler.tsym(0x9200))
+    stamp_unit_hash(mut u_ok, 2, g_sym)
+    let out_ok = split_checked(move u_ok, .MayPark, h.env, default_split_options(h))?
+    assert !out_ok.frame_plan.needs_frame && out_ok.frame_plan.all_sites_tail_elided
+    assert out_ok.cert.sites.len() == 1 && out_ok.cert.sites[0].is_tail_elided
+    assert !function_calls_sym(out_ok.start, "@qfn_t_tail_falloc")
+
+    // Negative rule (g): f() { return task_suspend_now() } MUST NOT be tail-elided!
+    let f_leaf = spk_fn(
+        0, [], 0, [], [0],
+        [spk_b(0, [spk_i(.Call { dst: 0, callee: 1, args: [] })],
+            .Return { value: 0, origin: .None })],
+        [],
+    )
+    let u_leaf = spk_unit(
+        m, f_leaf, spk_syms("t_tail_caller_leaf")?, spk_triple(), .Program,
+        [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut u_leaf, 0, compiler.tsym(0x9201))
+    stamp_unit_hash(mut u_leaf, 1, h.leaf_sym)
+    let out_leaf = split_checked(
+        u_leaf.clone(), .MayPark, h.env, default_split_options(h),
+    )?
+    assert out_leaf.frame_plan.needs_frame && !out_leaf.frame_plan.all_sites_tail_elided
+    assert !out_leaf.cert.sites[0].is_tail_elided
+    assert function_calls_sym(out_leaf.start, "@qfn_t_tail_falloc")
+
+    // Mutant 1: flip cert.sites[0].is_tail_elided = true on task_suspend_now.
+    let plan = stackless_plan_from_env(u_leaf, h.env)
+    let bad_cert = out_leaf.cert.clone()
+    bad_cert.sites[0].is_tail_elided = true
+    expect_verify_reject(u_leaf, out_leaf.start, out_leaf.step, plan, bad_cert, "rule (g)")
+
+    // Mutant 2: strip frame_alloc from start_park_bb without flipping cert.
+    let bad_start = out_leaf.start.clone()
+    let pk = (out_leaf.cert.sites[0].start_park_bb ?? return assert false).to_u64()
+    bad_start.function.blocks[pk].insts = []
+    bad_start.function.blocks[pk].term = .Suspend
+    if bad_start.function.counted is .Some(own) {
+        let no = own.clone()
+        no.blocks[pk].insts = []
+        bad_start.function.counted = .Some(no)
+    }
+    expect_verify_reject(u_leaf, bad_start, out_leaf.step, plan, out_leaf.cert, "rule g")
+}
+
+test "nested loops stay strictly reducible with single-entry loop-header resume_tag dispatch" {
+    let h = create_test_rt_env("t_nloop")?
+    let m = create_scalar_module()
+    // Outer loop bb1 -> bb2 (park 1) -> inner loop bb3 -> bb4 (park 2) -> bb3; bb3 -> bb5 -> bb1.
+    let f = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 1,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .Local), spk_sl(2, 1, .Local)],
+        [1, 1, 1, 2, 0, 1, 1, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1],
+        [
+            spk_b(0, [spk_u(0, 0), spk_st(1, 0)], .Jump { target: 1 }),
+            spk_b(1, [spk_ld(1, 1), spk_ld(2, 0), spk_bin(3, .Lt, 1, 2)], probe_branch(3, 2, 6)),
+            spk_b(2, [
+                spk_i(.Call { dst: 4, callee: 1, args: [] }),
+                spk_u(5, 0), spk_st(2, 5),
+            ], .Jump { target: 3 }),
+            spk_b(3, [spk_ld(6, 2), spk_ld(7, 0), spk_bin(8, .Lt, 6, 7)], probe_branch(8, 4, 5)),
+            spk_b(4, [
+                spk_i(.Call { dst: 9, callee: 1, args: [] }),
+                spk_ld(10, 2), spk_u(11, 1), spk_bin(12, .IntAddWrap, 10, 11), spk_st(2, 12),
+            ], .Jump { target: 3 }),
+            spk_b(5, [
+                spk_ld(13, 1), spk_u(14, 1), spk_bin(15, .IntAddWrap, 13, 14), spk_st(1, 15),
+            ], .Jump { target: 1 }),
+            spk_b(6, [spk_ld(16, 1)], .Return { value: 16, origin: .None }),
+        ],
+        [.Init, .Init, .Init],
+    )
+    let uin = spk_unit(
+        m, f, spk_syms("t_nloop")?, spk_triple(), .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut uin, 0, compiler.tsym(0x9300))
+    stamp_unit_hash(mut uin, 1, h.leaf_sym)
+    let out = split_checked(uin.clone(), .MayPark, h.env, default_split_options(h))?
+    assert function_cfg_is_reducible(out.step.function)
+    assert count_tls_cell_addrs(out.start.function) == 1
+    assert count_tls_cell_addrs(out.step.function) == 1
+    // Both state 1 and state 2 enter the SAME outermost loop header (never res_1/res_2 directly).
+    let .Switch { cases, .. } = out.step.function.blocks[0].term else { return assert false }
+    assert cases.len() == 2 && cases[0].block == cases[1].block
+    assert out.cert.sites[0].step_res_bb != .Some(cases[0].block)
+    assert out.cert.sites[1].step_res_bb != .Some(cases[1].block)
+    // 5-arg verify_split_unit also succeeds.
+    let plan = stackless_plan_from_env(uin, h.env)
+    verify_split_unit(uin, out.start, out.step, plan, out.cert)?
+
+    // Mutant: irreducible-loop (jump straight from entry Switch case 2 into res_2).
+    let bad_step = out.step.clone()
+    let r2 = out.cert.sites[1].step_res_bb ?? return assert false
+    if bad_step.function.blocks[0].term is .Switch { discr, discr_ty, cases: cs, default_bb } {
+        let mcs = cs.clone()
+        mcs[1] = compiler.BirSwitchCase { case: mcs[1].case, block: r2 }
+        bad_step.function.blocks[0].term = .Switch { discr, discr_ty, cases: mcs, default_bb }
+    }
+    assert !function_cfg_is_reducible(bad_step.function)
+    expect_verify_reject(uin, out.start, bad_step, plan, out.cert, "irreducible")
+
+    // Also verify irreducible input CFG is rejected fail-closed by split_may_park_unit.
+    let f_irr = spk_fn(
+        0, [spk_pm(0, 2, .Read)], 0, [spk_sl(0, 2, .ParamValue)], [2, 0],
+        [
+            spk_b(0, [spk_ld(0, 0)], probe_branch(0, 1, 2)),
+            spk_b(1, [spk_i(.Call { dst: 1, callee: 1, args: [] })], .Jump { target: 2 }),
+            spk_b(2, [], .Jump { target: 1 }),
+        ],
+        [.Init],
+    )
+    let u_irr = spk_unit(
+        m, f_irr, spk_syms("t_irr")?, spk_triple(), .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut u_irr, 1, h.leaf_sym)
+    let irr_err = try {
+        let _ = split_may_park_unit(move u_irr, .MayPark, h.env, default_split_options(h))?
+        false
+    } catch { compiler.BodyGap { reason } => reason.contains("irreducible") }
+    assert irr_err
+}
+
+test "verify_split_unit rejects branch-inversion, switch-swap, operand-sub, unaccounted-edge" {
+    let h = create_test_rt_env("t_mut")?
+    let uin = build_branch_switch_unit(h, "t_mut_bs")?
+    let out = split_checked(uin.clone(), .MayPark, h.env, default_split_options(h))?
+    let plan = stackless_plan_from_env(uin, h.env)
+
+    // 1a. Branch inversion in start_uin.
+    let br_s = out.start.clone()
+    let s_br_bb: u64 = for ce in out.cert.edge_map {
+        if ce.unit is .Start && ce.orig_bb == 0 && ce.label is .Branch { break ce.gen_bb.to_u64() }
+    } else { 0 }
+    if br_s.function.blocks[s_br_bb].term is .Branch { cond, then_bb, else_bb, weights } {
+        br_s.function.blocks[s_br_bb].term = .Branch {
+            cond, then_bb: else_bb, else_bb: then_bb, weights,
+        }
+    }
+    expect_verify_reject(uin, br_s, out.step, plan, out.cert, "edge mismatch")
+
+    // 1b. Branch inversion in step_uin.
+    let br_t = out.step.clone()
+    let t_br_bb: u64 = for ce in out.cert.edge_map {
+        if ce.unit is .Step && ce.orig_bb == 0 && ce.label is .Branch { break ce.gen_bb.to_u64() }
+    } else { 0 }
+    if br_t.function.blocks[t_br_bb].term is .Branch { cond, then_bb, else_bb, weights } {
+        br_t.function.blocks[t_br_bb].term = .Branch {
+            cond, then_bb: else_bb, else_bb: then_bb, weights,
+        }
+    }
+    expect_verify_reject(uin, out.start, br_t, plan, out.cert, "edge mismatch")
+
+    // 2. Switch-case swap in step_uin.
+    let sw_t = out.step.clone()
+    let t_sw_bb: u64 = for ce in out.cert.edge_map {
+        if ce.unit is .Step && ce.orig_bb == 2 && ce.label is .SwitchDefault {
+            break ce.gen_bb.to_u64()
+        }
+    } else { 0 }
+    if sw_t.function.blocks[t_sw_bb].term is .Switch { discr, discr_ty, cases, default_bb } {
+        let mcs = cases.clone()
+        let b0 = mcs[0].block
+        mcs[0] = compiler.BirSwitchCase { case: mcs[0].case, block: mcs[1].block }
+        mcs[1] = compiler.BirSwitchCase { case: mcs[1].case, block: b0 }
+        sw_t.function.blocks[t_sw_bb].term = .Switch { discr, discr_ty, cases: mcs, default_bb }
+    }
+    expect_verify_reject(uin, out.start, sw_t, plan, out.cert, "edge mismatch")
+
+    // 3. Operand substitution (swap lhs/rhs of IntSubWrap at orig (0, 3)) in step_uin.
+    let op_t = out.step.clone()
+    let (gb, gi) = for oe in out.cert.op_map {
+        if oe.unit is .Step && oe.orig_bb == 0 && oe.orig_ii == 3 {
+            break (oe.gen_bb.to_u64(), oe.gen_ii.to_u64())
+        }
+    } else { (0u64, 0u64) }
+    if op_t.function.blocks[gb].insts[gi].op is .Binary { dst, operand_ty, op, lhs, rhs } {
+        op_t.function.blocks[gb].insts[gi].op = .Binary {
+            dst, operand_ty, op, lhs: rhs, rhs: lhs,
+        }
+    }
+    expect_verify_reject(uin, out.start, op_t, plan, out.cert, "operand substitution")
+
+    // 4. Unaccounted edge: extra Switch case 99 on step_uin entry jumping to res_1.
+    let ue_t = out.step.clone()
+    let r1 = out.cert.sites[0].step_res_bb ?? return assert false
+    if ue_t.function.blocks[0].term is .Switch { discr, discr_ty, cases, default_bb } {
+        let mcs = cases.clone()
+        mcs.push(compiler.BirSwitchCase { case: 99, block: r1 })
+        ue_t.function.blocks[0].term = .Switch { discr, discr_ty, cases: mcs, default_bb }
+    }
+    expect_verify_reject(uin, out.start, ue_t, plan, out.cert, "unaccounted CFG transition")
+
+    // 5. Return-on-park in start_uin.
+    let rp_s = out.start.clone()
+    for bi in 0..rp_s.function.blocks.len() {
+        if rp_s.function.blocks[bi].term is .Suspend {
+            rp_s.function.blocks[bi].term = .Return { value: 0, origin: .None }
+            break
+        }
+    }
+    expect_verify_reject(uin, rp_s, out.step, plan, out.cert, "Suspend")
+
+    // 6. u64 write to FrameHdr.state (+24) in start_uin.
+    let u64_s = out.start.clone()
+    let pk = (out.cert.sites[0].start_park_bb ?? return assert false).to_u64()
+    let fp_r: u32 = for inst in u64_s.function.blocks[pk].insts {
+        if inst.op is .Call { dst, .. } { break dst }
+    } else { 0 }
+    let o24 = u64_s.function.reg_types.len().to_u32()
+    u64_s.function.reg_types.push(1)
+    u64_s.function.blocks[pk].insts.push(spk_u(o24, 24))
+    u64_s.function.blocks[pk].insts.push(spk_i(.RtStoreU64 { base: fp_r, off: o24, val: o24 }))
+    if u64_s.function.counted is .Some(own) {
+        let no = own.clone()
+        no.regs.push(compiler.RcFlags { borrowed: false, needs_zero: false })
+        no.blocks[pk].insts.push(empty_inst_ownership())
+        no.blocks[pk].insts.push(empty_inst_ownership())
+        u64_s.function.counted = .Some(no)
+    }
+    expect_verify_reject(uin, u64_s, out.step, plan, out.cert, "FrameHdr+24..31")
+
+    // 7. Spilled TLS pointer in step_uin.
+    let tls_t = out.step.clone()
+    let tls_r: u32 = for inst in tls_t.function.blocks[0].insts {
+        if inst.op is .RtCellAddr { dst, cell: .Tls, .. } { break dst }
+    } else { 0 }
+    let sfp_r: u32 = for inst in tls_t.function.blocks[0].insts {
+        if inst.op is .RtLoadU64 { dst, .. } { break dst }
+    } else { 0 }
+    let r1u = r1.to_u64()
+    tls_t.function.blocks[r1u].insts.push(spk_fs(sfp_r, tls_r, false))
+    if tls_t.function.counted is .Some(own) {
+        let no = own.clone()
+        no.blocks[r1u].insts.push(empty_inst_ownership())
+        tls_t.function.counted = .Some(no)
+    }
+    expect_verify_reject(uin, out.start, tls_t, plan, out.cert, "TLS")
+
+    // 8. Missing pinned lender in active_loans.
+    let ml_cert = out.cert.clone()
+    ml_cert.sites[0].active_loans.push((0, .Slot { slot: 0 }))
+    expect_verify_reject(uin, out.start, out.step, plan, ml_cert, "missing pinned")
+
+    // 9. StepReturnOk overwriting TLS_CONT_STATE.
+    let st_t = out.step.clone()
+    let ret_bb: u64 = for ce in out.cert.edge_map {
+        if ce.unit is .Step && ce.label is .Return && ce.via_bbs.len() > 0 {
+            break ce.via_bbs[ce.via_bbs.len() - 1].to_u64()
+        }
+    } else { 0 }
+    let ost = st_t.function.reg_types.len().to_u32()
+    st_t.function.reg_types.push(1)
+    st_t.function.blocks[ret_bb].insts.push(spk_u(ost, STACKLESS_TLS_CONT_STATE))
+    st_t.function.blocks[ret_bb].insts.push(spk_i(.RtStoreU64 { base: tls_r, off: ost, val: ost }))
+    if st_t.function.counted is .Some(own) {
+        let no = own.clone()
+        no.regs.push(compiler.RcFlags { borrowed: false, needs_zero: false })
+        no.blocks[ret_bb].insts.push(empty_inst_ownership())
+        no.blocks[ret_bb].insts.push(empty_inst_ownership())
+        st_t.function.counted = .Some(no)
+    }
+    expect_verify_reject(uin, out.start, st_t, plan, out.cert, "TLS_CONT_STATE")
+
+    // 10. Non-dense block ID.
+    let nd_t = out.step.clone()
+    nd_t.function.blocks[1].id = 99
+    expect_verify_reject(uin, out.start, nd_t, plan, out.cert, "dense block IDs")
+}
+
+test "verify_split_unit rejects double-consume, needs_zero use, unsolved store, stale dead_uses" {
+    let h = create_test_rt_env("t_own")?
+    let m = compiler.empty_module()
+    m.refs = [
+        compiler.tcallee(0x9400), compiler.tcallee(0x9401), compiler.tcallee(0x9402),
+        compiler.tcallee(0x9403), compiler.tcallee(0x9404), compiler.tlayout(0x9410),
+    ]
+    // 0=Unit 1=u64 2=u8 3=buf<u8> 4=VecU8 5=view VecU8
+    m.types = [
+        .Unit, compiler.ty_scalar(.U64), compiler.ty_scalar(.U8),
+        .Buf { elem: 2 }, .Struct { def: 5 }, .View { elem: 4 },
+    ]
+    m.structs = [compiler.BirStructDef {
+        def: 5, fields: compiler.fields([("items", 3)]), field_ranges: [.None],
+    }]
+    m.struct_order = [5]
+    let sink_sym = compiler.tsym(0x9402)
+    let _ = h.env.may_park_ids.insert(blood.link.unit_id_symbol(sink_sym))
+    let c_sink = spk_cal(2, spk_syms("t_own_sink")?, [probe_fn_param(4, .Read)], 0)
+    c_sink.may_park = true
+    let up = probe_fn_param(1, .Read)
+    let c_bf = spk_cal(3, spk_syms("t_own_bf")?, [up, up, up], 0)
+    let c_bc = spk_cal(4, spk_syms("t_own_bc")?, [up, up, up, up, up, up], 0)
+    let rtn: Vec<compiler.BirName> = [
+        compiler.BirName { def: 3, name: "std.rt.buf_free_sized" },
+        compiler.BirName { def: 4, name: "std.rt.buf_copy_val_aligned" },
+    ]
+    // f(ptr: u64) -> (): builds owned VecU8, passes lent ByValue Read (dead!) to MayPark sink,
+    // and also stores a second VecU8 into a local slot live across sink.
+    let f = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 0,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 4, .Local)],
+        [1, 1, 1, 3, 4, 3, 4, 0, 0],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_u(1, 4), spk_u(2, 16),
+            spk_i(.RtBufFromParts { dst: 3, elem_ty: 2, elem_size: 1, data: 0, len: 1, cap: 2 }),
+            spk_i(.MakeStruct { dst: 4, struct_hash: 5, fields: [3] }),
+            spk_fill(spk_r(1), 4, .Consume { reg: 4 }),
+            spk_i(.RtBufFromParts { dst: 5, elem_ty: 2, elem_size: 1, data: 0, len: 1, cap: 2 }),
+            spk_i(.MakeStruct { dst: 6, struct_hash: 5, fields: [5] }),
+            spk_i(.Call { dst: 7, callee: 2, args: [.ByValue { reg: 6, convention: .Read }] }),
+            probe_drop_slot(1),
+            spk_i(.Const { dst: 8, value: .Unit }),
+        ], .Return { value: 8, origin: .None })],
+        [.Init, .Uninit],
+    )
+    let own = spk_own(f, [.Init, .Uninit])
+    probe_mark_dead(mut own, 0, 4, 3)
+    probe_mark_dead(mut own, 0, 5, 4)
+    own.blocks[0].insts[5].changes = [probe_slot_change(1, .Init)]
+    probe_mark_dead(mut own, 0, 7, 5)
+    probe_mark_dead(mut own, 0, 8, 6)
+    own.blocks[0].insts[9].changes = [probe_slot_change(1, .Uninit)]
+    f.counted = .Some(own)
+    let uin = spk_unit(
+        m, f, spk_syms("t_own_f")?, spk_triple(), .Library, [c_sink, c_bf, c_bc], rtn,
+    )?
+    stamp_unit_hash(mut uin, 0, compiler.tsym(0x9400))
+    stamp_unit_hash(mut uin, 2, sink_sym)
+    let out = split_checked(uin.clone(), .MayPark, h.env, default_split_options(h))?
+    assert out.cert.is_eager && out.cert.recoverable_unwind && out.cert.abort_bb is .Some
+    let plan = stackless_plan_from_env(uin, h.env)
+
+    // Find a Frame.Store(consume: true) in step_uin.
+    let (fs_b, fs_i, fs_a, fs_v) = for bi in 0..out.step.function.blocks.len() {
+        let ni = out.step.function.blocks[bi].insts.len()
+        let hit: Option<(u64, u64, u32, u32)> = for ii in 0..ni {
+            if out.step.function.blocks[bi].insts[ii].op
+                is .Frame { step: .Store { addr, val, consume: true } }
+            { break .Some((bi, ii, addr, val)) }
+        } else { .None }
+        if hit is .Some(t) { break t }
+    } else { return assert false }
+
+    // 1. Double consume of fs_v.
+    let dc = out.step.clone()
+    dc.function.blocks[fs_b].insts.insert(fs_i + 1, spk_fs(fs_a, fs_v, true))?
+    if dc.function.counted is .Some(co) {
+        let no = co.clone()
+        no.blocks[fs_b].insts.insert(fs_i + 1, compiler.InstOwnership {
+            dead_uses: [fs_v], single_use_dead: [], unused_def: .None, changes: [],
+        })?
+        dc.function.counted = .Some(no)
+    }
+    let dc_cert = shift_step_op_map(out.cert, fs_b.to_u32(), (fs_i + 1).to_u32(), 1)
+    expect_verify_reject(uin, out.start, dc, plan, dc_cert, "after Frame.Store(consume: true)")
+
+    // 2. Semantic read after Frame.Store(consume: true) EVEN WHEN needs_zero == true!
+    let nz = out.step.clone()
+    let cp_r = nz.function.reg_types.len().to_u32()
+    nz.function.reg_types.push(4)
+    nz.function.blocks[fs_b].insts.insert(fs_i + 1, spk_io(
+        .Copy { dst: cp_r, src: fs_v },
+        .CopyReg { dst: cp_r, src: .Inspect { reg: fs_v } },
+    ))?
+    if nz.function.counted is .Some(co) {
+        let no = co.clone()
+        no.regs[fs_v.to_u64()].needs_zero = true
+        no.regs.push(compiler.RcFlags { borrowed: true, needs_zero: false })
+        no.blocks[fs_b].insts[fs_i].dead_uses = []
+        no.blocks[fs_b].insts.insert(fs_i + 1, empty_inst_ownership())?
+        nz.function.counted = .Some(no)
+    }
+    expect_verify_reject(uin, out.start, nz, plan, dc_cert, "semantic use")
+
+    // 2b. Cleanup-only mention after consume with needs_zero == true AND is_dead == true.
+    let cl = out.step.clone()
+    if cl.function.counted is .Some(co) {
+        let no = co.clone()
+        no.regs[fs_v.to_u64()].needs_zero = true
+        no.blocks[fs_b].insts[fs_i + 1].dead_uses.push(fs_v)
+        cl.function.counted = .Some(no)
+    }
+    expect_verify_reject(uin, out.start, cl, plan, out.cert, "needs_zero && !is_dead")
+
+    // 2c. Positive: cleanup-only mention with needs_zero == true AND !is_dead IS accepted.
+    let cl_ok = out.step.clone()
+    if cl_ok.function.counted is .Some(co) {
+        let no = co.clone()
+        no.regs[fs_v.to_u64()].needs_zero = true
+        no.blocks[fs_b].insts[fs_i].dead_uses = []
+        no.blocks[fs_b].insts[fs_i + 1].dead_uses.push(fs_v)
+        cl_ok.function.counted = .Some(no)
+    }
+    verify_split_unit(uin, out.start, cl_ok, plan, out.cert)?
+
+    // 2d. Frame.Store(consume: false) on owning non-borrowed reg is rejected.
+    let cf = out.step.clone()
+    cf.function.blocks[fs_b].insts[fs_i].op = .Frame {
+        step: .Store { addr: fs_a, val: fs_v, consume: false },
+    }
+    expect_verify_reject(uin, out.start, cf, plan, out.cert, "consume: false")
+
+    // 2e. Return-on-park inside step_uin is rejected.
+    let rp_t = out.step.clone()
+    for bi in 0..rp_t.function.blocks.len() {
+        if rp_t.function.blocks[bi].term is .Suspend {
+            let ur = rp_t.function.reg_types.len().to_u32()
+            rp_t.function.reg_types.push(0)
+            rp_t.function.blocks[bi].insts.push(spk_i(.Const { dst: ur, value: .Unit }))
+            rp_t.function.blocks[bi].term = .Return { value: ur, origin: .None }
+            if rp_t.function.counted is .Some(co) {
+                let no = co.clone()
+                no.regs.push(compiler.RcFlags { borrowed: false, needs_zero: false })
+                no.blocks[bi].insts.push(empty_inst_ownership())
+                rp_t.function.counted = .Some(no)
+            }
+            break
+        }
+    }
+    expect_verify_reject(uin, out.start, rp_t, plan, out.cert, "Suspend")
+
+    // 3. Unsolved StorePlace on owning (*ps).f.
+    let us = out.step.clone()
+    let ps = out.cert.frame_ptr_slot ?? return assert false
+    let fty = match us.types[us.function.slots[ps.to_u64()].ty.to_u64()] {
+        .Mut { elem } => elem
+        _ => return assert false
+    }
+    let sfi = out.frame_plan.fields[(out.frame_plan.slot_field(1) ?? 0).to_u64()].struct_field_idx
+    us.function.blocks[fs_b].insts.insert(fs_i, spk_i(.StorePlace {
+        place: spk_df(ps, fty, sfi.to_u64(), 4), src: fs_v,
+    }))?
+    if us.function.counted is .Some(co) {
+        let no = co.clone()
+        no.blocks[fs_b].insts.insert(fs_i, empty_inst_ownership())?
+        us.function.counted = .Some(no)
+    }
+    let us_cert = shift_step_op_map(out.cert, fs_b.to_u32(), fs_i.to_u32(), 1)
+    expect_verify_reject(uin, out.start, us, plan, us_cert, "unsolved StorePlace")
+
+    // 4. Stale dead_uses on MayPark Call.
+    let sd = out.step.clone()
+    let (cb, ci) = for oe in out.cert.op_map {
+        if oe.unit is .Step && oe.orig_bb == 0 && oe.orig_ii == 8 {
+            break (oe.gen_bb.to_u64(), oe.gen_ii.to_u64())
+        }
+    } else { return assert false }
+    let fake_own = sd.function.reg_types.len().to_u32()
+    sd.function.reg_types.push(4)
+    if sd.function.counted is .Some(co) {
+        let no = co.clone()
+        no.regs.push(compiler.RcFlags { borrowed: false, needs_zero: false })
+        no.blocks[cb].insts[ci].dead_uses.push(fake_own)
+        sd.function.counted = .Some(no)
+    }
+    expect_verify_reject(uin, out.start, sd, plan, out.cert, "stale lent dead_uses")
+
+    // 5. EagerFrame park failing to clear F.ret_slot = 0.
+    let er = out.start.clone()
+    for bi in 0..er.function.blocks.len() {
+        if er.function.blocks[bi].term is .Suspend {
+            er.function.blocks[bi].insts = []
+            if er.function.counted is .Some(co) {
+                let no = co.clone()
+                no.blocks[bi].insts = []
+                er.function.counted = .Some(no)
+            }
+        }
+    }
+    expect_verify_reject(uin, er, out.step, plan, out.cert, "F.ret_slot = 0")
+
+    // 6. FRAME_STATE_ABORT dropping field BEFORE clearing init_mask bit.
+    let ab_step = out.step.clone()
+    let swapped = false
+    for bi in 0..ab_step.function.blocks.len() {
+        if !ab_step.function.blocks[bi].label.starts_with("abort_drop_") { continue }
+        let insts = ab_step.function.blocks[bi].insts.clone()
+        let st_idx: Option<u64> = .None
+        let ld_idx: Option<u64> = .None
+        for ii in 0..insts.len() {
+            if insts[ii].op is .RtStoreU64 && st_idx is .None { st_idx = .Some(ii) }
+            if insts[ii].op is .Frame { step: .Load { take: true, .. } } && ld_idx is .None {
+                ld_idx = .Some(ii)
+            }
+        }
+        if st_idx is .Some(si) && ld_idx is .Some(li) && si < li {
+            let removed = insts.remove(si)?
+            insts.insert(li, removed)?
+            ab_step.function.blocks[bi].insts = insts
+            swapped = true
+            break
+        }
+    }
+    assert swapped
+    expect_verify_reject(uin, out.start, ab_step, plan, out.cert, "clear init_mask bit")
+}
+
+priv fn shift_step_op_map(cert: SplitCert, bb: u32, from_ii: u32, delta: u32) -> SplitCert {
+    let out = cert.clone()
+    for i in 0..out.op_map.len() {
+        if out.op_map[i].unit is .Step && out.op_map[i].gen_bb == bb
+            && out.op_map[i].gen_ii >= from_ii
+        { out.op_map[i].gen_ii += delta }
+    }
+    out
+}
+
+test "fork Worker preserves phase across park and rejects post-Publish TaskBox read" {
+    let h = create_test_rt_env("t_fork")?
+    let m = create_scalar_module()
+    // Worker(cell: u64) -> (): ReadToken(cell) -> park -> Fork.Publish(cell, 42) -> Return ()
+    let f = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 0, [spk_sl(0, 1, .ParamValue)], [0, 1, 1, 0, 1, 1],
+        [spk_b(0, [
+            spk_ld(4, 0),
+            spk_i(.Fork { step: .ReadToken { dst: 5, cell: 4 } }),
+            spk_i(.Call { dst: 0, callee: 1, args: [] }),
+            spk_ld(1, 0), spk_u(2, 42),
+            spk_i(.Fork { step: .Publish {
+                cell: 1, payload_ty: 1, outcome: .Value { reg: 2 }, cleanup: .None,
+            } }),
+            spk_i(.Const { dst: 3, value: .Unit }),
+        ], .Return { value: 3, origin: .None })],
+        [.Init],
+    )
+    f.fork_role = .Worker { payload_ty: 1 }
+    let uin = spk_unit(
+        m, f, spk_syms("t_fork_w")?, spk_triple(), .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut uin, 0, compiler.tsym(0x9500))
+    stamp_unit_hash(mut uin, 1, h.leaf_sym)
+    let out = split_checked(uin.clone(), .MayPark, h.env, default_split_options(h))?
+    assert out.cert.sites[0].fork_phase.worker_phase == 1u8
+    let plan = stackless_plan_from_env(uin, h.env)
+
+    // Mutant: inject RtLoadU64(cell, 0) immediately after Fork.Publish in step_uin.
+    let bad = out.step.clone()
+    let (pb, pi, cell_r) = for bi in 0..bad.function.blocks.len() {
+        let hit: Option<(u64, u64, u32)> = for ii in 0..bad.function.blocks[bi].insts.len() {
+            if bad.function.blocks[bi].insts[ii].op is .Fork { step: .Publish { cell, .. } } {
+                break .Some((bi, ii, cell))
+            }
+        } else { .None }
+        if hit is .Some(t) { break t }
+    } else { return assert false }
+    let z = bad.function.reg_types.len().to_u32()
+    let rd = z + 1
+    bad.function.reg_types.push(1)
+    bad.function.reg_types.push(1)
+    bad.function.blocks[pb].insts.insert(pi + 1, spk_u(z, 0))?
+    let ld_op = spk_i(.RtLoadU64 { dst: rd, base: cell_r, off: z })
+    bad.function.blocks[pb].insts.insert(pi + 2, ld_op)?
+    if bad.function.counted is .Some(co) {
+        let no = co.clone()
+        let rc = compiler.RcFlags { borrowed: false, needs_zero: false }
+        no.regs.push(rc)
+        no.regs.push(rc)
+        no.blocks[pb].insts.insert(pi + 1, empty_inst_ownership())?
+        no.blocks[pb].insts.insert(pi + 2, empty_inst_ownership())?
+        bad.function.counted = .Some(no)
+    }
+    let bad_cert = shift_step_op_map(out.cert, pb.to_u32(), (pi + 1).to_u32(), 2)
+    expect_verify_reject(uin, out.start, bad, plan, bad_cert, "post-Publish")
+}
+
+test "sret, linear, defer-like Maybe, Arena/ThreadPinned pins, TLS remat, and recursive shim" {
+    let h = create_test_rt_env("t_pat")?
+    let m = compiler.empty_module()
+    m.refs = [
+        compiler.tcallee(0x9600), compiler.tcallee(0x9601),
+        compiler.tlayout(0x9610), compiler.tlayout(0x9611),
+    ]
+    // 0=Unit 1=u64 2=Bool 3=Big64 4=Lin 5=[u64; 1024] (8 KiB) 6=[u64; 655360] (5 MiB)
+    m.types = [
+        .Unit, compiler.ty_scalar(.U64), .Bool, .Struct { def: 2 }, .Struct { def: 3 },
+        .Array { elem: 1, len: 1024 }, .Array { elem: 1, len: 655_360 },
+    ]
+    m.structs = [
+        compiler.BirStructDef {
+            def: 2,
+            fields: compiler.fields([
+                ("a", 1), ("b", 1), ("c", 1), ("d", 1),
+                ("e", 1), ("f", 1), ("g", 1), ("h", 1),
+            ]),
+            field_ranges: Vec.filled(8, .None), repr: .C { nopad: false }, copy: true,
+        },
+        compiler.BirStructDef {
+            def: 3, fields: compiler.fields([("id", 1)]), field_ranges: [.None], linear: true,
+        },
+    ]
+    m.struct_order = [2, 3]
+    let tr = spk_triple()
+
+    // 1. sret + linear + TLS remat across park.
+    let f_sl = spk_fn(
+        0, [spk_pm(0, 4, .Move)], 3, [spk_sl(0, 4, .ParamSink)],
+        [4, 1, 1, 1, 0, 1, 1, 3, 1, 1],
+        [spk_b(0, [
+            probe_take_slot(0, 0),
+            probe_tls_addr(1), spk_u(2, 8), spk_bin(3, .IntAddWrap, 1, 2),
+            spk_i(.Call { dst: 4, callee: 1, args: [] }),
+            spk_i(.ExtractField { dst: 5, base_ty: 4, base: 0, field_idx: 0 }),
+            spk_u(8, 0), spk_i(.RtLoadU64 { dst: 9, base: 3, off: 8 }),
+            spk_bin(6, .IntAddWrap, 5, 9),
+            spk_i(.MakeStruct { dst: 7, struct_hash: 2, fields: [6, 5, 5, 5, 5, 5, 5, 5] }),
+        ], .Return { value: 7, origin: .None })],
+        [.Init],
+    )
+    let o_sl = spk_own(f_sl, [.Init])
+    o_sl.blocks[0].insts[0].changes = [probe_slot_change(0, .Uninit)]
+    probe_mark_dead(mut o_sl, 0, 5, 0)
+    f_sl.counted = .Some(o_sl)
+    let u_sl = spk_unit(
+        m, f_sl, spk_syms("t_pat_sl")?, tr, .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut u_sl, 1, h.leaf_sym)
+    let out_sl = split_checked(move u_sl, .MayPark, h.env, default_split_options(h))?
+    assert out_sl.frame_plan.reg_field[1] is .None && out_sl.frame_plan.reg_field[3] is .None
+    assert out_sl.frame_plan.reg_field[0] is .Some
+
+    // 2. Arena-pinned MayPark call emits task_pin_enter / task_pin_leave with NoFrame.
+    let f_ar = spk_fn(
+        0, [], 0, [], [1, 0, 0],
+        [spk_b(0, [
+            spk_i(.ArenaSave { dst: 0 }),
+            spk_i(.Call { dst: 1, callee: 1, args: [] }),
+            spk_i(.ArenaRestore { watermark: 0 }),
+            spk_i(.Const { dst: 2, value: .Unit }),
+        ], .Return { value: 2, origin: .None })],
+        [],
+    )
+    let u_ar = spk_unit(
+        m, f_ar, spk_syms("t_pat_ar")?, tr, .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut u_ar, 1, h.leaf_sym)
+    let out_ar = split_checked(move u_ar, .MayPark, h.env, default_split_options(h))?
+    assert !out_ar.frame_plan.needs_frame
+    assert function_calls_sym(out_ar.start, "@qfn_t_pat_pin_in")
+    assert function_calls_sym(out_ar.start, "@qfn_t_pat_pin_out")
+
+    // 2b. ThreadPinned nominal live across MayPark call emits task_pin_enter / task_pin_leave.
+    let f_tp = spk_fn(
+        0, [spk_pm(0, 3, .Read)], 3, [spk_sl(0, 3, .ParamValue)], [0, 3],
+        [spk_b(0, [
+            spk_i(.Call { dst: 0, callee: 1, args: [] }),
+            spk_ld(1, 0),
+        ], .Return { value: 1, origin: .None })],
+        [.Init],
+    )
+    let u_tp = spk_unit(
+        m, f_tp, spk_syms("t_pat_tp")?, tr, .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut u_tp, 1, h.leaf_sym)
+    let tp_defs = Set.new<u32>()
+    let _ = tp_defs.insert(2u32)
+    let tp_opts = SplitOptions {
+        liveness: LivenessContext { thread_pinned_defs: tp_defs },
+        rt_fn_syms: h.rt_fn_syms.clone(),
+    }
+    let out_tp = split_checked(move u_tp, .MayPark, h.env, tp_opts)?
+    assert !out_tp.frame_plan.needs_frame
+    assert function_calls_sym(out_tp.start, "@qfn_t_pat_pin_in")
+    assert function_calls_sym(out_tp.start, "@qfn_t_pat_pin_out")
+
+    // 3. Recursive SCC with weight > 1 (8 KiB dead StackOnly local) -> <= 256 B EntryShim!
+    let rec_sym = compiler.tsym(0x9600)
+    let rec_id = blood.link.unit_id_symbol(rec_sym)
+    let _ = h.env.may_park_ids.insert(rec_id)
+    let _ = h.env.recursive_may_park_ids.insert(rec_id)
+    let f_rec = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 1,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 5, .Local)],
+        [0, 1],
+        [spk_b(0, [
+            spk_i(.Call { dst: 0, callee: 1, args: [] }),
+            spk_ld(1, 0),
+        ], .Return { value: 1, origin: .None })],
+        [.Init, .Uninit],
+    )
+    let u_rec = spk_unit(
+        m, f_rec, spk_syms("t_pat_rec")?, tr, .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut u_rec, 0, rec_sym)
+    stamp_unit_hash(mut u_rec, 1, h.leaf_sym)
+    let out_rec = split_checked(move u_rec, .MayPark, h.env, default_split_options(h))?
+    assert out_rec.frame_plan.depth_weight >= 3 && out_rec.frame_plan.needs_entry_shim
+    assert out_rec.roles_by_def.get_cloned(0) == .Some(.EntryShim)
+    assert out_rec.roles_by_def.get_cloned(out_rec.step.function.def) == .Some(.Step)
+    assert out_rec.step.function.inline_never
+    // start_uin contains ONLY param slot (8 B) + local_ret (8 B), zero 8 KiB StackOnly slot!
+    assert out_rec.start.function.slots.len() == 2
+    for sl in out_rec.start.function.slots { assert sl.ty != 5 }
+    assert function_calls_sym(out_rec.start, "@qfn_t_pat_bounce")
+
+    // 4. Recursive SCC with weight > STACKLESS_MAX_PINNED_DEPTH (5 MiB) traps HostDepthLimit.
+    let f_huge = spk_fn(
+        0, [], 0, [spk_sl(0, 6, .Local)], [0],
+        [spk_b(0, [spk_i(.Call { dst: 0, callee: 1, args: [] })],
+            .Return { value: 0, origin: .None })],
+        [.Uninit],
+    )
+    let u_huge = spk_unit(
+        m, f_huge, spk_syms("t_pat_huge")?, tr, .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut u_huge, 0, rec_sym)
+    stamp_unit_hash(mut u_huge, 1, h.leaf_sym)
+    let out_huge = split_checked(move u_huge, .MayPark, h.env, default_split_options(h))?
+    assert out_huge.frame_plan.exceeds_pinned_depth
+    assert out_huge.start.function.blocks[0].term is .Trap { kind: .HostDepthLimit, .. }
+}
+
+test "HOF MakeStackFn normalizes owned and scalar ByValue captures with zero LLVM stack scratch" {
+    let h = create_test_rt_env("t_cap")?
+    let m = compiler.empty_module()
+    m.refs = [
+        compiler.tcallee(0x9700), compiler.tcallee(0x9701), compiler.tcallee(0x9702),
+        compiler.tcallee(0x9703), compiler.tcallee(0x9704), compiler.tlayout(0x9710),
+    ]
+    // 0=Unit 1=u64 2=u8 3=buf<u8> 4=VecU8 5=Closure()->u64
+    m.types = [
+        .Unit, compiler.ty_scalar(.U64), compiler.ty_scalar(.U8),
+        .Buf { elem: 2 }, .Struct { def: 5 }, .Closure { params: [], ret: 1 },
+    ]
+    m.structs = [compiler.BirStructDef {
+        def: 5, fields: compiler.fields([("items", 3)]), field_ranges: [.None],
+    }]
+    m.struct_order = [5]
+    let cb_sym = compiler.tsym(0x9702)
+    let _ = h.env.may_park_ids.insert(blood.link.unit_id_symbol(cb_sym))
+    let up = probe_fn_param(1, .Read)
+    let c_cb = spk_cal(2, spk_syms("t_cap_cb")?, [up, probe_fn_param(4, .Read)], 1)
+    c_cb.may_park = true
+    let c_bf = spk_cal(3, spk_syms("t_cap_bf")?, [up, up, up], 0)
+    let c_bc = spk_cal(4, spk_syms("t_cap_bc")?, [up, up, up, up, up, up], 0)
+    let rtn: Vec<compiler.BirName> = [
+        compiler.BirName { def: 3, name: "std.rt.buf_free_sized" },
+        compiler.BirName { def: 4, name: "std.rt.buf_copy_val_aligned" },
+    ]
+    let f = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 1, [spk_sl(0, 1, .ParamValue)],
+        [1, 1, 1, 3, 4, 5, 1],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_u(1, 4), spk_u(2, 16),
+            spk_i(.RtBufFromParts { dst: 3, elem_ty: 2, elem_size: 1, data: 0, len: 1, cap: 2 }),
+            spk_i(.MakeStruct { dst: 4, struct_hash: 5, fields: [3] }),
+            spk_i(.MakeStackFn { dst: 5, code: 2, captures: [
+                .ByValue { reg: 0, convention: .Read },
+                .ByValue { reg: 4, convention: .Read },
+            ] }),
+            spk_i(.CallFn { dst: 6, callee: 5, args: [] }),
+        ], .Return { value: 6, origin: .None })],
+        [.Init],
+    )
+    let own = spk_own(f, [.Init])
+    probe_mark_dead(mut own, 0, 4, 3)
+    probe_mark_dead(mut own, 0, 5, 4)
+    f.counted = .Some(own)
+    let tr = spk_triple()
+    let uin = spk_unit(m, f, spk_syms("t_cap_f")?, tr, .Library, [c_cb, c_bf, c_bc], rtn)?
+    stamp_unit_hash(mut uin, 0, compiler.tsym(0x9700))
+    stamp_unit_hash(mut uin, 2, cb_sym)
+
+    // 3-tuple wrapper fails closed because a CapNode drop-thunk helper was synthesized.
+    let tuple_err = try {
+        let _ = split_may_park_unit(uin.clone(), .MayParkResCb, h.env, default_split_options(h))?
+        false
+    } catch { compiler.BodyGap { reason } => reason.contains("split_may_park_unit_full") }
+    assert tuple_err
+
+    let out = split_checked(move uin, .MayParkResCb, h.env, default_split_options(h))?
+    assert out.helpers.len() == 1
+    assert out.roles_by_def.get_cloned(out.helpers[0].function.def) == .Some(.CapDropThunk)
+    assert function_calls_sym(out.step, "@qfn_t_cap_cpush")
+    assert function_calls_sym(out.step, "@qfn_t_cap_cmark")
+    assert function_calls_sym(out.step, "@qfn_t_cap_cdrain")
+    assert function_calls_sym(out.step, "@qfn_t_cap_cdabort")
+    let units: Vec<compiler.UnitInput> = [out.start, out.step, out.helpers[0].clone()]
+    let ir = probe_shard("t-cap", move units, tr)?
+    assert !ir.contains("%ecap_") && !ir.contains("%ecpv_")
+    assert !ir.contains("%etv_") && !ir.contains("%etc_") && !ir.contains("%scap_")
+    assert !ir.contains("@__blood_stack_cap_head")
+}
+
+test "defer/errdefer Maybe-init owning slot and weight=1 recursive LazyFrame verify cleanly" {
+    let h = create_test_rt_env("t_mb")?
+    let m = compiler.empty_module()
+    m.refs = [
+        compiler.tcallee(0x9800), compiler.tcallee(0x9801),
+        compiler.tcallee(0x9802), compiler.tcallee(0x9803), compiler.tlayout(0x9810),
+    ]
+    // 0=Unit 1=u64 2=Bool 3=u8 4=buf<u8> 5=VecU8
+    m.types = [
+        .Unit, compiler.ty_scalar(.U64), .Bool, compiler.ty_scalar(.U8),
+        .Buf { elem: 3 }, .Struct { def: 4 },
+    ]
+    m.structs = [compiler.BirStructDef {
+        def: 4, fields: compiler.fields([("items", 4)]), field_ranges: [.None],
+    }]
+    m.struct_order = [4]
+    let up = probe_fn_param(1, .Read)
+    let c_bf = spk_cal(2, spk_syms("t_mb_bf")?, [up, up, up], 0)
+    let c_bc = spk_cal(3, spk_syms("t_mb_bc")?, [up, up, up, up, up, up], 0)
+    let rtn: Vec<compiler.BirName> = [
+        compiler.BirName { def: 2, name: "std.rt.buf_free_sized" },
+        compiler.BirName { def: 3, name: "std.rt.buf_copy_val_aligned" },
+    ]
+    // if cond { v = Vec(ptr) }; park(); if cond { drop(v); Interrupt } else { drop(v); Return () }
+    let f = spk_fn(
+        0, [spk_pm(0, 2, .Read), spk_pm(1, 1, .Read)], 0,
+        [spk_sl(0, 2, .ParamValue), spk_sl(1, 1, .ParamValue), spk_sl(2, 5, .Local)],
+        [2, 1, 1, 1, 4, 5, 0, 2, 0],
+        [
+            spk_b(0, [spk_ld(0, 0)], probe_branch(0, 1, 2)),
+            spk_b(1, [
+                spk_ld(1, 1), spk_u(2, 4), spk_u(3, 16),
+                spk_i(.RtBufFromParts {
+                    dst: 4, elem_ty: 3, elem_size: 1, data: 1, len: 2, cap: 3,
+                }),
+                spk_i(.MakeStruct { dst: 5, struct_hash: 4, fields: [4] }),
+                spk_fill(spk_r(2), 5, .Consume { reg: 5 }),
+            ], .Jump { target: 2 }),
+            spk_b(2, [
+                spk_i(.Call { dst: 6, callee: 1, args: [] }),
+                spk_ld(7, 0),
+            ], probe_branch(7, 3, 4)),
+            spk_b(3, [probe_drop_slot(2)], .Interrupt { origin: .None }),
+            spk_b(4, [probe_drop_slot(2), spk_i(.Const { dst: 8, value: .Unit })],
+                .Return { value: 8, origin: .None }),
+        ],
+        [.Init, .Init, .Maybe],
+    )
+    let own = spk_own(f, [.Init, .Init, .Maybe])
+    own.slots[2].needs_zero = true
+    own.blocks[0].entry = [.Init, .Init, .Uninit]
+    own.blocks[1].entry = [.Init, .Init, .Uninit]
+    probe_mark_dead(mut own, 1, 4, 4)
+    probe_mark_dead(mut own, 1, 5, 5)
+    own.blocks[1].insts[5].changes = [probe_slot_change(2, .Init)]
+    own.blocks[3].insts[0].changes = [probe_slot_change(2, .Uninit)]
+    own.blocks[4].insts[0].changes = [probe_slot_change(2, .Uninit)]
+    f.counted = .Some(own)
+    let tr = spk_triple()
+    let uin = spk_unit(
+        m, f, spk_syms("t_mb_f")?, tr, .Program,
+        [suspend_leaf_callee(h, 1)?, c_bf, c_bc], rtn,
+    )?
+    stamp_unit_hash(mut uin, 1, h.leaf_sym)
+    let out = split_checked(move uin, .MayPark, h.env, default_split_options(h))?
+    let _ = probe_shard("t-mb", [out.start, out.step], tr)?
+
+    // weight == 1 recursive LazyFrame stays LazyFrame (not EntryShim) and calls task_bounce_now.
+    let rsym = compiler.tsym(0x9805)
+    let rid = blood.link.unit_id_symbol(rsym)
+    let _ = h.env.may_park_ids.insert(rid)
+    let _ = h.env.recursive_may_park_ids.insert(rid)
+    let u_r1 = build_loop_park_unit(h, "t_mb_r1")?
+    u_r1.sym_hashes[0] = (0u32, rsym)
+    let out_r1 = split_checked(move u_r1, .MayPark, h.env, default_split_options(h))?
+    assert out_r1.frame_plan.depth_weight == 1 && !out_r1.frame_plan.needs_entry_shim
+    assert !out_r1.cert.is_eager && out_r1.roles_by_def.get_cloned(0) == .Some(.Start)
+    assert function_calls_sym(out_r1.start, "@qfn_t_mb_bounce")
+}
+
+test "task-packet ByValScalar zero ecap, loop ByPtr CapNode, live linear, huge sret, mixed Uninit" {
+    let h = create_test_rt_env("tp")?
+    let m = build_vec_str_module(0xB700)
+    // 10=Closure()->() (task packet!), 11=Lin, 12=[u64; 1024] (8 KiB), 13=Conn{buf:VecU8,fd:u64}
+    m.refs.push(compiler.tlayout(0xB720))
+    m.refs.push(compiler.tlayout(0xB721))
+    m.types.push(.Closure { params: [], ret: 0 })
+    m.types.push(.Struct { def: 10 })
+    m.types.push(.Array { elem: 1, len: 1024 })
+    m.types.push(.Struct { def: 11 })
+    m.structs.push(compiler.BirStructDef {
+        def: 10, fields: compiler.fields([("id", 1)]), field_ranges: [.None], linear: true,
+    })
+    m.structs.push(compiler.BirStructDef {
+        def: 11, fields: compiler.fields([("buf", 6), ("fd", 1)]), field_ranges: [.None, .None],
+    })
+    m.struct_order.push(10)
+    m.struct_order.push(11)
+    let (rt_cals, rtn) = build_vec_str_rt("tp")?
+    let tr = spk_triple()
+    let pk_sym = compiler.tsym(0xB702)
+    let bp_sym = compiler.tsym(0xB707)
+    let _ = h.env.may_park_ids.insert(blood.link.unit_id_symbol(pk_sym))
+    let _ = h.env.may_park_ids.insert(blood.link.unit_id_symbol(bp_sym))
+    let c_pk = spk_cal(2, spk_syms("tp_pk")?, [probe_fn_param(1, .Read)], 0)
+    c_pk.may_park = true
+    let c_bp = spk_cal(9, spk_syms("tp_bp")?, [probe_fn_param(6, .Read)], 0)
+    c_bp.may_park = true
+    let cals: Vec<compiler.UnitCallee> = [suspend_leaf_callee(h, 1)?, c_pk, c_bp]
+    for c in rt_cals { cals.push(c.clone()) }
+
+    // 1. Task-packet () -> () with ByValScalar u64 capture emits ZERO %ecap_!
+    let f_pk = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 0, [spk_sl(0, 1, .ParamValue)], [1, 10, 0],
+        [spk_b(0, [
+            spk_ld(0, 0),
+            spk_i(.MakeStackFn { dst: 1, code: 2, captures: [
+                .ByValue { reg: 0, convention: .Read },
+            ] }),
+            spk_i(.CallFn { dst: 2, callee: 1, args: [] }),
+        ], .Return { value: 2, origin: .None })],
+        [.Init],
+    )
+    let u_pk = spk_unit(m, f_pk, spk_syms("tp_f")?, tr, .Program, cals.clone(), rtn.clone())?
+    stamp_unit_hash(mut u_pk, 2, pk_sym)
+    let out_pk = split_checked(move u_pk, .MayParkResCb, h.env, default_split_options(h))?
+    let pk_ir = probe_shard("tp-pk", [out_pk.start, out_pk.step], tr)?
+    assert !pk_ir.contains("%ecap_") && !pk_ir.contains("%ecpv_")
+    assert !pk_ir.contains("%etv_") && !pk_ir.contains("%etc_") && !pk_ir.contains("%scap_")
+
+    // 2. Task-packet inside a loop with ByPtr non-owning (borrowed VecU8) ByValue capture uses
+    // per-iteration CapNode (frame_cap_push), never aliasing one StackFnCapVal slot!
+    let f_lp = spk_fn(
+        0, [spk_pm(0, 6, .Read), spk_pm(1, 1, .Read)], 0,
+        [spk_sl(0, 6, .ParamBorrow), spk_sl(1, 1, .ParamValue), spk_sl(2, 1, .Local)],
+        [1, 1, 1, 7, 6, 10, 0, 1, 1, 1, 0],
+        [
+            spk_b(0, [spk_u(0, 0), spk_st(2, 0)], .Jump { target: 1 }),
+            spk_b(1, [spk_ld(1, 2), spk_ld(2, 1), spk_bin(3, .Lt, 1, 2)], probe_branch(3, 2, 3)),
+            spk_b(2, [
+                spk_rd(4, 0),
+                spk_i(.MakeStackFn { dst: 5, code: 9, captures: [
+                    .ByValue { reg: 4, convention: .Read },
+                ] }),
+                spk_i(.CallFn { dst: 6, callee: 5, args: [] }),
+                spk_ld(7, 2), spk_u(8, 1), spk_bin(9, .IntAddWrap, 7, 8), spk_st(2, 9),
+            ], .Jump { target: 1 }),
+            spk_b(3, [spk_i(.Const { dst: 10, value: .Unit })],
+                .Return { value: 10, origin: .None }),
+        ],
+        [.Init, .Init, .Init],
+    )
+    let olp = spk_own(f_lp, [.Init, .Init, .Init])
+    olp.slots[0].borrowed = true
+    olp.regs[4].borrowed = true
+    olp.blocks[0].entry = [.Init, .Init, .Uninit]
+    olp.blocks[0].insts[1].changes = [probe_slot_change(2, .Init)]
+    f_lp.counted = .Some(olp)
+    let u_lp = spk_unit(m, f_lp, spk_syms("tp_lp")?, tr, .Program, cals.clone(), rtn.clone())?
+    stamp_unit_hash(mut u_lp, 9, bp_sym)
+    h.env.param_escape_by_id.insert(blood.link.unit_id_symbol(bp_sym), [.NoEscape])
+    h.env.param_addr_escape_by_id.insert(blood.link.unit_id_symbol(bp_sym), [.NoEscape])
+    let out_lp = split_checked(move u_lp, .MayParkResCb, h.env, default_split_options(h))?
+    assert function_calls_sym(out_lp.step, "@qfn_tp_cpush")
+    assert out_lp.frame_plan.scope_cap_offset(SYNTHETIC_FALLBACK_SCOPE_SLOT) is .None
+    assert out_lp.frame_plan.scope_cap_offset(SYNTHETIC_SYNC_CAP_BASE) is .Some
+
+    // 3. Live linear ByValue capture (not in dead_uses) is rejected fail-closed.
+    let c_ln = spk_cal(2, spk_syms("tp_ln")?, [probe_fn_param(11, .Read)], 0)
+    c_ln.may_park = true
+    let f_ln = spk_fn(
+        0, [spk_pm(0, 11, .Move)], 1, [spk_sl(0, 11, .ParamSink)], [11, 10, 1, 0],
+        [spk_b(0, [
+            probe_take_slot(0, 0),
+            spk_i(.MakeStackFn { dst: 1, code: 2, captures: [
+                .ByValue { reg: 0, convention: .Read },
+            ] }),
+            spk_i(.ExtractField { dst: 2, base_ty: 11, base: 0, field_idx: 0 }),
+            spk_i(.CallFn { dst: 3, callee: 1, args: [] }),
+        ], .Return { value: 2, origin: .None })],
+        [.Init],
+    )
+    let oln = spk_own(f_ln, [.Init])
+    oln.blocks[0].insts[0].changes = [probe_slot_change(0, .Uninit)]
+    f_ln.counted = .Some(oln)
+    let u_ln = spk_unit(m, f_ln, spk_syms("tp_lnf")?, tr, .Program, [c_ln], [])?
+    stamp_unit_hash(mut u_ln, 2, pk_sym)
+    let ln_msg = try {
+        let _ = split_may_park_unit_full(move u_ln, .MayParkResCb, h.env, default_split_options(h))?
+        "OK"
+    } catch { compiler.BodyGap { reason } => reason }
+    if !ln_msg.contains("live linear") {
+        let _ = dbg("expected live linear, got: $ln_msg")
+        assert false
+    }
+
+    // 4. Recursive weight > 1 EntryShim with > 256 B sret return fails closed.
+    let rsym = compiler.tsym(0xB700)
+    let rid = blood.link.unit_id_symbol(rsym)
+    let _ = h.env.may_park_ids.insert(rid)
+    let _ = h.env.recursive_may_park_ids.insert(rid)
+    let f_sr = spk_fn(
+        0, [], 12, [spk_sl(0, 12, .Local)], [0, 1, 12],
+        [spk_b(0, [
+            spk_i(.Call { dst: 0, callee: 1, args: [] }),
+            spk_u(1, 0),
+            spk_i(.MakeArrayRepeat { dst: 2, elem_ty: 1, len: 1024, elem: 1 }),
+        ], .Return { value: 2, origin: .None })],
+        [.Uninit],
+    )
+    let u_sr = spk_unit(
+        m, f_sr, spk_syms("tp_sr")?, tr, .Program, [suspend_leaf_callee(h, 1)?], [],
+    )?
+    stamp_unit_hash(mut u_sr, 0, rsym)
+    stamp_unit_hash(mut u_sr, 1, h.leaf_sym)
+    let sr_err = try {
+        let _ = split_may_park_unit_full(move u_sr, .MayPark, h.env, default_split_options(h))?
+        false
+    } catch { compiler.BodyGap { reason } => reason.contains("sret return > 256 B") }
+    assert sr_err
+
+    // 5. Mixed owning struct Conn { buf, fd }: after projected take c.buf (SlotState.Uninit),
+    // compute_site_field_init marks c .Uninit (not .InitOwned) and c.fd stays valid across park.
+    let p_buf = compiler.BirPlace {
+        root: 0, projections: [.Field { field_idx: 0, field_ty: 6 }],
+    }
+    let p_fd = compiler.BirPlace {
+        root: 0, projections: [.Field { field_idx: 1, field_ty: 1 }],
+    }
+    let f_cn = spk_fn(
+        0, [spk_pm(0, 13, .Move)], 1,
+        [spk_sl(0, 13, .ParamSink), spk_sl(1, 6, .Local)],
+        [6, 0, 1],
+        [spk_b(0, [
+            spk_io(.LoadPlace { dst: 0, place: p_buf.clone() },
+                .Take { dst: 0, access: .Root { at: p_buf } }),
+            spk_fill(spk_r(1), 0, .Consume { reg: 0 }),
+            probe_drop_slot(1),
+            spk_i(.Call { dst: 1, callee: 1, args: [] }),
+            spk_ldp(2, p_fd),
+        ], .Return { value: 2, origin: .None })],
+        [.Init, .Uninit],
+    )
+    let ocn = spk_own(f_cn, [.Init, .Uninit])
+    ocn.blocks[0].insts[0].changes = [probe_slot_change(0, .Uninit)]
+    probe_mark_dead(mut ocn, 0, 1, 0)
+    ocn.blocks[0].insts[1].changes = [probe_slot_change(1, .Init)]
+    ocn.blocks[0].insts[2].changes = [probe_slot_change(1, .Uninit)]
+    f_cn.counted = .Some(ocn)
+    let u_cn = spk_unit(m, f_cn, spk_syms("tp_cn")?, tr, .Library, cals, rtn)?
+    stamp_unit_hash(mut u_cn, 0, compiler.tsym(0xB799))
+    stamp_unit_hash(mut u_cn, 1, h.leaf_sym)
+    let out_cn = split_checked(move u_cn, .MayPark, h.env, default_split_options(h))?
+    if out_cn.frame_plan.slot_field(0) is .Some(cfi) {
+        assert out_cn.cert.sites[0].field_init[cfi.to_u64()] is .Uninit | .Zeroed
+    }
+}

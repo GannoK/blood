@@ -1,0 +1,220 @@
+/// Origin-keyed nominal pin-affinity side table and transitive `ThreadPinned` fixpoint.
+///
+/// Kept off `NominalLayout` so `NominalLayout.Struct` and `NominalLayout.Enum` wire bytes,
+/// K2 `UnitAbi.callback_results` (`CACHE_FORMAT`), and pure Class 1 Release/shard/stage stamps
+/// remain bit-identical while covering both structs and enums (such as `std.rt.ThreadPtr`).
+namespace blood.link
+
+/// Builds the sparse `LayoutId -> pin_affinity` side table for `nominals` directly from the
+/// `NominalOrigin` stored in `sigs` (keyed by `def_rows`), never from string labels.
+///
+/// Covers both `SigNode.Struct` and `SigNode.Enum` (including recursive-group enums and
+/// `std.rt.ThreadPtr`). Synthetic callback/failure result enums have no `def_rows` entry and stay
+/// `Structural` (their payload fields are still scanned transitively). Missing `Struct` rows,
+/// out-of-range row indices, and non-nominal `SigNode` rows fail closed to `ThreadPinned`.
+/// Only non-`Structural` entries are inserted so `Structural` is the absent default.
+pub fn nominal_pin_affinity_map(
+    nominals: Map<LayoutId, NominalLayout>,
+    sigs: blood.Sigs,
+    def_rows: Map<blood.Hash, u32>,
+) -> Map<LayoutId, u8> {
+    let out = Map.new<LayoutId, u8>()
+    let n = nominals.len()
+    if n == 0 { return out }
+    let keys = nominals.keys_view()
+    let vals = nominals.values_view()
+    let sig_len = sigs.sig_count()
+    let def_len = sigs.defs.len()
+    for i in 0..n {
+        let lh = keys[i]
+        let tag: u8 = match def_rows.lookup(layout_id_hash(lh)) {
+            .Some(row) => {
+                let ru = row.to_u64()
+                if ru >= sig_len || ru >= def_len {
+                    blood.own.PIN_AFFINITY_THREAD_PINNED
+                } else {
+                    match sigs.sig_view(ru).node {
+                        blood.SigNode.Struct { origin, .. }
+                        | blood.SigNode.Enum { origin, .. } =>
+                            blood.own.nominal_pin_affinity_byte(origin)
+                        _ => blood.own.PIN_AFFINITY_THREAD_PINNED
+                    }
+                }
+            }
+            .None => match vals[i] {
+                NominalLayout.Enum { .. } => blood.own.PIN_AFFINITY_STRUCTURAL
+                NominalLayout.Struct { .. } => blood.own.PIN_AFFINITY_THREAD_PINNED
+            }
+        }
+        if tag != blood.own.PIN_AFFINITY_STRUCTURAL {
+            out.insert(lh, tag)
+        }
+    }
+    out
+}
+
+/// Whether `ty` in a `TaskPinned` nominal is a direct `std.Pinned` (`STD_PINNED_ORIGIN`) marker.
+priv fn is_direct_std_pinned_marker(
+    ty: u32,
+    types: [compiler.BirTypeNode],
+    defs: [LayoutId],
+    nominals: Map<LayoutId, NominalLayout>,
+    pin_affinity: Map<LayoutId, u8>,
+) -> bool {
+    let tu = ty.to_u64()
+    if tu >= types.len() { return false }
+    let compiler.BirTypeNode.Struct { def } = types[tu] else { return false }
+    let du = def.to_u64()
+    if du >= defs.len() { return false }
+    let target = defs[du]
+    if !(nominals.get_view(target) is .Some(NominalLayout.Struct { .. })) { return false }
+    pin_affinity.get_cloned(target) == .Some(blood.own.PIN_AFFINITY_STD_MARKER)
+}
+
+/// Walks local `BirTypeNode`s seeded in `work`, pushing reverse `(child, owner_idx)` edges for
+/// referenced nominals and returning `true` (fail-closed `ThreadPinned`) on any missing target or
+/// out-of-range index.
+priv fn scan_local_thread_pinned(
+    owner_idx: u32,
+    gen: u64,
+    types: [compiler.BirTypeNode],
+    defs: [LayoutId],
+    nominals: Map<LayoutId, NominalLayout>,
+    mut work: Vec<u32>,
+    mut seen: Vec<u64>,
+    mut pairs: Vec<(u32, u32)>,
+) -> bool {
+    if work.len() == 0 { return false }
+    nom_ensure_seen(mut seen, types.len())
+    loop {
+        let t = work.pop() ?? break false
+        let tu = t.to_u64()
+        if tu >= types.len() { break true }
+        if seen[tu] == gen { continue }
+        seen[tu] = gen
+        match types[tu] {
+            compiler.BirTypeNode.Bool | compiler.BirTypeNode.Unit
+            | compiler.BirTypeNode.Scalar | compiler.BirTypeNode.Simd
+            | compiler.BirTypeNode.Str => ()
+            // Closure environments are erased from `BirTypeNode.Fn` and `Closure`; downstream
+            // stackless liveness/pinning MUST inspect `MakeFn` and `MakeStackFn` captures directly
+            // for `ThreadPinned` values held across a suspend site.
+            compiler.BirTypeNode.Fn | compiler.BirTypeNode.Closure => ()
+            compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.View { elem }
+            | compiler.BirTypeNode.Mut { elem } | compiler.BirTypeNode.Buf { elem }
+            | compiler.BirTypeNode.Array { elem, .. }
+            | compiler.BirTypeNode.RuntimeCell { elem, .. } => work.push(elem)
+            compiler.BirTypeNode.Tuple { items } => {
+                for it in items { work.push(it) }
+            }
+            compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => {
+                let du = def.to_u64()
+                if du >= defs.len() { break true }
+                match nominals.index_of_opt(defs[du]) {
+                    .Some(ci) => {
+                        let ci32 = ci.to_u32()
+                        if ci32 != owner_idx { pairs.push((ci32, owner_idx)) }
+                    }
+                    .None => break true
+                }
+            }
+        }
+    }
+}
+
+/// Computes the transitive fixpoint of `ThreadPinned` nominal `LayoutId`s in `O(V + E)` across
+/// `Struct`, `Enum`, recursive `group`, `Tuple`, `Array`, `View`, `Mut`, `Slice`, `Buf`, and
+/// `RuntimeCell`, seeded by the origin-derived `pin_affinity` side table
+/// ([[nominal_pin_affinity_map]]).
+///
+/// Both `Struct` and `Enum` rows read `pin_affinity` (so `std.rt.ThreadPtr` and any wrapping
+/// aggregate or recursive group become `ThreadPinned`). For a `TaskPinned` nominal, skips only its
+/// direct `STD_PINNED_ORIGIN` marker field and still recurses into every other field (so
+/// `Task<objc.Id, E>` and `Scoped<std.perf.Span>` are `ThreadPinned`). Fails closed on missing
+/// layouts, out-of-range indices, or unknown affinity tags.
+pub fn nominal_thread_pinned_set(
+    nominals: Map<LayoutId, NominalLayout>,
+    pin_affinity: Map<LayoutId, u8>,
+) -> Set<LayoutId> {
+    let n = nominals.len()
+    if n == 0 { return Set.new<LayoutId>() }
+    let keys = nominals.keys_view()
+    let vals = nominals.values_view()
+    let pairs: Vec<(u32, u32)> = []
+    let work: Vec<u32> = []
+    let seen: Vec<u64> = []
+    let pinned: Vec<bool> = Vec.filled(n, false)
+    let queue: Vec<u32> = []
+    for i in 0..n {
+        let ui = i.to_u32()
+        let tag = pin_affinity.get_cloned(keys[i]) ?? blood.own.PIN_AFFINITY_STRUCTURAL
+        let aff = blood.own.PinAffinity.from_u8(tag)
+        work.clear()
+        let hit = if aff is .ThreadPinned {
+            true
+        } else {
+            let skip_marker = aff is .TaskPinned
+            match vals[i] {
+                NominalLayout.Struct { fields, types, defs, .. } => {
+                    let tv = types.view_of()
+                    let dv = defs.view_of()
+                    for f in fields {
+                        if skip_marker
+                            && is_direct_std_pinned_marker(f.ty, tv, dv, nominals, pin_affinity)
+                        {
+                            continue
+                        }
+                        work.push(f.ty)
+                    }
+                    scan_local_thread_pinned(
+                        ui, i + 1, tv, dv, nominals, mut work, mut seen, mut pairs,
+                    )
+                }
+                NominalLayout.Enum { variants, group, types, defs, .. } => {
+                    let bad_group = for g in group {
+                        match nominals.index_of_opt(g) {
+                            .Some(gi) => {
+                                let gi32 = gi.to_u32()
+                                if gi32 != ui { pairs.push((gi32, ui)) }
+                            }
+                            .None => break true
+                        }
+                    } else { false }
+                    if bad_group {
+                        true
+                    } else {
+                        let tv = types.view_of()
+                        let dv = defs.view_of()
+                        for v in variants {
+                            for f in v.fields {
+                                if skip_marker && is_direct_std_pinned_marker(
+                                    f.ty, tv, dv, nominals, pin_affinity,
+                                ) {
+                                    continue
+                                }
+                                work.push(f.ty)
+                            }
+                        }
+                        scan_local_thread_pinned(
+                            ui, i + 1, tv, dv, nominals, mut work, mut seen, mut pairs,
+                        )
+                    }
+                }
+            }
+        }
+        if hit {
+            pinned[i] = true
+            queue.push(ui)
+        }
+    }
+    if queue.len() > 0 && pairs.len() > 0 {
+        let rev = cone_build_csr(n, pairs.view_of())
+        let no_wit: Vec<u32> = []
+        let _ = cone_propagate_fifo(rev, mut pinned, mut queue, mut no_wit, false)
+    }
+    let out = Set.new<LayoutId>()
+    for i in 0..n {
+        if pinned[i] { let _ = out.insert(keys[i]) }
+    }
+    out
+}

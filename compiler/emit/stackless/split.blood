@@ -1,0 +1,999 @@
+/// Phase 2 post-`VerifiedUnit` BIR-to-BIR stackless splitter: public contracts,
+/// `LazyFrame` and `EagerFrame` `start_uin` lowering (including the `<= 256 B` recursive-SCC
+/// pre-entry shim for `depth_weight > 1`), tail-park elision rules (a)-(g), and dynamic
+/// `TLS_PIN_DEPTH` brackets.
+namespace blood.emit
+
+/// Exact `std.rt.RtTls` byte offsets (512 B = 64 x `u64`, `std/rt/mem.blood`).
+pub const STACKLESS_TLS_CONT_STATE: u64 = 288
+pub const STACKLESS_TLS_CONT_FRAME: u64 = 384
+pub const STACKLESS_TLS_CONT_LEAF: u64 = 392
+pub const STACKLESS_TLS_CONT_CHILD: u64 = 400
+pub const STACKLESS_TLS_PIN_DEPTH: u64 = 408
+pub const STACKLESS_TLS_CALL_DEPTH: u64 = 440
+
+/// `TLS_CONT_STATE` return tags.
+pub const STACKLESS_CONT_RUNNING: u64 = 0
+pub const STACKLESS_CONT_INTERRUPTED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+pub const STACKLESS_CONT_PARKING: u64 = 0xFFFF_FFFF_FFFF_FFFE
+
+/// Low 32-bit mask for reading `TLS_CALL_DEPTH` (`[32..39]` `ready_budget`, `[40..47]`
+/// `park_reason`, `[48..57]` handshake). Never rewrite `TLS_CALL_DEPTH` through this mask.
+pub const STACKLESS_CALL_DEPTH_LOW_MASK: u64 = 0xFFFF_FFFF
+
+/// Synthetic scope-slot sentinel for fallback non-owning `CapNode` capture normalization.
+priv const SYNTHETIC_FALLBACK_SCOPE_SLOT: u32 = 0xFFFF_FFFE
+
+/// Cold-predicted branch weights (1 ppm taken) for park, bounce, and interrupt edges.
+priv const COLD_PARK_WEIGHTS: compiler.BirBranchWeights =
+    compiler.BirBranchWeights { then_ppm: 1, else_ppm: 999_999 }
+
+/// Explicit, non-serialized physical role of an emitted unit (never inferred from symbol suffix).
+@derive(Copy, Eq)
+pub enum PhysicalRole {
+    Sync,
+    Start,
+    Step,
+    EntryShim,
+    CapDropThunk,
+}
+
+/// Optional caller-supplied context for [[split_may_park_unit]] and [[split_may_park_unit_full]].
+pub struct SplitOptions {
+    pub liveness: LivenessContext = LivenessContext {},
+    pub layout: FrameLayoutOptions = FrameLayoutOptions {},
+    pub rt_fn_syms: Map<blood.link.UnitId, compiler.UnitFnSyms> = Map.new(),
+    pub step_syms: Option<compiler.UnitFnSyms> = .None,
+    pub verify: bool = true,
+}
+
+/// Complete output of [[split_may_park_unit_full]], including synthesized `CapNode` drop thunks
+/// and explicit non-serialized `PhysicalRole` maps keyed by `def` and `unit_name`.
+pub struct SplitOutput {
+    pub start: compiler.UnitInput,
+    pub step: compiler.UnitInput,
+    pub helpers: Vec<compiler.UnitInput>,
+    pub roles_by_def: Map<u32, PhysicalRole>,
+    pub roles_by_unit_name: Map<str, PhysicalRole>,
+    pub frame_plan: FramePlan,
+    pub cert: SplitCert,
+}
+
+/// Result of [[lower_unit_stackless]]: Class 1 `Sync` units pass through bit-for-bit unchanged.
+pub enum LoweredUnit {
+    Unchanged { unit: compiler.UnitInput },
+    Split { output: SplitOutput },
+}
+
+/// Derives a collision-free, `$`-free `UnitFnSyms` bundle for `step_uin` sharing `base.blame_sym`.
+pub fn derive_step_fn_syms(
+    base: compiler.UnitFnSyms,
+) -> compiler.UnitFnSyms fails { compiler.BodyGap } {
+    derive_hashed_helper_syms("step", base.unit_name, base.blame_sym)?
+}
+
+priv fn derive_hashed_helper_syms(
+    tag: str, seed: str, blame_sym: compiler.UnitSym,
+) -> compiler.UnitFnSyms fails { compiler.BodyGap } {
+    let sh = compiler.symbol_hash(compiler.private_symbol("stackless_$tag", seed))
+    let hex = compiler.symbol_hex(sh, 64)
+    let unit_name = "fn_${tag}_${hex}"
+    if !compiler.unit_name_ok(unit_name) {
+        fail compiler.BodyGap { reason: "invalid derived stackless unit_name: $unit_name" }
+    }
+    compiler.UnitFnSyms {
+        fn_sym: compiler.unit_sym("@qfn_${tag}_${hex}")?,
+        unit_name,
+        closure_thunk_sym: compiler.unit_sym("@qfnthunk_${tag}_${hex}")?,
+        closure_dispose_sym: compiler.unit_sym("@__blood_fn_dispose_${tag}_${hex}")?,
+        cbenc_sym: compiler.unit_sym("@__blood_cbenc_${tag}_${hex}")?,
+        blame_sym: blame_sym.clone(),
+        fail_exit_sym: .None,
+    }
+}
+
+priv fn validate_clean_step_syms(syms: compiler.UnitFnSyms) fails { compiler.BodyGap } {
+    let fn_raw = compiler.unit_sym_text(syms.fn_sym)
+    let th_raw = compiler.unit_sym_text(syms.closure_thunk_sym)
+    if !compiler.unit_name_ok(syms.unit_name) || syms.unit_name.contains(r"$") {
+        fail compiler.BodyGap { reason: r"step unit_name contains '$' or is invalid" }
+    }
+    if fn_raw.contains(r"$$") || th_raw.contains(r"$$") {
+        fail compiler.BodyGap { reason: r"step symbol must not contain literal '$$'" }
+    }
+}
+
+/// Returns true iff `mode` supports recoverable `_longjmp` unwind (`init_mask` + abort arm).
+@inline
+pub fn runtime_mode_recoverable_unwind(mode: compiler.RtMode) -> bool {
+    mode is .Library | .HostExport | .Shared
+}
+
+/// Reconstructs a `StacklessPlan` from `env` and `uin`'s target / `rt_mode`.
+pub fn stackless_plan_from_env(
+    uin: compiler.UnitInput, env: blood.link.DirectEmitEnv,
+) -> StacklessPlan {
+    let pw: compiler.PtrWidth = match compiler.target_from_triple(uin.target) {
+        .Some(lt) => compiler.target_ptr_width(lt)
+        .None => if uin.target.starts_with("wasm32") { .B32 } else { .B64 }
+    }
+    StacklessPlan {
+        target: uin.target.clone(), ptr_width: pw,
+        recoverable_unwind: runtime_mode_recoverable_unwind(uin.rt_mode),
+        cap_mask: env.cap_mask, stackless_rt: env.stackless_rt.clone(),
+        may_park_ids: env.may_park_ids.clone(), res_cb_ids: env.res_cb_ids.clone(),
+        recursive_may_park_ids: env.recursive_may_park_ids.clone(),
+        addr_taken_hof_ids: env.addr_taken_hof_ids.clone(),
+        direct_only_may_park_ids: env.direct_only_may_park_ids.clone(),
+        may_park_fn_sigs: env.may_park_fn_sigs.clone(), ffi_cb_ids: env.ffi_cb_ids.clone(),
+        param_escape_by_id: env.param_escape_by_id.clone(),
+        param_addr_escape_by_id: env.param_addr_escape_by_id.clone(),
+        thread_pinned_layouts: env.thread_pinned_layouts.clone(),
+        plan_digest_by_id: env.plan_digest_by_id.clone(),
+    }
+}
+
+priv fn build_unit_liveness_context(
+    uin: compiler.UnitInput, m: compiler.BirModule, plan: StacklessPlan, base: LivenessContext,
+) -> LivenessContext {
+    let ctx = base.clone()
+    if ctx.refs.len() == 0 {
+        ctx.refs = derive_module_refs(m)
+        for (def, sym) in uin.sym_hashes {
+            if def.to_u64() < ctx.refs.len() {
+                ctx.refs[def.to_u64()] = .Some(.Unit { id: blood.link.unit_id_symbol(sym) })
+            }
+        }
+    }
+    if ctx.self_id is .None {
+        ctx.self_id = resolve_ref_unit_id(ctx.refs.view_of(), uin.function.def)
+    }
+    if ctx.target is .None { ctx.target = compiler.target_from_triple(uin.target) }
+    if ctx.is_task_packet_entry is .None
+        && !(uin.function.fork_role is .Worker)
+        && ctx.self_id is .Some(sid)
+        && plan.direct_only_may_park_ids.contains(sid)
+    {
+        ctx.is_task_packet_entry = .Some(false)
+    }
+    ctx
+}
+
+/// Defense-in-depth enforcement of tail-park elision rules (a)-(g), especially rule (g) forbidding
+/// tail-elision of `std.rt.task_suspend_now`, plus keeping `ParamInout` slots live across parks
+/// before later writes (`park(); x = 42`).
+priv fn enforce_split_liveness_guards(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    refs: [Option<blood.link.DefRef>], plan: StacklessPlan, mut live: SuspendLiveness,
+) {
+    let wired: Vec<u32> = []
+    for si in 0..live.sites.len() {
+        if live.sites[si].is_pinned() {
+            live.sites[si].tail_elide_candidate = false
+            continue
+        }
+        for s in 0..f.slots.len() {
+            if f.slots[s].kind is .ParamInout && live.slot_used[s] {
+                push_unique_u32(mut live.sites[si].live_slots, s.to_u32())
+            }
+        }
+        if !live.sites[si].tail_elide_candidate { continue }
+        let st = live.sites[si]
+        let blk = f.blocks[st.bb_idx.to_u64()]
+        let ok = match blk.insts[st.inst_idx.to_u64()].op {
+            .Call { callee, dst, .. } => {
+                collect_wired_targets(build_wired_index(f), callee, mut wired)
+                let hits_leaf = for tr in wired {
+                    if resolve_ref_unit_id(refs, tr) is .Some(cid)
+                        && is_suspend_leaf_unit(cid, plan)
+                    { break true }
+                } else { false }
+                let ret_ok = blk.term is .Return { value, .. } && value == dst
+                    && st.ret_ty == f.return_type
+                    && compiler.ret_abi_matches(
+                        m, compiler.return_abi(m, mut memo, st.ret_ty),
+                        compiler.return_abi(m, mut memo, f.return_type),
+                    )
+                !hits_leaf && !st.is_suspend_leaf && !st.is_indirect && ret_ok
+                    && !(f.fork_role is .Worker) && live.scopes.len() == 0
+                    && live.stack_fns.len() == 0 && st.staged_args.len() == 0
+                    && st.lent_dead_regs.len() == 0 && !st.has_unused_def
+            }
+            _ => false
+        }
+        if !ok { live.sites[si].tail_elide_candidate = false }
+    }
+}
+
+priv fn create_initial_cert(
+    m: compiler.BirModule, memo: compiler.AbiMemo, tbl: SharedUnitTables,
+    orig: compiler.BirFunction, plan: FramePlan, live: SuspendLiveness,
+    site_states: [Vec<compiler.SlotState>], is_eager: bool, fork_phases: [ForkPhaseCert],
+) -> SplitCert {
+    let sites: Vec<SuspendSiteCert> = []
+    for si in 0..live.sites.len() {
+        let st = live.sites[si]
+        if st.is_pinned() { continue }
+        let sp = plan.sites[si]
+        let finit = compute_site_field_init(
+            m, memo, orig, plan, st, sp, site_states[si].view_of(), is_eager,
+        )
+        sites.push(SuspendSiteCert {
+            state_id: st.state_id, orig_bb: st.bb_id, orig_ii: st.inst_idx,
+            callee_ret_ty: st.ret_ty, ret_off: sp.ret_off,
+            live_regs: st.live_regs.clone(), live_slots: st.live_slots.clone(),
+            field_init: finit, active_loans: st.active_loans.clone(),
+            fork_phase: fork_phases[si], is_tail_elided: sp.tail_elide_eligible,
+        })
+    }
+    SplitCert {
+        is_eager, frame_struct_def: tbl.frame_def, frame_ptr_slot: .None,
+        frame_size: plan.frame_size, frame_align: plan.frame_align,
+        recoverable_unwind: plan.recoverable_unwind, abort_bb: .None, sites,
+    }
+}
+
+priv fn suspend_site_moves_whole_slot(
+    orig: compiler.BirFunction, st: SuspendSiteInfo, slot: u32,
+) -> bool {
+    let bi = st.bb_idx.to_u64()
+    let ii = st.inst_idx.to_u64()
+    if bi >= orig.blocks.len() || ii >= orig.blocks[bi].insts.len() { return false }
+    match orig.blocks[bi].insts[ii].op {
+        .Call { args, .. } | .CallFn { args, .. } => for a in args {
+            if a is .ByPlace { place, convention: .Move }
+                && place.projections.len() == 0 && place.root == slot
+            { break true }
+        } else { false }
+        _ => false
+    }
+}
+
+priv fn compute_site_field_init(
+    m: compiler.BirModule, memo: compiler.AbiMemo, orig: compiler.BirFunction,
+    plan: FramePlan, st: SuspendSiteInfo, sp: FrameSitePlan,
+    sstates: [compiler.SlotState], is_eager: bool,
+) -> Vec<FieldInit> {
+    let out: Vec<FieldInit> = Vec.with_capacity(plan.fields.len())
+    for fld in plan.fields {
+        let state: FieldInit = match fld.kind {
+            .Header | .InitMask | .ScopeCapHead => .Zeroed
+            .RetArea => if sp.ret_off is .Some && st.ret_owns_or_linear
+                && !compiler.reg_is_borrowed(orig, st.dst)
+            {
+                if compiler.type_is_linear_in(m, memo, st.ret_ty) { .InitLinear }
+                else { .InitOwned }
+            } else { .Uninit }
+            .Slot { slot } => if st.live_slots.contains(slot) {
+                let su = slot.to_u64()
+                let is_uninit = (su < sstates.len() && sstates[su] is .Uninit)
+                    || suspend_site_moves_whole_slot(orig, st, slot)
+                if fld.borrowed || (!fld.owns_buf && !fld.linear) { .InitBorrowed }
+                else if is_uninit { if fld.maybe_init { .Zeroed } else { .Uninit } }
+                else if su < sstates.len() && sstates[su] is .Maybe { .MaybeZeroed }
+                else if fld.linear { .InitLinear }
+                else { .InitOwned }
+            } else if fld.maybe_init { .Zeroed } else { .Uninit }
+            .EntryParam { slot, .. } => if is_eager && st.live_slots.contains(slot)
+                && !suspend_site_moves_whole_slot(orig, st, slot)
+            {
+                if fld.linear { .InitLinear } else if fld.owns_buf { .InitOwned }
+                else { .InitBorrowed }
+            } else { .Uninit }
+            .Reg { reg } => if st.live_regs.contains(reg) {
+                if fld.linear { .InitLinear } else if fld.owns_buf { .InitOwned }
+                else { .InitBorrowed }
+            } else { .Uninit }
+            .RegCell { reg } => {
+                let staged_drop = for sa in st.staged_args {
+                    if (sa.kind is .OwnedValue | .CalleeClosure)
+                        && sa.reg == .Some(reg) && sa.drop_after_call
+                    { break true }
+                } else { false }
+                let loaned = for (_, owner) in st.active_reg_loans {
+                    if owner == reg { break true }
+                } else { false }
+                if st.live_regs.contains(reg) || staged_drop {
+                    if fld.borrowed || (!fld.owns_buf && !fld.linear) { .InitBorrowed }
+                    else if fld.linear { .InitLinear }
+                    else { .InitOwned }
+                } else if loaned && (fld.borrowed || (!fld.owns_buf && !fld.linear)) {
+                    .InitBorrowed
+                } else if fld.maybe_init { .Zeroed } else { .Uninit }
+            }
+            .StagedArg { site_idx, stage, reg, .. } => {
+                let is_here = site_idx.to_u64() < plan.sites.len()
+                    && plan.sites[site_idx.to_u64()].state_id == st.state_id
+                let uses_rc = (stage is .OwnedValue | .SpillValue | .RegCellRef)
+                    && reg is .Some(r) && lookup_reg_cell_field(plan, r) is .Some
+                if is_here && !uses_rc && fld.drop_after_call {
+                    if fld.linear { .InitLinear } else { .InitOwned }
+                } else if is_here && !uses_rc { .InitBorrowed } else { .Uninit }
+            }
+            .StagedCallee { site_idx, reg } => {
+                let is_here = site_idx.to_u64() < plan.sites.len()
+                    && plan.sites[site_idx.to_u64()].state_id == st.state_id
+                let uses_rc = lookup_reg_cell_field(plan, reg) is .Some
+                if is_here && !uses_rc && fld.drop_after_call {
+                    if fld.linear { .InitLinear } else { .InitOwned }
+                } else if is_here && !uses_rc { .InitBorrowed } else { .Uninit }
+            }
+            .ClosureEnv | .StackFnCapVal => .InitBorrowed
+        }
+        out.push(state)
+    }
+    out
+}
+
+/// Emits the recursive-SCC pre-entry `TLS_CALL_DEPTH` check (calling `task_bounce_now(d)` BEFORE
+/// adding `weight` so `task_bounce_now` reads `cur_d`, preserving upper bits `[32..63]`).
+/// `charge_in_start` is true only for `LazyFrame`; `EagerFrame` charges inside `step_uin` so both
+/// direct and bounced state-0 executions pay `weight` exactly once.
+priv fn lower_recursive_entry_check(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    m: compiler.BirModule, mut memo: compiler.AbiMemo,
+    orig: compiler.BirFunction, slot_map: [u32], live: SuspendLiveness, plan: FramePlan,
+    charge_in_start: bool, mut cert: SplitCert,
+) -> bool fails { compiler.BodyGap } {
+    if plan.exceeds_pinned_depth {
+        builder_set_term(mut b, .Trap { kind: .HostDepthLimit, origin: .None })
+        return false
+    }
+    let weight = plan.depth_weight
+    let raw = builder_tls_load(mut b, tbl, STACKLESS_TLS_CALL_DEPTH)
+    let mask = builder_const_u64(mut b, tbl, STACKLESS_CALL_DEPTH_LOW_MASK)
+    let cur_d = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .BitAnd, raw, mask)
+    let wv = builder_const_u64(mut b, tbl, weight)
+    let next_d = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .IntAddWrap, cur_d, wv)
+    let lim = builder_const_u64(mut b, tbl, STACKLESS_MAX_NATIVE_DEPTH)
+    let over = builder_binary(mut b, tbl.bool_ty, tbl.u64_ty, .Ge, next_d, lim)
+    let bounce_bb = builder_new_block(mut b, "bounce_call")
+    let bounce_park = builder_new_block(mut b, "bounce_park")
+    let enter_bb = builder_new_block(mut b, "depth_enter")
+    builder_set_term(mut b, .Branch {
+        cond: over, then_bb: bounce_bb, else_bb: enter_bb, weights: .Some(COLD_PARK_WEIGHTS),
+    })
+    builder_switch_block(mut b, bounce_bb)
+    let bounce_def = tables_ensure_rt_callee(mut tbl, env, .BounceNow)?
+    let _ = builder_call_simple(mut b, bounce_def, tbl.unit_ty, [next_d])
+    builder_park_branch(mut b, tbl, bounce_park, enter_bb)
+
+    builder_switch_block(mut b, bounce_park)
+    // Drop unused owned params before frame_alloc so Suspend cannot leak them on bounce.
+    release_unused_owned_params(mut b, m, mut memo, orig, slot_map, plan)
+    let alloc_def = tables_ensure_rt_callee(mut tbl, env, .FrameAlloc)?
+    let sz = builder_const_u64(mut b, tbl, plan.frame_size)
+    let al = builder_const_u64(mut b, tbl, plan.frame_align)
+    let fp = builder_call_simple(mut b, alloc_def, tbl.u64_ty, [sz, al])
+    let prev = builder_tls_load(mut b, tbl, STACKLESS_TLS_CONT_FRAME)
+    let z0 = builder_const_u64(mut b, tbl, 0)
+    // Bounce frames are lazily allocated on PARKING with ret_slot = 0 (LinkLazy), so
+    // FRAME_FLAG_EAGER intentionally stays clear.
+    builder_init_frame(mut b, tbl, plan, fp, prev, z0, 0u32, false, [])
+    store_entry_params_to_frame(mut b, tbl, orig, slot_map, live, plan, fp)
+    builder_link_and_suspend(mut b, tbl, fp, .None, .None)
+    cert.sites.push(SuspendSiteCert {
+        state_id: 0, orig_bb: if orig.blocks.len() > 0 { orig.blocks[0].id } else { 0 },
+        orig_ii: 0, callee_ret_ty: tbl.unit_ty,
+        start_park_bb: .Some(bounce_park), start_cont_bb: .Some(enter_bb), is_bounce: true,
+    })
+    builder_switch_block(mut b, enter_bb)
+    if charge_in_start { builder_adjust_call_depth(mut b, tbl, weight, true) }
+    true
+}
+
+priv fn finish_start_function(
+    orig: compiler.BirFunction, move params: Vec<compiler.BirParam>,
+    mut b: FunctionBuilder, entry_states: [compiler.SlotState],
+) -> compiler.BirFunction {
+    if compiler.checks_requires(orig) {
+        let has_req = for blk in b.blocks {
+            if blk.term is .Trap { kind: .RequiresViolation, .. } { break true }
+        } else { false }
+        if !has_req {
+            let rb = builder_new_block(mut b, "requires_abi")
+            b.blocks[rb.to_u64()].term = .Trap { kind: .RequiresViolation, origin: .None }
+        }
+    }
+    let own = builder_finalize_ownership(mut b, entry_states)
+    compiler.BirFunction {
+        counted: .Some(own), always_inline: false, inline_hint: false, signal_safe: false,
+        params, slots: b.slots.clone(), reg_types: b.reg_types.clone(),
+        blocks: b.blocks.clone(), ..orig.clone()
+    }
+}
+
+priv fn build_eager_start_function(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo,
+    mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    orig: compiler.BirFunction, live: SuspendLiveness, plan: FramePlan,
+    steps: compiler.StepCount, mut cert: SplitCert,
+) -> compiler.BirFunction fails { compiler.BodyGap } {
+    let b = builder_new()
+    // Only parameter slots and optional local_ret: zero StackOnly locals (<= 256 B entry shim).
+    let params: Vec<compiler.BirParam> = Vec.with_capacity(orig.params.len())
+    let slot_map = Vec.filled(orig.slots.len(), 0u32)
+    let entry_states: Vec<compiler.SlotState> = []
+    for p in orig.params {
+        let os = orig.slots[p.slot.to_u64()]
+        let ns = b.slots.len().to_u32()
+        b.slots.push(compiler.BirSlot { id: ns, name: os.name.clone(), ty: os.ty, kind: os.kind })
+        b.slot_flags.push(compiler.RcFlags {
+            borrowed: slot_is_borrowed(orig, p.slot), needs_zero: false,
+        })
+        entry_states.push(.Init)
+        slot_map[p.slot.to_u64()] = ns
+        params.push(compiler.BirParam {
+            name: p.name.clone(), slot: ns, ty: p.ty, convention: p.convention,
+        })
+    }
+    let ret_sa = compiler.type_size_align(m, mut memo, orig.return_type)
+    let ret_owns_or_lin = compiler.owns_buf_or_linear(m, orig.return_type, mut memo)
+    check_entry_shim_budget(m, mut memo, orig, plan, ret_sa, steps)?
+    let traps_depth = plan.is_recursive_scc && plan.exceeds_pinned_depth
+    let local_ret: Option<u32> = if ret_sa.size > 0 && !traps_depth {
+        let rs = builder_new_slot(mut b, "local_ret", orig.return_type)
+        entry_states.push(.Uninit)
+        .Some(rs)
+    } else { .None }
+    let entry_bb = builder_new_block(mut b, "eager_entry")
+    builder_switch_block(mut b, entry_bb)
+    let tls = builder_new_reg(mut b, tbl.u64_ty)
+    let _ = builder_push_op(mut b, .RtCellAddr { dst: tls, ty: tbl.u64_ty, cell: .Tls })
+    b.tls_base = tls
+    if plan.is_recursive_scc {
+        let cont = lower_recursive_entry_check(
+            mut b, mut tbl, env, m, mut memo, orig, slot_map.view_of(), live, plan, false, mut cert,
+        )?
+        if !cont { return finish_start_function(orig, move params, mut b, entry_states.view_of()) }
+    }
+    release_unused_owned_params(mut b, m, mut memo, orig, slot_map.view_of(), plan)
+    let alloc_def = tables_ensure_rt_callee(mut tbl, env, .FrameAlloc)?
+    let sz = builder_const_u64(mut b, tbl, plan.frame_size)
+    let al = builder_const_u64(mut b, tbl, plan.frame_align)
+    let fp = builder_call_simple(mut b, alloc_def, tbl.u64_ty, [sz, al])
+    let prev = builder_tls_load(mut b, tbl, STACKLESS_TLS_CONT_FRAME)
+    let ret_addr = match local_ret {
+        .Some(rs) => {
+            let a = builder_new_reg(mut b, tbl.u64_ty)
+            let _ = builder_push_op(mut b, .AtomicAddr { dst: a, place: place_for_slot(rs) })
+            a
+        }
+        .None => builder_const_u64(mut b, tbl, 0)
+    }
+    builder_init_frame(mut b, tbl, plan, fp, prev, ret_addr, 0u32, true, [])
+    store_entry_params_to_frame(mut b, tbl, orig, slot_map.view_of(), live, plan, fp)
+    builder_tls_store(mut b, tbl, STACKLESS_TLS_CONT_FRAME, fp)
+    let _ = builder_call_simple(mut b, tbl.step_def, tbl.unit_ty, [])
+    let st = builder_tls_load(mut b, tbl, STACKLESS_TLS_CONT_STATE)
+    let kp = builder_const_u64(mut b, tbl, STACKLESS_CONT_PARKING)
+    let is_p = builder_binary(mut b, tbl.bool_ty, tbl.u64_ty, .Eq, st, kp)
+    let park_bb = builder_new_block(mut b, "eager_park")
+    let check_irq = builder_new_block(mut b, "eager_check_irq")
+    let irq_bb = builder_new_block(mut b, "eager_irq")
+    let ok_bb = builder_new_block(mut b, "eager_ok")
+    builder_set_term(mut b, .Branch {
+        cond: is_p, then_bb: park_bb, else_bb: check_irq, weights: .Some(COLD_PARK_WEIGHTS),
+    })
+    // LinkEagerFirst: clear OS-stack &local_ret (F.ret_slot = 0) and FRAME_FLAG_EAGER (so later
+    // resumed StepReturnIrq never emits the synchronous TLS_CONT_CHILD = 1 tag) before Suspend.
+    builder_switch_block(mut b, park_bb)
+    let z0 = builder_const_u64(mut b, tbl, 0)
+    builder_rt_store_u64(mut b, tbl, fp, FRAME_HDR_RET_SLOT_OFF, z0)
+    builder_clear_frame_flags(mut b, tbl, fp, FRAME_FLAG_EAGER)
+    builder_tls_store(mut b, tbl, STACKLESS_TLS_CONT_FRAME, prev)
+    builder_set_term(mut b, .Suspend)
+
+    builder_switch_block(mut b, check_irq)
+    let ch = builder_tls_load(mut b, tbl, STACKLESS_TLS_CONT_CHILD)
+    let ki = builder_const_u64(mut b, tbl, STACKLESS_EAGER_IRQ_CHILD)
+    let is_i = builder_binary(mut b, tbl.bool_ty, tbl.u64_ty, .Eq, ch, ki)
+    builder_set_term(mut b, .Branch {
+        cond: is_i, then_bb: irq_bb, else_bb: ok_bb, weights: .Some(COLD_PARK_WEIGHTS),
+    })
+    builder_switch_block(mut b, irq_bb)
+    let zi = builder_const_u64(mut b, tbl, 0)
+    builder_tls_store(mut b, tbl, STACKLESS_TLS_CONT_CHILD, zi)
+    builder_set_term(mut b, .Interrupt { origin: .None })
+
+    builder_switch_block(mut b, ok_bb)
+    let rv = match local_ret {
+        .Some(rs) => if ret_owns_or_lin { builder_take_slot(mut b, rs, orig.return_type) }
+            else { builder_load_bridge_slot(mut b, tbl, rs, orig.return_type, false) }
+        .None => if tbl.types[orig.return_type.to_u64()] is .Unit {
+            builder_const_unit(mut b, tbl)
+        } else {
+            let zs = builder_new_slot(mut b, "zst_ret", orig.return_type)
+            entry_states.push(.Uninit)
+            builder_load_slot(mut b, zs, orig.return_type, false)
+        }
+    }
+    builder_set_term(mut b, .Return { value: rv, origin: .None })
+    finish_start_function(orig, move params, mut b, entry_states.view_of())
+}
+
+priv fn builder_memcpy_raw(
+    mut b: FunctionBuilder, tbl: SharedUnitTables,
+    dst: u32, dst_off: u64, src: u32, src_off: u64, len: u64,
+) {
+    if len == 0 { return }
+    let doff = builder_const_u64(mut b, tbl, dst_off)
+    let soff = builder_const_u64(mut b, tbl, src_off)
+    let lr = builder_const_u64(mut b, tbl, len)
+    let _ = builder_push_op(mut b, .RtMemcpy { dst, doff, src, soff, len: lr })
+}
+
+/// Saves one original slot `orig_slot` (at physical slot `phys_slot` in `start_uin`) into `fld`.
+/// `ByValStr` uses raw 24 B `AtomicAddr` + `RtMemcpy` (never borrowed `LoadPlace`) so
+/// `rehome_borrowed_strs` can never point `w0` at ephemeral `%cp_i`.
+priv fn store_slot_to_frame(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, orig: compiler.BirFunction,
+    orig_slot: u32, phys_slot: u32, plan: FramePlan, fld: FrameField, fp: u32,
+) {
+    if fld.size == 0 { return }
+    let sl = orig.slots[orig_slot.to_u64()]
+    match fld.ephemeral {
+        .Some(.ByValStr) => {
+            let src = builder_new_reg(mut b, tbl.u64_ty)
+            let _ = builder_push_op(mut b, .AtomicAddr {
+                dst: src, place: place_for_slot(phys_slot),
+            })
+            builder_memcpy_raw(mut b, tbl, fp, fld.offset, src, 0, 24)
+            return
+        }
+        .Some(.ByValPlain { size, .. }) => {
+            let src = builder_new_reg(mut b, tbl.u64_ty)
+            let _ = builder_push_op(mut b, .AtomicAddr {
+                dst: src, place: place_for_slot(phys_slot),
+            })
+            builder_memcpy_raw(mut b, tbl, fp, fld.offset, src, 0, size)
+            return
+        }
+        .Some(.AggregateByMovePtr) => {
+            let val = builder_take_slot(mut b, phys_slot, sl.ty)
+            let addr = builder_addr_offset(mut b, tbl, fp, fld.offset)
+            let consume = !fld.borrowed && (fld.owns_buf || fld.linear)
+            let _ = builder_frame_store(mut b, addr, val, consume)
+            if consume { builder_update_init_mask(mut b, tbl, plan, fp, fld.init_bit, true) }
+            return
+        }
+        .None => ()
+    }
+    let addr = builder_addr_offset(mut b, tbl, fp, fld.offset)
+    match fld.carrier {
+        .U64Addr => {
+            let pa = builder_new_reg(mut b, tbl.u64_ty)
+            let _ = builder_push_op(mut b, .AtomicAddr {
+                dst: pa, place: place_for_slot(phys_slot),
+            })
+            let _ = builder_frame_store(mut b, addr, pa, false)
+        }
+        .ThinPtr => {
+            let pa = builder_new_reg(mut b, tbl.u64_ty)
+            let _ = builder_push_op(mut b, .AtomicAddr {
+                dst: pa, place: place_for_slot(phys_slot),
+            })
+            if tbl.ptr_width is .B32 {
+                let p32 = builder_new_reg(mut b, tbl.u32_ty)
+                let _ = builder_push_op(mut b, .Cast {
+                    dst: p32, src_ty: tbl.u64_ty, dst_ty: tbl.u32_ty, kind: .IntTrunc, src: pa,
+                })
+                let _ = builder_frame_store(mut b, addr, p32, false)
+            } else {
+                let _ = builder_frame_store(mut b, addr, pa, false)
+            }
+        }
+        _ => if !fld.borrowed && (fld.owns_buf || fld.linear) {
+            let val = builder_take_slot(mut b, phys_slot, sl.ty)
+            let _ = builder_frame_store(mut b, addr, val, true)
+            builder_update_init_mask(mut b, tbl, plan, fp, fld.init_bit, true)
+        } else {
+            let val = builder_load_slot(mut b, phys_slot, sl.ty, fld.borrowed)
+            let _ = builder_frame_store(mut b, addr, val, false)
+        }
+    }
+}
+
+priv fn store_entry_params_to_frame(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, orig: compiler.BirFunction,
+    slot_map: [u32], live: SuspendLiveness, plan: FramePlan, fp: u32,
+) {
+    for info in live.params {
+        let .Some(fi) = plan.slot_field(info.slot) else { continue }
+        let fld = plan.fields[fi.to_u64()]
+        if !fld.copy_at_entry { continue }
+        let phys = if slot_map.len() == 0 { info.slot } else { slot_map[info.slot.to_u64()] }
+        store_slot_to_frame(mut b, tbl, orig, info.slot, phys, plan, fld, fp)
+    }
+}
+
+priv fn lower_lazy_park_block(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    orig: compiler.BirFunction, plan: FramePlan,
+    st: SuspendSiteInfo, sp: FrameSitePlan, cur_states: [compiler.SlotState],
+    occ_slots: [Option<u32>], depth_sub: Option<u64>,
+) fails { compiler.BodyGap } {
+    let alloc_def = tables_ensure_rt_callee(mut tbl, env, .FrameAlloc)?
+    let sz = builder_const_u64(mut b, tbl, plan.frame_size)
+    let al = builder_const_u64(mut b, tbl, plan.frame_align)
+    let fp = builder_call_simple(mut b, alloc_def, tbl.u64_ty, [sz, al])
+    let prev = builder_tls_load(mut b, tbl, STACKLESS_TLS_CONT_FRAME)
+    let z0 = builder_const_u64(mut b, tbl, 0)
+    // Only skip zero-init for live slots that will be unconditionally overwritten below.
+    let skip_slots: Vec<u32> = Vec.with_capacity(st.live_slots.len())
+    for s in st.live_slots {
+        let su = s.to_u64()
+        let is_init = su < cur_states.len() && cur_states[su] is .Init
+        let is_uninit = (su < cur_states.len() && cur_states[su] is .Uninit)
+            || suspend_site_moves_whole_slot(orig, st, s)
+        let has_occ = su < occ_slots.len() && occ_slots[su] is .Some
+        if !(has_occ && !is_init) && !is_uninit { skip_slots.push(s) }
+    }
+    builder_init_frame(mut b, tbl, plan, fp, prev, z0, st.state_id, false, skip_slots.view_of())
+    for s in st.live_slots {
+        let .Some(fi) = plan.slot_field(s) else { continue }
+        let fld = plan.fields[fi.to_u64()]
+        let su = s.to_u64()
+        let owning = !fld.borrowed && (fld.owns_buf || fld.linear)
+        let is_uninit = (su < cur_states.len() && cur_states[su] is .Uninit)
+            || suspend_site_moves_whole_slot(orig, st, s)
+        let occ_opt: Option<u32> = if su < occ_slots.len() { occ_slots[su] } else { .None }
+        if owning && is_uninit {
+            // Preserve live non-owning fields (e.g. Conn.fd after take c.buf) with init_mask = 0.
+            if occ_opt is .Some(os) {
+                transfer_guarded_uninit_slot_to_frame(mut b, tbl, s, os, fld, fp)
+            } else {
+                transfer_uninit_slot_bytes(mut b, tbl, s, fp, fld.offset, fld.size, true)
+            }
+        } else if owning && occ_opt is .Some(os)
+            && su < cur_states.len() && cur_states[su] is .Maybe
+        {
+            store_guarded_maybe_slot_to_frame(mut b, tbl, orig, s, os, plan, fld, fp)
+        } else {
+            store_slot_to_frame(mut b, tbl, orig, s, s, plan, fld, fp)
+        }
+    }
+    for r in st.live_regs {
+        let .Some(fi) = plan.reg_field[r.to_u64()] else { continue }
+        let fld = plan.fields[fi.to_u64()]
+        let addr = builder_addr_offset(mut b, tbl, fp, fld.offset)
+        let consume = !fld.borrowed && (fld.owns_buf || fld.linear)
+        let _ = builder_frame_store(mut b, addr, r, consume)
+        if consume { builder_update_init_mask(mut b, tbl, plan, fp, fld.init_bit, true) }
+    }
+    builder_link_and_suspend(mut b, tbl, fp, sp.ret_off, depth_sub)
+}
+
+priv fn lower_start_terminator(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, orig_bb: u32, term: compiler.BirTerminator,
+    id_to_idx: Map<u32, u64>, head_bb: [u32], depth_sub: Option<u64>, mut cert: SplitCert,
+) {
+    let gbb = b.cur_bb
+    match term {
+        .Jump { target } => {
+            let gt = head_bb[id_to_idx.get_cloned(target) ?? 0]
+            builder_set_term(mut b, .Jump { target: gt })
+            record_edge(mut cert, .Start, orig_bb, .Some(target), .Goto, gbb, .Some(gt), [])
+        }
+        .Branch { cond, then_bb, else_bb, weights } => {
+            let gt = head_bb[id_to_idx.get_cloned(then_bb) ?? 0]
+            let ge = head_bb[id_to_idx.get_cloned(else_bb) ?? 0]
+            builder_set_term(mut b, .Branch { cond, then_bb: gt, else_bb: ge, weights })
+            record_edge(mut cert, .Start, orig_bb, .Some(then_bb),
+                .Branch { taken: true }, gbb, .Some(gt), [])
+            record_edge(mut cert, .Start, orig_bb, .Some(else_bb),
+                .Branch { taken: false }, gbb, .Some(ge), [])
+        }
+        .Switch { discr, discr_ty, cases, default_bb } => {
+            let gcases: Vec<compiler.BirSwitchCase> = Vec.with_capacity(cases.len())
+            for c in cases {
+                let gt = head_bb[id_to_idx.get_cloned(c.block) ?? 0]
+                gcases.push(compiler.BirSwitchCase { case: c.case, block: gt })
+                record_edge(mut cert, .Start, orig_bb, .Some(c.block),
+                    .SwitchCase { value: c.case }, gbb, .Some(gt), [])
+            }
+            let gd = head_bb[id_to_idx.get_cloned(default_bb) ?? 0]
+            builder_set_term(mut b, .Switch { discr, discr_ty, cases: gcases, default_bb: gd })
+            record_edge(mut cert, .Start, orig_bb, .Some(default_bb),
+                .SwitchDefault, gbb, .Some(gd), [])
+        }
+        .Return { value, origin } => {
+            if depth_sub is .Some(w) { builder_adjust_call_depth(mut b, tbl, w, false) }
+            builder_set_term(mut b, .Return { value, origin })
+            record_edge(mut cert, .Start, orig_bb, .None, .Return, gbb, .None, [])
+        }
+        .Interrupt { origin } => {
+            if depth_sub is .Some(w) { builder_adjust_call_depth(mut b, tbl, w, false) }
+            builder_set_term(mut b, .Interrupt { origin })
+            record_edge(mut cert, .Start, orig_bb, .None, .Interrupt, gbb, .None, [])
+        }
+        .Trap { kind, origin } => {
+            builder_set_term(mut b, .Trap { kind, origin })
+            record_edge(mut cert, .Start, orig_bb, .None, .Trap, gbb, .None, [])
+        }
+        .Suspend => builder_set_term(mut b, .Suspend)
+    }
+}
+
+@inline
+priv fn record_edge(
+    mut cert: SplitCert, unit: SplitUnitKind, orig_bb: u32, orig_target: Option<u32>,
+    label: SplitEdgeLabel, gen_bb: u32, gen_target: Option<u32>, move via_bbs: Vec<u32>,
+) {
+    cert.edge_map.push(SplitEdgeEntry {
+        orig_bb, orig_target, label, unit, gen_bb, gen_target, gen_label: label, via_bbs,
+    })
+}
+
+priv fn build_lazy_start_function(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo,
+    mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    orig: compiler.BirFunction, live: SuspendLiveness, plan: FramePlan, mut cert: SplitCert,
+) -> compiler.BirFunction fails { compiler.BodyGap } {
+    let b = builder_new()
+    let orig_own = orig.counted.clone() ?? fail compiler.BodyGap {
+        reason: "split_may_park_unit requires solved FnOwnership",
+    }
+    b.slots = orig.slots.clone()
+    b.reg_types = orig.reg_types.clone()
+    b.slot_flags = orig_own.slots.clone()
+    b.reg_flags = orig_own.regs.clone()
+    let entry_states = if orig_own.blocks.len() > 0 {
+        orig_own.blocks[0].entry.clone()
+    } else { Vec.filled(orig.slots.len(), compiler.SlotState.Uninit) }
+    for r in 0..orig.reg_types.len() {
+        let ru = r.to_u32()
+        cert.val_map.push(SplitValEntry { orig_reg: ru, target: .Reg { unit: .Start, reg: ru } })
+    }
+    let entry_bb = builder_new_block(mut b, "start_entry")
+    let nb = orig.blocks.len()
+    let id_to_idx = Map.with_capacity<u32, u64>(nb)
+    let head_bb = Vec.filled(nb, 0u32)
+    for bi in 0..nb {
+        id_to_idx.insert(orig.blocks[bi].id, bi)
+        if live.reachable_blocks[bi] {
+            let gb = builder_new_block(mut b, "s_b${orig.blocks[bi].id}")
+            head_bb[bi] = gb
+            b.block_dead_entry[gb.to_u64()] = orig_own.blocks[bi].dead_on_entry.clone()
+            cert.block_map.push(SplitBlockEntry {
+                orig_bb: orig.blocks[bi].id, unit: .Start, gen_bb: gb,
+            })
+        }
+    }
+    let site_at = Map.new<u64, u64>()
+    for si in 0..live.sites.len() {
+        let st = live.sites[si]
+        site_at.insert((st.bb_idx.to_u64() << 32) | st.inst_idx.to_u64(), si)
+    }
+    let cert_idx = build_cert_site_index(cert)
+    let occ_slots = allocate_lazy_occupancy_slots(mut b, tbl, orig, plan)
+    builder_switch_block(mut b, entry_bb)
+    let tls = builder_new_reg(mut b, tbl.u64_ty)
+    let _ = builder_push_op(mut b, .RtCellAddr { dst: tls, ty: tbl.u64_ty, cell: .Tls })
+    b.tls_base = tls
+    let depth_sub: Option<u64> = if plan.is_recursive_scc {
+        let cont = lower_recursive_entry_check(
+            mut b, mut tbl, env, m, mut memo, orig, [], live, plan, true, mut cert,
+        )?
+        if !cont {
+            return finish_start_function(orig, orig.params.clone(), mut b, entry_states.view_of())
+        }
+        .Some(plan.depth_weight)
+    } else { .None }
+    initialize_lazy_occupancy_slots(mut b, tbl, occ_slots.view_of(), entry_states.view_of())
+    if nb > 0 && live.reachable_blocks[0] { builder_set_term(mut b, .Jump { target: head_bb[0] }) }
+    for bi in 0..nb {
+        if !live.reachable_blocks[bi] { continue }
+        let blk = orig.blocks[bi]
+        let cur_states = orig_own.blocks[bi].entry.clone()
+        builder_switch_block(mut b, head_bb[bi])
+        for ii in 0..blk.insts.len() {
+            let orig_inst = blk.insts[ii]
+            let orig_io = orig_own.blocks[bi].insts[ii]
+            let inst = if orig_inst.op is .RtCellAddr { dst, ty, cell: .Tls }
+                && build_cached_tls_copy_inst(tbl, b.tls_base, dst, ty, orig_inst.origin)
+                    is .Some(ci)
+            { ci } else { orig_inst.clone() }
+            let io = orig_io.clone()
+            let site_opt = site_at.get_cloned((bi << 32) | ii)
+            let is_susp = site_opt is .Some(si) && !live.sites[si].is_pinned()
+            if !is_susp {
+                let pin = site_opt is .Some(si) && needs_dynamic_pin_bracket(live.sites[si])
+                if pin {
+                    let pe = tables_ensure_rt_callee(mut tbl, env, .PinEnter)?
+                    let _ = builder_call_simple(mut b, pe, tbl.unit_ty, [])
+                }
+                let gii = builder_push_full(mut b, inst, io)
+                cert.op_map.push(SplitOpEntry {
+                    orig_bb: blk.id, orig_ii: ii.to_u32(),
+                    unit: .Start, gen_bb: b.cur_bb, gen_ii: gii,
+                })
+                update_lazy_occupancy_slots(
+                    mut b, tbl, occ_slots.view_of(), orig_inst, orig_io, cur_states.view_of(),
+                )
+                if pin {
+                    let pl = tables_ensure_rt_callee(mut tbl, env, .PinLeave)?
+                    let _ = builder_call_simple(mut b, pl, tbl.unit_ty, [])
+                }
+            } else if site_opt is .Some(si) {
+                let st = live.sites[si]
+                let sp = plan.sites[si]
+                if sp.ret_drop_after_call { io.unused_def = .None }
+                let gii = builder_push_full(mut b, inst, io)
+                cert.op_map.push(SplitOpEntry {
+                    orig_bb: blk.id, orig_ii: ii.to_u32(),
+                    unit: .Start, gen_bb: b.cur_bb, gen_ii: gii,
+                })
+                update_lazy_occupancy_slots(
+                    mut b, tbl, occ_slots.view_of(), orig_inst, orig_io, cur_states.view_of(),
+                )
+                let park_bb = builder_new_block(mut b, "s_park_${st.state_id}")
+                let cont_bb = builder_new_block(mut b, "s_cont_${st.state_id}")
+                builder_park_branch(mut b, tbl, park_bb, cont_bb)
+                builder_switch_block(mut b, park_bb)
+                if sp.tail_elide_eligible {
+                    if depth_sub is .Some(w) { builder_adjust_call_depth(mut b, tbl, w, false) }
+                    builder_set_term(mut b, .Suspend)
+                } else {
+                    lower_lazy_park_block(
+                        mut b, mut tbl, env, orig, plan, st, sp,
+                        cur_states.view_of(), occ_slots.view_of(), depth_sub,
+                    )?
+                }
+                if cert_idx.get_cloned(st.state_id) is .Some(ci) {
+                    cert.sites[ci].start_park_bb = .Some(park_bb)
+                    cert.sites[ci].start_cont_bb = .Some(cont_bb)
+                }
+                builder_switch_block(mut b, cont_bb)
+                if sp.ret_drop_after_call && compiler.owns_buf_or_unknown(m, st.ret_ty, mut memo) {
+                    let _ = builder_drop_reg(mut b, st.dst, st.ret_ty)
+                }
+            }
+            for ch in orig_io.changes {
+                if ch.slot.to_u64() < cur_states.len() { cur_states[ch.slot.to_u64()] = ch.state }
+            }
+        }
+        lower_start_terminator(
+            mut b, tbl, blk.id, blk.term, id_to_idx, head_bb.view_of(), depth_sub, mut cert,
+        )
+    }
+    finish_start_function(orig, orig.params.clone(), mut b, entry_states.view_of())
+}
+
+/// Canonical stackless split entry point. Fails closed if `CapNode` drop-thunk helpers are
+/// synthesized (call [[split_may_park_unit_full]] to receive and emit them).
+pub fn split_may_park_unit(
+    move uin: compiler.UnitInput, mode: ParkMode, env: blood.link.DirectEmitEnv,
+    opts: SplitOptions = SplitOptions {},
+) -> (compiler.UnitInput, compiler.UnitInput, SplitCert) fails { compiler.BodyGap } {
+    let out = split_may_park_unit_full(move uin, mode, env, opts)?
+    if out.helpers.len() > 0 {
+        fail compiler.BodyGap {
+            reason: "unit requires CapNode drop-thunk helpers; use split_may_park_unit_full",
+        }
+    }
+    (out.start, out.step, out.cert)
+}
+
+/// Phase 2 seam helper: keeps Class 1 `Sync` units bit-for-bit untouched and borrows `plan`
+/// directly when provided so callers never clone the whole-program [[StacklessPlan]] per unit.
+pub fn lower_unit_stackless(
+    move uin: compiler.UnitInput, mode: ParkMode, env: blood.link.DirectEmitEnv,
+    opts: SplitOptions = SplitOptions {}, plan: Option<StacklessPlan> = .None,
+) -> LoweredUnit fails { compiler.BodyGap } {
+    if mode is .Sync { return .Unchanged { unit: uin } }
+    let output = match plan {
+        .Some(p) => split_may_park_unit_with_plan(move uin, mode, env, opts, p)?
+        .None => split_may_park_unit_full(move uin, mode, env, opts)?
+    }
+    .Split { output }
+}
+
+/// Full Phase 2 stackless splitter returning `start`, `step`, any `CapNode` drop-thunk `helpers`,
+/// explicit non-serialized `PhysicalRole` maps, `frame_plan`, and `SplitCert`.
+pub fn split_may_park_unit_full(
+    move uin: compiler.UnitInput, mode: ParkMode, env: blood.link.DirectEmitEnv,
+    opts: SplitOptions = SplitOptions {},
+) -> SplitOutput fails { compiler.BodyGap } {
+    let built = stackless_plan_from_env(uin, env)
+    split_may_park_unit_with_plan(move uin, mode, env, opts, built)?
+}
+
+/// Core Phase 2 splitter borrowing a caller-supplied [[StacklessPlan]] without cloning it.
+priv fn split_may_park_unit_with_plan(
+    move uin: compiler.UnitInput, mode: ParkMode, env: blood.link.DirectEmitEnv,
+    opts: SplitOptions, plan: StacklessPlan,
+) -> SplitOutput fails { compiler.BodyGap } {
+    if mode is .Sync {
+        fail compiler.BodyGap { reason: "split_may_park_unit called on Class 1 Sync unit" }
+    }
+    if uin.function.signal_safe {
+        fail compiler.BodyGap { reason: "signal_safe function cannot be MayPark" }
+    }
+    if uin.function.counted is .None {
+        fail compiler.BodyGap { reason: "split_may_park_unit requires solved FnOwnership" }
+    }
+    let rt_syms = plan.stackless_rt.clone() ?? fail compiler.BodyGap {
+        reason: "split_may_park_unit requires stackless_rt helper symbols",
+    }
+    let m = compiler.unit_input_module(uin, uin.function)
+    let memo = compiler.abi_memo_at(m, plan.ptr_width)
+    let ctx = build_unit_liveness_context(uin, m, plan, opts.liveness)
+    let refs = ctx.refs.clone()
+    let live = analyze_suspend_liveness_with_memo(m, mut memo, uin.function, mode, plan, ctx)
+    enforce_split_liveness_guards(m, mut memo, uin.function, refs.view_of(), plan, mut live)
+    let fn_index = build_module_fn_index(m)
+    let cap_plan = compute_extra_cap_plan(
+        m, mut memo, fn_index, uin.function, live, refs.view_of(), plan,
+    )
+    let lopts = opts.layout.clone()
+    for es in cap_plan.extra_scope_slots { lopts.extra_scope_slots.push(es) }
+    let frame_plan = build_frame_layout(
+        m, mut memo, uin.function, live, uin.self_sym.unit_name, lopts,
+    )?
+    // Promote recursive weight > 1 LazyFrame to the eager-style pre-entry shim (no StackOnly
+    // locals in start_uin). Sound over a LazyFrame FramePlan because is_recursive_scc already
+    // forces include_entry_params = true, and allocate_step_homes gives shared/colored fields
+    // .Local homes spilled/reloaded only around park sites.
+    let use_eager = frame_plan.mode is .EagerFrame
+        || (frame_plan.needs_entry_shim && frame_plan.needs_frame)
+    if use_eager && frame_plan.mode is .LazyFrame {
+        if !frame_plan.is_recursive_scc {
+            fail compiler.BodyGap {
+                reason: "eager shim over LazyFrame plan requires is_recursive_scc",
+            }
+        }
+        for i in 0..live.sites.len() { live.sites[i].tail_elide_candidate = false }
+        frame_plan = build_frame_layout(
+            m, mut memo, uin.function, live, uin.self_sym.unit_name, lopts,
+        )?
+    }
+    let step_syms = match opts.step_syms {
+        .Some(s) => s.clone()
+        .None => derive_step_fn_syms(uin.self_sym)?
+    }
+    validate_clean_step_syms(step_syms)?
+    let tbl = tables_new(
+        uin, plan.ptr_width, rt_syms, opts.rt_fn_syms, step_syms, frame_plan,
+    )?
+    invalidate_may_park_callees(mut tbl.callees, refs.view_of(), plan)
+    let fork_phases = compute_orig_fork_phases(m, fn_index, uin.function, live)
+    let site_states = compute_site_slot_states(uin.function, live)
+    let cert = create_initial_cert(
+        m, memo, tbl, uin.function, frame_plan, live,
+        site_states.view_of(), use_eager, fork_phases.view_of(),
+    )
+    let start_fn = if use_eager {
+        build_eager_start_function(
+            m, mut memo, mut tbl, env, uin.function, live, frame_plan, uin.steps, mut cert,
+        )?
+    } else {
+        build_lazy_start_function(
+            m, mut memo, mut tbl, env, uin.function, live, frame_plan, mut cert,
+        )?
+    }
+    let step_fn = if frame_plan.needs_frame {
+        build_step_function(
+            m, mut memo, fn_index, mut tbl, env, uin.function, live, frame_plan,
+            cap_plan, site_states.view_of(), use_eager, mut cert,
+        )?
+    } else { build_empty_step_function(tbl) }
+    let (start_uin, step_uin) = finalize_split_units(
+        uin, tbl, step_syms, move start_fn, move step_fn, frame_plan.needs_frame,
+    )?
+    check_entry_shim_native_frame(start_uin, frame_plan, plan.ptr_width)?
+    let helpers = materialize_cap_drop_units(uin, tbl)?
+    let (roles_by_def, roles_by_unit_name) =
+        collect_physical_roles(start_uin, step_uin, helpers.view_of(), frame_plan.needs_entry_shim)
+    if opts.verify {
+        let vctx = build_unit_liveness_context(uin, m, plan, opts.liveness)
+        verify_split_unit(uin, start_uin, step_uin, plan, cert, VerifySplitOptions {
+            liveness: vctx, layout: opts.layout.clone(), mode: .Some(mode),
+            frame_plan: .None, helpers: helpers.clone(),
+        })?
+    }
+    SplitOutput {
+        start: start_uin, step: step_uin, helpers,
+        roles_by_def, roles_by_unit_name, frame_plan, cert,
+    }
+}

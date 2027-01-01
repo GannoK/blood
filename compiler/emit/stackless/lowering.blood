@@ -1,0 +1,952 @@
+/// Shared Phase 2 stackless lowering helpers: natural-loop membership, single-use closure lifetime
+/// analysis, extra `CapNode` head planning (including synchronous owning `MakeStackFn` captures),
+/// `RegCell` homing, `init_mask` updates for `ByPlace` moves and `SwapPlaces`, guarded/lexical
+/// `.Maybe` occupancy tracking, recoverable-unwind `after_k` spill/restore, and `RetArea` abort.
+namespace blood.emit
+
+/// Base synthetic scope-slot sentinel for dedicated single-use synchronous owning `MakeStackFn`
+/// `CapNode` heads (disjoint from real slot IDs and `SYNTHETIC_FALLBACK_SCOPE_SLOT`).
+priv const SYNTHETIC_SYNC_CAP_BASE: u32 = 0xFFFE_0000
+priv const SYNTHETIC_SYNC_CAP_LIMIT: u32 = 4096
+
+/// Total physical pre-entry stack budget (bytes) permitted on a recursive `weight > 1`
+/// `EntryShim`, covering `local_ret`, return/param homes, and native frame/call overhead.
+priv const ENTRY_SHIM_MAX_SRET_BYTES: u64 = FRAME_SHIM_MAX_BYTES
+
+/// Maximum inline zeroing size (without introducing extra basic blocks) for a `maybe_init` frame
+/// slot moved out via `ByPlace { convention: .Move }`.
+priv const INLINE_MOVE_ZERO_MAX_BYTES: u64 = 1024
+
+/// Natural-loop membership over ALL loops (both suspending and non-suspending) of a reducible CFG.
+priv struct AllLoopInfo {
+    priv in_any_loop: Vec<bool>,
+    /// Innermost enclosing natural-loop header block index (`.None` when outside every loop).
+    priv innermost: Vec<Option<u64>>,
+}
+
+priv fn compute_all_loop_info(cfg: CfgGraph, dom: DominatorTree) -> AllLoopInfo {
+    let nb = cfg.nb
+    let in_any_loop = Vec.filled(nb, false)
+    let innermost: Vec<Option<u64>> = Vec.filled(nb, .None)
+    if !dom.reducible || dom.back_edges.len() == 0 {
+        return AllLoopInfo { in_any_loop, innermost }
+    }
+    let header_seen = Vec.filled(nb, false)
+    let headers: Vec<u64> = []
+    let latches: Vec<Vec<u64>> = Vec.filled(nb, [])
+    for (u, h) in dom.back_edges {
+        if !header_seen[h] {
+            header_seen[h] = true
+            headers.push(h)
+        }
+        latches[h].push(u)
+    }
+    let bodies = bitset_new(headers.len(), nb)
+    let sizes = Vec.filled(headers.len(), 0u64)
+    let work: Vec<u64> = []
+    for hi in 0..headers.len() {
+        let h = headers[hi]
+        let cnt: u64 = 0
+        if bitset_set(mut bodies, hi, h) { cnt += 1 }
+        work.clear()
+        for u in latches[h] {
+            if bitset_set(mut bodies, hi, u) {
+                cnt += 1
+                work.push(u)
+            }
+        }
+        while work.len() > 0 {
+            let x = work.pop() ?? break
+            for p in cfg.preds[x] {
+                if cfg.reachable[p] && bitset_set(mut bodies, hi, p) {
+                    cnt += 1
+                    work.push(p)
+                }
+            }
+        }
+        sizes[hi] = cnt
+    }
+    // Sort outermost-first (descending size, then header index) so later writes pick innermost.
+    let order: Vec<u64> = [hi for hi in 0..headers.len()]
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        sizes[b].cmp(sizes[a]).then(headers[a].cmp(headers[b]))
+    })
+    for hi in order {
+        let h = headers[hi]
+        for bi in 0..nb {
+            if bitset_get(bodies, hi, bi) {
+                in_any_loop[bi] = true
+                innermost[bi] = .Some(h)
+            }
+        }
+    }
+    AllLoopInfo { in_any_loop, innermost }
+}
+
+/// Returns `true` iff capture `ci` of task-packet closure `code` is stored as a pointer (`ByPtr`)
+/// inside the task packet (rather than copied by value at `MakeStackFn`), failing closed on unknown
+/// callee signatures.
+priv fn packet_capture_is_by_ptr(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, fn_index: Map<u32, u64>,
+    code: u32, ncaps: u64, ci: u64,
+) -> bool {
+    let .Some(fi) = fn_index.get_cloned(code) else { return true }
+    let cf = m.functions[fi].function
+    if cf.params.len() < ncaps { return true }
+    let pi = cf.params.len() - ncaps + ci
+    if pi >= cf.params.len() { return true }
+    let cabi = compiler.for_function(m, mut memo, cf)
+    if pi >= cabi.params.len() { return true }
+    compiler.task_packet_cap_kind(m, mut memo, cf.params[pi], cabi.params[pi]) is .Ptr
+}
+
+/// Returns `true` iff `captures` contains any non-borrowed owning `ByValue` register that LLVM's
+/// `stack_cap_owned_reg` would retain in `fe.stack_caps` until `cleanup_slots`.
+priv fn stack_fn_has_owning_byval(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo,
+    f: compiler.BirFunction, captures: [compiler.BirCallArg],
+) -> bool {
+    for cap in captures {
+        if cap is .ByValue { reg, .. } {
+            let ru = reg.to_u64()
+            if ru >= f.reg_types.len() { continue }
+            if compiler.reg_is_borrowed(f, reg) { continue }
+            if compiler.owns_buf_or_unknown(m, f.reg_types[ru], mut memo) { return true }
+        }
+    }
+    false
+}
+
+priv fn callee_is_fork_sink(
+    m: compiler.BirModule, fn_index: Map<u32, u64>, f: compiler.BirFunction, callee: u32,
+) -> bool {
+    if fn_index.get_cloned(callee) is .Some(ci)
+        && fork_role_job_param(m.functions[ci].function.fork_role) is .Some
+    { return true }
+    let wired: Vec<u32> = []
+    collect_wired_targets(build_wired_index(f), callee, mut wired)
+    for tr in wired {
+        if fn_index.get_cloned(tr) is .Some(ci)
+            && fork_role_job_param(m.functions[ci].function.fork_role) is .Some
+        { return true }
+    }
+    false
+}
+
+/// Identifies `MakeStackFn` result registers (including non-sink task packets) with strictly ONE
+/// syntactic use in the reachable CFG: a direct non-sink `Call` `ByValue(.Read)` arg proven
+/// `.NoEscape`, or a direct `CallFn` callee passing [[call_fn_captures_no_escape]], in the same
+/// innermost natural loop as the def (no copies, slot stores, captures, or loop reuse).
+priv fn compute_single_use_call_closures(
+    m: compiler.BirModule, fn_index: Map<u32, u64>, f: compiler.BirFunction,
+    cfg: CfgGraph, loops: AllLoopInfo, refs: [Option<blood.link.DefRef>],
+    plan: StacklessPlan,
+) -> Map<u32, (u64, u64)> {
+    let nr = f.reg_types.len()
+    let use_count = Vec.filled(nr, 0u32)
+    let use_site: Vec<(u64, u64)> = Vec.filled(nr, (0u64, 0u64))
+    let term_used = Vec.filled(nr, false)
+    let sf_defs: Vec<(u32, u64, u64)> = []
+    let reads: Vec<u32> = []
+    for bi in 0..cfg.nb {
+        if !cfg.reachable[bi] { continue }
+        let blk = f.blocks[bi]
+        for ii in 0..blk.insts.len() {
+            let inst = blk.insts[ii]
+            if inst.op is .MakeStackFn { dst, .. } {
+                sf_defs.push((dst, bi, ii))
+            }
+            reads.clear()
+            compiler.op_push_reads(inst.op, mut reads)
+            if compiler.own_read_reg(inst.ownership) is .Some(or_) && !reads.contains(or_) {
+                reads.push(or_)
+            }
+            for r in reads {
+                let ru = r.to_u64()
+                if ru >= nr { continue }
+                if use_count[ru] < 2u32 {
+                    use_count[ru] += 1u32
+                    use_site[ru] = (bi, ii)
+                }
+            }
+        }
+        match blk.term {
+            .Branch { cond: r, .. } | .Switch { discr: r, .. } | .Return { value: r, .. } =>
+                if r.to_u64() < nr { term_used[r.to_u64()] = true }
+            _ => ()
+        }
+    }
+    let out = Map.new<u32, (u64, u64)>()
+    for (dst, dbi, dii) in sf_defs {
+        let du = dst.to_u64()
+        if du >= nr || use_count[du] != 1u32 || term_used[du] { continue }
+        let (ubi, uii) = use_site[du]
+        if loops.innermost[dbi] != loops.innermost[ubi] { continue }
+        let ok = match f.blocks[ubi].insts[uii].op {
+            .Call { callee, args, .. } => {
+                if callee_is_fork_sink(m, fn_index, f, callee) { false } else {
+                    for ai in 0..args.len() {
+                        if args[ai] is .ByValue { reg, convention: .Read } && reg == dst {
+                            break callee_param_is_no_escape(f, refs, plan, callee, ai)
+                        }
+                    } else { false }
+                }
+            }
+            .CallFn { dst: cdst, callee, args } => call_fn_captures_no_escape(
+                m, fn_index, f, refs, plan, dbi, dii, dst, cdst, callee, args.view_of(),
+            )
+            _ => false
+        }
+        if ok { out.insert(dst, (ubi, uii)) }
+    }
+    out
+}
+
+/// Planned extra `CapNode` heads and exact after-call drain sites for one `MayPark` unit.
+priv struct ExtraCapPlan {
+    priv extra_scope_slots: Vec<u32>,
+    /// `(bi << 32) | ii` of an owning `MakeStackFn` (sync or live) -> synthetic scope slot.
+    priv sync_sf_scope: Map<u64, u32>,
+    /// `(use_bi << 32) | use_ii` -> `live.scopes` `scope_id`s to drain right after the call.
+    priv live_drain_at: Map<u64, Vec<u32>>,
+    /// `(use_bi << 32) | use_ii` -> synthetic `scope_slot`s to drain right after the call.
+    priv sync_drain_at: Map<u64, Vec<u32>>,
+    priv in_any_loop: Vec<bool>,
+}
+
+priv fn append_map_u32(mut mp: Map<u64, Vec<u32>>, key: u64, val: u32) {
+    let cur = mp.get_cloned(key) ?? []
+    if !cur.contains(val) {
+        cur.push(val)
+        mp.insert(key, cur)
+    }
+}
+
+priv fn compute_extra_cap_plan(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, fn_index: Map<u32, u64>,
+    f: compiler.BirFunction, live: SuspendLiveness,
+    refs: [Option<blood.link.DefRef>], plan: StacklessPlan,
+) -> ExtraCapPlan {
+    let cfg = build_cfg_graph(f, .Some(live.reachable_blocks.clone()))
+    let dom = compute_dominators(cfg)
+    let loops = compute_all_loop_info(cfg, dom)
+    let extra_scope_slots: Vec<u32> = []
+    let sync_sf_scope = Map.new<u64, u32>()
+    let live_drain_at = Map.new<u64, Vec<u32>>()
+    let sync_drain_at = Map.new<u64, Vec<u32>>()
+    if live.non_pinned_count == 0 && !live.is_recursive_scc {
+        return ExtraCapPlan {
+            extra_scope_slots, sync_sf_scope, live_drain_at, sync_drain_at,
+            in_any_loop: loops.in_any_loop,
+        }
+    }
+    let single_use = compute_single_use_call_closures(m, fn_index, f, cfg, loops, refs, plan)
+    let live_sf_keys = Set.new<u64>()
+    let need_fallback = false
+    let next_sync: u32 = 0
+    for sf in live.stack_fns {
+        let key = (sf.bb_idx.to_u64() << 32) | sf.inst_idx.to_u64()
+        let _ = live_sf_keys.insert(key)
+        if sf.scope_id is .Some(sid) {
+            if !sf.is_sink_only && sid.to_u64() < live.scopes.len()
+                && single_use.get_cloned(sf.dst) is .Some((ubi, uii))
+            {
+                let ukey = (ubi << 32) | uii
+                if live.scopes[sid.to_u64()].owner is .StackFn {
+                    append_map_u32(mut live_drain_at, ukey, sid)
+                } else if sf.is_task_packet && live.scopes[sid.to_u64()].owner is .Function
+                    && next_sync < SYNTHETIC_SYNC_CAP_LIMIT
+                {
+                    let slot_id = SYNTHETIC_SYNC_CAP_BASE + next_sync
+                    next_sync += 1
+                    extra_scope_slots.push(slot_id)
+                    sync_sf_scope.insert(key, slot_id)
+                    append_map_u32(mut sync_drain_at, ukey, slot_id)
+                }
+            }
+            continue
+        }
+        let inst = f.blocks[sf.bb_idx.to_u64()].insts[sf.inst_idx.to_u64()]
+        let .MakeStackFn { code, captures, .. } = inst.op else { continue }
+        let in_loop = sf.bb_idx.to_u64() < loops.in_any_loop.len()
+            && loops.in_any_loop[sf.bb_idx.to_u64()]
+        let needs_cap = for ci in 0..captures.len() {
+            let wt = stack_fn_formal_ty(m, fn_index, code, captures.len(), ci)
+            if !capture_triggers_stack_scratch(m, mut memo, f, captures[ci], wt) { continue }
+            let is_owned = match captures[ci] {
+                .ByValue { reg, .. } => reg.to_u64() < f.reg_types.len()
+                    && !compiler.reg_is_borrowed(f, reg)
+                    && compiler.owns_buf_or_linear(m, f.reg_types[reg.to_u64()], mut memo)
+                .ByPlace => false
+            }
+            let by_ptr = sf.is_task_packet
+                && packet_capture_is_by_ptr(m, mut memo, fn_index, code, captures.len(), ci)
+            // Hoisted non-owning captures use FrameFieldKind.StackFnCapVal; non-hoisted task-packet
+            // ByVal* captures copy immediately out of a local slot. Everything else needs CapNode.
+            if is_owned || (sf.is_task_packet && in_loop && by_ptr)
+                || (!sf.needs_env_hoist && (!sf.is_task_packet || by_ptr))
+            { break true }
+        } else { false }
+        if !needs_cap { continue }
+        if !sf.is_sink_only && single_use.get_cloned(sf.dst) is .Some((ubi, uii))
+            && next_sync < SYNTHETIC_SYNC_CAP_LIMIT
+        {
+            let slot_id = SYNTHETIC_SYNC_CAP_BASE + next_sync
+            next_sync += 1
+            extra_scope_slots.push(slot_id)
+            sync_sf_scope.insert(key, slot_id)
+            append_map_u32(mut sync_drain_at, (ubi << 32) | uii, slot_id)
+        } else {
+            need_fallback = true
+        }
+    }
+    // Normalize ALL remaining reachable MakeStackFn ops with owning ByValue captures so Suspend
+    // never leaks backend `fe.stack_caps` and step_uin exits never drop them after ret_slot write.
+    for bi in 0..cfg.nb {
+        if !cfg.reachable[bi] { continue }
+        let blk = f.blocks[bi]
+        for ii in 0..blk.insts.len() {
+            let key = (bi << 32) | ii
+            if live_sf_keys.contains(key) { continue }
+            let .MakeStackFn { dst, captures, .. } = blk.insts[ii].op else { continue }
+            if !stack_fn_has_owning_byval(m, mut memo, f, captures.view_of()) { continue }
+            if single_use.get_cloned(dst) is .Some((ubi, uii))
+                && next_sync < SYNTHETIC_SYNC_CAP_LIMIT
+            {
+                let slot_id = SYNTHETIC_SYNC_CAP_BASE + next_sync
+                next_sync += 1
+                extra_scope_slots.push(slot_id)
+                sync_sf_scope.insert(key, slot_id)
+                append_map_u32(mut sync_drain_at, (ubi << 32) | uii, slot_id)
+            } else {
+                need_fallback = true
+                sync_sf_scope.insert(key, SYNTHETIC_FALLBACK_SCOPE_SLOT)
+            }
+        }
+    }
+    if need_fallback { extra_scope_slots.push(SYNTHETIC_FALLBACK_SCOPE_SLOT) }
+    ExtraCapPlan {
+        extra_scope_slots, sync_sf_scope, live_drain_at, sync_drain_at,
+        in_any_loop: loops.in_any_loop,
+    }
+}
+
+/// Normalizes owning `ByValue` captures of a non-`live.stack_fns` `MakeStackFn` into `CapNode`s on
+/// `scope_slot` (no environment hoist needed; non-owning captures stay unchanged).
+priv fn rewrite_sync_owning_stack_fn(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, plan: FramePlan,
+    fp: u32, scope_slot: u32, gdst: u32, code: u32,
+    orig: compiler.BirFunction, orig_caps: [compiler.BirCallArg],
+    captures: [compiler.BirCallArg], move io: compiler.InstOwnership, origin: Option<u32>,
+) -> u32 fails { compiler.BodyGap } {
+    let ho = plan.scope_cap_offset(scope_slot) ?? fail compiler.BodyGap {
+        reason: "missing CapNode head for synchronous owning MakeStackFn",
+    }
+    let norm: Vec<compiler.BirCallArg> = Vec.with_capacity(captures.len())
+    for ci in 0..captures.len() {
+        match captures[ci] {
+            .ByValue { reg, convention } => {
+                let rt = b.reg_types[reg.to_u64()]
+                let bor = b.reg_flags[reg.to_u64()].borrowed
+                let orig_bor = orig_cap_is_borrowed(orig, orig_caps, ci, bor)
+                let is_owns = rt.to_u64() < m.types.len()
+                    && compiler.owns_buf_or_unknown(m, rt, mut memo)
+                let is_lin = rt.to_u64() < m.types.len()
+                    && compiler.type_is_linear_in(m, memo, rt)
+                if !orig_bor && (is_owns || is_lin) {
+                    let pl = stage_owning_cap_byval(
+                        mut b, mut tbl, env, m, mut memo, fp, ho, captures, ci,
+                        reg, convention, rt, bor, is_owns, is_lin, mut io,
+                    )?
+                    norm.push(.ByPlace { place: pl, convention: .Read })
+                } else {
+                    norm.push(.ByValue { reg, convention })
+                }
+            }
+            .ByPlace { place, convention } =>
+                norm.push(.ByPlace { place: place.clone(), convention })
+        }
+    }
+    builder_push_full(
+        mut b,
+        compiler.BirInst {
+            origin, op: .MakeStackFn { dst: gdst, code, captures: norm },
+            body_start: 0, body_len: 0,
+        },
+        move io,
+    )
+}
+
+priv fn lower_single_use_cap_drains(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    plan: FramePlan, cap_plan: ExtraCapPlan, bi: u64, ii: u64, fp: u32,
+) fails { compiler.BodyGap } {
+    let key = (bi << 32) | ii
+    if cap_plan.live_drain_at.get_view(key) is .Some(sids) {
+        for sid in sids {
+            let .Some(off) = resolve_cap_head_offset(plan, .Some(sid)) else { continue }
+            let drain_def = tables_ensure_rt_callee(mut tbl, env, .CapDrain)?
+            let hd = builder_addr_offset(mut b, tbl, fp, off)
+            let _ = builder_call_simple(mut b, drain_def, tbl.unit_ty, [hd])
+        }
+    }
+    if cap_plan.sync_drain_at.get_view(key) is .Some(slots) {
+        for sl in slots {
+            let .Some(off) = plan.scope_cap_offset(sl) else { continue }
+            let drain_def = tables_ensure_rt_callee(mut tbl, env, .CapDrain)?
+            let hd = builder_addr_offset(mut b, tbl, fp, off)
+            let _ = builder_call_simple(mut b, drain_def, tbl.unit_ty, [hd])
+        }
+    }
+}
+
+/// Returns `true` iff `after_k` for suspend site `st` runs any potentially trapping drop or drain.
+priv fn suspend_site_has_after_cleanup(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, orig: compiler.BirFunction,
+    live: SuspendLiveness, cap_plan: ExtraCapPlan, st: SuspendSiteInfo, sp: FrameSitePlan,
+) -> bool {
+    if sp.ret_drop_after_call && !compiler.reg_is_borrowed(orig, st.dst)
+        && compiler.owns_buf_or_unknown(m, st.ret_ty, mut memo)
+    { return true }
+    for sa in st.staged_args {
+        if sa.drop_after_call && sa.owns_buf { return true }
+    }
+    let key = (st.bb_idx.to_u64() << 32) | st.inst_idx.to_u64()
+    if cap_plan.live_drain_at.contains(key) || cap_plan.sync_drain_at.contains(key) {
+        return true
+    }
+    for sc in live.scopes {
+        for (eb, ei) in sc.exit_sites {
+            if eb == st.bb_id && ei == st.inst_idx { return true }
+        }
+    }
+    false
+}
+
+@inline
+priv fn lookup_reg_cell_field(plan: FramePlan, reg: u32) -> Option<u32> {
+    let ru = reg.to_u64()
+    if ru >= plan.reg_field.len() { return .None }
+    let fi = plan.reg_field[ru] ?? return .None
+    if plan.fields[fi.to_u64()].kind is .RegCell { .Some(fi) } else { .None }
+}
+
+/// Rewrites `ByValue { .Read }` arguments of a non-suspend `Call`/`CallFn`/`CCall` that refer to a
+/// `RegCell` whose address the callee receives into `ByPlace` pointing at the frame slot.
+priv fn rewrite_sync_call_reg_cells(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, m: compiler.BirModule,
+    mut memo: compiler.AbiMemo, fn_index: Map<u32, u64>, orig: compiler.BirFunction,
+    plan: FramePlan, ss: StepState, orig_op: compiler.BirOp, move mop: compiler.BirOp,
+) -> compiler.BirOp fails { compiler.BodyGap } {
+    match (orig_op, mop) {
+        (.Call { callee: oc, args: oargs, .. }, .Call { dst, callee, args: gargs }) => {
+            let cidx = fn_index.get_cloned(oc)
+            let out = gargs
+            for ai in 0..oargs.len() {
+                let .ByValue { reg: or_, convention: .Read } = oargs[ai] else { continue }
+                let .Some(fi) = lookup_reg_cell_field(plan, or_) else { continue }
+                if !call_arg_takes_reg_addr(m, mut memo, orig, fn_index, oc, ai, oargs[ai]) {
+                    continue
+                }
+                let want = direct_param_sig(m, cidx, ai)
+                out[ai] = build_reg_cell_call_arg(
+                    mut b, mut tbl, m, orig, plan.fields[fi.to_u64()], ss, or_, out[ai], want,
+                )?
+            }
+            .Call { dst, callee, args: out }
+        }
+        (.CallFn { callee: oc, args: oargs, .. }, .CallFn { dst, callee, args: gargs }) => {
+            let out = gargs
+            for ai in 0..oargs.len() {
+                let .ByValue { reg: or_, convention: .Read } = oargs[ai] else { continue }
+                let .Some(fi) = lookup_reg_cell_field(plan, or_) else { continue }
+                let want = indirect_param_sig(m, orig, oc, ai)
+                if !arg_takes_reg_addr_for_param(m, mut memo, orig, want, oargs[ai]) { continue }
+                out[ai] = build_reg_cell_call_arg(
+                    mut b, mut tbl, m, orig, plan.fields[fi.to_u64()], ss, or_, out[ai], want,
+                )?
+            }
+            .CallFn { dst, callee, args: out }
+        }
+        (.CCall { args: oargs, .. }, .CCall { dst, errno, sig, args: gargs }) => {
+            let out = gargs
+            for ai in 0..oargs.len() {
+                let .ByValue { reg: or_, convention: .Read } = oargs[ai] else { continue }
+                let .Some(fi) = lookup_reg_cell_field(plan, or_) else { continue }
+                let rty = orig.reg_types[or_.to_u64()]
+                if !compiler.uses_reg_cell(m, mut memo, rty) { continue }
+                let pl = staged_field_place(
+                    mut b, mut tbl, ss.ps_slot, ss.fp, plan.fields[fi.to_u64()], rty,
+                )
+                out[ai] = .ByPlace { place: pl, convention: .Read }
+            }
+            .CCall { dst, errno, sig, args: out }
+        }
+        (_, other) => other
+    }
+}
+
+priv fn build_reg_cell_call_arg(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, m: compiler.BirModule,
+    orig: compiler.BirFunction, fld: FrameField, ss: StepState, orig_r: u32,
+    cur_arg: compiler.BirCallArg, want: Option<(u32, compiler.ParamConvention)>,
+) -> compiler.BirCallArg fails { compiler.BodyGap } {
+    let rty = orig.reg_types[orig_r.to_u64()]
+    if want is .Some((wt, _)) && wt.to_u64() < m.types.len()
+        && m.types[wt.to_u64()] is .Str && compiler.peels_to_view_str(m, rty)
+        && fld.size >= 24u64 && cur_arg is .ByValue { reg: gr, .. }
+    {
+        if compiler.is_thin_view(m, rty) {
+            fail compiler.BodyGap {
+                reason: "pinned thin-wrapped view str cannot overwrite RegCell in place",
+            }
+        }
+        let addr = builder_addr_offset(mut b, tbl, ss.fp, fld.offset)
+        store_view_str_as_borrowed_str(mut b, mut tbl, m, addr, gr)?
+        let pl = staged_field_place(mut b, mut tbl, ss.ps_slot, ss.fp, fld, wt)
+        return .ByPlace { place: pl, convention: .Read }
+    }
+    let pl = staged_field_place(mut b, mut tbl, ss.ps_slot, ss.fp, fld, rty)
+    .ByPlace { place: pl, convention: .Read }
+}
+
+priv fn release_deferred_reg_cells(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, orig: compiler.BirFunction,
+    plan: FramePlan, ss: StepState, deferred: [u32],
+) {
+    for r in deferred {
+        let .Some(fi) = lookup_reg_cell_field(plan, r) else { continue }
+        let fld = plan.fields[fi.to_u64()]
+        builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, false)
+        if (fld.owns_buf || fld.linear) && fld.size > 0 {
+            let _ = builder_drop_frame_field(
+                mut b, tbl, ss.fp, fld.offset, orig.reg_types[r.to_u64()],
+            )
+        }
+    }
+}
+
+/// Clears `init_mask` strictly before a call/closure moves out a whole `.Frame`-homed owning slot
+/// via `ByPlace { convention: .Move }`.
+priv fn clear_moved_by_place_masks(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, plan: FramePlan,
+    ss: StepState, orig_args: [compiler.BirCallArg],
+) {
+    for a in orig_args {
+        let .ByPlace { place, convention: .Move } = a else { continue }
+        if place.projections.len() != 0 { continue }
+        let ru = place.root.to_u64()
+        if ru >= ss.homes.len() { continue }
+        let .Frame { field_idx, .. } = ss.homes[ru] else { continue }
+        let fld = plan.fields[field_idx.to_u64()]
+        if !fld.borrowed && (fld.owns_buf || fld.linear) {
+            builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, false)
+        }
+    }
+}
+
+/// Zeroes a `maybe_init` `.Frame`-homed owning slot inline after `ByPlace { convention: .Move }`
+/// so a subsequent `.Maybe` drop never observes stale moved-out handle bytes.
+priv fn clear_moved_maybe_by_place_bytes(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, plan: FramePlan,
+    ss: StepState, orig_args: [compiler.BirCallArg],
+) fails { compiler.BodyGap } {
+    for a in orig_args {
+        let .ByPlace { place, convention: .Move } = a else { continue }
+        if place.projections.len() != 0 { continue }
+        let ru = place.root.to_u64()
+        if ru >= ss.homes.len() { continue }
+        let .Frame { field_idx, .. } = ss.homes[ru] else { continue }
+        let fld = plan.fields[field_idx.to_u64()]
+        if fld.borrowed || !fld.owns_buf || !fld.maybe_init || fld.size == 0 { continue }
+        if fld.size > INLINE_MOVE_ZERO_MAX_BYTES {
+            fail compiler.BodyGap {
+                reason: "maybe_init ByPlace Move frame field exceeds inline zero limit",
+            }
+        }
+        let addr = builder_addr_offset(mut b, tbl, ss.fp, fld.offset)
+        let wide = fld.align >= 8
+        let bulk = if wide { (fld.size / 8) * 8 } else { 0 }
+        if bulk > 0 {
+            let z64 = builder_const_u64(mut b, tbl, 0)
+            let off: u64 = 0
+            while off < bulk {
+                builder_rt_store_u64(mut b, tbl, addr, off, z64)
+                off += 8
+            }
+        }
+        if bulk < fld.size {
+            let z8 = builder_const_scalar(mut b, tbl.u8_ty, .U8, 0)
+            for off in bulk..fld.size {
+                let o = builder_const_u64(mut b, tbl, off)
+                let _ = builder_push_op(mut b, .RtStoreU8 { base: addr, off: o, val: z8 })
+            }
+        }
+    }
+}
+
+priv fn lookup_whole_frame_init_bit(
+    plan: FramePlan, ss: StepState, place: compiler.BirPlace,
+) -> Option<u32> {
+    if place.projections.len() != 0 { return .None }
+    let ru = place.root.to_u64()
+    if ru >= ss.homes.len() { return .None }
+    let .Frame { field_idx, .. } = ss.homes[ru] else { return .None }
+    let fld = plan.fields[field_idx.to_u64()]
+    if fld.borrowed || (!fld.owns_buf && !fld.linear) { return .None }
+    fld.init_bit
+}
+
+priv fn place_is_uninit_before_swap(
+    place: compiler.BirPlace, orig_states: [compiler.SlotState],
+    orig_io: compiler.InstOwnership, dst_slot: u32,
+) -> bool {
+    for ch in orig_io.changes {
+        if ch.slot == dst_slot { return ch.state is .Uninit }
+    }
+    place.projections.len() == 0 && place.root.to_u64() < orig_states.len()
+        && orig_states[place.root.to_u64()] is .Uninit
+}
+
+/// Branchlessly swaps or reconciles `init_mask` bits after `SwapPlaces { a, b }`.
+priv fn reconcile_swap_places_init_mask(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, plan: FramePlan, ss: StepState,
+    pa: compiler.BirPlace, pb: compiler.BirPlace,
+    orig_states: [compiler.SlotState], orig_io: compiler.InstOwnership,
+) {
+    let .Some(mask_off) = plan.init_mask_offset else { return }
+    let ba_opt = lookup_whole_frame_init_bit(plan, ss, pa)
+    let bb_opt = lookup_whole_frame_init_bit(plan, ss, pb)
+    match (ba_opt, bb_opt) {
+        (.Some(ba), .Some(bb)) => {
+            if ba == bb { return }
+            let wa = mask_off + (ba.to_u64() >> 6) * 8u64
+            let wb = mask_off + (bb.to_u64() >> 6) * 8u64
+            let sa = builder_const_u64(mut b, tbl, ba.to_u64() & 63)
+            let sb = builder_const_u64(mut b, tbl, bb.to_u64() & 63)
+            let one = builder_const_u64(mut b, tbl, 1)
+            if wa == wb {
+                let w = builder_rt_load_u64(mut b, tbl, ss.fp, wa)
+                let ra = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .ShrWrap, w, sa)
+                let rb = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .ShrWrap, w, sb)
+                let xr = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .BitXor, ra, rb)
+                let diff = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .BitAnd, xr, one)
+                let da = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .ShlWrap, diff, sa)
+                let db = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .ShlWrap, diff, sb)
+                let dm = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .BitOr, da, db)
+                let nw = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .BitXor, w, dm)
+                builder_rt_store_u64(mut b, tbl, ss.fp, wa, nw)
+            } else {
+                let va = builder_rt_load_u64(mut b, tbl, ss.fp, wa)
+                let vb = builder_rt_load_u64(mut b, tbl, ss.fp, wb)
+                let ra = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .ShrWrap, va, sa)
+                let rb = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .ShrWrap, vb, sb)
+                let ha = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .BitAnd, ra, one)
+                let hb = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .BitAnd, rb, one)
+                let ma = builder_const_u64(mut b, tbl, (1u64 << (ba.to_u64() & 63)) ^ std.u64.MAX)
+                let mb = builder_const_u64(mut b, tbl, (1u64 << (bb.to_u64() & 63)) ^ std.u64.MAX)
+                let ca = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .BitAnd, va, ma)
+                let cb = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .BitAnd, vb, mb)
+                let ia = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .ShlWrap, hb, sa)
+                let ib = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .ShlWrap, ha, sb)
+                let na = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .BitOr, ca, ia)
+                let nb = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .BitOr, cb, ib)
+                builder_rt_store_u64(mut b, tbl, ss.fp, wa, na)
+                builder_rt_store_u64(mut b, tbl, ss.fp, wb, nb)
+            }
+        }
+        (.Some(ba), .None) => {
+            let set_a = !place_is_uninit_before_swap(pb, orig_states, orig_io, pa.root)
+            builder_update_init_mask(mut b, tbl, plan, ss.fp, .Some(ba), set_a)
+        }
+        (.None, .Some(bb)) => {
+            let set_b = !place_is_uninit_before_swap(pa, orig_states, orig_io, pb.root)
+            builder_update_init_mask(mut b, tbl, plan, ss.fp, .Some(bb), set_b)
+        }
+        (.None, .None) => ()
+    }
+}
+
+/// Allocates explicit `u32` (0/1) occupancy slots in `LazyFrame` `start_uin` for every guarded or
+/// `Lexical` `maybe_init` owning/linear slot that has a `FrameStruct` field. LLVM skips entry
+/// zeroing and move-out zeroing on guarded/lexical slots (using an internal `%full_` bit instead),
+/// so `park_k` must test occupancy before `TakeSlot` to avoid spilling uninitialized/stale bytes.
+priv fn allocate_lazy_occupancy_slots(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, orig: compiler.BirFunction, plan: FramePlan,
+) -> Vec<Option<u32>> {
+    let out: Vec<Option<u32>> = Vec.filled(orig.slots.len(), .None)
+    for s in 0..orig.slots.len() {
+        let sl = orig.slots[s]
+        if !sl.guarded && !(sl.ownership is .Lexical) { continue }
+        let .Some(fi) = plan.slot_field(s.to_u32()) else { continue }
+        let fld = plan.fields[fi.to_u64()]
+        if !fld.maybe_init || fld.borrowed || (!fld.owns_buf && !fld.linear) || fld.size == 0 {
+            continue
+        }
+        out[s] = .Some(builder_new_slot(mut b, "occ_s$s", tbl.u32_ty))
+    }
+    out
+}
+
+priv fn store_occupancy_flag(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, occ_slots: [Option<u32>],
+    slot: u32, occupied: bool,
+) {
+    let su = slot.to_u64()
+    if su >= occ_slots.len() { return }
+    let .Some(os) = occ_slots[su] else { return }
+    let v = builder_const_u32(mut b, tbl, if occupied { 1u32 } else { 0u32 })
+    builder_fill_slot(mut b, os, v, false)
+}
+
+priv fn initialize_lazy_occupancy_slots(
+    mut b: FunctionBuilder, tbl: SharedUnitTables,
+    occ_slots: [Option<u32>], entry_states: [compiler.SlotState],
+) {
+    for s in 0..occ_slots.len() {
+        if occ_slots[s] is .None { continue }
+        let init = s < entry_states.len() && entry_states[s] is .Init
+        store_occupancy_flag(mut b, tbl, occ_slots, s.to_u32(), init)
+    }
+}
+
+priv fn update_lazy_occupancy_slots(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, occ_slots: [Option<u32>],
+    inst: compiler.BirInst, io: compiler.InstOwnership, cur_states: [compiler.SlotState],
+) {
+    match inst.op {
+        .SwapPlaces { a, b: pb } => {
+            let oa: Option<u32> = if a.projections.len() == 0 && a.root.to_u64() < occ_slots.len() {
+                occ_slots[a.root.to_u64()]
+            } else { .None }
+            let ob: Option<u32> =
+                if pb.projections.len() == 0 && pb.root.to_u64() < occ_slots.len() {
+                    occ_slots[pb.root.to_u64()]
+                } else { .None }
+            match (oa, ob) {
+                (.Some(sa), .Some(sb)) if sa != sb => {
+                    let va = builder_load_slot(mut b, sa, tbl.u32_ty, false)
+                    let vb = builder_load_slot(mut b, sb, tbl.u32_ty, false)
+                    builder_fill_slot(mut b, sa, vb, false)
+                    builder_fill_slot(mut b, sb, va, false)
+                }
+                (.Some, .None) => store_occupancy_flag(
+                    mut b, tbl, occ_slots, a.root,
+                    !place_is_uninit_before_swap(pb, cur_states, io, a.root),
+                )
+                (.None, .Some) => store_occupancy_flag(
+                    mut b, tbl, occ_slots, pb.root,
+                    !place_is_uninit_before_swap(a, cur_states, io, pb.root),
+                )
+                _ => ()
+            }
+            return
+        }
+        .StorePlace { place, .. } => {
+            if place.projections.len() == 0 || inst.ownership is .Some(.Fill | .Replace) {
+                store_occupancy_flag(mut b, tbl, occ_slots, place.root, true)
+            }
+        }
+        .TakeSlot { slot, .. } | .TakeRec { owner: slot, .. } =>
+            store_occupancy_flag(mut b, tbl, occ_slots, slot, false)
+        .DropSlot { slot } if !drop_is_partial(inst.ownership) =>
+            store_occupancy_flag(mut b, tbl, occ_slots, slot, false)
+        .BufDropFrom { place, .. } if place.projections.len() == 0 =>
+            store_occupancy_flag(mut b, tbl, occ_slots, place.root, false)
+        .LoadPlace { place, .. }
+            if place.projections.len() == 0 && inst.ownership is .Some(.Take) =>
+            store_occupancy_flag(mut b, tbl, occ_slots, place.root, false)
+        .Call { args, .. } | .CallFn { args, .. } | .CCall { args, .. }
+        | .MakeStackFn { captures: args, .. } => {
+            for a in args {
+                if a is .ByPlace { place, convention: .Move } && place.projections.len() == 0 {
+                    store_occupancy_flag(mut b, tbl, occ_slots, place.root, false)
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn store_guarded_maybe_slot_to_frame(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, orig: compiler.BirFunction,
+    slot: u32, occ_slot: u32, plan: FramePlan, fld: FrameField, fp: u32,
+) {
+    let ov = builder_load_slot(mut b, occ_slot, tbl.u32_ty, false)
+    let z0 = builder_const_u32(mut b, tbl, 0)
+    let is_occ = builder_binary(mut b, tbl.bool_ty, tbl.u32_ty, .Ne, ov, z0)
+    let save_bb = builder_new_block(mut b, "occ_save_$slot")
+    let join_bb = builder_new_block(mut b, "occ_join_$slot")
+    builder_set_term(mut b, .Branch {
+        cond: is_occ, then_bb: save_bb, else_bb: join_bb, weights: .None,
+    })
+    builder_switch_block(mut b, save_bb)
+    store_slot_to_frame(mut b, tbl, orig, slot, slot, plan, fld, fp)
+    builder_set_term(mut b, .Jump { target: join_bb })
+    builder_switch_block(mut b, join_bb)
+}
+
+/// Drops owned parameters excluded from `FrameStruct` (unused in `orig`) before entering `step_uin`
+/// or suspending on a recursive-SCC bounce.
+priv fn release_unused_owned_params(
+    mut b: FunctionBuilder, m: compiler.BirModule, mut memo: compiler.AbiMemo,
+    orig: compiler.BirFunction, slot_map: [u32], plan: FramePlan,
+) {
+    for p in orig.params {
+        let os = orig.slots[p.slot.to_u64()]
+        if plan.slot_field(p.slot) is .None && compiler.dropped_at_return(os)
+            && !slot_is_borrowed(orig, p.slot)
+            && compiler.owns_buf_or_unknown(m, os.ty, mut memo)
+        {
+            let phys = if slot_map.len() == 0 { p.slot } else { slot_map[p.slot.to_u64()] }
+            let _ = builder_drop_slot(mut b, phys)
+        }
+    }
+}
+
+/// Spills owning `.Local` spilled `live_slots` and owning non-`RegCell` `live_regs` from stack
+/// bridges into `FrameStruct` (with `init_mask` bits set) on the ready `cont_k` path when
+/// `recoverable_unwind` must protect them across potentially trapping `after_k` cleanup.
+priv fn spill_owning_live_for_cleanup(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, orig: compiler.BirFunction,
+    plan: FramePlan, ss: StepState, st: SuspendSiteInfo, site_states: [compiler.SlotState],
+) {
+    for s in st.live_slots {
+        let su = s.to_u64()
+        if su < site_states.len() && site_states[su] is .Uninit { continue }
+        let .Local { slot } = ss.homes[su] else { continue }
+        let .Some(fi) = plan.slot_field(s) else { continue }
+        let fld = plan.fields[fi.to_u64()]
+        if fld.size == 0 || fld.borrowed || (!fld.owns_buf && !fld.linear) { continue }
+        let addr = builder_addr_offset(mut b, tbl, ss.fp, fld.offset)
+        let val = builder_take_slot(mut b, slot, orig.slots[su].ty)
+        let _ = builder_frame_store(mut b, addr, val, true)
+        builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, true)
+    }
+    for r in st.live_regs {
+        let ru = r.to_u64()
+        let .Some(fi) = plan.reg_field[ru] else { continue }
+        let .Some(bs) = ss.bridge_slot[ru] else { continue }
+        let fld = plan.fields[fi.to_u64()]
+        if fld.size == 0 || fld.borrowed || (!fld.owns_buf && !fld.linear) { continue }
+        let addr = builder_addr_offset(mut b, tbl, ss.fp, fld.offset)
+        let val = builder_take_slot(mut b, bs, orig.reg_types[ru])
+        let _ = builder_frame_store(mut b, addr, val, true)
+        builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, true)
+    }
+}
+
+/// Restores owning `RetArea`, owning `.Local` spilled `live_slots`, and owning non-`RegCell`
+/// `live_regs` from `FrameStruct` into their stack bridges (clearing `init_mask` bits) strictly
+/// AFTER potentially trapping `after_k` cleanup completes.
+priv fn restore_owning_live_after_cleanup(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, orig: compiler.BirFunction,
+    plan: FramePlan, ss: StepState, st: SuspendSiteInfo, sp: FrameSitePlan,
+    site_states: [compiler.SlotState],
+) {
+    if sp.ret_off is .Some(roff) && !sp.ret_drop_after_call {
+        let ret_bor = compiler.reg_is_borrowed(orig, st.dst)
+        if st.ret_owns_or_linear && !ret_bor {
+            builder_update_init_mask(mut b, tbl, plan, ss.fp, plan.ret_area_init_bit, false)
+            let addr = builder_addr_offset(mut b, tbl, ss.fp, roff)
+            let rv = builder_frame_load(mut b, st.ret_ty, addr, true, false)
+            store_def_to_bridge(mut b, tbl, plan, ss, st.dst, rv, st.ret_discarded)
+        }
+    }
+    for s in st.live_slots {
+        let su = s.to_u64()
+        if su < site_states.len() && site_states[su] is .Uninit { continue }
+        let .Local { slot } = ss.homes[su] else { continue }
+        let .Some(fi) = plan.slot_field(s) else { continue }
+        let fld = plan.fields[fi.to_u64()]
+        if fld.size == 0 || fld.borrowed || (!fld.owns_buf && !fld.linear) { continue }
+        builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, false)
+        let addr = builder_addr_offset(mut b, tbl, ss.fp, fld.offset)
+        let val = builder_frame_load(mut b, orig.slots[su].ty, addr, true, false)
+        builder_fill_slot(mut b, slot, val, true)
+    }
+    for r in st.live_regs {
+        let ru = r.to_u64()
+        let .Some(fi) = plan.reg_field[ru] else { continue }
+        let .Some(bs) = ss.bridge_slot[ru] else { continue }
+        let fld = plan.fields[fi.to_u64()]
+        if fld.size == 0 || fld.borrowed || (!fld.owns_buf && !fld.linear) { continue }
+        builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, false)
+        let addr = builder_addr_offset(mut b, tbl, ss.fp, fld.offset)
+        let val = builder_frame_load(mut b, orig.reg_types[ru], addr, true, false)
+        builder_fill_slot(mut b, bs, val, true)
+    }
+}
+
+/// Copies raw bytes of an owning/linear slot whose `SlotState` is `.Uninit` (e.g. a mixed struct
+/// `Conn { buf, fd }` after `take c.buf`, where `c.fd` stays use-live across `park()`) without
+/// transferring ownership or setting `init_mask`.
+priv fn transfer_uninit_slot_bytes(
+    mut b: FunctionBuilder, tbl: SharedUnitTables,
+    phys_slot: u32, fp: u32, offset: u64, size: u64, to_frame: bool,
+) {
+    if size == 0 { return }
+    let sa = builder_new_reg(mut b, tbl.u64_ty)
+    let _ = builder_push_op(mut b, .AtomicAddr { dst: sa, place: place_for_slot(phys_slot) })
+    if to_frame {
+        builder_memcpy_raw(mut b, tbl, fp, offset, sa, 0, size)
+    } else {
+        builder_memcpy_raw(mut b, tbl, sa, 0, fp, offset, size)
+    }
+}
+
+/// Copies a guarded/lexical `.Uninit` slot's raw bytes only when `occ_slot != 0` (meaning it was
+/// initialized and only partially moved via projected `Take`, never uninitialized/whole-moved).
+priv fn transfer_guarded_uninit_slot_to_frame(
+    mut b: FunctionBuilder, tbl: SharedUnitTables,
+    slot: u32, occ_slot: u32, fld: FrameField, fp: u32,
+) {
+    if fld.size == 0 { return }
+    let ov = builder_load_slot(mut b, occ_slot, tbl.u32_ty, false)
+    let z0 = builder_const_u32(mut b, tbl, 0)
+    let is_occ = builder_binary(mut b, tbl.bool_ty, tbl.u32_ty, .Ne, ov, z0)
+    let copy_bb = builder_new_block(mut b, "occ_raw_$slot")
+    let join_bb = builder_new_block(mut b, "occ_rjoin_$slot")
+    builder_set_term(mut b, .Branch {
+        cond: is_occ, then_bb: copy_bb, else_bb: join_bb, weights: .None,
+    })
+    builder_switch_block(mut b, copy_bb)
+    transfer_uninit_slot_bytes(mut b, tbl, slot, fp, fld.offset, fld.size, true)
+    builder_set_term(mut b, .Jump { target: join_bb })
+    builder_switch_block(mut b, join_bb)
+}
+
+/// Computes `SlotState` immediately before each site in `live.sites` in one pass per block.
+priv fn compute_site_slot_states(
+    orig: compiler.BirFunction, live: SuspendLiveness,
+) -> Vec<Vec<compiler.SlotState>> {
+    let out: Vec<Vec<compiler.SlotState>> = Vec.filled(live.sites.len(), [])
+    let .Some(own) = orig.counted else { return out }
+    let nb = orig.blocks.len()
+    let by_bb: Vec<Vec<u64>> = Vec.filled(nb, [])
+    for si in 0..live.sites.len() {
+        let bi = live.sites[si].bb_idx.to_u64()
+        if bi < nb { by_bb[bi].push(si) }
+    }
+    for bi in 0..nb {
+        if by_bb[bi].len() == 0 || bi >= own.blocks.len() { continue }
+        let list = by_bb[bi].clone()
+        list.sort_by(|a: u64, b: u64| -> Ordering {
+            live.sites[a].inst_idx.cmp(live.sites[b].inst_idx)
+        })
+        let cur = own.blocks[bi].entry.clone()
+        let cursor: u64 = 0
+        for ii in 0..own.blocks[bi].insts.len() {
+            while cursor < list.len() && live.sites[list[cursor]].inst_idx.to_u64() == ii {
+                out[list[cursor]] = cur.clone()
+                cursor += 1
+            }
+            if cursor >= list.len() { break }
+            for ch in own.blocks[bi].insts[ii].changes {
+                if ch.slot.to_u64() < cur.len() { cur[ch.slot.to_u64()] = ch.state }
+            }
+        }
+    }
+    out
+}

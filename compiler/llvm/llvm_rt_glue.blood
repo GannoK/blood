@@ -543,7 +543,124 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             }
         }
         BirOp.Fork { step } => push_fork_op(mut out, mut fe, c, m, mut memo, step)?
+        BirOp.Frame { step } => push_frame_op(mut out, mut fe, c, m, mut memo, step)?
         _ => fail BodyGap { reason: "runtime primitive emitter received a foreign op" }
+    }
+}
+
+/// Lowers a post-verify stackless continuation frame op without `noalias` or `retain` glue.
+priv fn push_frame_op(
+    mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, step: BirFrameOp,
+) fails { BodyGap } {
+    match step {
+        .AddrAsMut { dst, addr } => {
+            if !frame_reg_is_u64(m, c.f, addr) {
+                fail BodyGap { reason: "Frame.AddrAsMut requires u64 addr" }
+            }
+            let du = dst.to_u64()
+            if du >= c.f.reg_types.len() {
+                fail BodyGap { reason: "Frame.AddrAsMut dst out of range" }
+            }
+            let ty = c.f.reg_types[du]
+            let ok = ty.to_u64() < m.types.len()
+                && m.types[ty.to_u64()] is .Mut { elem }
+                && elem.to_u64() < m.types.len()
+                && m.types[elem.to_u64()] is .Struct
+                && !view_is_pair(m, elem)
+            if !ok { fail BodyGap { reason: "Frame.AddrAsMut requires thin Mut<Struct> dst" } }
+            emit_ir2(
+                mut out, fe, "  ~0 = inttoptr i64 ~1 to ptr\n", 0,
+                reg_ssa(fe, dst), reg_ssa(fe, addr),
+            )
+        }
+        .Load { dst, addr, take } => {
+            if !frame_reg_is_u64(m, c.f, addr) {
+                fail BodyGap { reason: "Frame.Load requires u64 addr" }
+            }
+            let du = dst.to_u64()
+            if du >= c.f.reg_types.len() || du >= c.ownership.regs.len() {
+                fail BodyGap { reason: "Frame.Load dst ownership out of range" }
+            }
+            let ty = c.f.reg_types[du]
+            if ty.to_u64() >= m.types.len() {
+                fail BodyGap { reason: "Frame.Load dst type out of range" }
+            }
+            let own_status = owns_buf_status(m, ty, mut memo.abi)
+            if own_status is .Unknown {
+                fail BodyGap { reason: "Frame.Load dst ownership is unknown" }
+            }
+            let owns = own_status is .Yes
+            let borrowed = c.ownership.regs[du].borrowed
+            if (owns || type_is_linear_in(m, memo.abi, ty)) && take != !borrowed {
+                fail BodyGap {
+                    reason: "Frame.Load of owning or linear type requires take == !borrowed",
+                }
+            }
+            let n = fresh_tmp(mut fe)
+            emit_ir1(mut out, fe, "  %flp_~n = inttoptr i64 ~0 to ptr\n", n, reg_ssa(fe, addr))
+            let flp = ir_id("%flp_", n)
+            // Frame.Load may read a zeroed interrupt-sentinel RetArea (null thin view/mut) or a
+            // partly initialized frame slot, so omit validity metadata on non-cell loads.
+            if uses_reg_cell(m, mut memo.abi, ty) {
+                push_load(mut out, fe, c, m, mut memo, dst, flp)?
+            } else {
+                push_frozen_load(mut out, mut fe, c, m, mut memo, dst, flp)?
+            }
+            if take && owns {
+                // Full-width bytewise zero so B32 handle padding (e.g. buf<T> bytes 4..7) is 0x00.
+                let sa = type_size_align(m, mut memo.abi, ty)
+                if sa.size > 0 {
+                    push_ir_memset_zero(mut out, fe, flp, sa.align, sa.size)
+                }
+            } else if !take && borrowed && holds_inline_str(m, ty, mut memo.abi) {
+                rehome_borrowed_strs(mut out, mut fe, c, m, mut memo, dst, flp)?
+            }
+        }
+        .Store { addr, val, consume } => {
+            if !frame_reg_is_u64(m, c.f, addr) {
+                fail BodyGap { reason: "Frame.Store requires u64 addr" }
+            }
+            let vu = val.to_u64()
+            if vu >= c.f.reg_types.len() || vu >= c.ownership.regs.len() {
+                fail BodyGap { reason: "Frame.Store val ownership out of range" }
+            }
+            let ty = c.f.reg_types[vu]
+            if ty.to_u64() >= m.types.len() {
+                fail BodyGap { reason: "Frame.Store val type out of range" }
+            }
+            let flags = c.ownership.regs[vu]
+            if consume {
+                if flags.borrowed {
+                    fail BodyGap { reason: "Frame.Store(consume: true) cannot consume a borrow" }
+                }
+                if owns_buf_or_linear(m, ty, mut memo.abi) {
+                    let .Some((bi, ii)) = inst_ownership_pos(c, fe) else {
+                        fail BodyGap {
+                            reason: "Frame.Store(consume: true) missing instruction ownership",
+                        }
+                    }
+                    match check_frame_store_consume(c.f, c.ownership, bi, ii, val) {
+                        .Ok => ()
+                        .MissingDeadOrZero => fail BodyGap {
+                            reason: "Frame.Store(consume: true) requires dead_uses or needs_zero",
+                        }
+                        .LaterSemanticUse => fail BodyGap {
+                            reason: "Frame.Store(consume: true) cannot consume a still-live reg",
+                        }
+                    }
+                }
+            }
+            let n = fresh_tmp(mut fe)
+            emit_ir1(mut out, fe, "  %fsp_~n = inttoptr i64 ~0 to ptr\n", n, reg_ssa(fe, addr))
+            push_store(mut out, mut fe, c, m, mut memo, val, ir_id("%fsp_", n))?
+            if consume {
+                if !flags.needs_zero || uses_reg_cell(m, mut memo.abi, ty) {
+                    mark_move(mut out, mut fe, c, m, mut memo, val)
+                } else {
+                    fe.moved.push(val)
+                }
+            }
+        }
     }
 }
 
@@ -736,7 +853,7 @@ priv fn dom_reach(f: BirFunction, from: u64, goal: u64, skip: Option<u64>, mut s
                 dom_push_succ(f, default_bb, skip, mark, mut sc, mut saw_skip)
                 for cs in cases { dom_push_succ(f, cs.block, skip, mark, mut sc, mut saw_skip) }
             }
-            BirTerminator.Return { .. } | BirTerminator.Trap { .. } | BirTerminator.Interrupt { .. } => ()
+            .Return | .Trap | .Interrupt | .Suspend => ()
         }
         if sc.seen.get(goal) == mark { return ReachOutcome { hit_goal: true, saw_skip } }
     }

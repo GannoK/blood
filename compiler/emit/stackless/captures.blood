@@ -1,0 +1,960 @@
+/// Phase 2 stackless capture normalization, ABI `CallStage` pre-staging, `CapNode` lifetime
+/// management (with synthesized `cap_drop_T` thunks), `MakeStackFn` environment hoisting,
+/// ephemeral-parameter frame saves (`ByValStr` raw 24 B `RtMemcpy`), and `BirPlace` rewriting.
+namespace blood.emit
+
+/// Minimum payload size requested from `frame_cap_push` when attaching a `cap_drop_T` thunk whose
+/// `ByValPlain` task-packet probe parameter is `[u8; 24]` (keeps `dereferenceable(24)` sound).
+priv const CAP_DROP_PROBE_BYTES: u64 = 24
+/// Fixed `CapNode` header size in bytes (next, drop_code, alloc_flags, val_off, val_size).
+priv const CAP_NODE_HDR_BYTES: u64 = 32
+
+/// Physical storage home of one original `BirSlot` inside `step_uin`.
+@derive(Copy, Eq)
+priv enum StepSlotHome {
+    Local { slot: u32 },
+    Frame { field_idx: u32, struct_field_idx: u32, offset: u64, ty: u32 },
+    RefPtr {
+        ref_slot: u32, elem_ty: u32, mutable: bool,
+        field_idx: u32, offset: u64, is_thin_b32: bool,
+    },
+    RefBox {
+        ref_slot: u32, box_ty: u32, elem_ty: u32,
+        field_idx: u32, offset: u64, is_thin_b32: bool,
+    },
+}
+
+priv fn rewrite_place_home(
+    place: compiler.BirPlace, homes: [StepSlotHome], ps_slot: u32, frame_ty: u32,
+) -> compiler.BirPlace {
+    let ru = place.root.to_u64()
+    if ru >= homes.len() { return place.clone() }
+    match homes[ru] {
+        .Local { slot } => compiler.BirPlace { root: slot, projections: place.projections.clone() }
+        .Frame { struct_field_idx, ty, .. } => {
+            let projs: Vec<compiler.BirProj> = Vec.with_capacity(place.projections.len() + 2)
+            projs.push(.Deref { elem_ty: frame_ty, mutable: true })
+            projs.push(.Field { field_idx: struct_field_idx.to_u64(), field_ty: ty })
+            for pr in place.projections { projs.push(pr) }
+            compiler.BirPlace { root: ps_slot, projections: projs }
+        }
+        .RefPtr { ref_slot, elem_ty, mutable, .. } => {
+            let projs: Vec<compiler.BirProj> = Vec.with_capacity(place.projections.len() + 1)
+            projs.push(.Deref { elem_ty, mutable })
+            for pr in place.projections { projs.push(pr) }
+            compiler.BirPlace { root: ref_slot, projections: projs }
+        }
+        .RefBox { ref_slot, box_ty, elem_ty, .. } => {
+            let projs: Vec<compiler.BirProj> = Vec.with_capacity(place.projections.len() + 2)
+            projs.push(.Deref { elem_ty: box_ty, mutable: true })
+            projs.push(.Field { field_idx: 0, field_ty: elem_ty })
+            for pr in place.projections { projs.push(pr) }
+            compiler.BirPlace { root: ref_slot, projections: projs }
+        }
+    }
+}
+
+priv fn rewrite_buf_read_home(
+    src: compiler.BirBufRead, homes: [StepSlotHome], ps: u32, fty: u32,
+) -> compiler.BirBufRead {
+    match src {
+        .Place { place } => .Place { place: rewrite_place_home(place, homes, ps, fty) }
+        .Const { def, fields } => .Const { def, fields: fields.clone() }
+    }
+}
+
+priv fn rewrite_atom_target_home(
+    t: compiler.AtomTarget, homes: [StepSlotHome], ps: u32, fty: u32,
+) -> compiler.AtomTarget {
+    match t {
+        .Place { place } => .Place { place: rewrite_place_home(place, homes, ps, fty) }
+        .Addr { addr } => .Addr { addr }
+    }
+}
+
+priv fn rewrite_call_args_home(
+    args: [compiler.BirCallArg], homes: [StepSlotHome], ps: u32, fty: u32,
+) -> Vec<compiler.BirCallArg> {
+    let out: Vec<compiler.BirCallArg> = Vec.with_capacity(args.len())
+    for a in args {
+        out.push(match a {
+            .ByValue { reg, convention } => .ByValue { reg, convention }
+            .ByPlace { place, convention } => .ByPlace {
+                place: rewrite_place_home(place, homes, ps, fty), convention,
+            }
+        })
+    }
+    out
+}
+
+priv fn rewrite_mem_home(
+    mem: compiler.BirMem, homes: [StepSlotHome], ps: u32, fty: u32,
+) -> compiler.BirMem {
+    match mem {
+        .Root { at } => .Root { at: rewrite_place_home(at, homes, ps, fty) }
+        .Through { at, loan, path } => .Through {
+            at: rewrite_place_home(at, homes, ps, fty), loan, path: path.clone(),
+        }
+    }
+}
+
+priv fn rewrite_ownership_home(
+    own: Option<compiler.OwnershipOp>, homes: [StepSlotHome], ps: u32, fty: u32,
+) -> Option<compiler.OwnershipOp> {
+    let .Some(row) = own else { return .None }
+    .Some(match row {
+        .Read { dst, access, loan } =>
+            .Read { dst, access: rewrite_mem_home(access, homes, ps, fty), loan }
+        .Take { dst, access } => .Take { dst, access: rewrite_mem_home(access, homes, ps, fty) }
+        .Copy { dst, access } => .Copy { dst, access: rewrite_mem_home(access, homes, ps, fty) }
+        .Lend { loan, access, kind, parent } =>
+            .Lend { loan, access: rewrite_mem_home(access, homes, ps, fty), kind, parent }
+        .Fill { access, src } => .Fill { access: rewrite_mem_home(access, homes, ps, fty), src }
+        .Replace { access, src } =>
+            .Replace { access: rewrite_mem_home(access, homes, ps, fty), src }
+        .Drop { access, flag, reuse } =>
+            .Drop { access: rewrite_mem_home(access, homes, ps, fty), flag, reuse }
+        .BeginEdit { dst, access, pair } =>
+            .BeginEdit { dst, access: rewrite_mem_home(access, homes, ps, fty), pair }
+        .CommitEdit { pair, access, src } =>
+            .CommitEdit { pair, access: rewrite_mem_home(access, homes, ps, fty), src }
+        .ScopeEnd { slots } => {
+            let kept: Vec<u32> = []
+            for s in slots {
+                if s.to_u64() < homes.len() && homes[s.to_u64()] is .Local { slot } {
+                    kept.push(slot)
+                }
+            }
+            .ScopeEnd { slots: kept }
+        }
+        .CopyReg | .LendValue | .End | .DropValue => row.clone()
+    })
+}
+
+/// Rewrites every `BirPlace` inside `op` according to `homes` (slot-only `DropSlot`/`TakeSlot`/
+/// `TakeRec` are lowered directly by `split_step.blood` before calling this).
+priv fn rewrite_op_places(
+    op: compiler.BirOp, homes: [StepSlotHome], ps: u32, fty: u32,
+) -> compiler.BirOp {
+    match op {
+        .ReadRecTag { dst, enum_hash, place } =>
+            .ReadRecTag { dst, enum_hash, place: rewrite_place_home(place, homes, ps, fty) }
+        .LoadPlace { dst, place } =>
+            .LoadPlace { dst, place: rewrite_place_home(place, homes, ps, fty) }
+        .StorePlace { place, src } =>
+            .StorePlace { place: rewrite_place_home(place, homes, ps, fty), src }
+        .CheckBounds { place, index } =>
+            .CheckBounds { place: rewrite_place_home(place, homes, ps, fty), index }
+        .StrPush { place, src } =>
+            .StrPush { place: rewrite_place_home(place, homes, ps, fty), src }
+        .StoreLe { place, width, value, index, bounds } => .StoreLe {
+            place: rewrite_place_home(place, homes, ps, fty), width, value, index, bounds,
+        }
+        .BufLen { dst, source } =>
+            .BufLen { dst, source: rewrite_buf_read_home(source, homes, ps, fty) }
+        .BufGet { dst, source, index, bounds, take } => .BufGet {
+            dst, source: rewrite_buf_read_home(source, homes, ps, fty), index, bounds, take,
+        }
+        .BufSet { place, index, elem, bounds, taken } => .BufSet {
+            place: rewrite_place_home(place, homes, ps, fty), index, elem, bounds, taken,
+        }
+        .BufPush { place, elem } =>
+            .BufPush { place: rewrite_place_home(place, homes, ps, fty), elem }
+        .BufPop { dst, place, bounds } =>
+            .BufPop { dst, place: rewrite_place_home(place, homes, ps, fty), bounds }
+        .BufTruncate { place, len } =>
+            .BufTruncate { place: rewrite_place_home(place, homes, ps, fty), len }
+        .BufDropFrom { place, start } =>
+            .BufDropFrom { place: rewrite_place_home(place, homes, ps, fty), start }
+        .BufCopyBytes { place, at, src, from, count, bounds } => .BufCopyBytes {
+            place: rewrite_place_home(place, homes, ps, fty), at, src, from, count, bounds,
+        }
+        .BufGrowU8 { place, used, new_cap, bounds } => .BufGrowU8 {
+            place: rewrite_place_home(place, homes, ps, fty), used, new_cap, bounds,
+        }
+        .BufSlice { dst, elem_ty, place, start, end, writable, bounds } => .BufSlice {
+            dst, elem_ty, place: rewrite_place_home(place, homes, ps, fty),
+            start, end, writable, bounds,
+        }
+        .BufStrView { dst, place, from, to, bounds } => .BufStrView {
+            dst, place: rewrite_place_home(place, homes, ps, fty), from, to, bounds,
+        }
+        .SliceLen { dst, place } =>
+            .SliceLen { dst, place: rewrite_place_home(place, homes, ps, fty) }
+        .Call { dst, callee, args } => .Call {
+            dst, callee, args: rewrite_call_args_home(args.view_of(), homes, ps, fty),
+        }
+        .MakeStackFn { dst, code, captures } => .MakeStackFn {
+            dst, code, captures: rewrite_call_args_home(captures.view_of(), homes, ps, fty),
+        }
+        .CallFn { dst, callee, args } => .CallFn {
+            dst, callee, args: rewrite_call_args_home(args.view_of(), homes, ps, fty),
+        }
+        .CCall { dst, errno, sig, args } => .CCall {
+            dst, errno, sig: sig.clone(),
+            args: rewrite_call_args_home(args.view_of(), homes, ps, fty),
+        }
+        .AtomicLoad { dst, target, width, order } => .AtomicLoad {
+            dst, target: rewrite_atom_target_home(target, homes, ps, fty), width, order,
+        }
+        .AtomicStore { target, val, width, order } => .AtomicStore {
+            target: rewrite_atom_target_home(target, homes, ps, fty), val, width, order,
+        }
+        .AtomicRmw { dst, target, val, width, op: rop, order } => .AtomicRmw {
+            dst, target: rewrite_atom_target_home(target, homes, ps, fty),
+            val, width, op: rop, order,
+        }
+        .AtomicCmpXchg { dst, target, expected, desired, width, ok, fail_order } =>
+            .AtomicCmpXchg {
+                dst, target: rewrite_atom_target_home(target, homes, ps, fty),
+                expected, desired, width, ok, fail_order,
+            }
+        .AtomicAddr { dst, place } =>
+            .AtomicAddr { dst, place: rewrite_place_home(place, homes, ps, fty) }
+        .SwapPlaces { a, b } => .SwapPlaces {
+            a: rewrite_place_home(a, homes, ps, fty), b: rewrite_place_home(b, homes, ps, fty),
+        }
+        .LendPlace { dst, place } =>
+            .LendPlace { dst, place: rewrite_place_home(place, homes, ps, fty) }
+        .VolatileZero { place } =>
+            .VolatileZero { place: rewrite_place_home(place, homes, ps, fty) }
+        .RtSliceFromParts { dst, elem_ty, place, data, len } => .RtSliceFromParts {
+            dst, elem_ty, place: rewrite_place_home(place, homes, ps, fty), data, len,
+        }
+        .LaneOp { dst, ty, kind, args, place, bounds } => .LaneOp {
+            dst, ty, kind, args: args.clone(),
+            place: match place {
+                .Some(p) => .Some(rewrite_place_home(p, homes, ps, fty))
+                .None => .None
+            },
+            bounds,
+        }
+        .CryptoSha256Blocks { state, blocks, bounds } => .CryptoSha256Blocks {
+            state: rewrite_place_home(state, homes, ps, fty), blocks, bounds,
+        }
+        .CryptoAesCtrXor { dst_ok, dst, rk, iv_ctr, src, bounds } => .CryptoAesCtrXor {
+            dst_ok, dst: rewrite_place_home(dst, homes, ps, fty), rk, iv_ctr, src, bounds,
+        }
+        .CryptoGhashBlocks { dst_ok, tag, h, blocks, bounds } => .CryptoGhashBlocks {
+            dst_ok, tag: rewrite_place_home(tag, homes, ps, fty), h, blocks, bounds,
+        }
+        .CryptoSha512Blocks { dst_ok, state, blocks, bounds } => .CryptoSha512Blocks {
+            dst_ok, state: rewrite_place_home(state, homes, ps, fty), blocks, bounds,
+        }
+        .CryptoSha1Blocks { dst_ok, state, blocks, bounds } => .CryptoSha1Blocks {
+            dst_ok, state: rewrite_place_home(state, homes, ps, fty), blocks, bounds,
+        }
+        .RtBindBorrow { dst, place, src } =>
+            .RtBindBorrow { dst, place: rewrite_place_home(place, homes, ps, fty), src }
+        .BufPushWithinCap { dst, enum_hash, place, elem } => .BufPushWithinCap {
+            dst, enum_hash, place: rewrite_place_home(place, homes, ps, fty), elem,
+        }
+        _ => op.clone()
+    }
+}
+
+
+/// Synthesizes `@repr(C) @interior_mut struct CapNode_T { hdr: [u64; 4], [pad], val: T }` with
+/// `val` at `val_off = align_up(32, max(8, align))`.
+priv fn ensure_cap_node_struct(
+    mut tbl: SharedUnitTables, val_ty: u32, align: u64,
+) -> (u32, u32, u32, u64) fails { compiler.BodyGap } {
+    if tbl.cap_node_by_ty.get_cloned(val_ty) is .Some(hit) { return hit }
+    let eff_al = std.num.max<u64>(8, align)
+    let val_off = compiler.align_up(CAP_NODE_HDR_BYTES, eff_al)
+        ?? fail compiler.BodyGap { reason: "CapNode alignment overflow" }
+    let hdr_ty = tables_intern_type(mut tbl, .Array { elem: tbl.u64_ty, len: 4 })
+    let fields: Vec<compiler.BirField> = [
+        compiler.BirField { name: "hdr", ty: hdr_ty, align: 8, private: false },
+    ]
+    let ranges: Vec<Option<compiler.WrappingRange>> = [.None]
+    let val_fidx: u32 = 1
+    if val_off > CAP_NODE_HDR_BYTES {
+        let pad_len = (val_off - CAP_NODE_HDR_BYTES).to_u32()
+        let pad_ty = tables_intern_type(mut tbl, .Array { elem: tbl.u8_ty, len: pad_len })
+        fields.push(compiler.BirField { name: "pad", ty: pad_ty, align: 1, private: false })
+        ranges.push(.None)
+        val_fidx = 2
+    }
+    fields.push(compiler.BirField {
+        name: "val", ty: val_ty, align: std.num.max<u64>(1, align).to_u32(), private: false,
+    })
+    ranges.push(.None)
+    let def = tables_alloc_def(mut tbl)
+    let hash = compiler.layout_hash_str("blood.emit.capnode.${tbl.base_unit_name}.$val_ty.$eff_al")
+    tbl.structs.push(compiler.UnitStructDef {
+        def, hash, fields, field_ranges: ranges, repr: .C { nopad: false },
+        align: eff_al.to_u32(), linear: false, interior_mut: true, copy: false,
+        label: "capnode_$val_ty",
+    })
+    let node_ty = tables_intern_type(mut tbl, .Struct { def })
+    let mut_node_ty = tables_intern_type(mut tbl, .Mut { elem: node_ty })
+    let out = (node_ty, mut_node_ty, val_fidx, val_off)
+    tbl.cap_node_by_ty.insert(val_ty, out)
+    out
+}
+
+/// Registers a synthesized `cap_drop_T(probe: [u8; 24]) -> ()` helper whose task-packet thunk has
+/// ABI `fastcc i8 (ptr %val_addr)` and drops `T` in place via `Frame.Load(take: true)`.
+priv fn ensure_cap_drop_thunk(
+    mut tbl: SharedUnitTables, val_ty: u32,
+) -> (u32, u32) fails { compiler.BodyGap } {
+    if tbl.cap_drop_by_ty.get_cloned(val_ty) is .Some(hit) { return hit }
+    let probe_ty = tables_intern_type(mut tbl, .Array { elem: tbl.u8_ty, len: 24 })
+    let def = tables_alloc_def(mut tbl)
+    let syms = derive_hashed_helper_syms(
+        "capdrop", "${tbl.base_unit_name}:$val_ty", tbl.base_blame_sym,
+    )?
+    tbl.callees.push(compiler.UnitCallee {
+        def, syms: syms.clone(),
+        params: [compiler.BirFnParam { ty: probe_ty, convention: .Read }],
+        return_type: tbl.unit_ty, fails: .None, caller_site: false,
+        fork_role: .Ordinary, body_nocapture: false, cold: true,
+        memory: .Impure, willreturn: false, may_park: true,
+    })
+    tbl.cap_drop_specs.push(CapDropSpec { def, val_ty, probe_ty, syms })
+    tbl.cap_drop_by_ty.insert(val_ty, (def, probe_ty))
+    (def, probe_ty)
+}
+
+priv fn materialize_cap_drop_units(
+    base: compiler.UnitInput, tbl: SharedUnitTables,
+) -> Vec<compiler.UnitInput> fails { compiler.BodyGap } {
+    let out: Vec<compiler.UnitInput> = Vec.with_capacity(tbl.cap_drop_specs.len())
+    for spec in tbl.cap_drop_specs {
+        let b = builder_new()
+        b.slots.push(compiler.BirSlot {
+            id: 0, name: "probe", ty: spec.probe_ty, kind: .ParamBorrow,
+        })
+        b.slot_flags.push(compiler.RcFlags { borrowed: true, needs_zero: false })
+        let entry = builder_new_block(mut b, "cap_drop")
+        builder_switch_block(mut b, entry)
+        let addr = builder_new_reg(mut b, tbl.u64_ty)
+        let _ = builder_push_op(mut b, .AtomicAddr { dst: addr, place: place_for_slot(0) })
+        let _ = builder_drop_frame_field(mut b, tbl, addr, 0, spec.val_ty)
+        let u = builder_const_unit(mut b, tbl)
+        builder_set_term(mut b, .Return { value: u, origin: .None })
+        let own = builder_finalize_ownership(mut b, [.Init])
+        let f = compiler.BirFunction {
+            counted: .Some(own), def: spec.def, always_inline: false, cold: true,
+            budget: .None, overflow: .None,
+            params: [compiler.BirParam {
+                name: "probe", slot: 0, ty: spec.probe_ty, convention: .Read,
+            }],
+            return_type: tbl.unit_ty, slots: b.slots, reg_types: b.reg_types, blocks: b.blocks,
+            uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+        }
+        let callees: Vec<compiler.UnitCallee> = []
+        for c in tbl.callees {
+            if c.def != spec.def { callees.push(c.clone()) }
+        }
+        out.push(assemble_split_unit(base, tbl, spec.syms, move f, move callees, 0, 0)?)
+    }
+    out
+}
+
+priv fn staged_field_place(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables,
+    ps_slot: u32, fp: u32, fld: FrameField, want_ty: u32,
+) -> compiler.BirPlace {
+    if !fld.is_shared && fld.carrier is .Typed { ty } && ty == want_ty {
+        return frame_field_place(ps_slot, tbl.frame_ty, fld.struct_field_idx, want_ty)
+    }
+    let addr = builder_addr_offset(mut b, tbl, fp, fld.offset)
+    attach_ref_box_place(mut b, mut tbl, addr, want_ty, fld.align)
+}
+
+/// Writes a 24 B borrowed `str` header (`{ ptr, len, STR_CAP_BORROWED }`) at `dst_addr` from a
+/// `view str` (or thin-view chain peeling to `view str`) register `vs_reg`.
+priv fn store_view_str_as_borrowed_str(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, m: compiler.BirModule,
+    dst_addr: u32, vs_reg: u32,
+) fails { compiler.BodyGap } {
+    let cur = vs_reg
+    let cur_ty = b.reg_types[cur.to_u64()]
+    let steps: u64 = 0
+    while cur_ty.to_u64() < m.types.len() && compiler.is_thin_view(m, cur_ty) {
+        if steps >= compiler.MAX_THIN_VIEW_DEPTH {
+            fail compiler.BodyGap { reason: "view str peel exceeded MAX_THIN_VIEW_DEPTH" }
+        }
+        let .View { elem } = m.types[cur_ty.to_u64()] else { break }
+        let vs = builder_new_slot(mut b, "peel_vs", cur_ty, true, false)
+        builder_fill_slot(mut b, vs, cur, false)
+        let dp = compiler.BirPlace {
+            root: vs, projections: [.Deref { elem_ty: elem, mutable: false }],
+        }
+        let nxt = builder_new_reg(mut b, elem, true)
+        let _ = builder_push_owned(
+            mut b, .LoadPlace { dst: nxt, place: dp.clone() },
+            .Read { dst: nxt, access: .Root { at: dp }, loan: 0 }, empty_inst_ownership(),
+        )
+        cur = nxt
+        cur_ty = elem
+        steps += 1
+    }
+    // Zero word 0 first so B32 padding bytes 4..7 are 0, then store { ptr, len } and cap tag.
+    let z0 = builder_const_u64(mut b, tbl, 0)
+    builder_rt_store_u64(mut b, tbl, dst_addr, 0, z0)
+    let _ = builder_frame_store(mut b, dst_addr, cur, false)
+    let cap_tag = builder_const_u64(mut b, tbl, std.rt.STR_CAP_BORROWED)
+    builder_rt_store_u64(mut b, tbl, dst_addr, 16, cap_tag)
+}
+
+priv fn lookup_staged_field(
+    plan: FramePlan, site_idx: u32, arg_idx: u32, is_callee: bool, reg: Option<u32>,
+) -> Option<u32> {
+    for fld in plan.fields {
+        match fld.kind {
+            .StagedCallee { site_idx: si, .. } if is_callee && si == site_idx =>
+                return .Some(fld.index)
+            .StagedArg { site_idx: si, arg_idx: ai, reg: fr, .. }
+                if !is_callee && si == site_idx && ai == arg_idx
+                    && (ai != std.u32.MAX || fr == reg) => return .Some(fld.index)
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv fn remove_reg_from_vec(mut xs: Vec<u32>, target: u32) {
+    let out: Vec<u32> = Vec.with_capacity(xs.len())
+    for x in xs { if x != target { out.push(x) } }
+    xs = move out
+}
+
+/// Pre-stages every `CallStage` argument (and owning dead `CallFn` callee closure) at non-pinned
+/// `MayPark` site `site_idx` into `Pinned` `FrameStruct` fields, removing staged lent owners from
+/// `io.dead_uses` so nothing is dropped before the `PARKING` check.
+priv fn stage_call_site_args(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, m: compiler.BirModule,
+    mut memo: compiler.AbiMemo, plan: FramePlan, site_idx: u32, st: SuspendSiteInfo,
+    ps_slot: u32, fp: u32, reg_map: [u32],
+    mut callee_reg: Option<u32>, mut args: Vec<compiler.BirCallArg>,
+    mut io: compiler.InstOwnership,
+) fails { compiler.BodyGap } {
+    for sa in st.staged_args {
+        let is_cb = sa.kind is .CalleeClosure
+        let .Some(fi) = lookup_staged_field(plan, site_idx, sa.arg_idx, is_cb, sa.reg) else {
+            fail compiler.BodyGap { reason: "missing FrameStruct field for staged call arg" }
+        }
+        let fld = plan.fields[fi.to_u64()]
+        let addr = builder_addr_offset(mut b, tbl, fp, fld.offset)
+        match sa.kind {
+            .CalleeClosure => {
+                let .Some(cr) = callee_reg else { continue }
+                remove_reg_from_vec(mut io.dead_uses, cr)
+                remove_reg_from_vec(mut io.single_use_dead, cr)
+                let src_addr = if sa.reg is .Some(orig_r)
+                    && lookup_reg_cell_field(plan, orig_r) is .Some(rc_fi)
+                {
+                    builder_addr_offset(mut b, tbl, fp, plan.fields[rc_fi.to_u64()].offset)
+                } else {
+                    let _ = builder_frame_store(mut b, addr, cr, true)
+                    builder_update_init_mask(mut b, tbl, plan, fp, fld.init_bit, true)
+                    addr
+                }
+                callee_reg = .Some(builder_frame_load(mut b, sa.stage_ty, src_addr, false, true))
+            }
+            .OwnedValue => {
+                let .Some(orig_r) = sa.reg else { continue }
+                let mapped_r = reg_map[orig_r.to_u64()]
+                let use_fld = if lookup_reg_cell_field(plan, orig_r) is .Some(rc_fi) {
+                    // Already homed in RegCell: borrow in place instead of moving twice.
+                    if sa.drop_after_call {
+                        remove_reg_from_vec(mut io.dead_uses, mapped_r)
+                        remove_reg_from_vec(mut io.single_use_dead, mapped_r)
+                    }
+                    plan.fields[rc_fi.to_u64()]
+                } else {
+                    if sa.drop_after_call {
+                        let _ = builder_frame_store(mut b, addr, mapped_r, true)
+                        builder_update_init_mask(mut b, tbl, plan, fp, fld.init_bit, true)
+                        remove_reg_from_vec(mut io.dead_uses, mapped_r)
+                        remove_reg_from_vec(mut io.single_use_dead, mapped_r)
+                    } else {
+                        let store_r = if b.reg_flags[mapped_r.to_u64()].borrowed
+                            || !compiler.owns_buf_or_linear(m, sa.stage_ty, mut memo)
+                        { mapped_r } else {
+                            let br = builder_new_reg(mut b, sa.stage_ty, true)
+                            let _ = builder_push_owned(
+                                mut b, .Copy { dst: br, src: mapped_r },
+                                .CopyReg { dst: br, src: .Inspect { reg: mapped_r } },
+                                empty_inst_ownership(),
+                            )
+                            br
+                        }
+                        let _ = builder_frame_store(mut b, addr, store_r, false)
+                    }
+                    fld
+                }
+                let sp = staged_field_place(mut b, mut tbl, ps_slot, fp, use_fld, sa.stage_ty)
+                for ai in 0..args.len() {
+                    if args[ai] is .ByValue { reg, convention: .Read } && reg == mapped_r {
+                        args[ai] = .ByPlace { place: sp.clone(), convention: .Read }
+                    }
+                }
+            }
+            .ViewStrAsStr => {
+                let ai = sa.arg_idx.to_u64()
+                if ai >= args.len() { continue }
+                reject_inout_staged_arg(args[ai])?
+                let vs_reg = match args[ai] {
+                    .ByValue { reg, .. } => reg
+                    .ByPlace { place, .. } => {
+                        let pty = infer_builder_place_ty(b, place)
+                        let r = builder_new_reg(mut b, pty, true)
+                        let _ = builder_push_owned(
+                            mut b, .LoadPlace { dst: r, place: place.clone() },
+                            .Read { dst: r, access: .Root { at: place.clone() }, loan: 0 },
+                            empty_inst_ownership(),
+                        )
+                        r
+                    }
+                }
+                store_view_str_as_borrowed_str(mut b, mut tbl, m, addr, vs_reg)?
+                let str_ty = tables_intern_type(mut tbl, .Str)
+                let sp = staged_field_place(mut b, mut tbl, ps_slot, fp, fld, str_ty)
+                args[ai] = .ByPlace { place: sp, convention: .Read }
+            }
+            .SpillValue | .RegCellRef | .SliceSlot => {
+                let ai = sa.arg_idx.to_u64()
+                if ai >= args.len() { continue }
+                reject_inout_staged_arg(args[ai])?
+                if sa.reg is .Some(orig_r)
+                    && lookup_reg_cell_field(plan, orig_r) is .Some(rc_fi)
+                {
+                    let rcf = plan.fields[rc_fi.to_u64()]
+                    let sp = staged_field_place(mut b, mut tbl, ps_slot, fp, rcf, sa.stage_ty)
+                    args[ai] = .ByPlace { place: sp, convention: .Read }
+                    continue
+                }
+                let val = match args[ai] {
+                    .ByValue { reg, .. } => reg
+                    .ByPlace { place, .. } => {
+                        let r = builder_new_reg(mut b, sa.stage_ty, true)
+                        let _ = builder_push_owned(
+                            mut b, .LoadPlace { dst: r, place: place.clone() },
+                            .Read { dst: r, access: .Root { at: place.clone() }, loan: 0 },
+                            empty_inst_ownership(),
+                        )
+                        r
+                    }
+                }
+                let _ = builder_frame_store(mut b, addr, val, false)
+                let sp = staged_field_place(mut b, mut tbl, ps_slot, fp, fld, sa.stage_ty)
+                args[ai] = .ByPlace { place: sp, convention: .Read }
+            }
+            .ViewPairDeref => {
+                let ai = sa.arg_idx.to_u64()
+                if ai >= args.len() { continue }
+                reject_inout_staged_arg(args[ai])?
+                let .ByValue { reg, .. } = args[ai] else { continue }
+                let rty = b.reg_types[reg.to_u64()]
+                let vs = builder_new_slot(mut b, "vp_slot", rty, true, false)
+                builder_fill_slot(mut b, vs, reg, false)
+                let dp = compiler.BirPlace {
+                    root: vs, projections: [.Deref { elem_ty: sa.stage_ty, mutable: false }],
+                }
+                let val = builder_new_reg(mut b, sa.stage_ty, true)
+                let _ = builder_push_owned(
+                    mut b, .LoadPlace { dst: val, place: dp.clone() },
+                    .Read { dst: val, access: .Root { at: dp }, loan: 0 },
+                    empty_inst_ownership(),
+                )
+                let _ = builder_frame_store(mut b, addr, val, false)
+                let sp = staged_field_place(mut b, mut tbl, ps_slot, fp, fld, sa.stage_ty)
+                args[ai] = .ByPlace { place: sp, convention: .Read }
+            }
+            .ThinDepth => {
+                let ai = sa.arg_idx.to_u64()
+                if ai >= args.len() { continue }
+                reject_inout_staged_arg(args[ai])?
+                match args[ai] {
+                    .ByPlace { place, .. } => {
+                        let vty = tables_intern_type(mut tbl, .View { elem: sa.stage_ty })
+                        let vr = builder_new_reg(mut b, vty, true)
+                        let _ = builder_push_op(mut b, .LendPlace { dst: vr, place: place.clone() })
+                        let _ = builder_frame_store(mut b, addr, vr, false)
+                        let sp = staged_field_place(mut b, mut tbl, ps_slot, fp, fld, vty)
+                        args[ai] = .ByPlace { place: sp, convention: .Read }
+                    }
+                    .ByValue { reg, .. } => {
+                        let _ = builder_frame_store(mut b, addr, reg, false)
+                        let sp = staged_field_place(mut b, mut tbl, ps_slot, fp, fld, sa.stage_ty)
+                        args[ai] = .ByPlace { place: sp, convention: .Read }
+                    }
+                }
+            }
+            .None => ()
+        }
+    }
+}
+
+priv fn infer_builder_place_ty(b: FunctionBuilder, place: compiler.BirPlace) -> u32 {
+    let ty = b.slots[place.root.to_u64()].ty
+    for pr in place.projections {
+        ty = match pr {
+            .Field { field_ty, .. } | .Variant { field_ty, .. }
+            | .UnionField { field_ty, .. } => field_ty
+            .Index { elem_ty, .. } | .Deref { elem_ty, .. } => elem_ty
+        }
+    }
+    ty
+}
+
+@inline
+priv fn reject_inout_staged_arg(arg: compiler.BirCallArg) fails { compiler.BodyGap } {
+    if arg is .ByPlace { convention: .Inout, .. } | .ByValue { convention: .Inout, .. } {
+        fail compiler.BodyGap { reason: "cannot stage Inout call argument as ByPlace Read" }
+    }
+}
+
+priv fn lower_staged_after_call_drops(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, plan: FramePlan,
+    site_idx: u32, st: SuspendSiteInfo, fp: u32,
+) {
+    for sa in st.staged_args {
+        if !sa.drop_after_call { continue }
+        let is_cb = sa.kind is .CalleeClosure
+        let fi_opt: Option<u32> = if (is_cb || sa.kind is .OwnedValue) && sa.reg is .Some(orig_r)
+            && lookup_reg_cell_field(plan, orig_r) is .Some(rc_fi)
+        { .Some(rc_fi) } else { lookup_staged_field(plan, site_idx, sa.arg_idx, is_cb, sa.reg) }
+        let .Some(fi) = fi_opt else { continue }
+        let fld = plan.fields[fi.to_u64()]
+        builder_update_init_mask(mut b, tbl, plan, fp, fld.init_bit, false)
+        if (fld.owns_buf || fld.linear) && fld.size > 0 {
+            let _ = builder_drop_frame_field(mut b, tbl, fp, fld.offset, sa.stage_ty)
+        }
+    }
+}
+
+priv fn capture_crosses_text_kind(m: compiler.BirModule, have_ty: u32, want_ty: u32) -> bool {
+    let (base, _) = compiler.thin_base(m, have_ty) ?? return true
+    if base.to_u64() >= m.types.len() || want_ty.to_u64() >= m.types.len() { return false }
+    (m.types[base.to_u64()] is .Str && compiler.is_view_str(m, want_ty))
+        || (compiler.is_view_str(m, base) && m.types[want_ty.to_u64()] is .Str)
+}
+
+/// Returns true iff `cap` passed to closure formal `want_ty` would cause LLVM
+/// `compiler/llvm/calls/captures.blood` to emit `%ecap_`, `%ecpv_`, `%etv_`, `%etc_`, `%scap_`,
+/// or a `%areg_` stack address (including task-packet `ByValScalar`, which also calls
+/// `stack_capture_cell`).
+priv fn capture_triggers_stack_scratch(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    cap: compiler.BirCallArg, want_ty: Option<u32>,
+) -> bool {
+    match cap {
+        .ByValue { reg, .. } => {
+            let ru = reg.to_u64()
+            if ru >= f.reg_types.len() { return true }
+            let rt = f.reg_types[ru]
+            if compiler.owns_buf_or_unknown(m, rt, mut memo)
+                && !compiler.reg_is_borrowed(f, reg)
+            { return true }
+            let .Some(wt) = want_ty else { return true }
+            if compiler.is_thin_view(m, rt) && !compiler.uses_reg_cell(m, mut memo, rt)
+                && compiler.thin_depth(m, rt) > compiler.thin_depth(m, wt)
+            { return capture_crosses_text_kind(m, rt, wt) }
+            true
+        }
+        .ByPlace { place, .. } => {
+            let .Some(wt) = want_ty else { return false }
+            let pty = compiler.place_cell_ty(m, f, place, compiler.place_type(f, place))
+            if compiler.thin_depth(m, wt) == compiler.thin_depth(m, pty) + 1 { return true }
+            let held = peel_thin_view_ty(m, pty, compiler.thin_depth(m, wt))
+            capture_text_adapter_size(m, held, wt) is .Some
+        }
+    }
+}
+
+priv fn stack_fn_formal_ty(
+    m: compiler.BirModule, fn_index: Map<u32, u64>, code: u32, ncaps: u64, ci: u64,
+) -> Option<u32> {
+    let fi = fn_index.get_cloned(code) ?? return .None
+    let cf = m.functions[fi].function
+    if cf.params.len() < ncaps { return .None }
+    let idx = cf.params.len() - ncaps + ci
+    if idx < cf.params.len() { .Some(cf.params[idx].ty) } else { .None }
+}
+
+priv fn resolve_cap_head_offset(plan: FramePlan, scope_id: Option<u32>) -> Option<u64> {
+    if scope_id is .Some(sid) {
+        for fi in plan.cap_head_fields {
+            let fld = plan.fields[fi.to_u64()]
+            if fld.kind is .ScopeCapHead { scope_id: s, .. } && s == sid {
+                return .Some(fld.offset)
+            }
+        }
+    }
+    plan.scope_cap_offset(SYNTHETIC_FALLBACK_SCOPE_SLOT)
+}
+
+priv fn alloc_cap_node_raw(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    fp: u32, head_off: u64, alloc_sz: u64, align: u64, drop_code: u32,
+) -> (u32, u32) fails { compiler.BodyGap } {
+    let push_def = tables_ensure_rt_callee(mut tbl, env, .CapPush)?
+    let hd = builder_addr_offset(mut b, tbl, fp, head_off)
+    let sz = builder_const_u64(mut b, tbl, alloc_sz)
+    let al = builder_const_u64(mut b, tbl, std.num.max<u64>(1, align))
+    let pair = builder_call_simple(mut b, push_def, tbl.pair_u64_ty, [hd, sz, al, drop_code])
+    let node_a = builder_new_reg(mut b, tbl.u64_ty)
+    let val_a = builder_new_reg(mut b, tbl.u64_ty)
+    let _ = builder_push_op(mut b, .ExtractField {
+        dst: node_a, base_ty: tbl.pair_u64_ty, base: pair, field_idx: 0,
+    })
+    let _ = builder_push_op(mut b, .ExtractField {
+        dst: val_a, base_ty: tbl.pair_u64_ty, base: pair, field_idx: 1,
+    })
+    (node_a, val_a)
+}
+
+priv fn finish_cap_node_place(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    node_a: u32, node_ty: u32, mut_node_ty: u32, val_fidx: u32, val_ty: u32,
+) -> compiler.BirPlace fails { compiler.BodyGap } {
+    let mark_def = tables_ensure_rt_callee(mut tbl, env, .CapMarkInit)?
+    let _ = builder_call_simple(mut b, mark_def, tbl.unit_ty, [node_a])
+    let pn = builder_new_reg(mut b, mut_node_ty)
+    let _ = builder_push_op(mut b, .Frame { step: .AddrAsMut { dst: pn, addr: node_a } })
+    let pns = builder_new_slot(mut b, "cap_node_ptr", mut_node_ty)
+    builder_fill_slot(mut b, pns, pn, false)
+    frame_field_place(pns, node_ty, val_fidx, val_ty)
+}
+
+priv fn alloc_cap_node_value(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    fp: u32, head_off: u64, val_ty: u32, size: u64, align: u64,
+    val_reg: u32, consume: bool, needs_drop: bool,
+) -> compiler.BirPlace fails { compiler.BodyGap } {
+    let (node_ty, mut_node_ty, val_fidx, _) = ensure_cap_node_struct(mut tbl, val_ty, align)?
+    let (drop_code, alloc_sz) = if needs_drop {
+        let (dd, probe_ty) = ensure_cap_drop_thunk(mut tbl, val_ty)?
+        let ds = builder_new_slot(mut b, "capdrop_probe", probe_ty)
+        let cl = builder_new_reg(mut b, tbl.step_closure_ty)
+        let _ = builder_push_op(mut b, .MakeStackFn {
+            dst: cl, code: dd,
+            captures: [.ByPlace { place: place_for_slot(ds), convention: .Read }],
+        })
+        let parts = builder_new_reg(mut b, tbl.job_parts_ty)
+        let _ = builder_push_op(mut b, .RtJobParts { dst: parts, src: cl })
+        let code = builder_new_reg(mut b, tbl.u64_ty)
+        let _ = builder_push_op(mut b, .ExtractField {
+            dst: code, base_ty: tbl.job_parts_ty, base: parts, field_idx: 0,
+        })
+        (code, std.num.max<u64>(size, CAP_DROP_PROBE_BYTES))
+    } else { (builder_const_u64(mut b, tbl, 0), std.num.max<u64>(1, size)) }
+    let (node_a, val_a) =
+        alloc_cap_node_raw(mut b, mut tbl, env, fp, head_off, alloc_sz, align, drop_code)?
+    if size > 0 { let _ = builder_frame_store(mut b, val_a, val_reg, consume) }
+    finish_cap_node_place(mut b, mut tbl, env, node_a, node_ty, mut_node_ty, val_fidx, val_ty)?
+}
+
+/// Normalizes a suspend-escaping `MakeStackFn` (zero `%ecap_`/`%ecpv_`/`%etv_`/`%etc_`/`%scap_`),
+/// emits it, and hoists its environment into `FrameStruct`. Returns `(gen_ii, raw_cl, final_cl)`.
+priv fn store_non_owning_cap_cell(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    fp: u32, slot_off: Option<u64>, allow_local: bool, head_opt: Option<u64>,
+    val_ty: u32, size: u64, align: u64, val_reg: u32, borrowed: bool,
+) -> compiler.BirPlace fails { compiler.BodyGap } {
+    if slot_off is .Some(off) {
+        let addr = builder_addr_offset(mut b, tbl, fp, off)
+        if size > 0 { let _ = builder_frame_store(mut b, addr, val_reg, false) }
+        return attach_ref_box_place(mut b, mut tbl, addr, val_ty, align)
+    }
+    if allow_local {
+        let ls = builder_new_slot(mut b, "pkt_cap_$val_ty", val_ty, borrowed, false)
+        if size > 0 { builder_fill_slot(mut b, ls, val_reg, false) }
+        return place_for_slot(ls)
+    }
+    let ho = head_opt ?? fail compiler.BodyGap {
+        reason: "missing CapNode head for suspend-escaping MakeStackFn capture",
+    }
+    alloc_cap_node_value(mut b, mut tbl, env, fp, ho, val_ty, size, align, val_reg, false, false)?
+}
+
+priv fn rewrite_stack_captures(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, fn_index: Map<u32, u64>,
+    plan: FramePlan, sf_idx: u32, sf: StackFnInfo, in_any_loop: bool,
+    override_scope_slot: Option<u32>, fp: u32, dst_ty: u32, code: u32,
+    orig: compiler.BirFunction, orig_caps: [compiler.BirCallArg],
+    captures: [compiler.BirCallArg], move io: compiler.InstOwnership,
+) -> (u32, u32, u32) fails { compiler.BodyGap } {
+    let norm: Vec<compiler.BirCallArg> = Vec.with_capacity(captures.len())
+    let head_opt = match override_scope_slot {
+        .Some(sl) => plan.scope_cap_offset(sl)
+        .None => resolve_cap_head_offset(plan, sf.scope_id)
+    }
+    for ci in 0..captures.len() {
+        let cap = captures[ci]
+        let wt = stack_fn_formal_ty(m, fn_index, code, captures.len(), ci)
+        let by_ptr = sf.is_task_packet
+            && packet_capture_is_by_ptr(m, mut memo, fn_index, code, captures.len(), ci)
+        // A task-packet ByPtr capture in a loop MUST use a per-iteration CapNode so concurrent
+        // workers never alias one StackFnCapVal frame slot.
+        let forbid_shared = sf.is_task_packet && in_any_loop && by_ptr
+        let allow_local = sf.is_task_packet && !by_ptr
+        let cur_cap: compiler.BirCallArg = match cap {
+            .ByValue { reg, convention } => {
+                let rt = b.reg_types[reg.to_u64()]
+                let bor = b.reg_flags[reg.to_u64()].borrowed
+                let orig_bor = orig_cap_is_borrowed(orig, orig_caps, ci, bor)
+                let is_owns = rt.to_u64() < m.types.len()
+                    && compiler.owns_buf_or_unknown(m, rt, mut memo)
+                let is_lin = rt.to_u64() < m.types.len()
+                    && compiler.type_is_linear_in(m, memo, rt)
+                let skip_thin = wt is .Some(w) && rt.to_u64() < m.types.len()
+                    && compiler.is_thin_view(m, rt) && !compiler.uses_reg_cell(m, mut memo, rt)
+                    && compiler.thin_depth(m, rt) > compiler.thin_depth(m, w)
+                    && !capture_crosses_text_kind(m, rt, w)
+                if skip_thin {
+                    .ByValue { reg, convention }
+                } else if !orig_bor && (is_owns || is_lin) {
+                    let ho = head_opt ?? fail compiler.BodyGap {
+                        reason: "missing CapNode head for suspend-escaping MakeStackFn capture",
+                    }
+                    let pl = stage_owning_cap_byval(
+                        mut b, mut tbl, env, m, mut memo, fp, ho, captures, ci,
+                        reg, convention, rt, bor, is_owns, is_lin, mut io,
+                    )?
+                    .ByPlace { place: pl, convention: .Read }
+                } else {
+                    let sa = compiler.type_size_align(m, mut memo, rt)
+                    let coff: Option<u64> = if forbid_shared { .None }
+                        else { stack_fn_cap_offset(plan, sf_idx, ci.to_u32(), false) }
+                    let pl = store_non_owning_cap_cell(
+                        mut b, mut tbl, env, fp, coff, allow_local, head_opt,
+                        rt, sa.size, sa.align, reg, bor,
+                    )?
+                    .ByPlace { place: pl, convention: .Read }
+                }
+            }
+            .ByPlace { place, convention } => .ByPlace { place: place.clone(), convention }
+        }
+        let aoff: Option<u64> = if forbid_shared { .None }
+            else { stack_fn_cap_offset(plan, sf_idx, ci.to_u32(), true) }
+        let final_cap = normalize_place_capture_conversion(
+            mut b, mut tbl, env, m, fp, aoff, allow_local, head_opt, cur_cap, wt,
+        )?
+        norm.push(final_cap)
+    }
+    let raw_cl = builder_new_reg(mut b, dst_ty)
+    let gii = builder_push_full(
+        mut b,
+        compiler.BirInst {
+            origin: .None, op: .MakeStackFn { dst: raw_cl, code, captures: norm },
+            body_start: 0, body_len: 0,
+        },
+        move io,
+    )
+    if !sf.needs_env_hoist || sf.ncaps == 0 { return (gii, raw_cl, raw_cl) }
+    let env_fld: Option<u32> = for fld in plan.fields {
+        if fld.kind is .ClosureEnv { stack_fn_idx, .. } && stack_fn_idx == sf_idx {
+            break .Some(fld.index)
+        }
+    } else { Option<u32>.None }
+    let fi = env_fld ?? fail compiler.BodyGap {
+        reason: "missing ClosureEnv FrameStruct field for hoisted MakeStackFn",
+    }
+    let fld = plan.fields[fi.to_u64()]
+    let .ClosureEnv { is_task_packet, env_offset_in_field, pay_size, .. } = fld.kind else {
+        return (gii, raw_cl, raw_cl)
+    }
+    let cl_slot = builder_new_slot(mut b, "hoist_cl", dst_ty)
+    builder_fill_slot(mut b, cl_slot, raw_cl, false)
+    let cl_addr = builder_new_reg(mut b, tbl.u64_ty)
+    let _ = builder_push_op(mut b, .AtomicAddr { dst: cl_addr, place: place_for_slot(cl_slot) })
+    let pb = compiler.ptr_bytes(tbl.ptr_width)
+    let old_env = if tbl.ptr_width is .B32 {
+        let ea = builder_addr_offset(mut b, tbl, cl_addr, pb)
+        let e32 = builder_frame_load(mut b, tbl.u32_ty, ea, false, false)
+        let e64 = builder_new_reg(mut b, tbl.u64_ty)
+        let _ = builder_push_op(mut b, .Cast {
+            dst: e64, src_ty: tbl.u32_ty, dst_ty: tbl.u64_ty, kind: .IntExtendUnsigned, src: e32,
+        })
+        e64
+    } else { builder_rt_load_u64(mut b, tbl, cl_addr, pb) }
+    let new_env = if is_task_packet {
+        let c8 = builder_const_u64(mut b, tbl, 8)
+        let src = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .IntSubWrap, old_env, c8)
+        let dst_off = fld.offset + env_offset_in_field - 8u64
+        builder_memcpy_raw(mut b, tbl, fp, dst_off, src, 0, pay_size + 8u64)
+        builder_addr_offset(mut b, tbl, fp, fld.offset + env_offset_in_field)
+    } else {
+        builder_memcpy_raw(mut b, tbl, fp, fld.offset, old_env, 0, pay_size)
+        builder_addr_offset(mut b, tbl, fp, fld.offset)
+    }
+    if tbl.ptr_width is .B32 {
+        let ea = builder_addr_offset(mut b, tbl, cl_addr, pb)
+        let n32 = builder_new_reg(mut b, tbl.u32_ty)
+        let _ = builder_push_op(mut b, .Cast {
+            dst: n32, src_ty: tbl.u64_ty, dst_ty: tbl.u32_ty, kind: .IntTrunc, src: new_env,
+        })
+        let _ = builder_frame_store(mut b, ea, n32, false)
+    } else { builder_rt_store_u64(mut b, tbl, cl_addr, pb, new_env) }
+    let hoisted = builder_frame_load(mut b, dst_ty, cl_addr, false, false)
+    (gii, raw_cl, hoisted)
+}
+
+priv fn normalize_place_capture_conversion(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    m: compiler.BirModule, fp: u32, adapter_off: Option<u64>, allow_local: bool,
+    head_opt: Option<u64>, cap: compiler.BirCallArg, want_ty: Option<u32>,
+) -> compiler.BirCallArg fails { compiler.BodyGap } {
+    let .Some(wt) = want_ty else { return cap.clone() }
+    let .ByPlace { place, convention } = cap else { return cap.clone() }
+    let pty = infer_builder_place_ty(b, place)
+    if pty.to_u64() >= m.types.len() || wt.to_u64() >= m.types.len() {
+        return .ByPlace { place: place.clone(), convention }
+    }
+    let pb = compiler.ptr_bytes(tbl.ptr_width)
+    if compiler.thin_depth(m, wt) == compiler.thin_depth(m, pty) + 1 {
+        let vty = tables_intern_type(mut tbl, .View { elem: pty })
+        let vr = builder_new_reg(mut b, vty, true)
+        let _ = builder_push_op(mut b, .LendPlace { dst: vr, place: place.clone() })
+        let pl = store_non_owning_cap_cell(
+            mut b, mut tbl, env, fp, adapter_off, allow_local, head_opt, vty, pb, pb, vr, true,
+        )?
+        return .ByPlace { place: pl, convention: .Read }
+    }
+    if m.types[pty.to_u64()] is .Str && compiler.is_view_str(m, wt) {
+        let vr = builder_new_reg(mut b, wt, true)
+        let _ = builder_push_op(mut b, .LendPlace { dst: vr, place: place.clone() })
+        let pl = store_non_owning_cap_cell(
+            mut b, mut tbl, env, fp, adapter_off, allow_local, head_opt, wt, 16, 8, vr, true,
+        )?
+        return .ByPlace { place: pl, convention: .Read }
+    }
+    if compiler.peels_to_view_str(m, pty) && m.types[wt.to_u64()] is .Str {
+        let vs = builder_new_reg(mut b, pty, true)
+        let _ = builder_push_owned(
+            mut b, .LoadPlace { dst: vs, place: place.clone() },
+            .Read { dst: vs, access: .Root { at: place.clone() }, loan: 0 },
+            empty_inst_ownership(),
+        )
+        if adapter_off is .Some(off) {
+            let addr = builder_addr_offset(mut b, tbl, fp, off)
+            store_view_str_as_borrowed_str(mut b, mut tbl, m, addr, vs)?
+            let pl = attach_ref_box_place(mut b, mut tbl, addr, wt, 8)
+            return .ByPlace { place: pl, convention: .Read }
+        }
+        if allow_local {
+            let ls = builder_new_slot(mut b, "pkt_str_cap", wt, true, false)
+            let addr = builder_new_reg(mut b, tbl.u64_ty)
+            let _ = builder_push_op(mut b, .AtomicAddr { dst: addr, place: place_for_slot(ls) })
+            store_view_str_as_borrowed_str(mut b, mut tbl, m, addr, vs)?
+            return .ByPlace { place: place_for_slot(ls), convention: .Read }
+        }
+        let ho = head_opt ?? fail compiler.BodyGap { reason: "missing CapNode head for str cap" }
+        let (node_ty, mut_node_ty, val_fidx, _) = ensure_cap_node_struct(mut tbl, wt, 8)?
+        let z0 = builder_const_u64(mut b, tbl, 0)
+        let (node_a, val_a) = alloc_cap_node_raw(mut b, mut tbl, env, fp, ho, 24, 8, z0)?
+        store_view_str_as_borrowed_str(mut b, mut tbl, m, val_a, vs)?
+        let pl = finish_cap_node_place(
+            mut b, mut tbl, env, node_a, node_ty, mut_node_ty, val_fidx, wt,
+        )?
+        return .ByPlace { place: pl, convention: .Read }
+    }
+    .ByPlace { place: place.clone(), convention }
+}

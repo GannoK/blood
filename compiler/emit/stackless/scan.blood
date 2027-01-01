@@ -1,0 +1,904 @@
+/// Target-live, sink-independent per-unit `ParkScan`, closure capture summaries, vouched `std.rt`
+/// role classification, and explicit `TLS_PIN_DEPTH` bracket must-analysis for stackless lowering.
+namespace blood.emit
+
+/// All ABI/effect override bits forced on every `MayPark` unit (including the suspend leaf).
+pub const MAY_PARK_ABI_OVERRIDE_BITS: u32 = ABI_OVERRIDE_BODY_NOCAPTURE
+    | ABI_OVERRIDE_MEMORY_IMPURE
+    | ABI_OVERRIDE_NO_WILLRETURN
+    | ABI_OVERRIDE_DECL_ATTRS
+    | ABI_OVERRIDE_NO_SWITCH_INLINE
+
+/// Vouched `std.rt` scheduler roots that handle `CONT_STATE_PARKING` directly and stay `Sync`.
+priv const SCHED_ROOT_MEMBERS: [str; 5] = [
+    "task_resume_entry",
+    "pool_run_on_exec",
+    "pool_run_inline",
+    "wasm_sched_step_one",
+    "rt_try_run_sched",
+]
+
+/// Vouched `std.rt` pinned hook and trap-firewall dispatchers whose indirect calls execute under
+/// `TLS_PIN_DEPTH > 0` and must never mark runtime callers `MayPark`. Enabling any stackless
+/// capability gate requires a runtime whose `rt_try_run` and `rt_try_run_masked` bracket their
+/// callback call with `task_pin_enter` and `task_pin_leave` (and provide `rt_try_run_sched`).
+priv const PINNED_RT_HOOK_MEMBERS: [str; 8] = [
+    "task_call_hook",
+    "task_call_hook_io",
+    "netpoll_call_hook_guarded",
+    "netpoll_call_hook_r0",
+    "netpoll_try_guarded",
+    "rt_try_run",
+    "rt_try_run_masked",
+    "rt_once_commit_u32",
+]
+
+/// Vouched `std.rt` carrier thread entries exempt from the `@c_fn` `TLS_PIN_DEPTH` wrapper.
+priv const CARRIER_ENTRY_MEMBERS: [str; 2] = [
+    "pool_thread_entry",
+    "pool_worker_main_win",
+]
+
+priv const TASK_PIN_ENTER_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.rt.task_pin_enter"))
+priv const TASK_PIN_LEAVE_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.rt.task_pin_leave"))
+priv const TASK_PIN_SAVE_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.rt.task_pin_save"))
+priv const TASK_PIN_RESTORE_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.rt.task_pin_restore"))
+
+/// Capture bindings at one capturing `MakeFn` or `MakeStackFn` site. `user_arity` is `dst`'s
+/// `Fn`/`Closure` parameter count `np`; capture `i` binds lifted formal `np + i` (matching
+/// `compiler/llvm/body/values.blood` and `compiler/prove/bir/calls.blood`).
+@derive(bind.Pack, Eq)
+pub struct ClosureCaptureSite {
+    pub target: blood.link.UnitId,
+    pub user_arity: u32,
+    pub capture_count: u32,
+    /// `(np + i, flow)` for every callable (or `View`/`Mut`-wrapped/untyped) capture.
+    /// `ByPlace Inout` and wrapped captures always record `.Unknown`.
+    pub bindings: Vec<(u32, ClosureArg)> = [],
+}
+
+/// Sink-independent auxiliary scan facts produced alongside [[ParkScan]] without changing
+/// `types.blood`'s `ParkScan` layout.
+@derive(bind.Pack, Eq)
+pub struct ParkScanAux {
+    /// `true` iff `capture_sites` and `unmodeled_addr_taken` were populated by
+    /// [[scan_unit_park_cached]]; raw `ParkScan` callers leave this `false` and fail closed.
+    pub capture_sites_complete: bool = false,
+    /// `fork_role_job_param(f.fork_role)` when `f` is `ForkRole.Sink` or `ForkRole.JobOnce`.
+    pub fork_job_param: Option<u32> = .None,
+    /// `true` when `f.fork_role` is `ForkRole.Worker`.
+    pub is_fork_worker: bool = false,
+    /// `true` when `f` is an implicit runtime callee (`FORK_HELPERS` or `RT_IR_CALLED_HOOKS`).
+    pub is_implicit_rt_callee: bool = false,
+    /// `true` when `f` has a target-live `CCall` that requires dynamic `TLS_PIN_DEPTH` pinning.
+    pub has_pinned_ccall: bool = false,
+    /// `true` when `f` has a target-live `CallFn` inside a `TLS_PIN_DEPTH` bracket or vouched
+    /// pinned `std.rt` hook (omitted from `ParkScan.indirect_sites` propagation, yet still able to
+    /// call a `MayPark` target whose ABI uses `AliasContract.FrameAliasable`).
+    pub has_pinned_indirect: bool = false,
+    /// Per-site capture bindings for every capturing `MakeFn`/`MakeStackFn` with known arity.
+    pub capture_sites: Vec<ClosureCaptureSite> = [],
+    /// Address-taken targets from zero-capture `MakeFn`/`MakeStackFn`, unknown-arity closure sites,
+    /// or `f.wired` evidence slots (ineligible for capture-only `Sync` proof).
+    pub unmodeled_addr_taken: Vec<blood.link.UnitId> = [],
+}
+
+/// Canonical sink-independent per-unit stackless scan payload stored in `CachedUnitScan.park`.
+@derive(bind.Pack)
+pub struct CachedParkScan {
+    pub scan: ParkScan = ParkScan {},
+    pub aux: ParkScanAux = ParkScanAux {},
+}
+
+/// One unit paired with its per-unit [[ParkScan]] (and optional [[ParkScanAux]]) for
+/// [[solve_may_park]].
+pub struct ParkScanEntry {
+    pub id: blood.link.UnitId,
+    pub scan: ParkScan,
+    pub aux: ParkScanAux = ParkScanAux {},
+}
+
+/// Whole-program configuration passed to [[solve_may_park]].
+pub struct MayParkInput {
+    pub target: str = "",
+    pub ptr_width: compiler.PtrWidth = compiler.PtrWidth.B64,
+    pub recoverable_unwind: bool = false,
+    pub cap_mask: u32 = 0,
+    pub stackless_rt: Option<blood.link.StacklessRtSyms> = .None,
+    /// `BundleEntry.Exports` and `native_roots` treated as address-taken when they are HOFs.
+    pub export_roots: Set<blood.link.UnitId> = Set.new(),
+    /// Target-dead units excluded from the live fixpoint.
+    pub dead_units: Set<blood.link.UnitId> = Set.new(),
+    /// Optional `unit_id -> job_param_idx` for `ForkRole.Sink` and `ForkRole.JobOnce` (merged with
+    /// each entry's `aux.fork_job_param`).
+    pub sink_params: Map<blood.link.UnitId, u32> = Map.new(),
+    /// Already-minted `base -> res_twin` entries so repeated planning is idempotent.
+    pub existing_res_twins: Map<blood.link.UnitId, blood.link.UnitId> = Map.new(),
+    /// Already-minted `base -> sync_twin` entries so repeated planning is idempotent.
+    pub existing_sync_twins: Map<blood.link.UnitId, blood.link.UnitId> = Map.new(),
+    /// Precomputed transitive `ThreadPinned` nominal layouts.
+    pub thread_pinned_layouts: Set<blood.link.LayoutId> = Set.new(),
+}
+
+/// Canonical `unit_name_ok` identifier (full 64-hex, no `$`) for a unit or synthetic twin.
+priv fn stackless_unit_name(id: blood.link.UnitId) -> str {
+    match id {
+        .Symbol { sym } => "fn_${compiler.symbol_hex(sym, 64)}"
+        .Content { hash } => "fn_c${blood.Hash.hex(hash)}"
+    }
+}
+
+/// Canonical `unit_name_ok` identifier (full 64-hex + `_step`, no `$`) for a split step unit.
+priv fn stackless_step_unit_name(id: blood.link.UnitId) -> str {
+    "${stackless_unit_name(id)}_step"
+}
+
+/// Returns the `job` parameter index for a typed `ForkRole.Sink` or `ForkRole.JobOnce`.
+@inline
+pub fn fork_role_job_param(role: compiler.ForkRole) -> Option<u32> {
+    match role {
+        .Sink => .Some(1u32)
+        .JobOnce { param } => .Some(param)
+        .Unknown | .Ordinary | .Worker | .Cleanup | .Helper => .None
+    }
+}
+
+/// Matches a root-vouched `std.rt.<member>` symbol (public or `~priv:<path>:` private), rejecting
+/// any `<pkg>:` prefix or specialization suffix so user packages cannot spoof runtime roles.
+priv fn std_rt_member_matches_bytes(sym: compiler.SymbolName, mbytes: [u8]) -> bool {
+    let .Public { qualified, inst: .None } = sym else { return false }
+    let bytes: [u8] = qualified
+    let n = qualified.len()
+    let (lo, allow_inner_priv) = if blood.ingest.vis_bytes_private(bytes, 0, n) {
+        let .Some((path_lo, colon)) = blood.ingest.vis_bytes_split(bytes, 0, n) else {
+            return false
+        }
+        if colon <= path_lo { return false }
+        (colon + 1, false)
+    } else {
+        (0u64, true)
+    }
+    let prefix = "std.rt."
+    if !std.bytes.starts_with(bytes[lo..n], prefix) { return false }
+    let rest = lo + prefix.len()
+    let name_lo = if allow_inner_priv && blood.ingest.vis_bytes_private(bytes, rest, n) {
+        let .Some((path_lo, colon)) = blood.ingest.vis_bytes_split(bytes, rest, n) else {
+            return false
+        }
+        if colon <= path_lo { return false }
+        colon + 1
+    } else {
+        rest
+    }
+    if n - name_lo != mbytes.len() { return false }
+    for i in 0..mbytes.len() {
+        if bytes[name_lo + i] != mbytes[i] { return false }
+    }
+    true
+}
+
+@inline
+priv fn std_rt_member_matches(sym: compiler.SymbolName, member: str) -> bool {
+    std_rt_member_matches_bytes(sym, member)
+}
+
+priv fn std_rt_member_in(sym: compiler.SymbolName, table: [str]) -> bool {
+    for m in table {
+        if std_rt_member_matches(sym, m) { return true }
+    }
+    false
+}
+
+/// Returns `true` when `f` is an implicit runtime callee (`FORK_HELPERS` or `RT_IR_CALLED_HOOKS`)
+/// emitted without a normal BIR `Call` edge and therefore forbidden from being `MayPark`.
+priv fn is_implicit_rt_callee_fn(
+    f: compiler.BirFunction,
+    symbol: Option<compiler.SymbolName>,
+) -> bool {
+    if f.fork_role is .Helper { return true }
+    if f.export_name is .Some(name) && std_archive_is_rt_hook_name(name) { return true }
+    if symbol is .Some(sym) {
+        let prefix = "std.rt."
+        let plen = prefix.len()
+        for h in compiler.FORK_HELPERS {
+            let full_str = h.symbol()
+            let full: [u8] = full_str
+            if full.len() > plen && std.bytes.starts_with(full, prefix)
+                && std_rt_member_matches_bytes(sym, full[plen..full.len()])
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Vouched `std.rt` stackless role flags derived once from a unit's `SymbolName`.
+@derive(Copy)
+priv struct RtSymbolFlags {
+    priv is_leaf: bool = false,
+    priv is_cap_fn: bool = false,
+    priv is_sched_root: bool = false,
+    priv is_carrier_entry: bool = false,
+    priv is_pinned_hook: bool = false,
+}
+
+priv fn classify_rt_symbol(symbol: Option<compiler.SymbolName>) -> RtSymbolFlags {
+    let .Some(sym) = symbol else { return RtSymbolFlags {} }
+    RtSymbolFlags {
+        is_leaf: compiler.bir_is_builtin_suspend_sym(compiler.symbol_hash(sym)),
+        is_cap_fn: std_rt_member_matches(sym, "stackless_compiler_cap"),
+        is_sched_root: std_rt_member_in(sym, SCHED_ROOT_MEMBERS),
+        is_carrier_entry: std_rt_member_in(sym, CARRIER_ENTRY_MEMBERS),
+        is_pinned_hook: std_rt_member_in(sym, PINNED_RT_HOOK_MEMBERS),
+    }
+}
+
+@inline
+priv fn is_block_target_live(live: Option<Vec<bool>>, bi: u64) -> bool {
+    match live {
+        .None => true
+        .Some(mask) => bi < mask.len() && mask[bi]
+    }
+}
+
+@inline
+priv fn resolve_ref_unit_id(
+    refs: [Option<blood.link.DefRef>],
+    idx: u32,
+) -> Option<blood.link.UnitId> {
+    let iu = idx.to_u64()
+    if iu < refs.len() && refs[iu] is .Some(.Unit { id }) { .Some(id) } else { .None }
+}
+
+@inline
+priv fn is_signature_stub_fn(f: compiler.BirFunction) -> bool {
+    if !(f.counted is .None) { return false }
+    if f.blocks.len() == 0 { return true }
+    f.blocks.len() == 1
+        && f.blocks[0].insts.len() == 0
+        && f.blocks[0].term is .Trap { kind: .RequiresViolation, .. }
+}
+
+/// Adjacency index over `f.wired` so transitive callee expansion is linear and allocates nothing
+/// when `f.wired` is empty.
+priv struct WiredIndex {
+    priv bucket_by_key: Map<u32, u64>,
+    priv targets: Vec<Vec<u32>>,
+}
+
+priv fn build_wired_index(f: compiler.BirFunction) -> WiredIndex {
+    if f.wired.len() == 0 {
+        return WiredIndex { bucket_by_key: Map.new(), targets: [] }
+    }
+    let bucket_by_key = Map.with_capacity<u32, u64>(f.wired.len())
+    let targets: Vec<Vec<u32>> = []
+    for entry in f.wired {
+        match bucket_by_key.get_cloned(entry.key) {
+            .Some(bi) => targets[bi].push(entry.wired.callee)
+            .None => {
+                let bi = targets.len()
+                bucket_by_key.insert(entry.key, bi)
+                targets.push([entry.wired.callee])
+            }
+        }
+    }
+    WiredIndex { bucket_by_key, targets }
+}
+
+@inline
+priv fn wired_has_override(wired: WiredIndex, callee: u32) -> bool {
+    wired.targets.len() > 0 && wired.bucket_by_key.contains(callee)
+}
+
+/// Collects `callee` together with any transitive `f.wired` targets (never dropping `callee`).
+priv fn collect_wired_targets(wired: WiredIndex, callee: u32, mut out: Vec<u32>) {
+    out.clear()
+    out.push(callee)
+    if wired.targets.len() == 0 || !wired.bucket_by_key.contains(callee) { return }
+    let seen = Set.new<u32>()
+    let _ = seen.insert(callee)
+    let wi: u64 = 0
+    while wi < out.len() {
+        let cur = out[wi]
+        wi += 1
+        if wired.bucket_by_key.get_cloned(cur) is .Some(bi) {
+            for next in wired.targets[bi] {
+                if seen.insert(next) { out.push(next) }
+            }
+        }
+    }
+}
+
+@inline
+priv fn unit_id_matches_sym(id: blood.link.UnitId, want: compiler.SymbolHash) -> bool {
+    id is .Symbol { sym } && sym == want
+}
+
+/// Transfers must-held `TLS_PIN_DEPTH` across one instruction using a strict allowlist of ops
+/// provably disjoint from `RtCellAddr(Tls)`. Every raw, atomic, volatile, indirect, `Deref`,
+/// `ParamInout`/`ParamBorrow`, `Frame`, or unknown-alias write (as well as unknown calls, `CallFn`,
+/// `CCall`, and `RtStateSet`) resets the proof to `0`, so spilling and reloading a TLS address
+/// cannot preserve a cleared pin.
+priv fn step_pin_depth(
+    d: u8,
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    op: compiler.BirOp,
+    refs: [Option<blood.link.DefRef>],
+    wired: WiredIndex,
+) -> u8 {
+    match op {
+        .Call { callee, .. } => {
+            if wired_has_override(wired, callee) { return 0u8 }
+            match resolve_ref_unit_id(refs, callee) {
+                .Some(cid) if unit_id_matches_sym(cid, TASK_PIN_ENTER_SYM) =>
+                    if d < 254u8 { d + 1u8 } else { 254u8 }
+                .Some(cid) if unit_id_matches_sym(cid, TASK_PIN_SAVE_SYM) => d
+                .Some(cid) if unit_id_matches_sym(cid, TASK_PIN_LEAVE_SYM) =>
+                    if d > 0u8 { d - 1u8 } else { 0u8 }
+                .Some(cid) if unit_id_matches_sym(cid, TASK_PIN_RESTORE_SYM) => 0u8
+                _ => 0u8
+            }
+        }
+        .StorePlace { place, .. } =>
+            if !place_writes_external(f, types, place) { d } else { 0u8 }
+        .SwapPlaces { a, b } =>
+            if !place_writes_external(f, types, a) && !place_writes_external(f, types, b) {
+                d
+            } else { 0u8 }
+        .Const | .LoadConstDef | .QuoteDef | .Copy | .Unary | .Binary | .CarryArith | .Cast
+        | .MathUnary | .BlackBox | .LaneBinary | .LaneSplat | .LaneGet
+        | .ContractBegin | .ContractEnd | .MonotonicNs | .WallNs | .PerfCounter
+        | .TargetLinux | .TargetOs | .SiteHere | .TypeSize | .RtCellAddr | .CurrentTid
+        | .CpuHas | .Crc32Ieee | .AtomicFence
+        | .MakeStruct | .MakeTuple | .MakeArrayRepeat | .ExtractField | .MakeEnum
+        | .ExtractEnumTag | .ExtractEnumField | .ReadRecTag
+        | .LoadPlace | .TakeSlot | .CheckBounds | .LendPlace | .AtomicAddr
+        | .StrConst | .StrLen | .StrSlice | .StrEq | .StrByte | .StrFromChar
+        | .StrFromUtf8Unchecked | .LoadLe | .SliceSub | .SliceLen | .BufLen
+        | .BufGet { take: false, .. } | .BufSlice { writable: false, .. } | .BufStrView
+        | .RtLoadU8 | .RtLoadU64 | .RtAtomicLoadU64 | .RtMemcmp | .RtStateGet
+        | .RtStrParts | .RtStrFromParts | .RtSliceFromParts | .RtJobParts | .RtSlicePtr
+        | .RtBindBorrow | .AtomicLoad | .CellLoad | .VolatileLoad
+        | .MakeFn | .MakeStackFn => d
+        _ => 0u8
+    }
+}
+
+/// Forward must-analysis of explicit `std.rt.task_pin_enter` .. `task_pin_leave`/`task_pin_restore`
+/// brackets over target-live blocks. Returns per-block entry depths (empty when no `task_pin_enter`
+/// call exists).
+priv fn compute_pin_brackets(
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    refs: [Option<blood.link.DefRef>],
+    live: Option<Vec<bool>>,
+    wired: WiredIndex,
+) -> Vec<u8> {
+    let nb = f.blocks.len()
+    if nb == 0 || !is_block_target_live(live, 0) { return [] }
+    let has_enter = false
+    for bi in 0..nb {
+        if !is_block_target_live(live, bi) { continue }
+        for inst in f.blocks[bi].insts {
+            if inst.op is .Call { callee, .. }
+                && !wired_has_override(wired, callee)
+                && resolve_ref_unit_id(refs, callee) is .Some(cid)
+                && unit_id_matches_sym(cid, TASK_PIN_ENTER_SYM)
+            {
+                has_enter = true
+                break
+            }
+        }
+        if has_enter { break }
+    }
+    if !has_enter { return [] }
+    let entry: Vec<u8> = Vec.filled(nb, 255u8)
+    let in_queue: Vec<bool> = Vec.filled(nb, false)
+    let queue: Vec<u64> = [0u64]
+    entry[0] = 0u8
+    in_queue[0] = true
+    let succs: Vec<u32> = []
+    let head: u64 = 0
+    while head < queue.len() {
+        let bi = queue[head]
+        head += 1
+        in_queue[bi] = false
+        let d = entry[bi]
+        for inst in f.blocks[bi].insts {
+            d = step_pin_depth(d, f, types, inst.op, refs, wired)
+        }
+        succs.clear()
+        compiler.term_push_succs(f.blocks[bi].term, mut succs)
+        for s in succs {
+            let si = s.to_u64()
+            if si >= nb || !is_block_target_live(live, si) { continue }
+            if d < entry[si] {
+                entry[si] = d
+                if !in_queue[si] {
+                    in_queue[si] = true
+                    queue.push(si)
+                }
+            }
+        }
+    }
+    entry
+}
+
+/// Whether a `CCall` site must be dynamically pinned with `TLS_PIN_DEPTH`:
+/// indirect foreign dispatch, any declared callback, or any callable actual argument.
+priv fn ccall_needs_dynamic_pin(
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    sig: compiler.CSignature,
+    args: [compiler.BirCallArg],
+) -> bool {
+    if sig.kind is .Indirect || sig.callbacks.len() > 0 { return true }
+    for arg in args {
+        match call_arg_type(f, arg) {
+            .Some(aty) => if !(classify_callable_actual(types, aty) is .NotCallable) { return true }
+            .None => return true
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ForwardArgKey {
+    Param { idx: u32 },
+    Target { id: blood.link.UnitId },
+    AnySig { sig_hash: u64 },
+    Unknown,
+}
+
+@derive(Eq, Hash)
+priv struct ForwardDedupKey {
+    priv callee: blood.link.UnitId,
+    priv param: u32,
+    priv arg: ForwardArgKey,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct CalleeParamKey {
+    priv callee: blood.link.UnitId,
+    priv param: u32,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct AddrTakenKey {
+    priv sig_hash: u64,
+    priv id: blood.link.UnitId,
+}
+
+@inline
+priv fn forward_arg_key(arg: ClosureArg) -> ForwardArgKey {
+    match arg {
+        .Param { idx } => .Param { idx }
+        .Target { id } => .Target { id }
+        .AnySig { sig_hash } => .AnySig { sig_hash }
+        .Unknown => .Unknown
+    }
+}
+
+/// O(1)-deduplicating accumulators for [[scan_unit_park_cached]].
+priv struct ScanAccum {
+    priv seen_callees: Set<blood.link.UnitId>,
+    priv seen_ffi: Set<blood.link.UnitId>,
+    priv seen_unmodeled: Set<blood.link.UnitId>,
+    priv seen_forwards: Set<ForwardDedupKey>,
+    priv addr_idx: Map<AddrTakenKey, u64>,
+    priv call_counts: Map<blood.link.UnitId, u64>,
+    priv covered_counts: Map<CalleeParamKey, u64>,
+    priv covered_order: Vec<CalleeParamKey>,
+}
+
+priv fn ScanAccum.new() -> ScanAccum {
+    ScanAccum {
+        seen_callees: Set.new(),
+        seen_ffi: Set.new(),
+        seen_unmodeled: Set.new(),
+        seen_forwards: Set.new(),
+        addr_idx: Map.new(),
+        call_counts: Map.new(),
+        covered_counts: Map.new(),
+        covered_order: [],
+    }
+}
+
+priv fn ScanAccum.add_callee(
+    mut acc: ScanAccum, mut out: Vec<blood.link.UnitId>, id: blood.link.UnitId,
+) {
+    if acc.seen_callees.insert(id) { out.push(id) }
+    let prev = acc.call_counts.get_cloned(id) ?? 0u64
+    acc.call_counts.insert(id, prev + 1)
+}
+
+priv fn ScanAccum.add_forward(
+    mut acc: ScanAccum,
+    mut out: Vec<ClosureForward>,
+    callee: blood.link.UnitId,
+    callee_param: u32,
+    arg: ClosureArg,
+    count_site: bool,
+) {
+    let key = ForwardDedupKey { callee, param: callee_param, arg: forward_arg_key(arg) }
+    if acc.seen_forwards.insert(move key) {
+        out.push(ClosureForward { callee, callee_param, arg })
+    }
+    if count_site {
+        let pk = CalleeParamKey { callee, param: callee_param }
+        match acc.covered_counts.get_cloned(pk) {
+            .Some(prev) => acc.covered_counts.insert(pk, prev + 1)
+            .None => {
+                acc.covered_counts.insert(pk, 1u64)
+                acc.covered_order.push(pk)
+            }
+        }
+    }
+}
+
+priv fn ScanAccum.add_addr_taken(
+    mut acc: ScanAccum,
+    mut out: Vec<(u64, blood.link.UnitId, bool)>,
+    sig_hash: u64,
+    id: blood.link.UnitId,
+    is_sink_only: bool,
+) {
+    let key = AddrTakenKey { sig_hash, id }
+    match acc.addr_idx.get_cloned(key) {
+        .Some(pos) => {
+            if out[pos].2 && !is_sink_only { out[pos] = (sig_hash, id, false) }
+        }
+        .None => {
+            acc.addr_idx.insert(key, out.len())
+            out.push((sig_hash, id, is_sink_only))
+        }
+    }
+}
+
+priv fn ScanAccum.add_unmodeled(
+    mut acc: ScanAccum, mut out: Vec<blood.link.UnitId>, id: blood.link.UnitId,
+) {
+    if acc.seen_unmodeled.insert(id) { out.push(id) }
+}
+
+/// Emits an explicit `Unknown` forward for any `(callee, param)` covered by some, but not all,
+/// direct call sites to `callee` inside this unit, preventing `h(sync_cb)` from masking a second
+/// site that omits or passes a non-callable actual at `param`.
+priv fn ScanAccum.finish_per_site_coverage(mut acc: ScanAccum, mut out: Vec<ClosureForward>) {
+    let keys = std.mem.take(mut acc.covered_order)
+    for pk in keys {
+        let total = acc.call_counts.get_cloned(pk.callee) ?? 0u64
+        let covered = acc.covered_counts.get_cloned(pk) ?? 0u64
+        if covered < total {
+            acc.add_forward(mut out, pk.callee, pk.param, .Unknown, false)
+        }
+    }
+}
+
+priv fn closure_capture_arity(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], dst: u32, ncaps: u64,
+) -> Option<u32> {
+    if ncaps == 0 { return .None }
+    let du = dst.to_u64()
+    if du >= f.reg_types.len() { return .None }
+    let np = callable_param_arity(types, f.reg_types[du]) ?? return .None
+    if np.to_u64() + ncaps > std.u32.MAX.to_u64() { return .None }
+    .Some(np)
+}
+
+priv fn record_heap_fn_captures(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], refs: [Option<blood.link.DefRef>],
+    cf: CallbackFlow, mut memo: TypeSigMemo, dst: u32, tid: blood.link.UnitId,
+    captures: [u32], mut acc: ScanAccum, mut aux: ParkScanAux,
+) {
+    let .Some(np) = closure_capture_arity(f, types, dst, captures.len()) else {
+        acc.add_unmodeled(mut aux.unmodeled_addr_taken, tid)
+        return
+    }
+    let bindings: Vec<(u32, ClosureArg)> = []
+    for i in 0..captures.len() {
+        let r = captures[i]
+        let ru = r.to_u64()
+        let kind: CallableActualKind = if ru < f.reg_types.len() {
+            classify_callable_actual(types, f.reg_types[ru])
+        } else { .WrappedOrInvalid }
+        let p = (np.to_u64() + i).to_u32()
+        match kind {
+            .NotCallable => ()
+            .Direct => bindings.push((p, callback_flow_reg(cf, f, types, refs, r, mut memo)))
+            .WrappedOrInvalid => bindings.push((p, .Unknown))
+        }
+    }
+    aux.capture_sites.push(ClosureCaptureSite {
+        target: tid, user_arity: np, capture_count: captures.len().to_u32(), bindings,
+    })
+}
+
+priv fn record_stack_fn_captures(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], refs: [Option<blood.link.DefRef>],
+    cf: CallbackFlow, mut memo: TypeSigMemo, dst: u32, tid: blood.link.UnitId,
+    captures: [compiler.BirCallArg], mut acc: ScanAccum, mut aux: ParkScanAux,
+) {
+    let .Some(np) = closure_capture_arity(f, types, dst, captures.len()) else {
+        acc.add_unmodeled(mut aux.unmodeled_addr_taken, tid)
+        return
+    }
+    let bindings: Vec<(u32, ClosureArg)> = []
+    for i in 0..captures.len() {
+        let cap = captures[i]
+        let kind: CallableActualKind = match call_arg_type(f, cap) {
+            .Some(aty) => classify_callable_actual(types, aty)
+            .None => .WrappedOrInvalid
+        }
+        let p = (np.to_u64() + i).to_u32()
+        let is_inout = cap is .ByPlace { convention: .Inout, .. }
+            || cap is .ByValue { convention: .Inout, .. }
+        match kind {
+            .NotCallable => ()
+            .Direct => {
+                let flow = if is_inout {
+                    ClosureArg.Unknown
+                } else { callback_flow_arg(cf, f, types, refs, cap, mut memo) }
+                bindings.push((p, flow))
+            }
+            .WrappedOrInvalid => bindings.push((p, .Unknown))
+        }
+    }
+    aux.capture_sites.push(ClosureCaptureSite {
+        target: tid, user_arity: np, capture_count: captures.len().to_u32(), bindings,
+    })
+}
+
+/// Computes the canonical, sink-independent, target-live [[CachedParkScan]] for `f`.
+/// `addr_taken_targets`'s `is_sink_only` flag marks `MakeStackFn` values strictly confined to
+/// direct-`Call` `Read` arguments recorded in `cb_forwards`; [[solve_may_park]] resolves whether
+/// every receiving `(callee, param)` is a queueing `ForkRole.Sink` / `JobOnce`.
+pub fn scan_unit_park_cached(
+    f: compiler.BirFunction,
+    types: Vec<compiler.BirTypeNode>,
+    refs: [Option<blood.link.DefRef>],
+    symbol: Option<compiler.SymbolName>,
+    target: Option<compiler.LlvmTarget>,
+) -> CachedParkScan {
+    let rt = classify_rt_symbol(symbol)
+    let is_leaf = rt.is_leaf
+    let is_cap_fn = rt.is_cap_fn
+    let is_sched_root = rt.is_sched_root
+    let is_carrier_entry = rt.is_carrier_entry
+    let is_pinned_hook = rt.is_pinned_hook
+    let own_job_param = fork_role_job_param(f.fork_role)
+    let live: Option<Vec<bool>> = match target {
+        .Some(on) => compiler.target_live_blocks(f, types, on)
+        .None => .None
+    }
+    let tview = types.view_of()
+    let wired = build_wired_index(f)
+    let ExtractedEscape {
+        param_escape, param_addr_escape, param_addr_obs, escape_calls, escape_edges,
+    } = extract_param_escape(f, tview, refs, live, wired)
+    let is_stub = is_signature_stub_fn(f)
+    // `BirFunction` stores both `@export` and `@c_fn` names in `export_name` (captured by
+    // `is_export`). `is_c_fn` records the `@c_fn`-only markers visible in BIR (`signal_safe` and
+    // the two vouched carrier entries); callers always check `is_export || is_c_fn`.
+    let is_known_c_fn = f.signal_safe || is_carrier_entry
+    let scan = ParkScan {
+        is_leaf,
+        is_cap_fn,
+        is_sched_root,
+        is_fork_sink: own_job_param is .Some,
+        is_signal_safe: f.signal_safe,
+        is_export: f.export_name is .Some,
+        is_c_fn: is_known_c_fn,
+        is_carrier_entry,
+        has_budget: f.budget is .Some,
+        has_unknown_indirect: is_stub && !is_leaf && !is_sched_root,
+        is_inline_hint: (f.inline_hint || f.always_inline) && !f.inline_never && !f.cold,
+        param_escape,
+        param_addr_escape,
+        param_addr_obs,
+        escape_calls,
+        escape_edges,
+    }
+    let aux = ParkScanAux {
+        capture_sites_complete: true,
+        fork_job_param: own_job_param,
+        is_fork_worker: f.fork_role is .Worker,
+        is_implicit_rt_callee: is_implicit_rt_callee_fn(f, symbol),
+    }
+    if is_stub { return CachedParkScan { scan, aux } }
+
+    let memo = type_sig_memo_new()
+    let cf = compute_callback_flow(f, tview, refs, live, mut memo)
+    let pin_entries = compute_pin_brackets(f, tview, refs, live, wired)
+    let acc = ScanAccum.new()
+    let wired_buf: Vec<u32> = []
+    let stack_uses: Option<StackFnUseIndex> = .None
+    let inst_count: u32 = 0
+
+    for bi in 0..f.blocks.len() {
+        if !is_block_target_live(live, bi) { continue }
+        let blk = f.blocks[bi]
+        let pin_d: u8 = if pin_entries.len() > 0 && pin_entries[bi] < 255u8 {
+            pin_entries[bi]
+        } else { 0u8 }
+        for ii in 0..blk.insts.len() {
+            if inst_count < std.u32.MAX { inst_count += 1 }
+            let op = blk.insts[ii].op
+            match op {
+                .Call { callee, args, .. } => {
+                    collect_wired_targets(wired, callee, mut wired_buf)
+                    for tref in wired_buf {
+                        let .Some(cid) = resolve_ref_unit_id(refs, tref) else {
+                            if !is_sched_root { scan.has_unknown_indirect = true }
+                            continue
+                        }
+                        acc.add_callee(mut scan.direct_callees, cid)
+                        for ai in 0..args.len() {
+                            let kind: CallableActualKind = match call_arg_type(f, args[ai]) {
+                                .Some(aty) => classify_callable_actual(tview, aty)
+                                .None => .WrappedOrInvalid
+                            }
+                            match kind {
+                                .NotCallable => ()
+                                .Direct => {
+                                    let flow = callback_flow_arg(
+                                        cf, f, tview, refs, args[ai], mut memo,
+                                    )
+                                    acc.add_forward(
+                                        mut scan.cb_forwards, cid, ai.to_u32(), flow, true,
+                                    )
+                                }
+                                .WrappedOrInvalid => acc.add_forward(
+                                    mut scan.cb_forwards, cid, ai.to_u32(), .Unknown, true,
+                                )
+                            }
+                        }
+                    }
+                }
+                .CallFn { callee, .. } => {
+                    // Never drop an unpinned `CallFn` on a `Sink`/`JobOnce` own job param: inline
+                    // sinks such as `std.tasks.fiber_spawn` execute `job()` synchronously.
+                    if !is_pinned_hook && pin_d == 0u8 {
+                        let flow = callback_flow_reg(cf, f, tview, refs, callee, mut memo)
+                        let sig_opt = memo_reg_sig_hash(mut memo, f, tview, refs, callee)
+                        let sig_hash = sig_opt ?? UNKNOWN_FN_SIG_HASH
+                        let eff_flow = if sig_opt is .None && flow is .AnySig {
+                            ClosureArg.Unknown
+                        } else { flow }
+                        if eff_flow is .Param { idx } { scan.mark_cb_param(idx) }
+                        if eff_flow is .Unknown && !is_sched_root {
+                            scan.has_unknown_indirect = true
+                        }
+                        scan.indirect_sites.push(IndirectSite {
+                            bb: blk.id,
+                            ii: ii.to_u32(),
+                            sig_hash,
+                            callee_flow: eff_flow,
+                        })
+                    } else {
+                        aux.has_pinned_indirect = true
+                    }
+                }
+                .MakeFn { dst, code, captures } => {
+                    let sig = memo_reg_sig_hash(mut memo, f, tview, refs, dst)
+                        ?? UNKNOWN_FN_SIG_HASH
+                    if resolve_ref_unit_id(refs, code) is .Some(tid) {
+                        acc.add_addr_taken(mut scan.addr_taken_targets, sig, tid, false)
+                        record_heap_fn_captures(
+                            f, tview, refs, cf, mut memo, dst, tid, captures.view_of(),
+                            mut acc, mut aux,
+                        )
+                    } else {
+                        // Record an absent sentinel target so `solve_may_park` and
+                        // `unit_is_untouched_pure_sync` fail closed like `build_exact_unit_plan`.
+                        let unk = blood.link.UnitId.Content { hash: blood.zero_hash() }
+                        acc.add_addr_taken(mut scan.addr_taken_targets, sig, unk, false)
+                        acc.add_unmodeled(mut aux.unmodeled_addr_taken, unk)
+                    }
+                }
+                .MakeStackFn { dst, code, captures } => {
+                    let sig = memo_reg_sig_hash(mut memo, f, tview, refs, dst)
+                        ?? UNKNOWN_FN_SIG_HASH
+                    if resolve_ref_unit_id(refs, code) is .Some(tid) {
+                        let uses = match std.mem.replace(mut stack_uses, .None) {
+                            .Some(u) => u
+                            .None => build_stack_fn_use_index(f, live)
+                        }
+                        let confined = is_stack_fn_call_confined(
+                            mut uses, f, tview, refs, cf, wired, dst, tid, mut memo,
+                        )
+                        stack_uses = .Some(move uses)
+                        acc.add_addr_taken(mut scan.addr_taken_targets, sig, tid, confined)
+                        record_stack_fn_captures(
+                            f, tview, refs, cf, mut memo, dst, tid, captures.view_of(),
+                            mut acc, mut aux,
+                        )
+                    } else {
+                        let unk = blood.link.UnitId.Content { hash: blood.zero_hash() }
+                        acc.add_addr_taken(mut scan.addr_taken_targets, sig, unk, false)
+                        acc.add_unmodeled(mut aux.unmodeled_addr_taken, unk)
+                    }
+                }
+                .CCall { sig, args, .. } => {
+                    if ccall_needs_dynamic_pin(f, tview, sig, args.view_of()) {
+                        aux.has_pinned_ccall = true
+                    }
+                    for cb in sig.callbacks {
+                        if cb.target is .Some(tref)
+                            && resolve_ref_unit_id(refs, tref) is .Some(tid)
+                            && acc.seen_ffi.insert(tid)
+                        {
+                            scan.ffi_cb_targets.push(tid)
+                        }
+                    }
+                    for arg in args {
+                        if call_arg_type(f, arg) is .Some(aty) && is_callable_type(tview, aty) {
+                            let flow = callback_flow_arg(cf, f, tview, refs, arg, mut memo)
+                            if flow is .Target { id } && acc.seen_ffi.insert(id) {
+                                scan.ffi_cb_targets.push(id)
+                            }
+                        }
+                    }
+                }
+                .Fork { step: .Open { cleanup: .Some(c), .. } }
+                | .Fork { step: .Publish { cleanup: .Some(c), .. } } => {
+                    if resolve_ref_unit_id(refs, c) is .Some(cid) {
+                        acc.add_callee(mut scan.direct_callees, cid)
+                    }
+                }
+                _ => ()
+            }
+            if pin_entries.len() > 0 {
+                pin_d = step_pin_depth(pin_d, f, tview, op, refs, wired)
+            }
+        }
+    }
+    acc.finish_per_site_coverage(mut scan.cb_forwards)
+    // Any provider/trait evidence slot in `f.wired` may be dispatched indirectly at runtime.
+    for entry in f.wired {
+        for lvl in entry.wired.levels {
+            for (_, slot_ref) in lvl.slots {
+                if resolve_ref_unit_id(refs, slot_ref) is .Some(tid) {
+                    acc.add_addr_taken(
+                        mut scan.addr_taken_targets, UNKNOWN_FN_SIG_HASH, tid, false,
+                    )
+                    acc.add_unmodeled(mut aux.unmodeled_addr_taken, tid)
+                }
+            }
+        }
+    }
+    scan.inst_count = inst_count
+    CachedParkScan { scan, aux }
+}
+
+/// Computes the target-live per-unit [[ParkScan]] summary for `f` (sink-independent).
+/// Callers that need capture-binding precision or `ForkRole` job-param extraction should use
+/// [[scan_unit_park_cached]] or [[scan_unit_park_entry]].
+priv fn scan_unit_park(
+    f: compiler.BirFunction,
+    types: Vec<compiler.BirTypeNode>,
+    refs: [Option<blood.link.DefRef>],
+    symbol: Option<compiler.SymbolName>,
+    target: Option<compiler.LlvmTarget>,
+) -> ParkScan {
+    scan_unit_park_cached(f, types, refs, symbol, target).scan
+}
+
+/// Convenience constructor pairing `id` with its full [[CachedParkScan]] for [[solve_may_park]].
+priv fn scan_unit_park_entry(
+    id: blood.link.UnitId,
+    f: compiler.BirFunction,
+    types: Vec<compiler.BirTypeNode>,
+    refs: [Option<blood.link.DefRef>],
+    symbol: Option<compiler.SymbolName>,
+    target: Option<compiler.LlvmTarget>,
+) -> ParkScanEntry {
+    let CachedParkScan { scan, aux } = scan_unit_park_cached(f, types, refs, symbol, target)
+    ParkScanEntry { id, scan, aux }
+}

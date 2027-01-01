@@ -1,0 +1,999 @@
+/// Mandatory pre-split inlining of tiny `@inline` suspending leaf wrappers (at most
+/// [[STACKLESS_LEAF_INLINE_MAX_INSTS]] BIR instructions, at most 1 suspend site, non-recursive,
+/// never `std.rt.task_suspend_now`).
+///
+/// Runs in Phase 1 before `verify_direct_unit` on unsplit BIR so the spliced result is checked by
+/// the full structural, domain, ownership, and `ForkProtocol` verifier. Fuses wrappers such as
+/// `std.tasks.yield_now` and `task_wait_flag_cancel_untimed` directly into their `MayPark` caller
+/// to eliminate extra 48 B continuation frames.
+namespace blood.emit
+
+/// Maximum total BIR instructions in a suspending leaf wrapper eligible for pre-split fusion.
+pub const STACKLESS_LEAF_INLINE_MAX_INSTS: u32 = 24
+
+/// Maximum basic blocks in a suspending leaf wrapper eligible for pre-split fusion.
+priv const LEAF_WRAPPER_MAX_BLOCKS: u64 = 8
+
+/// Maximum slots in a suspending leaf wrapper eligible for pre-split fusion.
+priv const LEAF_WRAPPER_MAX_SLOTS: u64 = 64
+
+/// Maximum nested leaf-wrapper fusion waves per caller (e.g. `wait_cancel -> untimed`).
+priv const LEAF_WRAPPER_MAX_WAVES: u64 = 2
+
+/// Maximum cumulative spliced instructions (callee body plus argument-store and return-glue
+/// instructions) inserted into one caller across all waves.
+priv const LEAF_WRAPPER_MAX_GROWTH: u64 = 96
+
+/// Maximum recursion depth when checking whether a `BirTypeNode` is a plain non-owning value.
+priv const PLAIN_TYPE_MAX_DEPTH: u32 = 32
+
+/// Maximum total node visits when checking plain-type eligibility (bounds shared type DAGs).
+priv const PLAIN_TYPE_MAX_VISITS: u32 = 4096
+
+/// Decoded and validated suspending leaf-wrapper candidate.
+priv struct LeafWrapper {
+    priv id: blood.link.UnitId,
+    priv digest: blood.Hash,
+    priv function: compiler.BirFunction,
+    priv types: Vec<compiler.BirTypeNode>,
+    priv unit_refs: Vec<blood.UnitRef>,
+    priv resolved_refs: Vec<Option<blood.Hash>>,
+    priv inst_count: u64,
+    priv ret_count: u64,
+    priv needs_res_slot: bool,
+    /// `true` for `ParamBorrow` slots holding non-plain types (e.g. `WaitFlag`) that must alias an
+    /// unprojected caller `ByPlace Read` slot without copying.
+    priv borrow_only_slot: Vec<bool>,
+    /// `true` for slots never written, taken, or dropped inside `function`.
+    priv read_only_slot: Vec<bool>,
+}
+
+/// Memoized plain-type check matching `VerifiedModule.is_plain_ty` (non-linear, non-borrowing,
+/// non-`owns_buf`, free of inline `@interior_mut`). Encodes `0` = unseen, `1` = active/non-plain,
+/// and `2 + height` = plain with subtree height `<= PLAIN_TYPE_MAX_DEPTH`.
+priv fn plain_type_state(
+    types: [compiler.BirTypeNode], defs: [blood.link.LayoutId],
+    refs: [Option<blood.link.DefRef>],
+    nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>,
+    ty: u32, depth: u32, mut memo: Map<u32, u8>,
+    mut layout_memo: Map<blood.link.LayoutId, u8>, mut budget: u32,
+) -> u8 {
+    let tu = ty.to_u64()
+    if depth > PLAIN_TYPE_MAX_DEPTH || tu >= types.len() { return 1u8 }
+    let cached = memo.get_cloned(ty) ?? 0u8
+    if cached != 0u8 {
+        return if cached >= 2u8 && depth + (cached - 2u8).to_u32() <= PLAIN_TYPE_MAX_DEPTH {
+            cached
+        } else { 1u8 }
+    }
+    if budget == 0 { return 1u8 }
+    budget -= 1
+    memo.insert(ty, 1u8)
+    let res: u8 = match types[tu] {
+        .Unit | .Bool | .Scalar | .Simd => 2u8
+        .Tuple { items } => {
+            let mh: u8 = 0u8
+            let ok = for it in items {
+                let cs = plain_type_state(
+                    types, defs, refs, nominals, it, depth + 1,
+                    mut memo, mut layout_memo, mut budget,
+                )
+                if cs < 2u8 { break false }
+                if cs - 1u8 > mh { mh = cs - 1u8 }
+            } else { true }
+            if ok && mh.to_u32() <= PLAIN_TYPE_MAX_DEPTH { 2u8 + mh } else { 1u8 }
+        }
+        .Array { elem, .. } => {
+            let cs = plain_type_state(
+                types, defs, refs, nominals, elem, depth + 1,
+                mut memo, mut layout_memo, mut budget,
+            )
+            if cs >= 2u8 && (cs - 1u8).to_u32() <= PLAIN_TYPE_MAX_DEPTH { cs + 1u8 } else { 1u8 }
+        }
+        .Struct { def } | .Enum { def } => {
+            let du = def.to_u64()
+            let lid_opt: Option<blood.link.LayoutId> = if defs.len() > 0 {
+                if du < defs.len() { .Some(defs[du]) } else { .None }
+            } else if du < refs.len() && refs[du] is .Some(.Layout { id }) {
+                .Some(id)
+            } else { .None }
+            let cs = match lid_opt {
+                .Some(lid) =>
+                    plain_layout_state(lid, nominals, depth + 1, mut layout_memo, mut budget)
+                .None => 1u8
+            }
+            if cs >= 2u8 && (cs - 1u8).to_u32() <= PLAIN_TYPE_MAX_DEPTH { cs + 1u8 } else { 1u8 }
+        }
+        .Str | .Buf | .Slice | .View | .Mut | .Fn | .Closure | .RuntimeCell => 1u8
+    }
+    memo.insert(ty, res)
+    res
+}
+
+priv fn plain_layout_state(
+    lid: blood.link.LayoutId,
+    nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>,
+    depth: u32, mut layout_memo: Map<blood.link.LayoutId, u8>, mut budget: u32,
+) -> u8 {
+    if depth > PLAIN_TYPE_MAX_DEPTH { return 1u8 }
+    let cached = layout_memo.get_cloned(lid) ?? 0u8
+    if cached != 0u8 {
+        return if cached >= 2u8 && depth + (cached - 2u8).to_u32() <= PLAIN_TYPE_MAX_DEPTH {
+            cached
+        } else { 1u8 }
+    }
+    if budget == 0 { return 1u8 }
+    budget -= 1
+    layout_memo.insert(lid, 1u8)
+    let nm = Map.new<u32, u8>()
+    let mh: u8 = 0u8
+    let ok = match nominals.get_view(lid) {
+        .Some(.Struct { fields, types, defs, repr, linear, interior_mut, .. }) => {
+            !linear && !interior_mut && !(repr is .Union) && for fld in fields {
+                let cs = plain_type_state(
+                    types.view_of(), defs.view_of(), [], nominals, fld.ty, depth + 1,
+                    mut nm, mut layout_memo, mut budget,
+                )
+                if cs < 2u8 { break false }
+                if cs - 1u8 > mh { mh = cs - 1u8 }
+            } else { true }
+        }
+        .Some(.Enum { variants, group, types, defs, linear, .. }) => {
+            !linear && group.len() == 0 && for v in variants {
+                let vok = for fld in v.fields {
+                    let cs = plain_type_state(
+                        types.view_of(), defs.view_of(), [], nominals, fld.ty, depth + 1,
+                        mut nm, mut layout_memo, mut budget,
+                    )
+                    if cs < 2u8 { break false }
+                    if cs - 1u8 > mh { mh = cs - 1u8 }
+                } else { true }
+                if !vok { break false }
+            } else { true }
+        }
+        .None => false
+    }
+    let res = if ok && mh.to_u32() <= PLAIN_TYPE_MAX_DEPTH { 2u8 + mh } else { 1u8 }
+    layout_memo.insert(lid, res)
+    res
+}
+
+priv fn frames_are_plain_empty(fr: compiler.BirFrames, f: compiler.BirFunction) -> bool {
+    if fr.loans != 0 || fr.flags.len() != 0 || fr.pairs != 0 || fr.tokens != 0 { return false }
+    if fr.slots.len() != f.slots.len() || fr.regs.len() != f.reg_types.len()
+        || fr.blocks.len() != f.blocks.len()
+    {
+        return false
+    }
+    for sm in fr.slots {
+        if !(sm is .Ordinary) { return false }
+    }
+    for rm in fr.regs {
+        if !(rm is .Plain) { return false }
+    }
+    for bi in 0..fr.blocks.len() {
+        let bf = fr.blocks[bi]
+        if bf.insts.len() != f.blocks[bi].insts.len() { return false }
+        for ie in bf.insts {
+            if ie.before.len() != 0 || ie.after.len() != 0 { return false }
+        }
+        for edge in bf.edges {
+            if edge.len() != 0 { return false }
+        }
+    }
+    true
+}
+
+priv fn wrapper_ownership_ok(own: Option<compiler.OwnershipOp>, borrow_only: [bool]) -> bool {
+    match own {
+        .None => true
+        .Some(.Copy { access: .Root, .. }) | .Some(.CopyReg { src: .Inspect, .. }) => true
+        .Some(.Take { access: .Root { at }, .. }) =>
+            at.projections.len() == 0
+                && at.root.to_u64() < borrow_only.len()
+                && !borrow_only[at.root.to_u64()]
+        _ => false
+    }
+}
+
+/// Validates whether `cu` is a safe tiny `@inline` suspending leaf wrapper.
+/// Fails closed if `cu`'s exact BIR body cannot be decoded.
+priv fn check_leaf_wrapper(
+    cu: blood.query.FinalUnit, refs: [Option<blood.link.DefRef>],
+    nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>,
+    plan: StacklessPlan, scan: ParkScan, step_cone: Set<blood.link.UnitId>,
+) -> Option<LeafWrapper> fails { EmitFault } {
+    if !plan.may_park_ids.contains(cu.id) || plan.res_cb_ids.contains(cu.id)
+        || plan.recursive_may_park_ids.contains(cu.id) || step_cone.contains(cu.id)
+        || scan.is_leaf || scan.is_cap_fn || scan.is_sched_root || scan.is_fork_sink
+        || scan.has_budget || !scan.is_inline_hint
+        || scan.inst_count > STACKLESS_LEAF_INLINE_MAX_INSTS
+    {
+        return .None
+    }
+    let (f, fr) = decode_exact_link_unit(cu.unit)?
+    if f.cold || f.inline_never || (!f.inline_hint && !f.always_inline)
+        || f.target_features != 0u16 || f.uses_arena || f.signal_safe
+        || !(f.fork_role is .Ordinary) || !(f.budget is .None)
+        || !(f.export_name is .None) || !(f.fails is .None)
+        || compiler.checks_contract(f)
+        || f.wired.len() != 0 || f.needs.len() != 0 || f.call_caps.len() != 0
+    {
+        return .None
+    }
+    let .Some(cown) = f.counted else { return .None }
+    if !compiler.counted_bounds_ok(cown, f) || !frames_are_plain_empty(fr, f) { return .None }
+    let nb = f.blocks.len()
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    if nb == 0 || nb > LEAF_WRAPPER_MAX_BLOCKS || ns > LEAF_WRAPPER_MAX_SLOTS { return .None }
+    let tview = cu.unit.unit.types.view_of()
+    let pmemo = Map.new<u32, u8>()
+    let lmemo = Map.new<blood.link.LayoutId, u8>()
+    let pbudget: u32 = PLAIN_TYPE_MAX_VISITS
+    if plain_type_state(
+        tview, [], refs, nominals, f.return_type, 0, mut pmemo, mut lmemo, mut pbudget,
+    ) < 2u8 { return .None }
+
+    for si in 0..ns {
+        let sl = f.slots[si]
+        if sl.id.to_u64() != si || sl.ty.to_u64() >= tview.len() || sl.guarded
+            || !(sl.ownership is .Ordinary) || cown.slots[si].borrowed || cown.slots[si].needs_zero
+        {
+            return .None
+        }
+    }
+    let is_param: Vec<bool> = Vec.filled(ns, false)
+    let borrow_only: Vec<bool> = Vec.filled(ns, false)
+    for p in f.params {
+        let su = p.slot.to_u64()
+        if su >= ns || is_param[su] || f.slots[su].ty != p.ty { return .None }
+        is_param[su] = true
+        let plain = plain_type_state(
+            tview, [], refs, nominals, p.ty, 0, mut pmemo, mut lmemo, mut pbudget,
+        ) >= 2u8
+        match p.convention {
+            .Read => {
+                if plain {
+                    if !(f.slots[su].kind is .ParamValue | .ParamBorrow) { return .None }
+                } else if f.slots[su].kind is .ParamBorrow {
+                    borrow_only[su] = true
+                } else {
+                    return .None
+                }
+            }
+            .Move => {
+                if !plain || !(f.slots[su].kind is .ParamSink | .ParamValue) { return .None }
+            }
+            .Inout => return .None
+        }
+    }
+    for si in 0..ns {
+        if !is_param[si] {
+            if !(f.slots[si].kind is .Local | .Temp) || plain_type_state(
+                tview, [], refs, nominals, f.slots[si].ty, 0, mut pmemo, mut lmemo, mut pbudget,
+            ) < 2u8 { return .None }
+        }
+    }
+    for ri in 0..nr {
+        if cown.regs[ri].borrowed || cown.regs[ri].needs_zero || plain_type_state(
+            tview, [], refs, nominals, f.reg_types[ri], 0, mut pmemo, mut lmemo, mut pbudget,
+        ) < 2u8 { return .None }
+    }
+
+    let read_only: Vec<bool> = Vec.filled(ns, true)
+    let writes: Vec<u32> = []
+    let total_insts: u64 = 0
+    let total_rets: u64 = 0
+    let suspend_sites: u64 = 0
+    for bi in 0..nb {
+        let blk = f.blocks[bi]
+        if blk.id.to_u64() != bi { return .None }
+        total_insts += blk.insts.len()
+        if total_insts > STACKLESS_LEAF_INLINE_MAX_INSTS.to_u64() { return .None }
+        match blk.term {
+            .Interrupt | .Suspend => return .None
+            .Return { value, .. } => {
+                if value.to_u64() >= nr || f.reg_types[value.to_u64()] != f.return_type {
+                    return .None
+                }
+                total_rets += 1
+            }
+            .Jump | .Branch | .Switch | .Trap => ()
+        }
+        let cob = cown.blocks[bi]
+        for ii in 0..blk.insts.len() {
+            let inst = blk.insts[ii]
+            if !wrapper_ownership_ok(inst.ownership, borrow_only.view_of()) { return .None }
+            for ch in cob.insts[ii].changes {
+                let su = ch.slot.to_u64()
+                if su < ns {
+                    read_only[su] = false
+                    if borrow_only[su] { return .None }
+                }
+            }
+            writes.clear()
+            compiler.op_push_writes(inst.op, mut writes)
+            for ws in writes {
+                let su = ws.to_u64()
+                if su < ns {
+                    read_only[su] = false
+                    if borrow_only[su] { return .None }
+                }
+            }
+            match inst.op {
+                .Call { callee, .. } => {
+                    if callee == f.def { return .None }
+                    let .Some(cid) = resolve_ref_unit_id(refs, callee) else { return .None }
+                    if cid == cu.id { return .None }
+                    if plan.may_park_ids.contains(cid) {
+                        suspend_sites += 1
+                        if suspend_sites > 1 { return .None }
+                    }
+                }
+                .CallFn | .MakeFn | .MakeStackFn | .Fork | .Frame | .SiteHere
+                | .ContractBegin | .ContractEnd | .UnwindBegin | .UnwindEnd
+                | .ArenaSave | .ArenaRestore | .ArenaAllocSlice | .ArenaEmptySlice
+                | .LendPlace | .RtBindBorrow | .RtSliceFromParts | .DropSlot | .CCall
+                | .QuoteDef | .HostIo | .TraceFail | .TestCheck => return .None
+                _ => ()
+            }
+        }
+    }
+    if total_rets == 0 || suspend_sites > 1 { return .None }
+    let simple_ret = il_is_simple_ret_ty(cu.unit.unit.types, f.return_type)
+    let needs_res_slot = total_rets > 1 || !simple_ret
+    let digest = if cu.content_digest.eq(blood.zero_hash()) {
+        blood.query.raw_unit_content_digest(cu.unit.unit)
+    } else { cu.content_digest }
+    .Some(LeafWrapper {
+        id: cu.id,
+        digest,
+        function: move f,
+        types: cu.unit.unit.types.clone(),
+        unit_refs: cu.unit.unit.refs.clone(),
+        resolved_refs: cu.unit.refs.clone(),
+        inst_count: total_insts,
+        ret_count: total_rets,
+        needs_res_slot,
+        borrow_only_slot: borrow_only,
+        read_only_slot: read_only,
+    })
+}
+
+/// Imports every ref referenced by `w` (skipping `w.function.def`) into caller ref tables.
+priv fn import_wrapper_refs(
+    w: LeafWrapper,
+    mut caller_urefs: Vec<blood.UnitRef>,
+    mut caller_rrefs: Vec<Option<blood.Hash>>,
+) -> Option<Vec<u32>> {
+    let n = w.resolved_refs.len()
+    let used: Vec<bool> = Vec.filled(n, false)
+    for t in w.types {
+        if t is .Struct { def } | .Enum { def } {
+            if def.to_u64() >= n { return .None }
+            used[def.to_u64()] = true
+        }
+    }
+    let ops: Vec<compiler.OpOperand> = []
+    for blk in w.function.blocks {
+        for inst in blk.insts {
+            ops.clear()
+            compiler.bir_op_operands(inst.op, mut ops)
+            for operand in ops {
+                match operand {
+                    .Layout { id } | .Callee { id } | .Quote { id } | .Const { id } => {
+                        if id.to_u64() >= n { return .None }
+                        used[id.to_u64()] = true
+                    }
+                    .Type => ()
+                }
+            }
+        }
+    }
+    let def_map: Vec<u32> = Vec.filled(n, 0u32)
+    for ri in 0..n {
+        if !used[ri] { continue }
+        if ri == w.function.def.to_u64() { return .None }
+        let .Some(h) = w.resolved_refs[ri] else { return .None }
+        let is_quote = ri < w.unit_refs.len() && w.unit_refs[ri] is .QuoteDef
+        if is_quote { return .None }
+        let found: Option<u32> = for ci in 0..caller_rrefs.len() {
+            let cq = ci < caller_urefs.len() && caller_urefs[ci] is .QuoteDef
+            if !cq && caller_rrefs[ci] is .Some(ch) && ch.eq(h) {
+                break Option.Some(ci.to_u32())
+            }
+        } else { Option.None }
+        match found {
+            .Some(ci) => { def_map[ri] = ci }
+            .None => {
+                if ri >= w.unit_refs.len() { return .None }
+                let ni = caller_urefs.len().to_u32()
+                caller_urefs.push(w.unit_refs[ri].clone())
+                caller_rrefs.push(.Some(h))
+                def_map[ri] = ni
+            }
+        }
+    }
+    .Some(def_map)
+}
+
+priv fn intern_one_type(
+    w_types: [compiler.BirTypeNode],
+    def_map: [u32],
+    ti: u32,
+    depth: u32,
+    mut type_map: Vec<u32>,
+    mut caller_types: Vec<compiler.BirTypeNode>,
+) -> Option<u32> {
+    if depth > FN_SIG_MAX_DEPTH { return .None }
+    let tu = ti.to_u64()
+    if tu >= w_types.len() { return .None }
+    if type_map[tu] != std.u32.MAX { return .Some(type_map[tu]) }
+    let mapped: compiler.BirTypeNode = match w_types[tu] {
+        .Unit => .Unit
+        .Bool => .Bool
+        .Str => .Str
+        .Scalar { scalar } => .Scalar { scalar }
+        .Simd { lane, width } => .Simd { lane, width }
+        .Struct { def } => .Struct { def: def_map[def.to_u64()] }
+        .Enum { def } => .Enum { def: def_map[def.to_u64()] }
+        .Tuple { items } => {
+            let out: Vec<u32> = Vec.with_capacity(items.len())
+            for it in items {
+                out.push(intern_one_type(
+                    w_types, def_map, it, depth + 1, mut type_map, mut caller_types,
+                ) ?? return .None)
+            }
+            .Tuple { items: out }
+        }
+        .Array { elem, len } => .Array {
+            elem: intern_one_type(
+                w_types, def_map, elem, depth + 1, mut type_map, mut caller_types,
+            ) ?? return .None,
+            len,
+        }
+        .Slice { elem } => .Slice {
+            elem: intern_one_type(
+                w_types, def_map, elem, depth + 1, mut type_map, mut caller_types,
+            ) ?? return .None,
+        }
+        .Buf { elem } => .Buf {
+            elem: intern_one_type(
+                w_types, def_map, elem, depth + 1, mut type_map, mut caller_types,
+            ) ?? return .None,
+        }
+        .View { elem } => .View {
+            elem: intern_one_type(
+                w_types, def_map, elem, depth + 1, mut type_map, mut caller_types,
+            ) ?? return .None,
+        }
+        .Mut { elem } => .Mut {
+            elem: intern_one_type(
+                w_types, def_map, elem, depth + 1, mut type_map, mut caller_types,
+            ) ?? return .None,
+        }
+        .RuntimeCell { kind, elem } => .RuntimeCell {
+            kind,
+            elem: intern_one_type(
+                w_types, def_map, elem, depth + 1, mut type_map, mut caller_types,
+            ) ?? return .None,
+        }
+        .Fn { params, ret } => {
+            let ps: Vec<compiler.BirFnParam> = Vec.with_capacity(params.len())
+            for p in params {
+                let mt = intern_one_type(
+                    w_types, def_map, p.ty, depth + 1, mut type_map, mut caller_types,
+                ) ?? return .None
+                ps.push(compiler.BirFnParam { ty: mt, convention: p.convention })
+            }
+            let mr = intern_one_type(
+                w_types, def_map, ret, depth + 1, mut type_map, mut caller_types,
+            ) ?? return .None
+            .Fn { params: ps, ret: mr }
+        }
+        .Closure { params, ret, forwards_fails } => {
+            let ps: Vec<compiler.BirFnParam> = Vec.with_capacity(params.len())
+            for p in params {
+                let mt = intern_one_type(
+                    w_types, def_map, p.ty, depth + 1, mut type_map, mut caller_types,
+                ) ?? return .None
+                ps.push(compiler.BirFnParam { ty: mt, convention: p.convention })
+            }
+            let mr = intern_one_type(
+                w_types, def_map, ret, depth + 1, mut type_map, mut caller_types,
+            ) ?? return .None
+            .Closure { params: ps, ret: mr, forwards_fails }
+        }
+    }
+    let idx: Option<u32> = for ci in 0..caller_types.len() {
+        if caller_types[ci] == mapped { break Option.Some(ci.to_u32()) }
+    } else { Option.None }
+    let res = match idx {
+        .Some(ci) => ci
+        .None => {
+            let ni = caller_types.len().to_u32()
+            caller_types.push(move mapped)
+            ni
+        }
+    }
+    type_map[tu] = res
+    .Some(res)
+}
+
+/// Matches `blood.link`'s `edge_count` in `compiler/link/bir_frames.blood` (exit terminators carry
+/// one frame-effect edge slot).
+@inline
+priv fn term_edge_count(term: compiler.BirTerminator) -> u64 {
+    match term {
+        .Branch => 2
+        .Switch { cases, .. } => cases.len() + 1
+        .Jump | .Return | .Trap | .Interrupt | .Suspend => 1
+    }
+}
+
+/// Splices one call site `(bi, ii)` of `w` into `(f, fr, types, urefs, rrefs)` in place.
+/// Returns `false` leaving caller unchanged when the call site is ineligible.
+priv fn splice_one_leaf_wrapper(
+    mut f: compiler.BirFunction,
+    mut fr: compiler.BirFrames,
+    mut types: Vec<compiler.BirTypeNode>,
+    mut urefs: Vec<blood.UnitRef>,
+    mut rrefs: Vec<Option<blood.Hash>>,
+    bi: u64,
+    ii: u64,
+    w: LeafWrapper,
+) -> bool {
+    let callee = w.function
+    let .Some(cown) = callee.counted else { return false }
+    let .Some(bo_view) = f.counted else { return false }
+    if (callee.target_mask & f.target_mask) != f.target_mask { return false }
+    let old_nb = f.blocks.len()
+    let cnb = callee.blocks.len()
+    if bi >= old_nb || ii >= f.blocks[bi].insts.len() { return false }
+    if old_nb + cnb + 1 > INLINE_MAX_CALLER_BLOCKS { return false }
+    let call_inst = f.blocks[bi].insts[ii].clone()
+    if !(call_inst.ownership is .None) { return false }
+    let call_fx = fr.blocks[bi].insts[ii]
+    if call_fx.before.len() != 0 || call_fx.after.len() != 0 { return false }
+    let call_io = bo_view.blocks[bi].insts[ii].clone()
+    if call_io.changes.len() != 0 || call_io.dead_uses.len() != 0
+        || call_io.single_use_dead.len() != 0
+    {
+        return false
+    }
+    let .Call { dst: call_dst, args, .. } = call_inst.op else { return false }
+    if args.len() != callee.params.len() { return false }
+    if call_io.unused_def is .Some(ud) && ud != call_dst { return false }
+    let old_ns = f.slots.len()
+    let old_nr = f.reg_types.len()
+    if call_dst.to_u64() >= old_nr || bo_view.regs[call_dst.to_u64()].borrowed
+        || bo_view.regs[call_dst.to_u64()].needs_zero
+        || !(fr.regs[call_dst.to_u64()] is .Plain)
+    {
+        return false
+    }
+
+    // Compute caller slot-state right before `(bi, ii)`.
+    let st_at_call = bo_view.blocks[bi].entry.clone()
+    for k in 0..ii {
+        il_apply_caller_changes(bo_view.blocks[bi].insts, k, mut st_at_call)
+    }
+
+    // Import refs and types into scratch copies so a rejected site leaves caller untouched.
+    let next_urefs = urefs.clone()
+    let next_rrefs = rrefs.clone()
+    let .Some(def_map) = import_wrapper_refs(w, mut next_urefs, mut next_rrefs) else {
+        return false
+    }
+    let next_types = types.clone()
+    let type_map: Vec<u32> = Vec.filled(w.types.len(), std.u32.MAX)
+    for ti in 0..w.types.len() {
+        if intern_one_type(
+            w.types.view_of(), def_map.view_of(), ti.to_u32(), 0, mut type_map, mut next_types,
+        ) is .None {
+            return false
+        }
+    }
+    if f.reg_types[call_dst.to_u64()] != type_map[callee.return_type.to_u64()] { return false }
+
+    let cns = callee.slots.len()
+    let alias_slot: Vec<u32> = Vec.filled(cns, std.u32.MAX)
+    let arg_stores: Vec<(u32, u32)> = []
+    for pi in 0..args.len() {
+        let param = callee.params[pi]
+        let psu = param.slot.to_u64()
+        let want_ty = type_map[param.ty.to_u64()]
+        match args[pi] {
+            .ByValue { reg, convention } => {
+                let ru = reg.to_u64()
+                if w.borrow_only_slot[psu] || convention != param.convention
+                    || ru >= old_nr || f.reg_types[ru] != want_ty
+                    || bo_view.regs[ru].borrowed || bo_view.regs[ru].needs_zero
+                    || !(fr.regs[ru] is .Plain)
+                {
+                    return false
+                }
+                arg_stores.push((param.slot, reg))
+            }
+            .ByPlace { place, convention } => {
+                let su = place.root.to_u64()
+                if !(convention is .Read) || !(param.convention is .Read)
+                    || place.projections.len() != 0 || !w.read_only_slot[psu]
+                    || (f.fork_role is .Worker | .Cleanup && su == 0)
+                    || su >= old_ns || f.slots[su].ty != want_ty
+                    || !(f.slots[su].ownership is .Ordinary)
+                    || bo_view.slots[su].borrowed
+                    || !(st_at_call[su] is .Init)
+                {
+                    return false
+                }
+                alias_slot[psu] = place.root
+            }
+        }
+    }
+
+    let .Some(bo) = f.counted.take() else { return false }
+    let plain_rc = il_plain_rc()
+    let slot_map: Vec<u32> = Vec.filled(cns, 0u32)
+    for si in 0..cns {
+        if alias_slot[si] != std.u32.MAX {
+            slot_map[si] = alias_slot[si]
+        } else {
+            let nid = f.slots.len().to_u32()
+            slot_map[si] = nid
+            f.slots.push(compiler.BirSlot {
+                id: nid,
+                name: "",
+                ty: type_map[callee.slots[si].ty.to_u64()],
+                kind: il_remap_slot_kind(callee.slots[si].kind),
+                ownership: .Ordinary,
+                guarded: false,
+            })
+            bo.slots.push(plain_rc)
+            fr.slots.push(.Ordinary)
+        }
+    }
+    let res_slot: Option<u32> = if w.needs_res_slot {
+        let nid = f.slots.len().to_u32()
+        f.slots.push(compiler.BirSlot {
+            id: nid,
+            name: "",
+            ty: type_map[callee.return_type.to_u64()],
+            kind: .Temp,
+            ownership: .Ordinary,
+            guarded: false,
+        })
+        bo.slots.push(plain_rc)
+        fr.slots.push(.Ordinary)
+        .Some(nid)
+    } else { .None }
+
+    let new_ns = f.slots.len()
+    let new_count = new_ns - old_ns
+    let cnr = callee.reg_types.len()
+    let reg_map: Vec<u32> = Vec.with_capacity(cnr)
+    for ri in 0..cnr {
+        let nid = f.reg_types.len().to_u32()
+        reg_map.push(nid)
+        f.reg_types.push(type_map[callee.reg_types[ri].to_u64()])
+        bo.regs.push(plain_rc)
+        fr.regs.push(.Plain)
+    }
+
+    let trap_fillers: Vec<bool> = Vec.filled(old_nb + cnb + 1, false)
+    for obi in 0..old_nb {
+        let tf = qo_is_trap_filler(f.blocks[obi], bo.blocks[obi].entry)
+        trap_fillers[obi] = tf
+        let pad: compiler.SlotState = if tf { .Maybe } else { .Uninit }
+        for _ in 0..new_count { bo.blocks[obi].entry.push(pad) }
+    }
+
+    let entry_block = old_nb.to_u32()
+    let cont_block = (old_nb + cnb).to_u32()
+    let orig_insts = std.mem.take(mut f.blocks[bi].insts)
+    let orig_term = std.mem.replace(mut f.blocks[bi].term, .Jump { target: entry_block })
+    let orig_ios = std.mem.take(mut bo.blocks[bi].insts)
+    let orig_fxs = std.mem.take(mut fr.blocks[bi].insts)
+    let orig_res = fr.blocks[bi].result.take()
+    let orig_edges = std.mem.replace(mut fr.blocks[bi].edges, [[]])
+    let empty_fx = compiler.BirInstEffects { before: [], after: [] }
+
+    let head_insts: Vec<compiler.BirInst> = Vec.with_capacity(ii + arg_stores.len())
+    let head_ios: Vec<compiler.InstOwnership> = Vec.with_capacity(ii + arg_stores.len())
+    let head_fxs: Vec<compiler.BirInstEffects> = Vec.with_capacity(ii + arg_stores.len())
+    for k in 0..ii {
+        head_insts.push(orig_insts[k].clone())
+        head_ios.push(orig_ios[k].clone())
+        head_fxs.push(orig_fxs[k].clone())
+    }
+    for (pslot, areg) in arg_stores {
+        head_insts.push(il_arg_store_inst(slot_map[pslot.to_u64()], areg, call_inst))
+        head_ios.push(qo_empty_io())
+        head_fxs.push(empty_fx.clone())
+    }
+    f.blocks[bi].insts = move head_insts
+    bo.blocks[bi].insts = move head_ios
+    fr.blocks[bi].insts = move head_fxs
+
+    let maps = compiler.BirIdMap {
+        regs: reg_map.clone(),
+        slots: slot_map.clone(),
+        types: type_map,
+        defs: def_map.clone(),
+    }
+    let ret_io = compiler.InstOwnership {
+        dead_uses: [],
+        single_use_dead: [],
+        unused_def: call_io.unused_def,
+        changes: [],
+    }
+    for cbi in 0..cnb {
+        let cblk = callee.blocks[cbi]
+        let cob = cown.blocks[cbi]
+        let ctf = qo_is_trap_filler(cblk, cob.entry)
+        let dst_id = entry_block + cbi.to_u32()
+        trap_fillers[dst_id.to_u64()] = ctf
+        let cni = cblk.insts.len()
+        let out_insts: Vec<compiler.BirInst> = Vec.with_capacity(cni + 1)
+        let out_ios: Vec<compiler.InstOwnership> = Vec.with_capacity(cni + 1)
+        let out_fxs: Vec<compiler.BirInstEffects> = Vec.with_capacity(cni + 1)
+        for cii in 0..cni {
+            let ci = cblk.insts[cii]
+            // Preserve callee-local origin and span, matching `inline_opt/rewrite.blood`.
+            out_insts.push(compiler.BirInst {
+                ownership: compiler.BirIds.map_ids(ci.ownership, maps),
+                origin: ci.origin,
+                op: compiler.BirIds.map_ids(ci.op, maps),
+                body_start: ci.body_start,
+                body_len: ci.body_len,
+            })
+            out_ios.push(il_remap_callee_io(cob.insts[cii], reg_map))
+            out_fxs.push(empty_fx.clone())
+        }
+        let out_term = match cblk.term {
+            .Return { value, .. } => {
+                let mv = reg_map[value.to_u64()]
+                match res_slot {
+                    .Some(rs) => {
+                        out_insts.push(compiler.BirInst {
+                            ownership: .None,
+                            origin: call_inst.origin,
+                            op: .StorePlace {
+                                place: compiler.BirPlace { root: rs, projections: [] },
+                                src: mv,
+                            },
+                            body_start: call_inst.body_start,
+                            body_len: call_inst.body_len,
+                        })
+                        out_ios.push(qo_empty_io())
+                    }
+                    .None => {
+                        out_insts.push(compiler.BirInst {
+                            ownership: .Some(.CopyReg {
+                                dst: call_dst, src: .Inspect { reg: mv },
+                            }),
+                            origin: call_inst.origin,
+                            op: .Copy { dst: call_dst, src: mv },
+                            body_start: call_inst.body_start,
+                            body_len: call_inst.body_len,
+                        })
+                        out_ios.push(ret_io.clone())
+                    }
+                }
+                out_fxs.push(empty_fx.clone())
+                compiler.BirTerminator.Jump { target: cont_block }
+            }
+            _ => il_remap_term(cblk.term, maps, entry_block)
+        }
+        let ent: Vec<compiler.SlotState> = if ctf {
+            Vec.filled(new_ns, .Maybe)
+        } else {
+            let e = st_at_call.clone()
+            for _ in 0..new_count { e.push(.Uninit) }
+            e
+        }
+        let doe: Vec<u32> = [reg_map[r.to_u64()] for r in cob.dead_on_entry]
+        let ec = term_edge_count(out_term)
+        let lbl = if cbi == 0 { format_inlined_wrapper_label(w.digest) } else { "" }
+        f.blocks.push(compiler.BirBlock {
+            id: dst_id, label: lbl, insts: out_insts, term: out_term, loop_origin: .None,
+        })
+        bo.blocks.push(compiler.BlockOwnership { dead_on_entry: doe, entry: ent, insts: out_ios })
+        fr.blocks.push(compiler.BirBlockEffects {
+            insts: out_fxs, result: .None, edges: Vec.filled(ec, []),
+        })
+    }
+
+    let tail_n = orig_insts.len() - (ii + 1)
+    let cont_insts: Vec<compiler.BirInst> = Vec.with_capacity(tail_n + 1)
+    let cont_ios: Vec<compiler.InstOwnership> = Vec.with_capacity(tail_n + 1)
+    let cont_fxs: Vec<compiler.BirInstEffects> = Vec.with_capacity(tail_n + 1)
+    if res_slot is .Some(rs) {
+        let pl = compiler.BirPlace { root: rs, projections: [] }
+        cont_insts.push(compiler.BirInst {
+            ownership: .Some(.Copy { dst: call_dst, access: .Root { at: pl.clone() } }),
+            origin: call_inst.origin,
+            op: .LoadPlace { dst: call_dst, place: pl },
+            body_start: call_inst.body_start,
+            body_len: call_inst.body_len,
+        })
+        cont_ios.push(ret_io)
+        cont_fxs.push(empty_fx)
+    }
+    for k in (ii + 1)..orig_insts.len() {
+        cont_insts.push(orig_insts[k].clone())
+        cont_ios.push(orig_ios[k].clone())
+        cont_fxs.push(orig_fxs[k].clone())
+    }
+    let cont_ent = st_at_call
+    for _ in 0..new_count { cont_ent.push(.Uninit) }
+    f.blocks.push(compiler.BirBlock {
+        id: cont_block, label: "", insts: cont_insts, term: orig_term, loop_origin: .None,
+    })
+    bo.blocks.push(compiler.BlockOwnership {
+        dead_on_entry: [], entry: cont_ent, insts: cont_ios,
+    })
+    fr.blocks.push(compiler.BirBlockEffects {
+        insts: cont_fxs, result: orig_res, edges: orig_edges,
+    })
+
+    il_fill_new_slot_states(f, trap_fillers, old_ns, new_count, mut bo)
+    f.counted = .Some(move bo)
+
+    // Import callee `call_muts` rows and prune any callee ref no longer called.
+    for cm in callee.call_muts {
+        if cm.callee.to_u64() >= def_map.len() { continue }
+        let nref = def_map[cm.callee.to_u64()]
+        let has = for ex in f.call_muts { if ex.callee == nref { break true } } else { false }
+        if !has { f.call_muts.push(compiler.BirCallMut { callee: nref, args: cm.args.clone() }) }
+    }
+    prune_dead_call_muts(mut f)
+
+    types = move next_types
+    urefs = move next_urefs
+    rrefs = move next_rrefs
+    true
+}
+
+/// Exact number of instructions spliced for one call to `w` (argument stores, callee body,
+/// per-return store/copy, and optional result-slot reload).
+priv fn leaf_splice_inst_cost(w: LeafWrapper, args: [compiler.BirCallArg]) -> u64 {
+    let by_val: u64 = 0
+    for a in args {
+        if a is .ByValue { by_val += 1 }
+    }
+    by_val + w.inst_count + w.ret_count + if w.needs_res_slot { 1u64 } else { 0u64 }
+}
+
+/// Runs up to [[LEAF_WRAPPER_MAX_WAVES]] nesting waves of tiny suspending leaf-wrapper inlining
+/// into `StepCount.Off`, unbudgeted `MayPark` callers in `prog`. Each spliced entry block records
+/// its wrapper digest in `BirBlock.label`, so already-fused callers are skipped on repeat runs and
+/// stay idempotent in both BIR and `inlined_wrapper_digests`. Returns `true` if any caller changed.
+priv fn inline_suspending_leaf_wrappers(
+    mut prog: blood.query.ClosedBundle, const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    target: Option<compiler.LlvmTarget>, plan: StacklessPlan,
+    scan_by_id: Map<blood.link.UnitId, ParkScan>, step_cone: Set<blood.link.UnitId>,
+    mut touched: Set<u64>,
+) -> bool fails { EmitFault } {
+    let wrappers = Map.new<blood.link.UnitId, LeafWrapper>()
+    for i in 0..prog.units.len() {
+        let cu = prog.units[i]
+        let .Some(scan) = scan_by_id.get_view(cu.id) else { continue }
+        if !scan.is_inline_hint || scan.inst_count > STACKLESS_LEAF_INLINE_MAX_INSTS { continue }
+        let refs = emit_unit_refs_with(cu.unit, prog, const_by_hash)
+        if check_leaf_wrapper(cu, refs.view_of(), prog.nominals, plan, scan, step_cone)?
+            is .Some(w)
+        {
+            wrappers.insert(cu.id, move w)
+        }
+    }
+    if wrappers.len() == 0 { return false }
+
+    let any_inlined = false
+    let n = prog.units.len()
+    for ui in 0..n {
+        let uid = prog.units[ui].id
+        if !plan.may_park_ids.contains(uid) || step_cone.contains(uid) { continue }
+        let skip = match scan_by_id.get_view(uid) {
+            .Some(s) => s.is_leaf || s.is_sched_root || s.is_fork_sink || s.is_cap_fn
+                || s.has_budget
+            .None => false
+        }
+        if skip { continue }
+        let has_cand = for r in prog.units[ui].unit.refs {
+            if r is .Some(h) && prog.unit_by_hash.get_cloned(h) is .Some(ci)
+                && ci < n && prog.units[ci].id != uid && wrappers.contains(prog.units[ci].id)
+            {
+                break true
+            }
+        } else { false }
+        if !has_cand { continue }
+
+        let (f, fr) = decode_exact_link_unit(prog.units[ui].unit)?
+        // Match `inline_opt.blood`: caller must be `StepCount.Off` with empty budget/wired/caps,
+        // and skip callers already fused by an earlier `emit_prepare_stackless_bundle` pass.
+        if !(f.budget is .None) || f.wired.len() != 0 || f.call_caps.len() != 0
+            || has_inlined_wrapper_marker(f)
+        {
+            continue
+        }
+        let types = prog.units[ui].unit.unit.types.clone()
+        let urefs = prog.units[ui].unit.unit.refs.clone()
+        let rrefs = prog.units[ui].unit.refs.clone()
+        let spliced_any = false
+        let growth: u64 = 0
+
+        for _ in 0..LEAF_WRAPPER_MAX_WAVES {
+            let live: Option<Vec<bool>> = match target {
+                .Some(on) => compiler.target_live_blocks(f, types, on)
+                .None => .None
+            }
+            // Snapshot existing blocks for this wave. Continuation tails of split caller blocks
+            // stay in the current wave (same nesting depth); newly spliced callee blocks wait for
+            // the next wave so `LEAF_WRAPPER_MAX_WAVES` strictly bounds nesting depth.
+            let orig_len = f.blocks.len()
+            let wave_blocks: Vec<u64> = Vec.with_capacity(orig_len)
+            for k in 0..orig_len { wave_blocks.push(k) }
+            let wave_hit = false
+            let wi: u64 = 0
+            while wi < wave_blocks.len() {
+                let bi = wave_blocks[wi]
+                wi += 1
+                if !is_block_target_live(live, bi) { continue }
+                let in_fork = false
+                let ii: u64 = 0
+                while ii < f.blocks[bi].insts.len() {
+                    let cand: Option<(blood.link.UnitId, u64)> = match f.blocks[bi].insts[ii].op {
+                        .Fork { step: .Open } => {
+                            in_fork = true
+                            .None
+                        }
+                        .Fork { step: .Seal } => {
+                            in_fork = false
+                            .None
+                        }
+                        .Call { callee, args, .. } if !in_fork => {
+                            let cu_idx = callee.to_u64()
+                            if cu_idx < rrefs.len() && rrefs[cu_idx] is .Some(h)
+                                && prog.unit_by_hash.get_cloned(h) is .Some(ci) && ci < n
+                                && prog.units[ci].id != uid
+                                && wrappers.get_view(prog.units[ci].id) is .Some(w)
+                            {
+                                .Some((prog.units[ci].id, leaf_splice_inst_cost(w, args.view_of())))
+                            } else { .None }
+                        }
+                        _ => .None
+                    }
+                    if cand is .Some((cid, cost)) && growth + cost <= LEAF_WRAPPER_MAX_GROWTH
+                        && wrappers.get_view(cid) is .Some(w)
+                        && splice_one_leaf_wrapper(
+                            mut f, mut fr, mut types, mut urefs, mut rrefs, bi, ii, w,
+                        )
+                    {
+                        growth += cost
+                        spliced_any = true
+                        wave_hit = true
+                        // `cont_block` is always the last block appended by the splice.
+                        wave_blocks.push(f.blocks.len() - 1)
+                        if live is .Some && target is .Some(on) {
+                            live = compiler.target_live_blocks(f, types, on)
+                        }
+                        break
+                    }
+                    ii += 1
+                }
+            }
+            if !wave_hit { break }
+        }
+        if !spliced_any { continue }
+        let new_lu = reencode_exact_link_unit(
+            prog.units[ui].unit, move types, move urefs, move rrefs, f, fr,
+        )?
+        prog.units[ui].content_digest = blood.query.raw_unit_content_digest(new_lu.unit)
+        prog.units[ui].unit = move new_lu
+        let _ = touched.insert(ui)
+        any_inlined = true
+    }
+    any_inlined
+}

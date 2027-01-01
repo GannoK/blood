@@ -1,0 +1,1271 @@
+/// Regression tests for stackless liveness, SSO/adapter provenance, TLS taint, `ThreadPinned`
+/// opaque callable loads and `Inout` proof split, physical stack sizing, `ByValue` scope origins,
+/// canonical `FrameStruct` hashing, strict pin-depth drop resets, and zero-alloc `Sync` plans.
+namespace blood.emit
+
+/// Verifier-shaped fork test module shared with `liveness_tests.blood`.
+/// Types: 0=Unit, 1=u64, 2=str, 3=ScopeFrame(def 6), 4=Closure()->(), 5=(u64,u64,u64,u64),
+/// 6=Result<u64,u64>(def 11), 7=CancelToken(def 7), 8=Option<Result>(def 8),
+/// 9=TaskInner(def 9), 10=Task(def 10), 11=mut u64, 12=view ScopeFrame.
+/// Callees: 1=task_suspend_now, 2=scope_exit, 3=fork_sink, 4=worker(u64,str),
+/// 5=task_pin_enter, 12=worker_plain(u64), 13=scope_exit_view(view ScopeFrame).
+priv fn fixture_fork_module() -> (compiler.BirModule, StacklessPlan) {
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U64 }, .Str, .Struct { def: 6 },
+         .Closure { params: [], ret: 0 }, .Tuple { items: [1, 1, 1, 1] },
+         .Enum { def: 11 }, .Struct { def: 7 }, .Enum { def: 8 },
+         .Struct { def: 9 }, .Struct { def: 10 }, .Mut { elem: 1 }, .View { elem: 3 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("std.tasks.Tasks.scope_exit"), fixture_callee_ref("app.fork_sink"),
+         fixture_callee_ref("app.worker"), fixture_callee_ref("std.rt.task_pin_enter"),
+         fixture_layout_ref(6), fixture_layout_ref(7), fixture_layout_ref(8),
+         fixture_layout_ref(9), fixture_layout_ref(10), fixture_layout_ref(11),
+         fixture_callee_ref("app.worker_plain"), fixture_callee_ref("app.scope_exit_view")],
+        [
+            fixture_struct(6, [fixture_field("v", 1)], 0, true),
+            fixture_struct(7, [
+                fixture_field("cancel_addr", 1, true), fixture_field("parent_addr", 1, true),
+            ], 0, false, false, true),
+            fixture_struct(9, [
+                fixture_field("cancel_addr", 1), fixture_field("task_id", 1),
+                fixture_field("cell", 1), fixture_field("outcome", 8),
+            ]),
+            fixture_struct(10, [fixture_field("inner", 9, true)], 0, false, true, false),
+        ],
+        [
+            compiler.BirEnumDef {
+                def: 8, group: [], repr: .Default, align: 0, linear: false, copy: false,
+                variants: [
+                    compiler.BirVariantDef { name: "None", fields: [], field_ranges: [] },
+                    compiler.BirVariantDef {
+                        name: "Some", fields: [fixture_field("value", 6)], field_ranges: [.None],
+                    },
+                ],
+            },
+            compiler.BirEnumDef {
+                def: 11, group: [], repr: .Default, align: 0, linear: false, copy: true,
+                variants: [
+                    compiler.BirVariantDef {
+                        name: "Ok", fields: [fixture_field("value", 1)], field_ranges: [.None],
+                    },
+                    compiler.BirVariantDef {
+                        name: "Err", fields: [fixture_field("error", 1)], field_ranges: [.None],
+                    },
+                ],
+            },
+        ],
+        [
+            fixture_stub_fn(1, [], 0),
+            fixture_stub_fn(2, [(3, .Read)], 0),
+            fixture_stub_fn(3, [(3, .Read), (4, .Read)], 10, .Sink),
+            fixture_stub_fn(4, [(1, .Read), (2, .Read)], 0, .Worker { payload_ty: 6 }),
+            fixture_stub_fn(5, [], 0),
+            fixture_stub_fn(12, [(1, .Read)], 0, .Worker { payload_ty: 6 }),
+            fixture_stub_fn(13, [(12, .Read)], 0),
+        ],
+    )
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    let _ = plan.may_park_ids.insert(public_unit_id("std.tasks.Tasks.scope_exit"))
+    let _ = plan.may_park_ids.insert(public_unit_id("app.scope_exit_view"))
+    plan.param_escape_by_id.insert(public_unit_id("std.tasks.Tasks.scope_exit"), [.NoEscape])
+    plan.param_escape_by_id.insert(public_unit_id("app.scope_exit_view"), [.NoEscape])
+    plan.param_escape_by_id.insert(public_unit_id("app.fork_sink"), [.ToGlobal, .ToGlobal])
+    plan.param_escape_by_id.insert(public_unit_id("std.rt.task_pin_enter"), [])
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+    (m, plan)
+}
+
+priv fn fixture_set_slot_change(
+    mut f: compiler.BirFunction, bi: u64, ii: u64, slot: u32, state: compiler.SlotState,
+) {
+    if f.counted is .Some(own) {
+        let next = own.clone()
+        next.blocks[bi].insts[ii].changes.push(compiler.SlotChange { slot, state })
+        f.counted = .Some(move next)
+    }
+}
+
+test "Mixed owning struct in SlotState.Uninit keeps use-live plain bytes across park" {
+    // 0=Unit, 1=u64, 2=str, 3=Conn{buf:str, fd:u64}(def 4)
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U64 }, .Str, .Struct { def: 4 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("app.park_str"),
+         fixture_callee_ref("app.park_u64"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_layout_ref(4)],
+        [fixture_struct(4, [fixture_field("buf", 2), fixture_field("fd", 1)])], [],
+        [fixture_stub_fn(1, [(2, .Move)], 2), fixture_stub_fn(2, [], 1),
+         fixture_stub_fn(3, [], 0)],
+    )
+    let plan = StacklessPlan { recoverable_unwind: true }
+    let _ = plan.may_park_ids.insert(public_unit_id("app.park_str"))
+    let _ = plan.may_park_ids.insert(public_unit_id("app.park_u64"))
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    plan.param_escape_by_id.insert(public_unit_id("app.park_str"), [.NoEscape])
+    plan.param_escape_by_id.insert(public_unit_id("app.park_u64"), [])
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+    let p_buf = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 2 }] }
+    let p_fd = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 1, field_ty: 1 }] }
+
+    // 1. Take-then-refill: take c.buf (-> Uninit), park(r), c.buf = r1 (-> Init), return c.fd.
+    let (f_refill, _) = make_plain_bir_fn(0, [], 1, [make_bir_slot(0, 3, .Local)],
+        [2, 1, 3, 2, 2, 1],
+        [make_bir_block(0, [
+            make_bir_inst(.StrConst { dst: 0, value: "initial" }),
+            fixture_const_u64(1, 42),
+            make_bir_inst(.MakeStruct { dst: 2, struct_hash: 4, fields: [0, 1] }),
+            make_slot_store_inst(0, 2),
+            make_owned_bir_inst(
+                .LoadPlace { dst: 3, place: p_buf.clone() },
+                .Take { dst: 3, access: .Root { at: p_buf.clone() } },
+            ),
+            fixture_call(4, 1, [.ByValue { reg: 3, convention: .Move }]),
+            make_bir_inst(.StorePlace { place: p_buf.clone(), src: 4 }),
+            make_bir_inst(.LoadPlace { dst: 5, place: p_fd.clone() }),
+        ], fixture_ret(5))],
+    )
+    fixture_set_slot_change(mut f_refill, 0, 3, 0, .Init)
+    fixture_set_slot_change(mut f_refill, 0, 4, 0, .Uninit)
+    fixture_set_slot_change(mut f_refill, 0, 6, 0, .Init)
+    let (lr, fpr) = analyze_and_layout(m, f_refill, .MayPark, plan)?
+    assert lr.sites[0].live_slots == [0u32]
+    assert lr.sites[0].uninit_live_slots == [0u32]
+    assert fpr.slot_placements[0] is .Spilled
+
+    // 2. Plain-field-first: c.fd = 7 (stays Uninit), park(), c.buf = "ok", return c.fd.
+    let (f_first, _) = make_plain_bir_fn(0, [], 1, [make_bir_slot(0, 3, .Local)],
+        [1, 0, 2, 1],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 7),
+            make_bir_inst(.StorePlace { place: p_fd.clone(), src: 0 }),
+            fixture_call(1, 3, []),
+            make_bir_inst(.StrConst { dst: 2, value: "ok" }),
+            make_bir_inst(.StorePlace { place: p_buf.clone(), src: 2 }),
+            make_bir_inst(.LoadPlace { dst: 3, place: p_fd }),
+        ], fixture_ret(3))],
+    )
+    if f_first.counted is .Some(own) {
+        let next = own.clone()
+        next.blocks[0].entry[0] = .Uninit
+        f_first.counted = .Some(move next)
+    }
+    let (lf, fpf) = analyze_and_layout(m, f_first, .MayPark, plan)?
+    assert lf.sites[0].live_slots == [0u32]
+    assert lf.sites[0].uninit_live_slots == [0u32]
+    assert fpf.slot_placements[0] is .Spilled
+
+    // 3. Drop-only Uninit Conn: take c.buf (-> Uninit), tail-call park_u64() -> excluded & elided.
+    let (f_drop, _) = make_plain_bir_fn(0, [], 1, [make_bir_slot(0, 3, .Local)],
+        [2, 1, 3, 2, 1],
+        [make_bir_block(0, [
+            make_bir_inst(.StrConst { dst: 0, value: "gone" }),
+            fixture_const_u64(1, 9),
+            make_bir_inst(.MakeStruct { dst: 2, struct_hash: 4, fields: [0, 1] }),
+            make_slot_store_inst(0, 2),
+            make_owned_bir_inst(
+                .LoadPlace { dst: 3, place: p_buf.clone() },
+                .Take { dst: 3, access: .Root { at: p_buf } },
+            ),
+            fixture_call(4, 2, []),
+        ], fixture_ret(4))],
+    )
+    fixture_set_slot_change(mut f_drop, 0, 3, 0, .Init)
+    let f_site_drop = f_drop.clone()
+    fixture_set_slot_change(mut f_drop, 0, 4, 0, .Uninit)
+    let (ld, fpd) = analyze_and_layout(m, f_drop, .MayPark, plan)?
+    assert ld.sites[0].live_slots.len() == 0
+    assert ld.sites[0].uninit_live_slots.len() == 0
+    assert ld.sites[0].tail_elide_candidate && fpd.all_sites_tail_elided
+
+    // 4. Same tail call when the site's own counted change marks slot 0 -> Uninit.
+    fixture_set_slot_change(mut f_site_drop, 0, 5, 0, .Uninit)
+    let (lsd, fpsd) = analyze_and_layout(m, f_site_drop, .MayPark, plan)?
+    assert lsd.sites[0].tail_elide_candidate && fpsd.all_sites_tail_elided
+}
+
+test "Sync ByValue str -> Read view str ToReturn pins RegCell; ByPlace view str -> str pins site" {
+    // 0=Unit, 1=u64, 2=str, 3=view str, 4=Holder{name: view str}(def 8)
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U64 }, .Str, .View { elem: 2 }, .Struct { def: 8 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.make_str"), fixture_callee_ref("app.id_vstr"),
+         fixture_callee_ref("app.use_vstr"), fixture_callee_ref("app.addr_of_str"),
+         fixture_callee_ref("app.stash_str"), fixture_callee_ref("app.peek_str"),
+         fixture_layout_ref(8)],
+        [fixture_struct(8, [fixture_field("name", 3)])], [],
+        [
+            fixture_stub_fn(1, [], 0),
+            fixture_stub_fn(2, [], 2),
+            fixture_stub_fn(3, [(3, .Read)], 3),
+            fixture_stub_fn(4, [(3, .Read)], 0),
+            fixture_stub_fn(5, [(2, .Read)], 1),
+            fixture_stub_fn(6, [(2, .Read)], 0),
+            fixture_stub_fn(7, [(2, .Read)], 1),
+        ],
+    )
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    plan.param_escape_by_id.insert(public_unit_id("app.make_str"), [])
+    plan.param_escape_by_id.insert(public_unit_id("app.id_vstr"), [.ToReturn])
+    plan.param_escape_by_id.insert(public_unit_id("app.use_vstr"), [.NoEscape])
+    plan.param_escape_by_id.insert(public_unit_id("app.addr_of_str"), [.ToReturn])
+    plan.param_escape_by_id.insert(public_unit_id("app.stash_str"), [.ToGlobal])
+    plan.param_escape_by_id.insert(public_unit_id("app.peek_str"), [.NoEscape])
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+
+    // (b) ByValue str -> Read view str (UnpackedSlice) ToReturn live across park pins RegCell(0).
+    let (f_sso, _) = make_plain_bir_fn(0, [], 0, [], [2, 3, 0, 0],
+        [make_bir_block(0, [
+            fixture_call(0, 2, []),
+            fixture_call(1, 3, [fixture_val(0)]),
+            fixture_call(2, 1, []),
+            fixture_call(3, 4, [fixture_val(1)]),
+        ], fixture_ret(3))],
+    )
+    let (ls, fps) = analyze_and_layout(m, f_sso, .MayPark, plan)?
+    assert ls.pinned_reg_cells == [0u32] && ls.sites[0].active_reg_loans == [(1u32, 0u32)]
+    assert fps.mode is .EagerFrame
+    let rcf = fps.fields[(fps.reg_field[0] ?? 0u32).to_u64()]
+    assert rcf.kind is .RegCell { reg: 0u32 } && rcf.pinned && rcf.size == 24u64
+
+    // Dead before park stays LazyFrame.
+    let (f_sso_dead, _) = make_plain_bir_fn(0, [], 0, [], [2, 3, 0, 0],
+        [make_bir_block(0, [
+            fixture_call(0, 2, []),
+            fixture_call(1, 3, [fixture_val(0)]),
+            fixture_call(2, 4, [fixture_val(1)]),
+            fixture_call(3, 1, []),
+        ], fixture_ret(3))],
+    )
+    let (lsd, fpsd) = analyze_and_layout(m, f_sso_dead, .MayPark, plan)?
+    assert lsd.pinned_reg_cells.len() == 0 && fpsd.mode is .LazyFrame
+
+    let llvm_opts = FrameLayoutOptions { stable_call_arg_scratch: true }
+    let empty_ctx = LivenessContext {}
+    let want_gap = "escaping view str call adapter requires stable call-argument scratch"
+
+    // (c1) ByPlace view str -> str ToReturn live across park fails closed without stable scratch,
+    // and dynamically pins the site when the backend guarantees entry-lifetime call-arg scratch.
+    let (f_ad, _) = make_plain_bir_fn(0, [make_bir_param(0, 3, .Read)], 1,
+        [make_bir_slot(0, 3, .ParamBorrow)], [1, 0],
+        [make_bir_block(0, [
+            fixture_call(0, 5, [fixture_place_arg(0)]),
+            fixture_call(1, 1, []),
+        ], fixture_ret(0))],
+    )
+    assert (try analyze_and_layout(m, f_ad, .MayPark, plan))
+        is .Err(compiler.BodyGap { reason }) && reason == want_gap
+    let (la, fpa) = analyze_and_layout(m, f_ad, .MayPark, plan, empty_ctx, llvm_opts)?
+    assert la.has_sync_adapter_pin
+    assert la.sites[0].is_pinned() && la.sites[0].pin_reason is .ThreadPinned
+    assert fpa.mode is .NoFrame
+
+    // (c2) Projected ByPlace Holder.name (view str) -> str ToGlobal gates on stable scratch too.
+    let p_name = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 3 }] }
+    let (f_proj, _) = make_plain_bir_fn(0, [make_bir_param(0, 4, .Read)], 0,
+        [make_bir_slot(0, 4, .ParamBorrow)], [0, 0],
+        [make_bir_block(0, [
+            fixture_call(0, 6, [.ByPlace { place: p_name, convention: .Read }]),
+            fixture_call(1, 1, []),
+        ], fixture_ret(1))],
+    )
+    assert (try analyze_and_layout(m, f_proj, .MayPark, plan))
+        is .Err(compiler.BodyGap { reason }) && reason == want_gap
+    let (lp, _) = analyze_and_layout(m, f_proj, .MayPark, plan, empty_ctx, llvm_opts)?
+    assert lp.has_sync_adapter_pin
+    assert lp.sites[0].is_pinned() && lp.sites[0].pin_reason is .ThreadPinned
+
+    // (c3) NoEscape ByPlace view str -> str and dead ToReturn stay unpinned with default opts.
+    let (f_no, _) = make_plain_bir_fn(0, [make_bir_param(0, 3, .Read)], 1,
+        [make_bir_slot(0, 3, .ParamBorrow)], [1, 1, 0],
+        [make_bir_block(0, [
+            fixture_call(0, 5, [fixture_place_arg(0)]),
+            fixture_call(1, 7, [fixture_place_arg(0)]),
+            fixture_call(2, 1, []),
+        ], fixture_ret(1))],
+    )
+    let (ln, _) = analyze_and_layout(m, f_no, .MayPark, plan)?
+    assert !ln.has_sync_adapter_pin
+    assert !ln.sites[0].is_pinned() && ln.sites[0].pin_reason is .None
+}
+
+test "TLS taint propagates through AtomicAddr(slice[i]) and interprocedural TLS-source callees" {
+    // 0=Unit, 1=u64, 2=[u64], 3=RtTls(def 4)
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U64 }, .Slice { elem: 1 }, .Struct { def: 4 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.get_tls"), fixture_callee_ref("app.fill_tls"),
+         fixture_layout_ref(4)],
+        [fixture_struct(4, [fixture_field("w", 1)])], [],
+        [fixture_stub_fn(1, [], 0), fixture_stub_fn(2, [], 1),
+         fixture_stub_fn(3, [(1, .Inout)], 0)],
+    )
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    plan.param_escape_by_id.insert(public_unit_id("app.get_tls"), [])
+    plan.param_escape_by_id.insert(public_unit_id("app.fill_tls"), [.NoEscape])
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+    let memo = compiler.abi_memo(m)
+
+    // 1. RtCellAddr(Tls) -> RtSliceFromParts -> StorePlace(slice) -> AtomicAddr(slice[i]) -> park.
+    let elem_p = compiler.BirPlace {
+        root: 1, projections: [.Index { index: 3, elem_ty: 1, bounds: .Proved }],
+    }
+    let (f_aa, _) = make_plain_bir_fn(0, [], 1,
+        [make_bir_slot(0, 1, .Local), make_bir_slot(1, 2, .Local)],
+        [1, 1, 2, 1, 1, 0],
+        [make_bir_block(0, [
+            make_bir_inst(.RtCellAddr { dst: 0, ty: 3, cell: .Tls }),
+            fixture_const_u64(1, 1), make_slot_store_inst(0, 1),
+            make_bir_inst(.RtSliceFromParts {
+                dst: 2, elem_ty: 1, place: fixture_place(0), data: 0, len: 1,
+            }),
+            make_slot_store_inst(1, 2),
+            fixture_const_u64(3, 0),
+            make_bir_inst(.AtomicAddr { dst: 4, place: elem_p }),
+            fixture_call(5, 1, []),
+        ], fixture_ret(4))],
+    )
+    let laa = analyze_suspend_liveness_with_memo(m, mut memo, f_aa, .MayPark, plan)
+    assert laa.illegal_tls_regs.contains(4u32)
+    assert (try build_frame_layout(m, mut memo, f_aa, laa, "tls_aa")).is_err()
+
+    // 2. Zero-arg tls_source_callees helper with NO local RtCellAddr(Tls).
+    let ctx = LivenessContext {}
+    let _ = ctx.tls_source_callees.insert(public_unit_id("app.get_tls"))
+    let _ = ctx.tls_inout_source_callees.insert(public_unit_id("app.fill_tls"))
+    let (f_src, _) = make_plain_bir_fn(0, [], 1, [], [1, 0],
+        [make_bir_block(0, [fixture_call(0, 2, []), fixture_call(1, 1, [])], fixture_ret(0))],
+    )
+    let lsrc = analyze_suspend_liveness_with_memo(m, mut memo, f_src, .MayPark, plan, ctx)
+    assert lsrc.illegal_tls_regs == [0u32]
+    assert (try build_frame_layout(m, mut memo, f_src, lsrc, "tls_src")).is_err()
+
+    // 3. tls_inout_source_callees helper writing a fresh TLS address into an Inout slot.
+    let (f_io, _) = make_plain_bir_fn(0, [], 1, [make_bir_slot(0, 1, .Local)], [1, 0, 0, 1],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 0), make_slot_store_inst(0, 0),
+            fixture_call(1, 3, [.ByPlace { place: fixture_place(0), convention: .Inout }]),
+            fixture_call(2, 1, []),
+            make_slot_load_inst(3, 0),
+        ], fixture_ret(3))],
+    )
+    let lio = analyze_suspend_liveness_with_memo(m, mut memo, f_io, .MayPark, plan, ctx)
+    assert lio.illegal_tls_slots == [0u32]
+    assert (try build_frame_layout(m, mut memo, f_io, lio, "tls_io")).is_err()
+}
+
+test "ThreadPinned taints CellLoad/Frame.Load/CellStore callables and splits Inout proof" {
+    // 0=Unit, 1=u64, 2=Closure()->(), 3=(Closure, u64), 4=ObjC(def 5)
+    let id_objc = fixture_layout_id(5)
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U64 }, .Closure { params: [], ret: 0 },
+         .Tuple { items: [2, 1] }, .Struct { def: 5 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.fill_cb"), fixture_callee_ref("app.use_cb"),
+         fixture_callee_ref("app.tp_cb"), fixture_layout_ref(5)],
+        [fixture_struct(5, [fixture_field("p", 1)])], [],
+        [fixture_stub_fn(1, [], 0), fixture_stub_fn(2, [(2, .Inout)], 0),
+         fixture_stub_fn(3, [(2, .Read)], 0), fixture_stub_fn(4, [(4, .Read)], 0)],
+    )
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    let _ = plan.thread_pinned_layouts.insert(id_objc)
+    plan.param_escape_by_id.insert(public_unit_id("app.fill_cb"), [.NoEscape])
+    plan.param_escape_by_id.insert(public_unit_id("app.use_cb"), [.NoEscape])
+    plan.param_escape_by_id.insert(public_unit_id("app.tp_cb"), [.NoEscape])
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+
+    // 1. CellLoad of callable-bearing tuple -> ExtractField -> park -> use pins site.
+    let (f_cl, _) = make_plain_bir_fn(0, [make_bir_param(0, 1, .Read)], 0,
+        [make_bir_slot(0, 1, .ParamValue)], [1, 3, 2, 0, 0],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_bir_inst(.CellLoad { dst: 1, addr: 0 }),
+            make_bir_inst(.ExtractField { dst: 2, base_ty: 3, base: 1, field_idx: 0 }),
+            fixture_call(3, 1, []),
+            fixture_call(4, 3, [fixture_val(2)]),
+        ], fixture_ret(4))],
+    )
+    let (lcl, _) = analyze_and_layout(m, f_cl, .MayPark, plan)?
+    assert lcl.sites[0].pin_reason is .ThreadPinned
+
+    // 2. Frame.Load of callable-bearing tuple also pins site.
+    let (f_fl, _) = make_plain_bir_fn(0, [make_bir_param(0, 1, .Read)], 0,
+        [make_bir_slot(0, 1, .ParamValue)], [1, 3, 2, 0, 0],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_bir_inst(.Frame { step: .Load { dst: 1, addr: 0, take: false } }),
+            make_bir_inst(.ExtractField { dst: 2, base_ty: 3, base: 1, field_idx: 0 }),
+            fixture_call(3, 1, []),
+            fixture_call(4, 3, [fixture_val(2)]),
+        ], fixture_ret(4))],
+    )
+    let (lfl, _) = analyze_and_layout(m, f_fl, .MayPark, plan)?
+    assert lfl.sites[0].pin_reason is .ThreadPinned
+
+    // 3. CellStore of a tainted callable tuple into a local slot taints later LoadPlace even when
+    //    has_any_thread_pinned_closure is overridden to Some(false).
+    let (f_cs, _) = make_plain_bir_fn(0, [], 0, [make_bir_slot(0, 3, .Local)],
+        [1, 4, 2, 3, 1, 0, 3, 2, 0],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 0),
+            make_bir_inst(.MakeStruct { dst: 1, struct_hash: 5, fields: [0] }),
+            make_bir_inst(.MakeFn { dst: 2, code: 4, captures: [1] }),
+            make_bir_inst(.MakeTuple { dst: 3, ty: 3, elems: [2, 0] }),
+            make_bir_inst(.AtomicAddr { dst: 4, place: fixture_place(0) }),
+            make_bir_inst(.CellStore { addr: 4, val: 3 }),
+            fixture_call(5, 1, []),
+            make_slot_load_inst(6, 0),
+            make_bir_inst(.ExtractField { dst: 7, base_ty: 3, base: 6, field_idx: 0 }),
+            fixture_call(8, 3, [fixture_val(7)]),
+        ], fixture_ret(8))],
+    )
+    let ctx_false = LivenessContext { has_any_thread_pinned_closure: .Some(false) }
+    let (lcs, _) = analyze_and_layout(m, f_cs, .MayPark, plan, ctx_false)?
+    assert lcs.sites[0].pin_reason is .ThreadPinned
+
+    // 4. unpinned_closure_callees keeps Inout tainted; unpinned_closure_inout_callees clears it.
+    let (f_io, _) = make_plain_bir_fn(0, [], 0, [make_bir_slot(0, 2, .Local)], [0, 0, 2, 0],
+        [make_bir_block(0, [
+            fixture_call(0, 2, [.ByPlace { place: fixture_place(0), convention: .Inout }]),
+            fixture_call(1, 1, []),
+            make_slot_load_inst(2, 0),
+            fixture_call(3, 3, [fixture_val(2)]),
+        ], fixture_ret(3))],
+    )
+    let ctx_ret_only = LivenessContext {}
+    let _ = ctx_ret_only.unpinned_closure_callees.insert(public_unit_id("app.fill_cb"))
+    let (lio_pin, _) = analyze_and_layout(m, f_io, .MayPark, plan, ctx_ret_only)?
+    assert lio_pin.sites[0].pin_reason is .ThreadPinned
+
+    let ctx_io_ok = LivenessContext {}
+    let _ = ctx_io_ok.unpinned_closure_inout_callees.insert(public_unit_id("app.fill_cb"))
+    let (lio_ok, _) = analyze_and_layout(m, f_io, .MayPark, plan, ctx_io_ok)?
+    assert lio_ok.sites[0].pin_reason is .None
+}
+
+test "Physical frame sizing charges 8 KiB ByPlace task-packet capture, adapters, and replace" {
+    // 0=Unit, 1=u8, 2=[u8;8192], 3=Big8K(def 6), 4=Closure()->(), 5=str, 6=view str,
+    // 7=OwnBig{s:str, pad:[u8;2048]}(def 7), 8=[u8;2048]
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U8 }, .Array { elem: 1, len: 8192 }, .Struct { def: 6 },
+         .Closure { params: [], ret: 0 }, .Str, .View { elem: 5 }, .Struct { def: 7 },
+         .Array { elem: 1, len: 2048 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.pkt_cb"), fixture_callee_ref("app.run_pkt"),
+         fixture_callee_ref("app.take_str"), fixture_callee_ref("app.make_own"),
+         fixture_layout_ref(6), fixture_layout_ref(7)],
+        [
+            fixture_struct(6, [fixture_field("b", 2)], 0, false, false, true),
+            fixture_struct(7, [fixture_field("s", 5), fixture_field("pad", 8)]),
+        ],
+        [],
+        [
+            fixture_stub_fn(1, [], 0),
+            fixture_stub_fn(2, [(3, .Read)], 0),
+            fixture_stub_fn(3, [(4, .Read)], 0),
+            fixture_stub_fn(4, [(5, .Read)], 0),
+            fixture_stub_fn(5, [], 7),
+        ],
+    )
+    let self_id = public_unit_id("app.f")
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    let _ = plan.recursive_may_park_ids.insert(self_id)
+    plan.param_escape_by_id.insert(public_unit_id("app.pkt_cb"), [.NoEscape])
+    plan.param_escape_by_id.insert(public_unit_id("app.run_pkt"), [.NoEscape])
+    plan.param_escape_by_id.insert(public_unit_id("app.take_str"), [.NoEscape])
+    plan.param_escape_by_id.insert(public_unit_id("app.make_own"), [])
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+    let ctx = LivenessContext { self_id: .Some(self_id), is_task_packet_entry: .Some(false) }
+
+    // 1. Indirect 8 KiB plain ParamBorrow captured ByPlace into a task packet -> weight > 1.
+    let (f_pkt, _) = make_plain_bir_fn(0, [make_bir_param(0, 3, .Read)], 0,
+        [make_bir_slot(0, 3, .ParamBorrow)], [4, 0, 0],
+        [make_bir_block(0, [
+            make_bir_inst(.MakeStackFn { dst: 0, code: 2, captures: [fixture_place_arg(0)] }),
+            fixture_call(1, 3, [fixture_val(0)]),
+            fixture_call(2, 1, []),
+        ], fixture_ret(2))],
+    )
+    let (_, fp_pkt) = analyze_and_layout(m, f_pkt, .MayPark, plan, ctx)?
+    assert fp_pkt.physical_frame_bytes >= 8192u64
+    assert fp_pkt.depth_weight > 1u64 && fp_pkt.needs_entry_shim
+
+    // 2. ByPlace view str call adds 2-lane outgoing (16 B) + 24 B str adapter over baseline.
+    let (f_no, _) = make_plain_bir_fn(0, [make_bir_param(0, 6, .Read)], 0,
+        [make_bir_slot(0, 6, .ParamBorrow)], [0],
+        [make_bir_block(0, [fixture_call(0, 1, [])], fixture_ret(0))],
+    )
+    let (f_vs, _) = make_plain_bir_fn(0, [make_bir_param(0, 6, .Read)], 0,
+        [make_bir_slot(0, 6, .ParamBorrow)], [0, 0],
+        [make_bir_block(0, [
+            fixture_call(0, 4, [fixture_place_arg(0)]),
+            fixture_call(1, 1, []),
+        ], fixture_ret(1))],
+    )
+    let (_, fp_no) = analyze_and_layout(m, f_no, .MayPark, plan, ctx)?
+    let (_, fp_vs) = analyze_and_layout(m, f_vs, .MayPark, plan, ctx)?
+    assert fp_vs.physical_frame_bytes >= fp_no.physical_frame_bytes + 40u64
+
+    // 3. Owning Replace(Acquire) charges native replacement scratch compared to Fill.
+    let (f_fill, _) = make_plain_bir_fn(0, [], 0, [make_bir_slot(0, 7, .Local)], [7, 0],
+        [make_bir_block(0, [
+            fixture_call(0, 5, []),
+            make_owned_bir_inst(
+                .StorePlace { place: fixture_place(0), src: 0 },
+                .Fill { access: .Root { at: fixture_place(0) }, src: .Consume { reg: 0 } },
+            ),
+            fixture_call(1, 1, []),
+        ], fixture_ret(1))],
+    )
+    let (f_repl, _) = make_plain_bir_fn(0, [], 0, [make_bir_slot(0, 7, .Local)], [7, 0],
+        [make_bir_block(0, [
+            fixture_call(0, 5, []),
+            make_owned_bir_inst(
+                .StorePlace { place: fixture_place(0), src: 0 },
+                .Replace { access: .Root { at: fixture_place(0) }, src: .Acquire { reg: 0 } },
+            ),
+            fixture_call(1, 1, []),
+        ], fixture_ret(1))],
+    )
+    let (_, fp_fill) = analyze_and_layout(m, f_fill, .MayPark, plan, ctx)?
+    let (_, fp_repl) = analyze_and_layout(m, f_repl, .MayPark, plan, ctx)?
+    assert fp_repl.physical_frame_bytes >= fp_fill.physical_frame_bytes + 2048u64
+}
+
+test "args[0].ByValue scope origins trace LoadPlace, Copy, and LendPlace for fork and scope_exit" {
+    let (m, plan) = fixture_fork_module()
+    let ctx = LivenessContext {}
+    let _ = ctx.scope_exit_ids.insert(public_unit_id("app.scope_exit_view"))
+    // slot 0: local scope (LoadPlace), slot 1: local scope (LoadPlace -> Copy, LendPlace exit),
+    // slot 2: ParamBorrow external scope (falls back to .Function).
+    let (f, _) = make_plain_bir_fn(0, [make_bir_param(2, 3, .Read)], 0,
+        [make_bir_slot(0, 3, .Local), make_bir_slot(1, 3, .Local),
+         make_bir_slot(2, 3, .ParamBorrow)],
+        [1, 3, 2, 7, 5, 1, 4, 3, 10, 10, 3, 0,
+         5, 1, 4, 3, 3, 10, 10, 12, 0,
+         5, 1, 4, 3, 10, 10],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 0),
+            make_bir_inst(.MakeStruct { dst: 1, struct_hash: 6, fields: [0] }),
+            make_slot_store_inst(0, 1), make_slot_store_inst(1, 1),
+            make_bir_inst(.StrConst { dst: 2, value: "cap" }),
+            make_bir_inst(.MakeStruct { dst: 3, struct_hash: 7, fields: [0, 0] }),
+            // Scope 0 via LoadPlace for both fork and scope_exit.
+            make_bir_inst(.Fork { step: .Open {
+                dst: 4, payload_ty: 6, token: 3, cleanup: .None,
+            } }),
+            make_bir_inst(.ExtractField { dst: 5, base_ty: 5, base: 4, field_idx: 0 }),
+            make_bir_inst(.MakeStackFn {
+                dst: 6, code: 4, captures: [fixture_val(5), fixture_val(2)],
+            }),
+            make_slot_load_inst(7, 0),
+            fixture_call(8, 3, [fixture_val(7), fixture_val(6)]),
+            make_bir_inst(.Fork { step: .Seal { dst: 9, payload_ty: 6, raw_task: 8, ticket: 4 } }),
+            make_slot_load_inst(10, 0),
+            fixture_call(11, 2, [fixture_val(10)]),
+            // Scope 1 via LoadPlace -> Copy for fork, LendPlace for scope_exit_view.
+            make_bir_inst(.Fork { step: .Open {
+                dst: 12, payload_ty: 6, token: 3, cleanup: .None,
+            } }),
+            make_bir_inst(.ExtractField { dst: 13, base_ty: 5, base: 12, field_idx: 0 }),
+            make_bir_inst(.MakeStackFn {
+                dst: 14, code: 4, captures: [fixture_val(13), fixture_val(2)],
+            }),
+            make_slot_load_inst(15, 1),
+            make_bir_inst(.Copy { dst: 16, src: 15 }),
+            fixture_call(17, 3, [fixture_val(16), fixture_val(14)]),
+            make_bir_inst(.Fork { step: .Seal {
+                dst: 18, payload_ty: 6, raw_task: 17, ticket: 12,
+            } }),
+            make_bir_inst(.LendPlace { dst: 19, place: fixture_place(1) }),
+            fixture_call(20, 13, [fixture_val(19)]),
+            // External ParamBorrow scope via LoadPlace -> .Function fallback.
+            make_bir_inst(.Fork { step: .Open {
+                dst: 21, payload_ty: 6, token: 3, cleanup: .None,
+            } }),
+            make_bir_inst(.ExtractField { dst: 22, base_ty: 5, base: 21, field_idx: 0 }),
+            make_bir_inst(.MakeStackFn {
+                dst: 23, code: 4, captures: [fixture_val(22), fixture_val(2)],
+            }),
+            make_slot_load_inst(24, 2),
+            fixture_call(25, 3, [fixture_val(24), fixture_val(23)]),
+            make_bir_inst(.Fork { step: .Seal {
+                dst: 26, payload_ty: 6, raw_task: 25, ticket: 21,
+            } }),
+        ], fixture_ret(20))],
+    )
+    let (live, _) = analyze_and_layout(m, f, .MayPark, plan, ctx)?
+    assert live.scopes.len() == 3
+    assert live.scopes[0].owner is .Scope { slot: 0u32 } && live.scopes[0].exit_sites.len() == 1
+    assert live.scopes[1].owner is .Scope { slot: 1u32 } && live.scopes[1].exit_sites.len() == 1
+    assert live.scopes[2].owner is .Function
+    assert live.stack_fns[0].scope_id == .Some(0u32)
+    assert live.stack_fns[1].scope_id == .Some(1u32)
+    assert live.stack_fns[2].scope_id == .Some(2u32)
+}
+
+priv fn make_hash_fn(unit_ty: u32, st_ty: u32) -> compiler.BirFunction {
+    let (f, _) = make_plain_bir_fn(0, [make_bir_param(0, st_ty, .Move)], st_ty,
+        [make_bir_slot(0, st_ty, .ParamSink)], [unit_ty, st_ty],
+        [make_bir_block(0, [fixture_call(0, 1, []), make_slot_load_inst(1, 0)], fixture_ret(1))],
+    )
+    f
+}
+
+test "Canonical FrameStruct hash separates distinct same-size structs and ignores renumbering" {
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    // 1. Same local ty=3, def=2, size=8, align=4, distinct LayoutHash -> different hash.
+    let m_a = fixture_module(
+        [.Unit, .Scalar { scalar: .U32 }, .Scalar { scalar: .I32 }, .Struct { def: 2 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_layout_ref(101)],
+        [fixture_struct(2, [fixture_field("a", 1), fixture_field("b", 1)], 0, false, false, true)],
+        [], [fixture_stub_fn(1, [], 0)],
+    )
+    let m_b = fixture_module(
+        [.Unit, .Scalar { scalar: .U32 }, .Scalar { scalar: .I32 }, .Struct { def: 2 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_layout_ref(202)],
+        [fixture_struct(2, [fixture_field("a", 2), fixture_field("b", 2)], 0, false, false, true)],
+        [], [fixture_stub_fn(1, [], 0)],
+    )
+    let (_, fp_a) = analyze_and_layout(m_a, make_hash_fn(0, 3), .MayPark, plan)?
+    let (_, fp_b) = analyze_and_layout(m_b, make_hash_fn(0, 3), .MayPark, plan)?
+    let ta = m_a.types.clone()
+    let tb = m_b.types.clone()
+    let ua = fp_a.materialize_struct(mut ta, 50u32, .B64)?
+    let ub = fp_b.materialize_struct(mut tb, 50u32, .B64)?
+    assert fp_a.frame_size == fp_b.frame_size && ua.hash != ub.hash
+
+    // 2. Renumbered type table and def index for m_a -> identical hash.
+    let m_renum = fixture_module(
+        [.Bool, .Scalar { scalar: .U8 }, .Unit, .Scalar { scalar: .U64 },
+         .Scalar { scalar: .U32 }, .Struct { def: 4 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.pad2"), fixture_callee_ref("app.pad3"),
+         fixture_layout_ref(101)],
+        [fixture_struct(4, [fixture_field("a", 4), fixture_field("b", 4)], 0, false, false, true)],
+        [], [fixture_stub_fn(1, [], 2)],
+    )
+    let (_, fp_r) = analyze_and_layout(m_renum, make_hash_fn(2, 5), .MayPark, plan)?
+    let tr = m_renum.types.clone()
+    let ur = fp_r.materialize_struct(mut tr, 77u32, .B64)?
+    assert ur.hash == ua.hash
+
+    // 3. Unresolved nested structs (no Layout ref) at identical ty/def/size -> different hash.
+    let m_n1 = fixture_module(
+        [.Unit, .Scalar { scalar: .U32 }, .Struct { def: 3 }, .Tuple { items: [2] }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.pad2"), fixture_callee_ref("app.pad3")],
+        [fixture_struct(3, [fixture_field("x", 1), fixture_field("y", 1)], 0, false, false, true)],
+        [], [fixture_stub_fn(1, [], 0)],
+    )
+    let m_n2 = fixture_module(
+        [.Unit, .Scalar { scalar: .I32 }, .Struct { def: 3 }, .Tuple { items: [2] }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.pad2"), fixture_callee_ref("app.pad3")],
+        [fixture_struct(3, [fixture_field("x", 1), fixture_field("y", 1)], 0, false, false, true)],
+        [], [fixture_stub_fn(1, [], 0)],
+    )
+    let (_, fp_n1) = analyze_and_layout(m_n1, make_hash_fn(0, 3), .MayPark, plan)?
+    let (_, fp_n2) = analyze_and_layout(m_n2, make_hash_fn(0, 3), .MayPark, plan)?
+    assert fp_n1.layout_hash != fp_n2.layout_hash
+}
+
+test "Strict pin depth resets on owning DropSlot and drop-old StorePlace; Sync allocates zero" {
+    // 0=Unit, 1=u64, 2=str
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U64 }, .Str],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("std.rt.task_pin_enter")],
+        [], [], [fixture_stub_fn(1, [], 0), fixture_stub_fn(2, [], 0)],
+    )
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    plan.param_escape_by_id.insert(public_unit_id("std.rt.task_pin_enter"), [])
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+    let (f, _) = make_plain_bir_fn(0, [], 0,
+        [make_bir_slot(0, 1, .Local), make_bir_slot(1, 2, .Local)],
+        [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 1), make_slot_store_inst(0, 0),
+            make_bir_inst(.StrConst { dst: 1, value: "owned" }),
+            // Plain DropSlot preserves bracket.
+            fixture_call(2, 2, []), fixture_storage_end_drop(0), fixture_call(3, 1, []),
+            // Fill StorePlace on owning slot preserves bracket.
+            fixture_call(4, 2, []),
+            make_owned_bir_inst(
+                .StorePlace { place: fixture_place(1), src: 1 },
+                .Fill { access: .Root { at: fixture_place(1) }, src: .Consume { reg: 1 } },
+            ),
+            fixture_call(5, 1, []),
+            // Drop-old StorePlace on owning slot resets bracket (distinct replacement reg 10).
+            make_bir_inst(.StrConst { dst: 10, value: "next" }),
+            fixture_call(6, 2, []), make_slot_store_inst(1, 10), fixture_call(7, 1, []),
+            // Owning DropSlot resets bracket.
+            fixture_call(8, 2, []), fixture_storage_end_drop(1), fixture_call(9, 1, []),
+        ], fixture_ret(9))],
+    )
+    let (live, _) = analyze_and_layout(m, f, .MayPark, plan)?
+    assert live.sites.len() == 4
+    assert live.sites[0].already_bracket_pinned && live.sites[1].already_bracket_pinned
+    assert !live.sites[2].already_bracket_pinned && !live.sites[3].already_bracket_pinned
+
+    // Sync fast path does not clone a long heap-owned self_sym (0 heap allocations).
+    let long_sym = "app.very_long_generated_sync_symbol_name_exceeding_sso_capacity_01234567"
+    let owned_sym = "${long_sym}_suffix"
+    let memo = compiler.abi_memo(m)
+    let ctx = LivenessContext {}
+    let opts = FrameLayoutOptions {}
+    let before = std.perf.heap_allocs()
+    let sl = analyze_suspend_liveness_with_memo(m, mut memo, f, .Sync, plan, ctx)
+    let fp = build_frame_layout(m, mut memo, f, sl, owned_sym, opts)?
+    let after = std.perf.heap_allocs()
+    assert fp.mode is .NoFrame && !fp.needs_frame && fp.self_sym == ""
+    assert after == before
+}
+
+test "Escaped-then-moved, TakeSlot, and site-change Uninit slots enter uninit_live_slots" {
+    // 0=Unit, 1=u64, 2=str, 3=Conn{buf:str, fd:u64}(def 4)
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U64 }, .Str, .Struct { def: 4 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.escape_u64"), fixture_callee_ref("app.park_conn"),
+         fixture_layout_ref(4), fixture_callee_ref("app.park_str")],
+        [fixture_struct(4, [fixture_field("buf", 2), fixture_field("fd", 1)])], [],
+        [fixture_stub_fn(1, [], 0), fixture_stub_fn(2, [(1, .Read)], 0),
+         fixture_stub_fn(3, [(3, .Move)], 0), fixture_stub_fn(5, [(2, .Move)], 0)],
+    )
+    let plan = StacklessPlan { recoverable_unwind: true }
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    let _ = plan.may_park_ids.insert(public_unit_id("app.park_conn"))
+    let _ = plan.may_park_ids.insert(public_unit_id("app.park_str"))
+    plan.param_escape_by_id.insert(public_unit_id("app.escape_u64"), [.ToGlobal])
+    plan.param_escape_by_id.insert(public_unit_id("app.park_conn"), [.NoEscape])
+    plan.param_escape_by_id.insert(public_unit_id("app.park_str"), [.NoEscape])
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+    let p_buf = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 2 }] }
+    let p_fd = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 1, field_ty: 1 }] }
+
+    // 1. AtomicAddr(c.fd) -> ToGlobal, take c.buf (-> Uninit), park() with no later direct use.
+    let (f_esc, _) = make_plain_bir_fn(0, [], 0, [make_bir_slot(0, 3, .Local)],
+        [2, 1, 3, 1, 0, 2, 0],
+        [make_bir_block(0, [
+            make_bir_inst(.StrConst { dst: 0, value: "open" }),
+            fixture_const_u64(1, 7),
+            make_bir_inst(.MakeStruct { dst: 2, struct_hash: 4, fields: [0, 1] }),
+            make_slot_store_inst(0, 2),
+            make_bir_inst(.AtomicAddr { dst: 3, place: p_fd.clone() }),
+            fixture_call(4, 2, [fixture_val(3)]),
+            make_owned_bir_inst(
+                .LoadPlace { dst: 5, place: p_buf.clone() },
+                .Take { dst: 5, access: .Root { at: p_buf.clone() } },
+            ),
+            fixture_call(6, 1, []),
+        ], fixture_ret(6))],
+    )
+    fixture_set_slot_change(mut f_esc, 0, 3, 0, .Init)
+    fixture_set_slot_change(mut f_esc, 0, 6, 0, .Uninit)
+    let (le, _) = analyze_and_layout(m, f_esc, .MayPark, plan)?
+    assert le.sites[0].live_slots == [0u32]
+    assert le.sites[0].uninit_live_slots == [0u32]
+
+    // 2. Valid BIR whole-slot move (TakeSlot + ByValue Move) on an escaped slot is marked uninit.
+    let (f_tk, _) = make_plain_bir_fn(0, [], 0, [make_bir_slot(0, 3, .Local)],
+        [2, 1, 3, 1, 0, 3, 0],
+        [make_bir_block(0, [
+            make_bir_inst(.StrConst { dst: 0, value: "take" }),
+            fixture_const_u64(1, 8),
+            make_bir_inst(.MakeStruct { dst: 2, struct_hash: 4, fields: [0, 1] }),
+            make_slot_store_inst(0, 2),
+            make_bir_inst(.AtomicAddr { dst: 3, place: p_fd }),
+            fixture_call(4, 2, [fixture_val(3)]),
+            make_owned_bir_inst(
+                .TakeSlot { dst: 5, slot: 0 },
+                .Take { dst: 5, access: .Root { at: fixture_place(0) } },
+            ),
+            fixture_call(6, 3, [.ByValue { reg: 5, convention: .Move }]),
+        ], fixture_ret(6))],
+    )
+    fixture_set_slot_change(mut f_tk, 0, 3, 0, .Init)
+    let (lt_init, _) = analyze_and_layout(m, f_tk, .MayPark, plan)?
+    assert lt_init.sites[0].live_slots == [0u32]
+    assert lt_init.sites[0].uninit_live_slots == [0u32]
+    fixture_set_slot_change(mut f_tk, 0, 6, 0, .Uninit)
+    let (lt, _) = analyze_and_layout(m, f_tk, .MayPark, plan)?
+    assert lt.sites[0].live_slots == [0u32]
+    assert lt.sites[0].uninit_live_slots == [0u32]
+
+    // 3. Site instruction's own counted changes transitioning slot 0 -> Uninit marks it uninit.
+    let (f_ch, _) = make_plain_bir_fn(0, [], 0, [make_bir_slot(0, 3, .Local)],
+        [2, 1, 3, 2, 0],
+        [make_bir_block(0, [
+            make_bir_inst(.StrConst { dst: 0, value: "proj" }),
+            fixture_const_u64(1, 10),
+            make_bir_inst(.MakeStruct { dst: 2, struct_hash: 4, fields: [0, 1] }),
+            make_slot_store_inst(0, 2),
+            make_owned_bir_inst(
+                .LoadPlace { dst: 3, place: p_buf.clone() },
+                .Take { dst: 3, access: .Root { at: p_buf } },
+            ),
+            fixture_call(4, 5, [.ByValue { reg: 3, convention: .Move }]),
+            fixture_storage_end_drop(0),
+        ], fixture_ret(4))],
+    )
+    fixture_set_slot_change(mut f_ch, 0, 3, 0, .Init)
+    fixture_set_slot_change(mut f_ch, 0, 5, 0, .Uninit)
+    let (lc, _) = analyze_and_layout(m, f_ch, .MayPark, plan)?
+    assert lc.sites[0].live_slots == [0u32]
+    assert lc.sites[0].uninit_live_slots == [0u32]
+
+    // 4. Defensive coverage only (synthetic unverified BIR; vb_req_call_arg rejects ByPlace Move):
+    // whole-slot unprojected ByPlace Move arg without a site SlotChange is still marked uninit.
+    let (f_mv, _) = make_plain_bir_fn(0, [], 0, [make_bir_slot(0, 3, .Local)],
+        [2, 1, 3, 0],
+        [make_bir_block(0, [
+            make_bir_inst(.StrConst { dst: 0, value: "send" }),
+            fixture_const_u64(1, 9),
+            make_bir_inst(.MakeStruct { dst: 2, struct_hash: 4, fields: [0, 1] }),
+            make_slot_store_inst(0, 2),
+            fixture_call(3, 3, [.ByPlace { place: fixture_place(0), convention: .Move }]),
+            fixture_storage_end_drop(0),
+        ], fixture_ret(3))],
+    )
+    fixture_set_slot_change(mut f_mv, 0, 3, 0, .Init)
+    let (lm, _) = analyze_and_layout(m, f_mv, .MayPark, plan)?
+    assert lm.sites[0].live_slots == [0u32]
+    assert lm.sites[0].uninit_live_slots == [0u32]
+}
+
+test "Physical frame sizing charges 8 KiB indirect Inout SwapPlaces temporary" {
+    // 0=Unit, 1=u8, 2=[u8;8192], 3=Big8K(def 2)
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U8 }, .Array { elem: 1, len: 8192 }, .Struct { def: 2 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_layout_ref(2)],
+        [fixture_struct(2, [fixture_field("b", 2)], 0, false, false, true)], [],
+        [fixture_stub_fn(1, [], 0)],
+    )
+    let self_id = public_unit_id("app.f")
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    let _ = plan.recursive_may_park_ids.insert(self_id)
+    let ctx = LivenessContext { self_id: .Some(self_id), is_task_packet_entry: .Some(false) }
+    let (f_sw, _) = make_plain_bir_fn(0,
+        [make_bir_param(0, 3, .Inout), make_bir_param(1, 3, .Inout)], 0,
+        [make_bir_slot(0, 3, .ParamInout), make_bir_slot(1, 3, .ParamInout)], [0],
+        [make_bir_block(0, [
+            make_bir_inst(.SwapPlaces { a: fixture_place(0), b: fixture_place(1) }),
+            fixture_call(0, 1, []),
+        ], fixture_ret(0))],
+    )
+    let (_, fp_sw) = analyze_and_layout(m, f_sw, .MayPark, plan, ctx)?
+    assert fp_sw.physical_frame_bytes >= 8192u64
+    assert fp_sw.depth_weight > 1u64 && fp_sw.needs_entry_shim
+}
+
+test "TLS source sets cover indirect CallFn and unresolved Call; BufDropFrom resets pin depth" {
+    // 0=Unit, 1=u64, 2=Fn()->u64, 3=str, 4=Buf<str>
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U64 }, .Fn { params: [], ret: 1 }, .Str, .Buf { elem: 3 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.get_tls"), fixture_callee_ref("std.rt.task_pin_enter")],
+        [], [],
+        [fixture_stub_fn(1, [], 0), fixture_stub_fn(2, [], 1), fixture_stub_fn(3, [], 0)],
+    )
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    plan.param_escape_by_id.insert(public_unit_id("app.get_tls"), [])
+    plan.param_escape_by_id.insert(public_unit_id("std.rt.task_pin_enter"), [])
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+    let memo = compiler.abi_memo(m)
+    let ctx = LivenessContext {}
+    let _ = ctx.tls_source_callees.insert(public_unit_id("app.get_tls"))
+
+    // 1. Captureless MakeFn(get_tls) -> CallFn -> park -> use is rejected.
+    let (f_ind, _) = make_plain_bir_fn(0, [], 1, [], [2, 1, 0],
+        [make_bir_block(0, [
+            make_bir_inst(.MakeFn { dst: 0, code: 2, captures: [] }),
+            make_bir_inst(.CallFn { dst: 1, callee: 0, args: [] }),
+            fixture_call(2, 1, []),
+        ], fixture_ret(1))],
+    )
+    let lind = analyze_suspend_liveness_with_memo(m, mut memo, f_ind, .MayPark, plan, ctx)
+    assert lind.illegal_tls_regs.contains(1u32)
+    assert (try build_frame_layout(m, mut memo, f_ind, lind, "tls_ind")).is_err()
+
+    // 2. Unresolved direct Call ref (index 99) fails closed when tls_source_callees is non-empty.
+    let (f_unk, _) = make_plain_bir_fn(0, [], 1, [], [1, 0],
+        [make_bir_block(0, [fixture_call(0, 99, []), fixture_call(1, 1, [])], fixture_ret(0))],
+    )
+    let lunk = analyze_suspend_liveness_with_memo(m, mut memo, f_unk, .MayPark, plan, ctx)
+    assert lunk.illegal_tls_regs.contains(0u32)
+
+    // 3. BufDropFrom on an initialized local owning Buf<str> resets strict pin depth.
+    let (f_buf, _) = make_plain_bir_fn(0, [], 0, [make_bir_slot(0, 4, .Local)], [4, 1, 0, 0],
+        [make_bir_block(0, [
+            make_bir_inst(.BufNew { dst: 0, elem_ty: 3 }),
+            make_slot_store_inst(0, 0),
+            fixture_const_u64(1, 0),
+            fixture_call(2, 3, []),
+            make_bir_inst(.BufDropFrom { place: fixture_place(0), start: 1 }),
+            fixture_call(3, 1, []),
+        ], fixture_ret(3))],
+    )
+    let (lb, _) = analyze_and_layout(m, f_buf, .MayPark, plan)?
+    assert lb.sites.len() == 1 && !lb.sites[0].already_bracket_pinned
+}
+
+test "TLS inout-only set covers MakeStackFn Inout captures and indirect CallFn Inout args" {
+    // 0=Unit, 1=u64, 2=Closure()->(), 3=Fn(inout u64)->()
+    let io_param = compiler.BirFnParam { ty: 1, convention: .Inout }
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U64 }, .Closure { params: [], ret: 0 },
+         .Fn { params: [io_param], ret: 0 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.fill_tls"), fixture_callee_ref("app.fill_plain"),
+         fixture_callee_ref("app.run_cb")],
+        [], [],
+        [fixture_stub_fn(1, [], 0), fixture_stub_fn(2, [(1, .Inout)], 0),
+         fixture_stub_fn(3, [(1, .Inout)], 0), fixture_stub_fn(4, [(2, .Read)], 0)],
+    )
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    plan.param_escape_by_id.insert(public_unit_id("app.fill_tls"), [.NoEscape])
+    plan.param_escape_by_id.insert(public_unit_id("app.fill_plain"), [.NoEscape])
+    plan.param_escape_by_id.insert(public_unit_id("app.run_cb"), [.NoEscape])
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+    let memo = compiler.abi_memo(m)
+    let ctx = LivenessContext {}
+    let _ = ctx.tls_inout_source_callees.insert(public_unit_id("app.fill_tls"))
+
+    // 1. MakeStackFn(fill_tls) capturing slot 0 ByPlace Inout, called with zero explicit args.
+    let (f_cap, _) = make_plain_bir_fn(0, [], 1, [make_bir_slot(0, 1, .Local)], [1, 2, 0, 0, 1],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 0), make_slot_store_inst(0, 0),
+            make_bir_inst(.MakeStackFn {
+                dst: 1, code: 2,
+                captures: [.ByPlace { place: fixture_place(0), convention: .Inout }],
+            }),
+            make_bir_inst(.CallFn { dst: 2, callee: 1, args: [] }),
+            fixture_call(3, 1, []),
+            make_slot_load_inst(4, 0),
+        ], fixture_ret(4))],
+    )
+    let lcap = analyze_suspend_liveness_with_memo(m, mut memo, f_cap, .MayPark, plan, ctx)
+    assert lcap.illegal_tls_slots.contains(0u32)
+    assert (try build_frame_layout(m, mut memo, f_cap, lcap, "tls_cap")).is_err()
+
+    // 2. MakeStackFn(fill_tls) passed to a direct helper with no CallFn still enables TLS taint.
+    let (f_pass, _) = make_plain_bir_fn(0, [], 1, [make_bir_slot(0, 1, .Local)], [1, 2, 0, 0, 1],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 0), make_slot_store_inst(0, 0),
+            make_bir_inst(.MakeStackFn {
+                dst: 1, code: 2,
+                captures: [.ByPlace { place: fixture_place(0), convention: .Inout }],
+            }),
+            fixture_call(2, 4, [fixture_val(1)]),
+            fixture_call(3, 1, []),
+            make_slot_load_inst(4, 0),
+        ], fixture_ret(4))],
+    )
+    let lpass = analyze_suspend_liveness_with_memo(m, mut memo, f_pass, .MayPark, plan, ctx)
+    assert lpass.illegal_tls_slots.contains(0u32)
+
+    // 3. MakeStackFn(fill_plain) does not falsely taint its Inout capture.
+    let (f_ok, _) = make_plain_bir_fn(0, [], 1, [make_bir_slot(0, 1, .Local)], [1, 2, 0, 0, 1],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 0), make_slot_store_inst(0, 0),
+            make_bir_inst(.MakeStackFn {
+                dst: 1, code: 3,
+                captures: [.ByPlace { place: fixture_place(0), convention: .Inout }],
+            }),
+            make_bir_inst(.CallFn { dst: 2, callee: 1, args: [] }),
+            fixture_call(3, 1, []),
+            make_slot_load_inst(4, 0),
+        ], fixture_ret(4))],
+    )
+    let lok = analyze_suspend_liveness_with_memo(m, mut memo, f_ok, .MayPark, plan, ctx)
+    assert lok.illegal_tls_slots.len() == 0 && lok.illegal_tls_regs.len() == 0
+
+    // 4. CallFn with only tls_inout_source_callees populated taints explicit Inout args.
+    let (f_fn, _) = make_plain_bir_fn(0, [], 1, [make_bir_slot(0, 1, .Local)], [1, 3, 0, 0, 1],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 0), make_slot_store_inst(0, 0),
+            make_bir_inst(.MakeFn { dst: 1, code: 2, captures: [] }),
+            make_bir_inst(.CallFn {
+                dst: 2, callee: 1, args: [.ByPlace { place: fixture_place(0), convention: .Inout }],
+            }),
+            fixture_call(3, 1, []),
+            make_slot_load_inst(4, 0),
+        ], fixture_ret(4))],
+    )
+    let lfn = analyze_suspend_liveness_with_memo(m, mut memo, f_fn, .MayPark, plan, ctx)
+    assert lfn.illegal_tls_slots.contains(0u32)
+    assert (try build_frame_layout(m, mut memo, f_fn, lfn, "tls_fn_io")).is_err()
+}
+
+test "Physical frame sizing charges B32 compact C-handle array widening" {
+    // 0=Unit, 1=u64, 2=Handle(def 3, transparent priv u64), 3=[Handle;1024], 4=CBox(def 4, repr C)
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U64 }, .Struct { def: 3 },
+         .Array { elem: 2, len: 1024 }, .Struct { def: 4 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.use_handles"), fixture_layout_ref(3), fixture_layout_ref(4)],
+        [
+            fixture_struct(3, [fixture_field("raw", 1, true)], 0, false, false, true, .Transparent),
+            fixture_struct(
+                4, [fixture_field("handles", 3)], 0, false, false, true, .C { nopad: false },
+            ),
+        ],
+        [],
+        [fixture_stub_fn(1, [], 0), fixture_stub_fn(2, [(3, .Read)], 0)],
+    )
+    let p_handles = compiler.BirPlace {
+        root: 0, projections: [.Field { field_idx: 0, field_ty: 3 }],
+    }
+    let (f, _) = make_plain_bir_fn(0, [make_bir_param(0, 4, .Read)], 0,
+        [make_bir_slot(0, 4, .ParamBorrow)], [0, 0],
+        [make_bir_block(0, [
+            fixture_call(0, 2, [.ByPlace { place: p_handles, convention: .Read }]),
+            fixture_call(1, 1, []),
+        ], fixture_ret(1))],
+    )
+    let self_id = public_unit_id("app.f")
+    let ctx = LivenessContext { self_id: .Some(self_id), is_task_packet_entry: .Some(false) }
+    let plan32 = StacklessPlan { ptr_width: .B32 }
+    let _ = plan32.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    let _ = plan32.recursive_may_park_ids.insert(self_id)
+    plan32.param_escape_by_id.insert(public_unit_id("app.use_handles"), [.NoEscape])
+    plan32.param_addr_escape_by_id = plan32.param_escape_by_id.clone()
+    let (_, fp32) = analyze_and_layout(m, f, .MayPark, plan32, ctx)?
+
+    let plan64 = StacklessPlan { ptr_width: .B64 }
+    let _ = plan64.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    let _ = plan64.recursive_may_park_ids.insert(self_id)
+    plan64.param_escape_by_id.insert(public_unit_id("app.use_handles"), [.NoEscape])
+    plan64.param_addr_escape_by_id = plan64.param_escape_by_id.clone()
+    let (_, fp64) = analyze_and_layout(m, f, .MayPark, plan64, ctx)?
+
+    assert fp32.physical_frame_bytes >= 8192u64
+    assert fp64.physical_frame_bytes < 4096u64
+}
+
+test "Export and FfiCallback contexts do not statically pin MayPark sites" {
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U64 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now")],
+        [], [], [fixture_stub_fn(1, [], 0)],
+    )
+    let plan = StacklessPlan {}
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    let (f, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read)], 1, [make_bir_slot(0, 1, .ParamValue)], [0, 1],
+        [make_bir_block(0, [
+            fixture_call(0, 1, []),
+            make_slot_load_inst(1, 0),
+        ], fixture_ret(1))],
+    )
+    let f_exp = f.clone()
+    f_exp.export_name = .Some("c_entry")
+    let (le, fpe) = analyze_and_layout(
+        m, f_exp, .MayPark, plan, LivenessContext {},
+    )?
+    assert le.sites[0].pin_reason is .None && !le.sites[0].is_pinned()
+    assert le.sites[0].state_id == 1u32 && fpe.mode is .LazyFrame
+
+    let (lcb, fpcb) = analyze_and_layout(
+        m, f, .MayPark, plan, LivenessContext {},
+    )?
+    assert lcb.sites[0].pin_reason is .None && !lcb.sites[0].is_pinned()
+    assert lcb.sites[0].state_id == 1u32 && fpcb.mode is .LazyFrame
+
+    let (lsr, fpsr) = analyze_and_layout(
+        m, f, .MayPark, plan, LivenessContext { is_sched_root: true },
+    )?
+    assert lsr.sites[0].pin_reason is .SchedRoot && fpsr.mode is .NoFrame
+}
+
+test "MakeStruct of TaskPinned container skips bare std.Pinned marker only" {
+    // 10=std.Pinned, 11=ObjCId, 12=ChanParkNode (TaskPinned), 13=TaskObjC (TaskPinned + ObjCId),
+    // 14=UserPinned (Structural + _pin), 15=TaskWithCb (TaskPinned + Fn + _pin)
+    let id_pin = fixture_layout_id(10)
+    let id_objc = fixture_layout_id(11)
+    let id_node = fixture_layout_id(12)
+    let id_tobjc = fixture_layout_id(13)
+    let id_user = fixture_layout_id(14)
+    let id_tcb = fixture_layout_id(15)
+    let id_zst_tp = fixture_layout_id(16)
+    let id_tzst = fixture_layout_id(17)
+    let noms = Map.new<blood.link.LayoutId, blood.link.NominalLayout>()
+    let aff = Map.new<blood.link.LayoutId, u8>()
+    noms.insert(id_pin, .Struct { id: id_pin, fields: [], field_ranges: [], types: [], defs: [] })
+    aff.insert(id_pin, blood.own.PIN_AFFINITY_STD_MARKER)
+    noms.insert(id_objc, .Struct {
+        id: id_objc, fields: [fixture_field("p", 0)], field_ranges: [.None],
+        types: [.Scalar { scalar: .U64 }], defs: [],
+    })
+    aff.insert(id_objc, blood.own.PIN_AFFINITY_THREAD_PINNED)
+    noms.insert(id_node, .Struct {
+        id: id_node, fields: [fixture_field("v", 0), fixture_field("_pin", 1)],
+        field_ranges: [.None, .None], types: [.Scalar { scalar: .U64 }, .Struct { def: 0 }],
+        defs: [id_pin],
+    })
+    aff.insert(id_node, blood.own.PIN_AFFINITY_TASK_PINNED)
+    noms.insert(id_tobjc, .Struct {
+        id: id_tobjc, fields: [fixture_field("o", 0), fixture_field("_pin", 1)],
+        field_ranges: [.None, .None], types: [.Struct { def: 0 }, .Struct { def: 1 }],
+        defs: [id_objc, id_pin],
+    })
+    aff.insert(id_tobjc, blood.own.PIN_AFFINITY_TASK_PINNED)
+    noms.insert(id_user, .Struct {
+        id: id_user, fields: [fixture_field("v", 0), fixture_field("_pin", 1)],
+        field_ranges: [.None, .None], types: [.Scalar { scalar: .U64 }, .Struct { def: 0 }],
+        defs: [id_pin],
+    })
+    aff.insert(id_user, blood.own.PIN_AFFINITY_STRUCTURAL)
+    noms.insert(id_tcb, .Struct {
+        id: id_tcb, fields: [fixture_field("cb", 0), fixture_field("_pin", 1)],
+        field_ranges: [.None, .None],
+        types: [.Fn { params: [], ret: 2 }, .Struct { def: 0 }, .Unit],
+        defs: [id_pin],
+    })
+    aff.insert(id_tcb, blood.own.PIN_AFFINITY_TASK_PINNED)
+    // Zero-field non-marker ThreadPinned struct inside a TaskPinned container must still pin.
+    noms.insert(id_zst_tp, .Struct {
+        id: id_zst_tp, fields: [], field_ranges: [], types: [], defs: [],
+    })
+    aff.insert(id_zst_tp, blood.own.PIN_AFFINITY_THREAD_PINNED)
+    noms.insert(id_tzst, .Struct {
+        id: id_tzst, fields: [fixture_field("z", 0), fixture_field("_pin", 1)],
+        field_ranges: [.None, .None], types: [.Struct { def: 0 }, .Struct { def: 1 }],
+        defs: [id_zst_tp, id_pin],
+    })
+    aff.insert(id_tzst, blood.own.PIN_AFFINITY_TASK_PINNED)
+    let tp_set = blood.link.nominal_thread_pinned_set(noms, aff)
+    assert tp_set.contains(id_pin) && tp_set.contains(id_objc)
+    assert tp_set.contains(id_tobjc) && tp_set.contains(id_user)
+    assert tp_set.contains(id_zst_tp) && tp_set.contains(id_tzst)
+    assert !tp_set.contains(id_node) && !tp_set.contains(id_tcb)
+
+    // Types: 0=Unit, 1=u64, 2=Pinned(5), 3=ObjCId(6), 4=ChanParkNode(7), 5=TaskObjC(8),
+    // 6=UserPinned(9), 7=Fn()->(), 8=TaskWithCb(10)
+    let m = fixture_module(
+        [.Unit, .Scalar { scalar: .U64 }, .Struct { def: 5 }, .Struct { def: 6 },
+         .Struct { def: 7 }, .Struct { def: 8 }, .Struct { def: 9 },
+         .Fn { params: [], ret: 0 }, .Struct { def: 10 }],
+        [fixture_callee_ref("app.f"), fixture_callee_ref("std.rt.task_suspend_now"),
+         fixture_callee_ref("app.use_node"), fixture_callee_ref("app.cb_clean"),
+         fixture_callee_ref("app.cb_cap"),
+         fixture_layout_ref(10), fixture_layout_ref(11), fixture_layout_ref(12),
+         fixture_layout_ref(13), fixture_layout_ref(14), fixture_layout_ref(15),
+         fixture_callee_ref("app.use_tobjc"), fixture_callee_ref("app.use_user"),
+         fixture_callee_ref("app.use_tcb")],
+        [
+            fixture_struct(5, []),
+            fixture_struct(6, [fixture_field("p", 1)]),
+            fixture_struct(7, [fixture_field("v", 1), fixture_field("_pin", 2)]),
+            fixture_struct(8, [fixture_field("o", 3), fixture_field("_pin", 2)]),
+            fixture_struct(9, [fixture_field("v", 1), fixture_field("_pin", 2)]),
+            fixture_struct(10, [fixture_field("cb", 7), fixture_field("_pin", 2)]),
+        ],
+        [],
+        [fixture_stub_fn(1, [], 0), fixture_stub_fn(2, [(4, .Read)], 0),
+         fixture_stub_fn(3, [], 0), fixture_stub_fn(4, [(3, .Read)], 0),
+         fixture_stub_fn(11, [(5, .Read)], 0), fixture_stub_fn(12, [(6, .Read)], 0),
+         fixture_stub_fn(13, [(8, .Read)], 0)],
+    )
+    let plan = StacklessPlan { thread_pinned_layouts: tp_set }
+    let _ = plan.may_park_ids.insert(public_unit_id("std.rt.task_suspend_now"))
+    for name in ["app.use_node", "app.use_tobjc", "app.use_user", "app.use_tcb"] {
+        plan.param_escape_by_id.insert(public_unit_id(name), [.NoEscape])
+    }
+    plan.param_addr_escape_by_id = plan.param_escape_by_id.clone()
+
+    // 1. TaskPinned ChanParkNode constructed with bare std.Pinned {} stays unpinned.
+    let (f_node, _) = make_plain_bir_fn(
+        0, [], 0, [make_bir_slot(0, 4, .Local)], [1, 2, 4, 0, 0],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 1),
+            make_bir_inst(.MakeStruct { dst: 1, struct_hash: 5, fields: [] }),
+            make_bir_inst(.MakeStruct { dst: 2, struct_hash: 7, fields: [0, 1] }),
+            make_slot_store_inst(0, 2),
+            fixture_call(3, 1, []),
+            fixture_call(4, 2, [.ByPlace { place: fixture_place(0), convention: .Read }]),
+        ], fixture_ret(4))],
+    )
+    let (ln, _) = analyze_and_layout(m, f_node, .MayPark, plan)?
+    assert ln.sites[0].pin_reason is .None
+
+    // 2. Explicit ctx.thread_pinned_defs override on the marker def still pins.
+    let ctx_force = LivenessContext {}
+    let _ = ctx_force.thread_pinned_defs.insert(5u32)
+    let (lf, _) = analyze_and_layout(m, f_node, .MayPark, plan, ctx_force)?
+    assert lf.sites[0].pin_reason is .ThreadPinned
+
+    // 3. TaskPinned struct holding a real ThreadPinned ObjCId field stays ThreadPinned.
+    let (f_to, _) = make_plain_bir_fn(
+        0, [], 0, [make_bir_slot(0, 5, .Local)], [1, 3, 2, 5, 0, 0],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 1),
+            make_bir_inst(.MakeStruct { dst: 1, struct_hash: 6, fields: [0] }),
+            make_bir_inst(.MakeStruct { dst: 2, struct_hash: 5, fields: [] }),
+            make_bir_inst(.MakeStruct { dst: 3, struct_hash: 8, fields: [1, 2] }),
+            make_slot_store_inst(0, 3),
+            fixture_call(4, 1, []),
+            fixture_call(5, 11, [.ByPlace { place: fixture_place(0), convention: .Read }]),
+        ], fixture_ret(5))],
+    )
+    let (lto, _) = analyze_and_layout(m, f_to, .MayPark, plan)?
+    assert lto.sites[0].pin_reason is .ThreadPinned
+
+    // 4. Structural UserPinned embedding std.Pinned stays ThreadPinned.
+    let (f_up, _) = make_plain_bir_fn(
+        0, [], 0, [make_bir_slot(0, 6, .Local)], [1, 2, 6, 0, 0],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 1),
+            make_bir_inst(.MakeStruct { dst: 1, struct_hash: 5, fields: [] }),
+            make_bir_inst(.MakeStruct { dst: 2, struct_hash: 9, fields: [0, 1] }),
+            make_slot_store_inst(0, 2),
+            fixture_call(3, 1, []),
+            fixture_call(4, 12, [.ByPlace { place: fixture_place(0), convention: .Read }]),
+        ], fixture_ret(4))],
+    )
+    let (lup, _) = analyze_and_layout(m, f_up, .MayPark, plan)?
+    assert lup.sites[0].pin_reason is .ThreadPinned
+
+    // 5. TaskPinned struct with a clean closure + _pin stays unpinned; capturing ObjCId pins.
+    let (f_cb_ok, _) = make_plain_bir_fn(
+        0, [], 0, [make_bir_slot(0, 8, .Local)], [7, 2, 8, 0, 0],
+        [make_bir_block(0, [
+            make_bir_inst(.MakeFn { dst: 0, code: 3, captures: [] }),
+            make_bir_inst(.MakeStruct { dst: 1, struct_hash: 5, fields: [] }),
+            make_bir_inst(.MakeStruct { dst: 2, struct_hash: 10, fields: [0, 1] }),
+            make_slot_store_inst(0, 2),
+            fixture_call(3, 1, []),
+            fixture_call(4, 13, [.ByPlace { place: fixture_place(0), convention: .Read }]),
+        ], fixture_ret(4))],
+    )
+    let (lcb_ok, _) = analyze_and_layout(m, f_cb_ok, .MayPark, plan)?
+    assert lcb_ok.sites[0].pin_reason is .None
+
+    let (f_cb_tp, _) = make_plain_bir_fn(
+        0, [], 0, [make_bir_slot(0, 8, .Local)], [1, 3, 7, 2, 8, 0, 0],
+        [make_bir_block(0, [
+            fixture_const_u64(0, 1),
+            make_bir_inst(.MakeStruct { dst: 1, struct_hash: 6, fields: [0] }),
+            make_bir_inst(.MakeFn { dst: 2, code: 4, captures: [1] }),
+            make_bir_inst(.MakeStruct { dst: 3, struct_hash: 5, fields: [] }),
+            make_bir_inst(.MakeStruct { dst: 4, struct_hash: 10, fields: [2, 3] }),
+            make_slot_store_inst(0, 4),
+            fixture_call(5, 1, []),
+            fixture_call(6, 13, [.ByPlace { place: fixture_place(0), convention: .Read }]),
+        ], fixture_ret(6))],
+    )
+    let (lcb_tp, _) = analyze_and_layout(m, f_cb_tp, .MayPark, plan)?
+    assert lcb_tp.sites[0].pin_reason is .ThreadPinned
+}

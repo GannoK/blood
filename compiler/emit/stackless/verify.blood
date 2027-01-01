@@ -1,0 +1,1016 @@
+/// Independent 7-part post-split `SplitCert` verifier (Parts 1, 3, 4b, 5b, and driver;
+/// Part 2 lives in `correspondence.blood` and `dispatch.blood`, Parts 4a, 5a/c, 6, 7 in
+/// `protocol.blood` and `audit.blood`).
+namespace blood.emit
+
+/// Optional verification context for [[verify_split_unit]].
+pub struct VerifySplitOptions {
+    pub liveness: LivenessContext = LivenessContext {},
+    pub layout: FrameLayoutOptions = FrameLayoutOptions {},
+    pub mode: Option<ParkMode> = .None,
+    pub frame_plan: Option<FramePlan> = .None,
+    pub helpers: Vec<compiler.UnitInput> = [],
+}
+
+priv struct ResolvedRtDefs {
+    priv all: Set<u32>,
+    priv frame_alloc: Option<u32>,
+    priv frame_free: Option<u32>,
+    priv cap_push: Option<u32>,
+    priv cap_drain: Option<u32>,
+    priv cap_drain_abort: Option<u32>,
+    priv bounce_now: Option<u32>,
+    priv pin_enter: Option<u32>,
+    priv pin_leave: Option<u32>,
+}
+
+priv fn match_rt_unit(
+    sym_map: Map<u32, compiler.SymbolHash>, c: compiler.UnitCallee, want: blood.link.UnitId,
+) -> bool {
+    if want is .Symbol { sym } && sym_map.get_cloned(c.def) == .Some(sym) { return true }
+    let raw = compiler.unit_sym_text(c.syms.fn_sym)
+    match try blood.link.unit_fn_syms(want, .None) {
+        .Ok(fs) => compiler.unit_sym_text(fs.fn_sym) == raw
+        .Err => false
+    }
+}
+
+priv fn resolve_unit_rt_defs(uin: compiler.UnitInput, plan: StacklessPlan) -> ResolvedRtDefs {
+    let out = ResolvedRtDefs {
+        all: Set.new(), frame_alloc: .None, frame_free: .None, cap_push: .None,
+        cap_drain: .None, cap_drain_abort: .None, bounce_now: .None,
+        pin_enter: .None, pin_leave: .None,
+    }
+    let .Some(rt) = plan.stackless_rt else { return out }
+    let sym_map = Map.new<u32, compiler.SymbolHash>()
+    for (d, sh) in uin.sym_hashes { sym_map.insert(d, sh) }
+    let list: [blood.link.UnitId; 8] = [
+        rt.frame_alloc, rt.frame_free, rt.frame_cap_push, rt.frame_cap_mark_init,
+        rt.frame_cap_drain, rt.task_bounce_now, rt.task_pin_enter, rt.task_pin_leave,
+    ]
+    for c in uin.callees {
+        for id in list {
+            if match_rt_unit(sym_map, c, id) { let _ = out.all.insert(c.def) }
+        }
+        if match_rt_unit(sym_map, c, rt.frame_alloc) { out.frame_alloc = .Some(c.def) }
+        if match_rt_unit(sym_map, c, rt.frame_free) { out.frame_free = .Some(c.def) }
+        if match_rt_unit(sym_map, c, rt.frame_cap_push) { out.cap_push = .Some(c.def) }
+        if match_rt_unit(sym_map, c, rt.frame_cap_drain) { out.cap_drain = .Some(c.def) }
+        if match_rt_unit(sym_map, c, rt.task_bounce_now) { out.bounce_now = .Some(c.def) }
+        if match_rt_unit(sym_map, c, rt.task_pin_enter) { out.pin_enter = .Some(c.def) }
+        if match_rt_unit(sym_map, c, rt.task_pin_leave) { out.pin_leave = .Some(c.def) }
+        if rt.frame_cap_drain_abort is .Some(aid) && match_rt_unit(sym_map, c, aid) {
+            let _ = out.all.insert(c.def)
+            out.cap_drain_abort = .Some(c.def)
+        }
+    }
+    out
+}
+
+/// Part 1a: dense block IDs, exact `FnOwnership` dimensions, strict reducibility, and SSA
+/// single-def + dominance on all reachable blocks.
+priv fn verify_unit_ssa_and_cfg(
+    f: compiler.BirFunction, label: str,
+) -> (CfgGraph, compiler.FnOwnership) fails { compiler.BodyGap } {
+    let nb = f.blocks.len()
+    if nb == 0 { fail compiler.BodyGap { reason: "$label has zero basic blocks" } }
+    let succs: Vec<u32> = []
+    for bi in 0..nb {
+        if f.blocks[bi].id != bi.to_u32() {
+            fail compiler.BodyGap { reason: "$label requires dense block IDs at index $bi" }
+        }
+        succs.clear()
+        compiler.term_push_succs(f.blocks[bi].term, mut succs)
+        for sid in succs {
+            if sid.to_u64() >= nb {
+                fail compiler.BodyGap { reason: "$label terminator target $sid out of range" }
+            }
+        }
+    }
+    let own = f.counted.clone() ?? fail compiler.BodyGap {
+        reason: "$label missing solved FnOwnership",
+    }
+    let nr = f.reg_types.len()
+    let ns = f.slots.len()
+    if own.regs.len() != nr || own.slots.len() != ns || own.blocks.len() != nb {
+        fail compiler.BodyGap { reason: "$label FnOwnership top-level dimension mismatch" }
+    }
+    for bi in 0..nb {
+        if own.blocks[bi].entry.len() != ns
+            || own.blocks[bi].insts.len() != f.blocks[bi].insts.len()
+        { fail compiler.BodyGap { reason: "$label FnOwnership block $bi dimension mismatch" } }
+    }
+    let cfg = build_cfg_graph(f, .None)
+    let dom = compute_dominators(cfg)
+    if !dom.reducible {
+        fail compiler.BodyGap { reason: "$label CFG is irreducible (multi-entry loop)" }
+    }
+    let defs: Vec<Option<(u64, u64)>> = Vec.filled(nr, .None)
+    for bi in 0..nb {
+        if !cfg.reachable[bi] { continue }
+        for ii in 0..f.blocks[bi].insts.len() {
+            let (d0, d1) = compiler.op_defs(f.blocks[bi].insts[ii].op)
+            for dopt in [d0, d1] {
+                let .Some(d) = dopt else { continue }
+                if d.to_u64() >= nr {
+                    fail compiler.BodyGap { reason: "$label def reg $d out of range" }
+                }
+                if defs[d.to_u64()] is .Some {
+                    fail compiler.BodyGap { reason: "$label duplicate SSA def of reg $d" }
+                }
+                defs[d.to_u64()] = .Some((bi, ii))
+            }
+        }
+    }
+    let reads: Vec<u32> = []
+    for bi in 0..nb {
+        if !cfg.reachable[bi] { continue }
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let inst = f.blocks[bi].insts[ii]
+            reads.clear()
+            compiler.op_push_reads(inst.op, mut reads)
+            if compiler.own_read_reg(inst.ownership) is .Some(or_) { reads.push(or_) }
+            for r in reads { check_reg_dominates(dom, defs.view_of(), r, bi, ii, label)? }
+        }
+        match f.blocks[bi].term {
+            .Branch { cond: r, .. } | .Switch { discr: r, .. } | .Return { value: r, .. } =>
+                check_reg_dominates(dom, defs.view_of(), r, bi, ni, label)?
+            _ => ()
+        }
+    }
+    (cfg, own)
+}
+
+priv fn check_reg_dominates(
+    dom: DominatorTree, defs: [Option<(u64, u64)>], r: u32, bi: u64, ii: u64, label: str,
+) fails { compiler.BodyGap } {
+    if r.to_u64() >= defs.len() {
+        fail compiler.BodyGap { reason: "$label use of out-of-range reg $r" }
+    }
+    let .Some((db, di)) = defs[r.to_u64()] else {
+        fail compiler.BodyGap { reason: "$label use of undefined reg $r in bb $bi" }
+    }
+    let ok = if db == bi { di < ii } else { dominates_block(dom, db, bi) }
+    if !ok { fail compiler.BodyGap { reason: "$label reg $r does not dominate use in bb $bi" } }
+}
+
+/// Part 1b: `FrameStruct` layout (`@repr(C)`, `interior_mut`, `!linear`, 32 B `FrameHdr` at `+0`)
+/// and local `ps` slot (`Mut<FrameStruct>`, `borrowed == false`, never `ParamInout`).
+priv fn verify_frame_struct_and_ptr(
+    step: compiler.UnitInput, step_m: compiler.BirModule, mut memo: compiler.AbiMemo,
+    step_own: compiler.FnOwnership, frame_plan: FramePlan, cert: SplitCert,
+) fails { compiler.BodyGap } {
+    let .Some(fd) = cert.frame_struct_def else { return }
+    let sidx: Option<u64> = for i in 0..step.structs.len() {
+        if step.structs[i].def == fd { break .Some(i) }
+    } else { Option<u64>.None }
+    let si = sidx ?? fail compiler.BodyGap { reason: "missing FrameStruct def $fd in step_uin" }
+    let sd = step.structs[si]
+    if !(sd.repr is .C) || !sd.interior_mut || sd.linear {
+        fail compiler.BodyGap { reason: "FrameStruct must be @repr(C), interior_mut, non-linear" }
+    }
+    if sd.fields.len() == 0 {
+        fail compiler.BodyGap { reason: "FrameStruct missing FrameHdr field 0" }
+    }
+    let hdr_ok = match step.types[sd.fields[0].ty.to_u64()] {
+        .Array { elem, len: 4 } => step.types[elem.to_u64()] is .Scalar { scalar: .U64 }
+        _ => false
+    }
+    if !hdr_ok { fail compiler.BodyGap { reason: "FrameStruct field 0 must be [u64; 4] (32 B)" } }
+    let fty: Option<u32> = for i in 0..step.types.len() {
+        if step.types[i] is .Struct { def } && def == fd { break .Some(i.to_u32()) }
+    } else { Option<u32>.None }
+    let ft = fty ?? fail compiler.BodyGap { reason: "missing FrameStruct type node" }
+    let lay = compiler.type_layout(step_m, mut memo, ft)
+        ?? fail compiler.BodyGap { reason: "cannot compute FrameStruct layout" }
+    if lay.size != cert.frame_size || lay.align != cert.frame_align
+        || lay.size != frame_plan.frame_size || lay.align != frame_plan.frame_align
+    { fail compiler.BodyGap { reason: "FrameStruct layout disagrees with SplitCert/FramePlan" } }
+    if sd.fields.len() != frame_plan.struct_fields.len() {
+        fail compiler.BodyGap { reason: "FrameStruct field count disagrees with FramePlan" }
+    }
+    let ftys: Vec<u32> = [fl.ty for fl in sd.fields]
+    let fals: Vec<u32> = [fl.align for fl in sd.fields]
+    let pl = compiler.plan_layout(step_m, mut memo, ftys, fals, sd.align.to_u64())
+        ?? fail compiler.BodyGap { reason: "cannot compute FrameStruct field offsets" }
+    for i in 0..frame_plan.struct_fields.len() {
+        if pl.offsets[i] != frame_plan.struct_fields[i].offset {
+            fail compiler.BodyGap { reason: "FrameStruct field $i offset mismatch" }
+        }
+    }
+    let ps = cert.frame_ptr_slot ?? fail compiler.BodyGap {
+        reason: "SplitCert missing frame_ptr_slot",
+    }
+    if ps.to_u64() >= step.function.slots.len() {
+        fail compiler.BodyGap { reason: "frame_ptr_slot out of range" }
+    }
+    let psl = step.function.slots[ps.to_u64()]
+    if !(psl.kind is .Local) || step_own.slots[ps.to_u64()].borrowed {
+        fail compiler.BodyGap { reason: "frame_ptr_slot must be non-borrowed Local" }
+    }
+    if !(step.types[psl.ty.to_u64()] is .Mut { elem } && elem == ft) {
+        fail compiler.BodyGap { reason: "frame_ptr_slot must have type Mut<FrameStruct>" }
+    }
+}
+
+priv fn instruction_uses_consumed_reg(
+    val: u32, inst: compiler.BirInst, io: compiler.InstOwnership,
+    mut rbuf: Vec<u32>, mut saw_cleanup: bool,
+) -> bool {
+    rbuf.clear()
+    compiler.op_push_reads(inst.op, mut rbuf)
+    if rbuf.contains(val) { return true }
+    if inst.ownership is .Some(.DropValue { src }) {
+        let sr = match src { .Inspect { reg } | .Consume { reg } | .Acquire { reg } => reg }
+        if sr == val { saw_cleanup = true }
+    } else if compiler.own_read_reg(inst.ownership) == .Some(val) {
+        return true
+    }
+    if io.dead_uses.contains(val) || io.single_use_dead.contains(val) { saw_cleanup = true }
+    false
+}
+
+/// Counts how many distinct `(block, inst)`/terminator/`dead_on_entry` sites mention each register
+/// (capped at 2) so single-mention `Frame.Store(consume: true)` skips the CFG walk in O(1).
+@inline
+priv fn increment_reg_mention(mut c: Vec<u8>, r: u32) {
+    let ru = r.to_u64()
+    if ru < c.len() && c[ru] < 2u8 { c[ru] += 1u8 }
+}
+
+priv fn count_reg_mentions(
+    f: compiler.BirFunction, own: compiler.FnOwnership, cfg: CfgGraph,
+) -> Vec<u8> {
+    let nr = f.reg_types.len()
+    let cnt = Vec.filled(nr, 0u8)
+
+    let reads: Vec<u32> = []
+    let seen_i: Vec<u32> = []
+    for bi in 0..f.blocks.len() {
+        if !cfg.reachable[bi] { continue }
+        for r in own.blocks[bi].dead_on_entry { increment_reg_mention(mut cnt, r) }
+        let blk = f.blocks[bi]
+        for ii in 0..blk.insts.len() {
+            reads.clear()
+            seen_i.clear()
+            compiler.op_push_reads(blk.insts[ii].op, mut reads)
+            if compiler.own_read_reg(blk.insts[ii].ownership) is .Some(or_) { reads.push(or_) }
+            let io = own.blocks[bi].insts[ii]
+            for r in io.dead_uses { reads.push(r) }
+            for r in io.single_use_dead { reads.push(r) }
+            for r in reads {
+                if !seen_i.contains(r) {
+                    seen_i.push(r)
+                    increment_reg_mention(mut cnt, r)
+                }
+            }
+        }
+        match blk.term {
+            .Branch { cond: r, .. } | .Switch { discr: r, .. } | .Return { value: r, .. } =>
+                increment_reg_mention(mut cnt, r)
+            _ => ()
+        }
+    }
+    cnt
+}
+
+priv fn verify_no_use_after_consume(
+    f: compiler.BirFunction, own: compiler.FnOwnership, cfg: CfgGraph,
+    start_bi: u64, start_ii: u64, val: u32, is_dead: bool, needs_zero: bool,
+    mut stamp: Vec<u32>, ep: u32, label: str,
+) fails { compiler.BodyGap } {
+    let saw_cleanup = false
+    let reads: Vec<u32> = []
+    let sblk = f.blocks[start_bi]
+    for ii in (start_ii + 1)..sblk.insts.len() {
+        let sio = own.blocks[start_bi].insts[ii]
+        if instruction_uses_consumed_reg(val, sblk.insts[ii], sio, mut reads, mut saw_cleanup) {
+            fail compiler.BodyGap {
+                reason: "$label semantic use of reg $val after Frame.Store(consume: true)",
+            }
+        }
+    }
+    if terminator_reads_reg(sblk.term, val) {
+        fail compiler.BodyGap {
+            reason: "$label terminator uses reg $val after Frame.Store(consume: true)",
+        }
+    }
+    let work: Vec<u64> = []
+    for si in cfg.succs[start_bi] {
+        if stamp[si] != ep {
+            stamp[si] = ep
+            work.push(si)
+        }
+    }
+    while work.len() > 0 {
+        let bi = work.pop() ?? break
+        if own.blocks[bi].dead_on_entry.contains(val) { saw_cleanup = true }
+        let blk = f.blocks[bi]
+        let redefined = for ii in 0..blk.insts.len() {
+            let (d0, d1) = compiler.op_defs(blk.insts[ii].op)
+            let bio = own.blocks[bi].insts[ii]
+            if instruction_uses_consumed_reg(val, blk.insts[ii], bio, mut reads, mut saw_cleanup) {
+                fail compiler.BodyGap {
+                    reason: "$label semantic use of reg $val after Frame.Store(consume: true)",
+                }
+            }
+            if d0 == .Some(val) || d1 == .Some(val) { break true }
+        } else { false }
+        if redefined { continue }
+        if terminator_reads_reg(blk.term, val) {
+            fail compiler.BodyGap {
+                reason: "$label terminator uses reg $val after Frame.Store(consume: true)",
+            }
+        }
+        for si in cfg.succs[bi] {
+            if stamp[si] != ep {
+                stamp[si] = ep
+                work.push(si)
+            }
+        }
+    }
+    if saw_cleanup && !(needs_zero && !is_dead) {
+        fail compiler.BodyGap {
+            reason: "$label cleanup after Frame.Store(consume: true) needs needs_zero && !is_dead",
+        }
+    }
+}
+
+@inline
+priv fn terminator_reads_reg(term: compiler.BirTerminator, val: u32) -> bool {
+    match term {
+        .Branch { cond: r, .. } | .Switch { discr: r, .. } | .Return { value: r, .. } => r == val
+        _ => false
+    }
+}
+
+/// Part 3a + Part 4b + Part 5b: `Frame` op ownership, post-consume ban, zero spilled TLS, and
+/// zero unsolved `StorePlace` on owning/linear `(*ps).f`.
+priv fn verify_frame_ops_and_tls(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    own: compiler.FnOwnership, cfg: CfgGraph, tls: [TlsRemat],
+    ps_slot: Option<u32>, label: str,
+) fails { compiler.BodyGap } {
+    let mentions = count_reg_mentions(f, own, cfg)
+    let stamp = Vec.filled(f.blocks.len(), 0u32)
+    let epoch: u32 = 0
+    for bi in 0..f.blocks.len() {
+        if !cfg.reachable[bi] { continue }
+        for ii in 0..f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
+            let io = own.blocks[bi].insts[ii]
+            match inst.op {
+                .Frame { step: .AddrAsMut { dst, addr } } => {
+                    if !(m.types[f.reg_types[addr.to_u64()].to_u64()] is .Scalar { scalar: .U64 }) {
+                        fail compiler.BodyGap { reason: "$label Frame.AddrAsMut addr must be u64" }
+                    }
+                    let dty = f.reg_types[dst.to_u64()]
+                    let ok = m.types[dty.to_u64()] is .Mut { elem }
+                        && m.types[elem.to_u64()] is .Struct && !compiler.view_is_pair(m, elem)
+                    if !ok {
+                        fail compiler.BodyGap { reason: "$label Frame.AddrAsMut needs Mut<Struct>" }
+                    }
+                }
+                .Frame { step: .Load { dst, addr, take } } => {
+                    if !(m.types[f.reg_types[addr.to_u64()].to_u64()] is .Scalar { scalar: .U64 }) {
+                        fail compiler.BodyGap { reason: "$label Frame.Load addr must be u64" }
+                    }
+                    let dty = f.reg_types[dst.to_u64()]
+                    if compiler.owns_buf_or_linear(m, dty, mut memo)
+                        && take != !own.regs[dst.to_u64()].borrowed
+                    {
+                        fail compiler.BodyGap {
+                            reason: "$label Frame.Load violates take == !borrowed",
+                        }
+                    }
+                }
+                .Frame { step: .Store { addr, val, consume } } => {
+                    if !(m.types[f.reg_types[addr.to_u64()].to_u64()] is .Scalar { scalar: .U64 }) {
+                        fail compiler.BodyGap { reason: "$label Frame.Store addr must be u64" }
+                    }
+                    if !(tls[val.to_u64()] is .None) {
+                        fail compiler.BodyGap { reason: "$label spills TLS-derived pointer" }
+                    }
+                    let fl = own.regs[val.to_u64()]
+                    let ol = compiler.owns_buf_or_linear(m, f.reg_types[val.to_u64()], mut memo)
+                    if consume {
+                        if fl.borrowed {
+                            fail compiler.BodyGap {
+                                reason: "$label Frame.Store(consume: true) on borrowed reg",
+                            }
+                        }
+                        let is_dead = io.dead_uses.contains(val)
+                        if ol && !is_dead && !fl.needs_zero {
+                            fail compiler.BodyGap {
+                                reason: "$label Frame.Store(consume: true) lacks dead_uses",
+                            }
+                        }
+                        if mentions[val.to_u64()] > 1u8 {
+                            if epoch == std.u32.MAX {
+                                for k in 0..stamp.len() { stamp[k] = 0 }
+                                epoch = 1
+                            } else { epoch += 1 }
+                            verify_no_use_after_consume(
+                                f, own, cfg, bi, ii, val, is_dead, fl.needs_zero,
+                                mut stamp, epoch, label,
+                            )?
+                        }
+                    } else if ol && !fl.borrowed {
+                        fail compiler.BodyGap {
+                            reason: "$label Frame.Store(consume: false) on owning reg $val",
+                        }
+                    }
+                }
+                .RtStoreU64 { base, val, .. } => {
+                    if !(tls[val.to_u64()] is .None) && tls[base.to_u64()] is .None {
+                        fail compiler.BodyGap { reason: "$label stores TLS pointer to memory" }
+                    }
+                }
+                .StorePlace { place, src }
+                    if ps_slot == .Some(place.root) && place.projections.len() > 0 =>
+                {
+                    if !(tls[src.to_u64()] is .None) {
+                        fail compiler.BodyGap { reason: "$label stores TLS pointer into frame" }
+                    }
+                    if compiler.owns_buf_or_linear(m, f.reg_types[src.to_u64()], mut memo)
+                        && !(inst.ownership is .Some(.Fill | .Replace))
+                    {
+                        fail compiler.BodyGap {
+                            reason: "$label unsolved StorePlace on owning (*ps).f",
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn build_owned_field_indexes(plan: FramePlan) -> (Map<u64, u64>, Map<u64, u64>) {
+    let by_off = Map.new<u64, u64>()
+    let by_sfi = Map.new<u64, u64>()
+    for i in 0..plan.fields.len() {
+        let fld = plan.fields[i]
+        if !fld.borrowed && (fld.owns_buf || fld.linear) {
+            by_off.insert(fld.offset, i)
+            if !fld.is_shared { by_sfi.insert(fld.struct_field_idx.to_u64(), i) }
+        }
+    }
+    (by_off, by_sfi)
+}
+
+@inline
+priv fn lookup_owned_place_indexed(
+    by_sfi: Map<u64, u64>, ps: Option<u32>, place: compiler.BirPlace,
+) -> Option<u64> {
+    if ps != .Some(place.root) || place.projections.len() != 2 { return .None }
+    let .Field { field_idx, .. } = place.projections[1] else { return .None }
+    by_sfi.get_cloned(field_idx)
+}
+
+/// Symmetric, order-independent `FieldInit` join; returns `.None` on incompatible owning joins.
+priv fn merge_field_init(a: FieldInit, b: FieldInit, is_owning: bool) -> Option<FieldInit> {
+    if a == b { return .Some(a) }
+    if !is_owning { return .Some(.Uninit) }
+    match (a, b) {
+        (.Uninit, .Zeroed) | (.Zeroed, .Uninit) => .Some(.Uninit)
+        (.Zeroed, .InitOwned) | (.InitOwned, .Zeroed)
+        | (.Zeroed, .MaybeZeroed) | (.MaybeZeroed, .Zeroed)
+        | (.InitOwned, .MaybeZeroed) | (.MaybeZeroed, .InitOwned) => .Some(.MaybeZeroed)
+        _ => .None
+    }
+}
+
+@inline
+priv fn field_init_satisfies_resume(got: FieldInit, want: FieldInit) -> bool {
+    if got == want { return true }
+    match (got, want) {
+        (.Zeroed, .Uninit) | (.Uninit, .Zeroed) => true
+        (.InitOwned | .Zeroed, .MaybeZeroed) => true
+        _ => false
+    }
+}
+
+priv fn block_loads_frame_offset(
+    step: compiler.BirFunction, step_fp: [Option<u64>], bb: u32, off: u64, want_ty: Option<u32>,
+) -> bool {
+    if bb.to_u64() >= step.blocks.len() { return false }
+    for inst in step.blocks[bb.to_u64()].insts {
+        if inst.op is .Frame { step: .Load { dst, addr, .. } }
+            && step_fp[addr.to_u64()] == .Some(off)
+            && (want_ty is .None || want_ty == .Some(step.reg_types[dst.to_u64()]))
+        { return true }
+    }
+    false
+}
+
+/// Part 3b: `FieldInit` abstract interpretation on `step_uin`, every-path `park_k` save proofs,
+/// `start -> resume` and `step_park -> resume` consistency, and `ret_area` exact-type checks.
+priv fn verify_field_init_and_sites(
+    orig_m: compiler.BirModule, mut orig_memo: compiler.AbiMemo,
+    step_m: compiler.BirModule, step_memo: compiler.AbiMemo,
+    start: compiler.BirFunction, start_facts: UnitVerifyFacts, start_val: Map<u32, u32>,
+    step: compiler.BirFunction, step_own: compiler.FnOwnership, step_facts: UnitVerifyFacts,
+    step_val: Map<u32, u32>, live: SuspendLiveness, plan: FramePlan, cert: SplitCert,
+    loop_hdrs: Set<u32>, abort_bbs: [u32], park_owner: Map<u32, u32>,
+    partial_uninit: Map<u64, u64>, owned_by_off: Map<u64, u64>, owned_by_sfi: Map<u64, u64>,
+) fails { compiler.BodyGap } {
+    if !plan.needs_frame || cert.frame_struct_def is .None { return }
+    let step_fp = step_facts.fp_offs.view_of()
+    let cert_by_state = build_cert_site_index(cert)
+    for sc in cert.sites {
+        if sc.is_bounce || sc.is_tail_elided { continue }
+        let rb = sc.step_res_bb ?? fail compiler.BodyGap {
+            reason: "missing step_res_bb for site ${sc.state_id}",
+        }
+        match sc.ret_off {
+            .Some(roff) => {
+                let in_res = block_loads_frame_offset(
+                    step, step_fp, rb, roff, .Some(sc.callee_ret_ty),
+                )
+                let in_after = plan.recoverable_unwind && sc.step_after_bb is .Some(ab)
+                    && block_loads_frame_offset(step, step_fp, ab, roff, .Some(sc.callee_ret_ty))
+                if !in_res && !in_after {
+                    fail compiler.BodyGap {
+                        reason: "res_${sc.state_id} missing exact-type ret_area Frame.Load",
+                    }
+                }
+            }
+            .None => {
+                let rsa = compiler.type_size_align(orig_m, mut orig_memo, sc.callee_ret_ty)
+                let ol = compiler.owns_buf_or_linear(orig_m, sc.callee_ret_ty, mut orig_memo)
+                let discarded = for lst in live.sites {
+                    if lst.state_id == sc.state_id { break lst.ret_discarded }
+                } else { false }
+                if rsa.size > 0 && (ol || !discarded) {
+                    fail compiler.BodyGap { reason: "site ${sc.state_id} missing ret_slot" }
+                }
+            }
+        }
+        for r in sc.live_regs {
+            let .Some(fi) = plan.reg_field[r.to_u64()] else { continue }
+            let fld = plan.fields[fi.to_u64()]
+            if fld.size == 0 || fld.kind is .RegCell { continue }
+            let is_own = !fld.borrowed && (fld.owns_buf || fld.linear)
+            let loaded = block_loads_frame_offset(step, step_fp, rb, fld.offset, .None)
+                || (plan.recoverable_unwind && is_own && sc.step_after_bb is .Some(ab)
+                    && block_loads_frame_offset(step, step_fp, ab, fld.offset, .None))
+            if !loaded {
+                fail compiler.BodyGap { reason: "res_${sc.state_id} failed to restore live reg $r" }
+            }
+        }
+        if sc.start_park_bb is .Some(pk) {
+            verify_park_region_saves(
+                start, start_facts, start_val, plan, owned_by_off, sc, pk, true, "start",
+            )?
+        }
+        if sc.step_park_bb is .Some(pk) {
+            verify_park_region_saves(
+                step, step_facts, step_val, plan, owned_by_off, sc, pk, false, "step",
+            )?
+        }
+    }
+    let nb = step.blocks.len()
+    let nf = plan.fields.len()
+    let states: Vec<Option<Vec<FieldInit>>> = Vec.filled(nb, .None)
+    let work: Vec<u64> = []
+    if step.blocks[0].term is .Switch { cases, .. } {
+        for c in cases {
+            if c.case == 0 {
+                states[c.block.to_u64()] = .Some([fld.initial_state for fld in plan.fields])
+                work.push(c.block.to_u64())
+            }
+        }
+    }
+    for sc in cert.sites {
+        if sc.is_bounce || sc.is_tail_elided { continue }
+        if sc.field_init.len() != nf {
+            fail compiler.BodyGap { reason: "site ${sc.state_id} field_init length mismatch" }
+        }
+        let rb = sc.step_res_bb ?? fail compiler.BodyGap {
+            reason: "missing step_res_bb for site ${sc.state_id}",
+        }
+        states[rb.to_u64()] = .Some(sc.field_init.clone())
+        work.push(rb.to_u64())
+    }
+    let ps = cert.frame_ptr_slot
+    let succs: Vec<u32> = []
+    while work.len() > 0 {
+        let bi = work.pop() ?? break
+        if slice_contains_u32(abort_bbs, bi.to_u32()) { continue }
+        let .Some(cur0) = states[bi] else { continue }
+        let cur = cur0.clone()
+        let sl_cur = step_own.blocks[bi].entry.clone()
+        for ii in 0..step.blocks[bi].insts.len() {
+            let inst = step.blocks[bi].insts[ii]
+            match inst.op {
+                .Frame { step: .Store { addr, val, consume: true } } => {
+                    if step_fp[addr.to_u64()] is .Some(off)
+                        && owned_by_off.get_cloned(off) is .Some(fi)
+                    {
+                        if !(cur[fi] is .Uninit | .Zeroed) {
+                            fail compiler.BodyGap {
+                                reason: "Frame.Store(consume: true) overwrites live field $fi",
+                            }
+                        }
+                        let is_lin = if plan.fields[fi].kind is .RetArea {
+                            compiler.type_is_linear_in(
+                                step_m, step_memo, step.reg_types[val.to_u64()],
+                            )
+                        } else { plan.fields[fi].linear }
+                        cur[fi] = if is_lin { .InitLinear } else { .InitOwned }
+                    }
+                }
+                .Frame { step: .Load { addr, take: true, .. } } => {
+                    if step_fp[addr.to_u64()] is .Some(off)
+                        && owned_by_off.get_cloned(off) is .Some(fi)
+                    {
+                        let maybe_ok = plan.fields[fi].maybe_init && !plan.fields[fi].linear
+                            && cur[fi] is .Zeroed
+                        if !(cur[fi] is .InitOwned | .InitLinear | .MaybeZeroed) && !maybe_ok {
+                            fail compiler.BodyGap {
+                                reason: "Frame.Load(take: true) reads uninit/zeroed field $fi",
+                            }
+                        }
+                        cur[fi] = .Zeroed
+                    }
+                }
+                .StorePlace { place, .. } if inst.ownership is .Some(.Fill) => {
+                    if lookup_owned_place_indexed(owned_by_sfi, ps, place) is .Some(fi) {
+                        if !(cur[fi] is .Uninit | .Zeroed) {
+                            fail compiler.BodyGap {
+                                reason: "StorePlace Fill overwrites live owning field $fi",
+                            }
+                        }
+                        cur[fi] = if plan.fields[fi].linear { .InitLinear } else { .InitOwned }
+                    }
+                }
+                .BufDropFrom { place, .. } | .LoadPlace { place, .. }
+                    if inst.op is .BufDropFrom || inst.ownership is .Some(.Take) =>
+                {
+                    if lookup_owned_place_indexed(owned_by_sfi, ps, place) is .Some(fi) {
+                        cur[fi] = .Zeroed
+                    }
+                }
+                .Call { args, .. } | .CallFn { args, .. } | .CCall { args, .. }
+                | .MakeStackFn { captures: args, .. } => {
+                    for a in args {
+                        if a is .ByPlace { place, convention: .Move }
+                            && lookup_owned_place_indexed(owned_by_sfi, ps, place) is .Some(fi)
+                        { cur[fi] = if plan.fields[fi].maybe_init { .Zeroed } else { .Uninit } }
+                    }
+                }
+                .SwapPlaces { a, b: pb } => {
+                    let fa = lookup_owned_place_indexed(owned_by_sfi, ps, a)
+                    let fb = lookup_owned_place_indexed(owned_by_sfi, ps, pb)
+                    match (fa, fb) {
+                        (.Some(ia), .Some(ib)) => {
+                            let tmp = cur[ia]
+                            cur[ia] = cur[ib]
+                            cur[ib] = tmp
+                        }
+                        (.Some(ia), .None) => {
+                            cur[ia] = field_init_from_swap_peer(
+                                plan.fields[ia], pb, sl_cur.view_of(),
+                            )
+                        }
+                        (.None, .Some(ib)) => {
+                            cur[ib] = field_init_from_swap_peer(
+                                plan.fields[ib], a, sl_cur.view_of(),
+                            )
+                        }
+                        (.None, .None) => ()
+                    }
+                }
+                _ => ()
+            }
+            if partial_uninit.get_cloned((bi << 32) | ii) is .Some(fi) && fi < nf {
+                cur[fi] = if plan.fields[fi].maybe_init { .Zeroed } else { .Uninit }
+            }
+            for ch in step_own.blocks[bi].insts[ii].changes {
+                if ch.slot.to_u64() < sl_cur.len() { sl_cur[ch.slot.to_u64()] = ch.state }
+            }
+        }
+        let term = step.blocks[bi].term
+        if term is .Return {
+            for fi in 0..nf {
+                let fld = plan.fields[fi]
+                if !fld.borrowed && (fld.owns_buf || fld.linear)
+                    && cur[fi] is .InitOwned | .InitLinear | .MaybeZeroed
+                {
+                    fail compiler.BodyGap {
+                        reason: "step_uin exits with undropped owned/linear field $fi",
+                    }
+                }
+            }
+            continue
+        }
+        if term is .Suspend && park_owner.get_cloned(bi.to_u32()) is .Some(sid)
+            && cert_by_state.get_cloned(sid) is .Some(ci)
+            && !cert.sites[ci].is_tail_elided
+        {
+            let sc = cert.sites[ci]
+            for fi in 0..nf {
+                let fld = plan.fields[fi]
+                if fld.borrowed || (!fld.owns_buf && !fld.linear) || fld.size == 0 { continue }
+                let want = if fld.kind is .RetArea { FieldInit.Uninit } else { sc.field_init[fi] }
+                if !field_init_satisfies_resume(cur[fi], want) {
+                    fail compiler.BodyGap {
+                        reason: "step park_$sid field $fi FieldInit disagrees with resume",
+                    }
+                }
+            }
+            continue
+        }
+        succs.clear()
+        if loop_hdrs.contains(bi.to_u32()) && term is .Switch { cases, .. } {
+            for c in cases { if c.case == 0 { succs.push(c.block) } }
+        } else { compiler.term_push_succs(term, mut succs) }
+        for sid in succs {
+            let si = sid.to_u64()
+            if step.blocks[si].insts.len() == 0 && step.blocks[si].term is .Trap { continue }
+            match states[si] {
+                .None => {
+                    states[si] = .Some(cur.clone())
+                    work.push(si)
+                }
+                .Some(prev) => {
+                    let merged = prev.clone()
+                    let grew = false
+                    for fi in 0..nf {
+                        let fld = plan.fields[fi]
+                        let is_own = !fld.borrowed && (fld.owns_buf || fld.linear)
+                        let j = merge_field_init(merged[fi], cur[fi], is_own)
+                            ?? fail compiler.BodyGap {
+                                reason: "incompatible FieldInit join for field $fi at bb $si",
+                            }
+                        if j != merged[fi] {
+                            merged[fi] = j
+                            grew = true
+                        }
+                    }
+                    if grew {
+                        states[si] = .Some(merged)
+                        work.push(si)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn build_unit_verify_facts(
+    uin: compiler.UnitInput, m: compiler.BirModule, mut memo: compiler.AbiMemo,
+    cfg: CfgGraph, plan: StacklessPlan, self_addr_escape: [blood.link.EscapeKind], is_step: bool,
+) -> UnitVerifyFacts {
+    let fn_index = build_module_fn_index(m)
+    let rt = resolve_unit_rt_defs(uin, plan)
+    let (tls_a, _) = compute_unit_tls_analysis(
+        uin, m, mut memo, cfg, fn_index, plan, self_addr_escape,
+    )
+    let consts = collect_const_u64_regs(uin.function)
+    let defs = collect_def_sites(uin.function)
+    let fp_offs = compute_frame_ptr_offsets(
+        uin.function, consts.view_of(), tls_a.regs.view_of(), rt.frame_alloc, is_step,
+    )
+    UnitVerifyFacts { defs, consts, tls: tls_a.regs, fp_offs, fn_index, rt }
+}
+
+/// Canonical stackless verifier entry point: independently verifies all 7 parts of `SplitCert`.
+pub fn verify_split_unit(
+    orig: compiler.UnitInput, start: compiler.UnitInput, step: compiler.UnitInput,
+    plan: StacklessPlan, cert: SplitCert, opts: VerifySplitOptions = VerifySplitOptions {},
+) fails { compiler.BodyGap } {
+    if orig.function.signal_safe {
+        fail compiler.BodyGap { reason: "signal_safe function cannot be split as MayPark" }
+    }
+    if !start.may_park || !step.may_park {
+        fail compiler.BodyGap { reason: "start_uin and step_uin must set may_park = true" }
+    }
+    validate_clean_step_syms(step.self_sym)?
+    compiler.verify_unit_input(start)?
+    compiler.verify_unit_input(step)?
+    let helper_defs = verify_cap_drop_helpers(opts.helpers.view_of(), step, plan)?
+    if start.function.params.len() != orig.function.params.len()
+        || start.function.return_type != orig.function.return_type
+    { fail compiler.BodyGap { reason: "start_uin signature differs from orig" } }
+    for i in 0..orig.function.params.len() {
+        let op_ = orig.function.params[i]
+        let sp = start.function.params[i]
+        if op_.ty != sp.ty || op_.convention != sp.convention {
+            fail compiler.BodyGap { reason: "start_uin param $i differs from orig" }
+        }
+    }
+    if step.function.params.len() != 0
+        || !(step.types[step.function.return_type.to_u64()] is .Unit)
+    { fail compiler.BodyGap { reason: "step_uin must have signature () -> ()" } }
+
+    let (start_cfg, start_own) = verify_unit_ssa_and_cfg(start.function, "start_uin")?
+    let (step_cfg, step_own) = verify_unit_ssa_and_cfg(step.function, "step_uin")?
+
+    let orig_m = compiler.unit_input_module(orig, orig.function)
+    let orig_memo = compiler.abi_memo_at(orig_m, plan.ptr_width)
+    let orig_fn_index = build_module_fn_index(orig_m)
+    let ctx = build_unit_liveness_context(orig, orig_m, plan, opts.liveness)
+    let refs = ctx.refs.clone()
+    let mode: ParkMode = match opts.mode {
+        .Some(md) => md
+        .None => match ctx.self_id {
+            .Some(sid) if plan.mode_of(sid).may_park() => plan.mode_of(sid)
+            _ => .MayPark
+        }
+    }
+    let live = analyze_suspend_liveness_with_memo(
+        orig_m, mut orig_memo, orig.function, mode, plan, ctx,
+    )
+    enforce_split_liveness_guards(
+        orig_m, mut orig_memo, orig.function, refs.view_of(), plan, mut live,
+    )
+    let cap_plan = compute_extra_cap_plan(
+        orig_m, mut orig_memo, orig_fn_index, orig.function, live, refs.view_of(), plan,
+    )
+    let frame_plan = match opts.frame_plan {
+        .Some(fp) => fp.clone()
+        .None => {
+            let lopts = opts.layout.clone()
+            if lopts.recoverable_unwind is .None {
+                lopts.recoverable_unwind = .Some(plan.recoverable_unwind)
+            }
+            for es in cap_plan.extra_scope_slots { lopts.extra_scope_slots.push(es) }
+            let fp0 = build_frame_layout(
+                orig_m, mut orig_memo, orig.function, live, orig.self_sym.unit_name, lopts,
+            )?
+            if fp0.mode is .LazyFrame && fp0.needs_entry_shim && fp0.needs_frame {
+                for i in 0..live.sites.len() { live.sites[i].tail_elide_candidate = false }
+                build_frame_layout(
+                    orig_m, mut orig_memo, orig.function, live, orig.self_sym.unit_name, lopts,
+                )?
+            } else { fp0 }
+        }
+    }
+    let start_m = compiler.unit_input_module(start, start.function)
+    let start_memo = compiler.abi_memo_at(start_m, plan.ptr_width)
+    let step_m = compiler.unit_input_module(step, step.function)
+    let step_memo = compiler.abi_memo_at(step_m, plan.ptr_width)
+    verify_frame_struct_and_ptr(step, step_m, mut step_memo, step_own, frame_plan, cert)?
+
+    let self_ae = self_param_addr_escape(plan, ctx.self_id)
+    let start_facts = build_unit_verify_facts(
+        start, start_m, mut start_memo, start_cfg, plan, self_ae.view_of(), false,
+    )
+    let step_facts = build_unit_verify_facts(
+        step, step_m, mut step_memo, step_cfg, plan, [], true,
+    )
+    verify_frame_header_widths(
+        start_m, mut start_memo, start.function, start_cfg, start_facts, "start_uin",
+    )?
+    verify_frame_header_widths(
+        step_m, mut step_memo, step.function, step_cfg, step_facts, "step_uin",
+    )?
+    // Run Frame-op ownership / post-consume / TLS / unsolved-StorePlace before op-map checks so
+    // direct ownership and TLS violations report their specific diagnostic first.
+    verify_frame_ops_and_tls(
+        start_m, mut start_memo, start.function, start_own, start_cfg,
+        start_facts.tls.view_of(), .None, "start_uin",
+    )?
+    verify_frame_ops_and_tls(
+        step_m, mut step_memo, step.function, step_own, step_cfg,
+        step_facts.tls.view_of(), cert.frame_ptr_slot, "step_uin",
+    )?
+
+    let orig_cfg = build_cfg_graph(orig.function, .Some(live.reachable_blocks.clone()))
+    let orig_id_to_idx = Map.with_capacity<u32, u64>(orig.function.blocks.len())
+    for bi in 0..orig.function.blocks.len() {
+        orig_id_to_idx.insert(orig.function.blocks[bi].id, bi)
+    }
+    verify_tail_elision_rules(
+        orig_m, mut orig_memo, orig, start.function, orig_id_to_idx,
+        refs.view_of(), plan, frame_plan, cert, start_facts.rt.frame_alloc,
+    )?
+    verify_active_loan_lenders(orig.function, live, frame_plan, cert)?
+    let site_states = compute_site_slot_states(orig.function, live)
+    let (orig_flows, orig_treg) = compute_orig_fork_flow(
+        orig_m, orig_fn_index, orig.function, live,
+    )?
+    let fork_phases: Vec<ForkPhaseCert> = Vec.with_capacity(orig_flows.len())
+    let site_flow = Map.new<u32, ForkFlowState>()
+    for si in 0..orig_flows.len() {
+        let fl = orig_flows[si]
+        let wp: u8 = if (fl.phase_mask & 4u8) != 0 { 2u8 }
+            else if (fl.phase_mask & 2u8) != 0 { 1u8 } else { 0u8 }
+        fork_phases.push(ForkPhaseCert {
+            span: fl.span, worker_phase: wp, open_tickets: fl.tickets.len().to_u32(),
+        })
+        if !live.sites[si].is_pinned() {
+            // Both park_k and step_res_bb lie after the suspending Call itself, so advance across
+            // a suspending ForkRole.Sink call before seeding resume and checking park equality.
+            let post = fl.clone()
+            let st = live.sites[si]
+            let sop = orig.function.blocks[st.bb_idx.to_u64()].insts[st.inst_idx.to_u64()].op
+            advance_fork_flow_state(
+                orig_m, orig_fn_index, orig.function, orig.function.fork_role is .Worker,
+                orig_treg.view_of(), mut post, sop, "orig",
+            )?
+            site_flow.insert(st.state_id, post)
+        }
+    }
+    verify_cert_sites_match_liveness(
+        orig_m, orig_memo, orig.function, live, frame_plan,
+        site_states.view_of(), fork_phases.view_of(), cert,
+    )?
+
+    let step_reach: Option<StepReachability> = if cert.frame_struct_def is .Some {
+        .Some(compute_step_reachability(
+            orig_cfg, live, frame_plan, cert.is_eager || frame_plan.is_recursive_scc,
+        ))
+    } else { .None }
+    let (start_val, step_val) = build_value_index(
+        orig.function, start.function, step.function, start_facts, step_facts, frame_plan, cert,
+    )?
+    let corr = verify_op_correspondence(
+        orig_m, orig.function, orig_cfg, orig_id_to_idx, start, step,
+        start_facts, step_facts, start_val, step_val,
+        step_reach, live, frame_plan, cap_plan, cert,
+    )?
+    let ret_size = compiler.type_size_align(orig_m, mut orig_memo, orig.function.return_type).size
+    let has_res = Vec.filled(orig.function.blocks.len(), false)
+    for si in 0..live.sites.len() {
+        let st = live.sites[si]
+        if !st.is_pinned() && !frame_plan.sites[si].tail_elide_eligible {
+            has_res[st.bb_idx.to_u64()] = true
+        }
+    }
+    let nest = compute_loop_nest(orig_cfg, compute_dominators(orig_cfg), has_res.view_of())?
+    let (abort_bbs, _, loop_hdrs, tag_slot, park_owner) = verify_edge_correspondence(
+        orig.function, orig_cfg, orig_id_to_idx,
+        start.function, start_cfg, start_facts, step, step_cfg, step_facts,
+        start_val, step_val, corr.start_ops, corr.step_ops,
+        step_reach, nest, frame_plan, cert, ret_size,
+    )?
+    if tag_slot is .Some(ts) && corr.step_locals.contains(ts) {
+        fail compiler.BodyGap { reason: "mapped orig slot aliases resume_tag slot $ts" }
+    }
+    let (owned_by_off, owned_by_sfi) = build_owned_field_indexes(frame_plan)
+    let partial_uninit = collect_partial_uninit_ops(orig.function, frame_plan, corr.step_ops)
+    verify_field_init_and_sites(
+        orig_m, mut orig_memo, step_m, step_memo, start.function, start_facts, start_val,
+        step.function, step_own, step_facts, step_val, live, frame_plan, cert,
+        loop_hdrs, abort_bbs.view_of(), park_owner, partial_uninit, owned_by_off, owned_by_sfi,
+    )?
+    let traps_depth = frame_plan.is_recursive_scc && frame_plan.exceeds_pinned_depth
+    if !cert.is_eager {
+        verify_call_sites_and_captures(
+            start_m, mut start_memo, start_facts.fn_index, start.function, start_cfg, start_own,
+            orig.function, refs.view_of(), plan, orig_id_to_idx, corr.start_ops, live, cert,
+            self_ae.view_of(), false, traps_depth, "start_uin",
+        )?
+        verify_pinned_site_brackets(
+            start.function, start_facts, corr.start_ops, corr.start_gen,
+            live, false, traps_depth, "start_uin",
+        )?
+    }
+    if cert.frame_struct_def is .Some {
+        verify_call_sites_and_captures(
+            step_m, mut step_memo, step_facts.fn_index, step.function, step_cfg, step_own,
+            orig.function, refs.view_of(), plan, orig_id_to_idx, corr.step_ops, live, cert,
+            [], true, false, "step_uin",
+        )?
+        verify_pinned_site_brackets(
+            step.function, step_facts, corr.step_ops, corr.step_gen,
+            live, true, false, "step_uin",
+        )?
+    }
+    verify_exit_discipline(
+        step_m, mut step_memo, step.function, step_own, step.types.view_of(), step_facts,
+        orig.function, orig_m, mut orig_memo, live, frame_plan, cert,
+        ret_size, abort_bbs.view_of(), owned_by_off,
+    )?
+    if !cert.is_eager && !traps_depth {
+        verify_fork_protocol(
+            start_m, start_facts, orig.function, start.function, start_cfg, start_val,
+            frame_plan, cert, site_flow, orig_treg.view_of(),
+            false, Set.new<u32>(), [], "start_uin",
+        )?
+    }
+    if cert.frame_struct_def is .Some {
+        verify_fork_protocol(
+            step_m, step_facts, orig.function, step.function, step_cfg, step_val,
+            frame_plan, cert, site_flow, orig_treg.view_of(),
+            true, loop_hdrs, abort_bbs.view_of(), "step_uin",
+        )?
+    }
+    let start_locals = Set.new<u32>()
+    let n_sl = if cert.is_eager { orig.function.params.len() } else { orig.function.slots.len() }
+    for s in 0..n_sl { let _ = start_locals.insert(s.to_u32()) }
+    let start_calls = start_facts.rt.all.clone()
+    if cert.is_eager { let _ = start_calls.insert(step.function.def) }
+    verify_synthesized_ops(
+        start, start_cfg, start_facts, corr.start_gen, start_locals, Set.new<u32>(),
+        start_calls, .Some(step.function.def), helper_defs, false, "start_uin",
+    )?
+    verify_synthesized_ops(
+        step, step_cfg, step_facts, corr.step_gen, corr.step_locals, corr.step_spilled_locals,
+        step_facts.rt.all, .None, helper_defs, true, "step_uin",
+    )?
+}

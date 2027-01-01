@@ -471,6 +471,10 @@ priv fn emit_build_fn_shards(
     let skip = emit_skip_idx(prog.entry); let insts = emit_unit_insts(prog.units, workers); let fnames = emit_unit_file_names(prog.units, workers)
     let unit_by_id = prog.unit_by_id
     let units = prog.units; let n = units.len(); let n_refs = all_refs.len(); let i: u64 = 0
+    // Synthetic twins (`$$own`, `$$res`, `$$sync`) are appended after their bases. Resolve each
+    // twin's root source base once before moving `units` (and before the shard digest and source
+    // attachments), keeping target-dead bases via `unit_by_id` and chaining `h -> $$own -> $$res`.
+    let twin_sources = twin_source_bases(units, unit_by_id, skip)
     let fn_units = Map.with_capacity<blood.query.CloseNode, DirectFnUnit>(n); let written = Set.with_capacity<str>(n)
     for cu in move units {
         if i >= n_refs || i >= fnames.len() { break }
@@ -481,18 +485,13 @@ priv fn emit_build_fn_shards(
         if !written.insert_str_view(fname) { fail EmitFault.DuplicateUnit { name: fname } }
         let uid = cu.id; let before = fn_units.len()
         // `fnames[at]` is `emit_unit_file_name(uid)`, so a duplicate node names the unit without keeping a copy.
-        let elide_heap = flags.heap_budget_units.contains(uid) && !flags.alloc_cone.contains(uid)
-        // Move twins are appended after the originals. Resolve their source once,
-        // before the shard digest and both cold and partial source attachments. A base unit
-        // whose callers all moved to its twin can be pruned into `target_dead_units`, so look up
-        // `unit_by_id` (which keeps both live and target-dead units) and require an earlier,
-        // non-skipped index (`base_idx < at` and not `skip`).
-        let source_base: Option<blood.link.UnitId> = .None
-        if cu.unit.symbol is .Some(.Private { file, name, inst: .None }) &&
-            file == "$$own" && emit_parse_own_base(name) is .Some(base) &&
-            unit_by_id.get_cloned(base) is .Some(base_idx) &&
-            base_idx < at && !(skip is .Some(si) && si == base_idx) {
-            source_base = .Some(base)
+        let is_may_park = table.stackless is .Some(sp) && stackless_plan_may_park(sp, uid)
+        let elide_heap = !is_may_park
+            && flags.heap_budget_units.contains(uid) && !flags.alloc_cone.contains(uid)
+        let source_base: Option<blood.link.UnitId> = if twin_sources.len() == 0 {
+            .None
+        } else {
+            twin_sources.get_cloned(at)
         }
         let _ = fn_units.ensure(
             blood.query.CloseNode.Inst { memo: cu.content },
@@ -624,8 +623,21 @@ priv fn emit_prune_entry_nominals(mut prog: blood.query.ClosedBundle, cache: Map
 /// The plan carries `prog`'s real roots and reachable graph, so `emit_direct_plan_walks_all` can
 /// prove it covers every emitted unit and turn on shard-private `internal` linkage. Its `shards`
 /// are cut here by `emit_build_fn_shards`.
-pub fn emit_build_direct_input(move prog: blood.query.ClosedBundle, purpose: blood.drive_core.EmitPurpose, cc_path: str, cc: CcIdentity, objs_dir: str, emitter: compiler.UnitEmitterId, workers: u64, host_cache: Option<str>) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>) fails { EmitFault } {
-    emit_build_direct_input_labeled(move prog, purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, Map.new<blood.link.LayoutId, str>())?
+pub fn emit_build_direct_input(
+    move prog: blood.query.ClosedBundle,
+    purpose: blood.drive_core.EmitPurpose,
+    cc_path: str,
+    cc: CcIdentity,
+    objs_dir: str,
+    emitter: compiler.UnitEmitterId,
+    workers: u64,
+    host_cache: Option<str>,
+    stackless_backend: StacklessBackend = .Llvm,
+) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>) fails { EmitFault } {
+    emit_build_direct_input_labeled(
+        move prog, purpose, cc_path, cc, objs_dir, emitter, workers, host_cache,
+        Map.new<blood.link.LayoutId, str>(), stackless_backend,
+    )?
 }
 
 /// Rewrites every trusted `std.dbg` unit in `prog` to return its moved value without calling
@@ -760,29 +772,77 @@ priv fn emit_repack_final_units(
 }
 
 /// `emit_build_direct_input` with optional canonical nominal labels for `t_<Label>_<32hex>` glue.
-pub fn emit_build_direct_input_labeled(move prog: blood.query.ClosedBundle, purpose: blood.drive_core.EmitPurpose, cc_path: str, cc: CcIdentity, objs_dir: str, emitter: compiler.UnitEmitterId, workers: u64, host_cache: Option<str>, nominal_labels: Map<blood.link.LayoutId, str>) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>) fails { EmitFault } {
+pub fn emit_build_direct_input_labeled(
+    move prog: blood.query.ClosedBundle,
+    purpose: blood.drive_core.EmitPurpose,
+    cc_path: str,
+    cc: CcIdentity,
+    objs_dir: str,
+    emitter: compiler.UnitEmitterId,
+    workers: u64,
+    host_cache: Option<str>,
+    nominal_labels: Map<blood.link.LayoutId, str>,
+    stackless_backend: StacklessBackend = .Llvm,
+) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>) fails { EmitFault } {
     if purpose is .Release { emit_prepare_release_bundle(mut prog)? }
     let orig_n = prog.units.len()
-    emit_build_direct_input_prepared(move prog, orig_n, purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, nominal_labels)?
+    emit_build_direct_input_prepared(
+        move prog, orig_n, purpose, cc_path, cc, objs_dir, emitter, workers, host_cache,
+        nominal_labels, .None, stackless_backend,
+    )?
 }
 
 /// Uncached scan and direct-input build for a bundle whose `std.dbg` stripping and optional
 /// `$$own` move specialization (appending twins at `orig_n..`) have already run.
-priv fn emit_build_direct_input_prepared(move prog: blood.query.ClosedBundle, orig_n: u64, purpose: blood.drive_core.EmitPurpose, cc_path: str, cc: CcIdentity, objs_dir: str, emitter: compiler.UnitEmitterId, workers: u64, host_cache: Option<str>, nominal_labels: Map<blood.link.LayoutId, str>) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>) fails { EmitFault } {
+priv fn emit_build_direct_input_prepared(
+    move prog: blood.query.ClosedBundle,
+    orig_n: u64,
+    purpose: blood.drive_core.EmitPurpose,
+    cc_path: str,
+    cc: CcIdentity,
+    objs_dir: str,
+    emitter: compiler.UnitEmitterId,
+    workers: u64,
+    host_cache: Option<str>,
+    nominal_labels: Map<blood.link.LayoutId, str>,
+    stackless_cap_override: Option<u32> = .None,
+    stackless_backend: StacklessBackend = .Llvm,
+) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>) fails { EmitFault } {
     let target = compiler.target_from_triple(prog.target) ?? fail EmitFault.InvalidTarget { target: prog.target.clone() }
+    let cap_mask = stackless_cap_override
+        ?? stackless_cap_mask_for(stackless_backend, target, prog.rt_mode)
+    let (stackless, extra_dead): (Option<StacklessPlan>, Set<blood.link.UnitId>) =
+        if cap_mask != 0u32 && bundle_has_suspend_leaf(prog) {
+            let sl = emit_prepare_stackless_bundle(mut prog, cap_mask)?
+            let pruned = stackless_pruned_units(prog, sl)
+            let active: Option<StacklessPlan> = if sl.stackless_rt is .Some {
+                .Some(move sl)
+            } else {
+                .None
+            }
+            (active, pruned)
+        } else {
+            (.None, Set.new<blood.link.UnitId>())
+        }
     let const_by_hash = Map.with_capacity<blood.Hash, blood.link.UnitId>(prog.consts.len())
     for c in prog.consts { const_by_hash.insert(c.baked.def, c.id) }
     let cache = Map.new<blood.link.UnitId, ResolvedCallee>()
-    let (flags, leaf_cands, rel_hints) = emit_scan_flags(prog, const_by_hash, purpose is .Release, mut cache)?
+    let (flags, leaf_cands, rel_hints) = emit_scan_flags(
+        prog, const_by_hash, purpose is .Release, mut cache, extra_dead,
+    )?
     emit_resolve_and_stamp_twin_fail_owners(prog, orig_n, const_by_hash, mut cache)?
     let all_refs: Vec<Vec<Option<blood.link.DefRef>>> = Vec.with_capacity(prog.units.len())
     for cu in prog.units { all_refs.push(emit_unit_refs_with(cu.unit, prog, const_by_hash)) }
-    emit_finish_direct_input(move prog, const_by_hash, move all_refs, flags, leaf_cands, rel_hints, target, purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, nominal_labels, mut cache)?
+    emit_finish_direct_input(
+        move prog, const_by_hash, move all_refs, flags, leaf_cands, rel_hints, target,
+        purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, nominal_labels,
+        mut cache, move stackless,
+    )?
 }
 
 /// Resolve any uncached callees (including signature-backed and target-dead bases skipped by
-/// `emit_scan_flags`) before calling `emit_stamp_twin_fail_owners` when an appended `$$own` twin
-/// in `orig_n..` is fallible and still lacks a `fail_exit_owner`.
+/// `emit_scan_flags`) before stamping `fail_exit_owner` on appended synthetic twins (`$$own`,
+/// `$$res`, `$$sync`) in `orig_n..` that are fallible and still lack an owner.
 priv fn emit_resolve_and_stamp_twin_fail_owners(
     prog: blood.query.ClosedBundle,
     orig_n: u64,
@@ -841,6 +901,7 @@ priv fn emit_build_direct_input_scanned_labeled_for(
     allow_create_key: bool,
     omit_blames: bool,
     row_stamps: RowStampRetention = .Drop,
+    stackless_cap_override: Option<u32> = .None,
 ) -> (ShardPlan, DirectEmitInput, EmitScanStats) needs { std.os.Libc } fails { EmitFault } {
     let t0 = std.rt.monotonic_ns(); let target = compiler.target_from_triple(prog.target) ?? fail EmitFault.InvalidTarget { target: prog.target.clone() }
     let disk_cached = cached && objs_dir != ""
@@ -860,16 +921,24 @@ priv fn emit_build_direct_input_scanned_labeled_for(
     // This Release scan path specializes inside its scan; `prepare_std_archive_ir` also specializes
     // `.Release` archives before calling `emit_build_direct_input_prepared`. Dev projections and
     // selections call `emit_build_direct_input`, which never specializes.
-    let sc = if collect {
-        emit_scan_flags_specialized_with(
+    let cap_mask = stackless_cap_override ?? stackless_cap_mask_for(.Llvm, target, prog.rt_mode)
+    let (sc, stackless) = if cap_mask != 0u32 && bundle_has_suspend_leaf(prog) {
+        emit_scan_flags_stackless_with(
+            move loaded, mut prog, const_by_hash, collect, emitter, workers, mut cache,
+            disk_cached, objs_dir, path, cap_mask,
+        )?
+    } else if collect {
+        let res = emit_scan_flags_specialized_with(
             move loaded, mut prog, const_by_hash, emitter, workers, mut cache,
             disk_cached, objs_dir, path,
         )?
+        (res, Option<StacklessPlan>.None)
     } else {
-        emit_scan_flags_saved_with(
+        let res = emit_scan_flags_saved_with(
             move loaded, prog, const_by_hash, false, emitter, workers, mut cache,
             disk_cached, objs_dir, path,
         )?
+        (res, Option<StacklessPlan>.None)
     }
     let ScanOutcome { flags, leaves, hints, all_refs, hits, misses } = move sc
     emit_maybe_budget_audit(prog, all_refs, flags, collect, workers)
@@ -893,6 +962,7 @@ priv fn emit_build_direct_input_scanned_labeled_for(
         move prog, const_by_hash, move all_refs, flags, move leaves, move hints, target,
         purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, nominal_labels,
         true, false, move ce, move cs, want_save, mut cache, omit_blames, row_stamps,
+        move stackless,
     )?
     let need_save = se is Option.Some || ss is Option.Some
     if use_cache && need_save && !have_key && allow_create_key {
@@ -906,73 +976,31 @@ priv fn emit_build_direct_input_scanned_labeled_for(
     (plan, inp, stats)
 }
 
-priv fn emit_finish_direct_input(move prog: blood.query.ClosedBundle, const_by_hash: Map<blood.Hash, blood.link.UnitId>, move all_refs: Vec<Vec<Option<blood.link.DefRef>>>, flags: EmitFlags, leaf_cands: Vec<LeafCandSummary>, rel_hints: ReleaseShardHints, target: compiler.LlvmTarget, purpose: blood.drive_core.EmitPurpose, cc_path: str, cc: CcIdentity, objs_dir: str, emitter: compiler.UnitEmitterId, workers: u64, host_cache: Option<str>, nominal_labels: Map<blood.link.LayoutId, str>, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>) fails { EmitFault } {
-    let (plan, inp, shared_rt, fn_rows, _, _) = emit_finish_direct_input_with(move prog, const_by_hash, move all_refs, flags, leaf_cands.clone(), rel_hints.clone(), target, purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, nominal_labels, false, true, Option.None, Option.None, false, mut cache)?; (plan, inp, shared_rt, fn_rows)
-}
-
-/// Whether `units` carries any synthetic `$$own` move twin.
-priv fn emit_has_own_twin(units: Vec<blood.query.FinalUnit>) -> bool {
-    for cu in units {
-        if cu.unit.symbol is .Some(.Private { file, inst: .None, .. }) && file == "$$own" {
-            return true
-        }
-    }
-    false
-}
-
-/// The canonical base `UnitId` a `$own` move twin's name spells
-/// (`<s|c><64 hex of base>_<hex mask>`, `blood.Hash.hex` byte order), or `None` for any other
-/// shape.
-priv fn emit_parse_own_base(name: str) -> Option<blood.link.UnitId> {
-    let n = name.len()
-    // Tag (`s` or `c`), 64 hex digits, `_`, then a 1..16 digit mask with no leading zero: 67..82 B.
-    if n < 67 || n > 82 || name.byte(65) != '_' || name.byte(66) == '0' { return .None }
-    let tag = name.byte(0)
-    if tag != 's' && tag != 'c' { return .None }
-    for i in 66..n {
-        if !std.enc.is_lower_hex_byte(name.byte(i)) { return .None }
-    }
-    let h = blood.Hash.from_hex_at(name, 1) ?? return .None
-    if tag == 's' {
-        .Some(blood.link.unit_id_symbol(compiler.SymbolHash { a: h.a, b: h.b, c: h.c, d: h.d }))
-    } else {
-        .Some(blood.link.unit_id_content(h))
-    }
-}
-
-/// Graph rows for the `$own` move twins `emit_specialize_owned` minted: each copies its base unit's
-/// summary under the twin's own id, bucket and digest, with no ABI so emit reads the twin's
-/// `Move` parameters from its body. No twin, no allocation.
-priv fn emit_append_own_sink_nodes(
-    mut nodes: Vec<blood.query.ClosedNodeEntry>,
-    units: Vec<blood.query.FinalUnit>,
-    unit_by_id: Map<blood.link.UnitId, u64>,
-) {
-    if nodes.len() == 0 || !emit_has_own_twin(units) { return }
-    let by_id: Map<blood.link.UnitId, u64> = Map.with_capacity(nodes.len())
-    let seen_nodes: Set<blood.query.CloseNode> = Set.with_capacity(nodes.len())
-    for i in 0..nodes.len() {
-        let nid = nodes[i].summary.id
-        if !by_id.contains(nid) { by_id.insert(nid, i) }
-        let _ = seen_nodes.insert(nodes[i].node)
-    }
-    for cu in units {
-        let .Some(compiler.SymbolName.Private { file, name, inst: Option.None }) = cu.unit.symbol else { continue }
-        if file != "$$own" { continue }
-        let .Some(base) = emit_parse_own_base(name) else { continue }
-        let sym_hash = compiler.symbol_hash(compiler.private_symbol(file, name))
-        if !blood.link.sym_unit_id(sym_hash).eq(cu.content) { continue }
-        let .Some(base_idx) = unit_by_id.get_cloned(base) else { continue }
-        if base_idx >= units.len() { continue }
-        let .Some(base_ni) = by_id.get_cloned(units[base_idx].id) else { continue }
-        let node = blood.query.CloseNode.Inst { memo: cu.content }
-        if by_id.contains(cu.id) || seen_nodes.contains(node) { continue }
-        let idx = nodes.len()
-        let summary = blood.query.UnitSummary { id: cu.id, bucket: blood.query.unit_bucket(cu.id), unit_digest: cu.content_digest, abi: Option.None, ..nodes[base_ni].summary.clone() }
-        nodes.push(blood.query.ClosedNodeEntry { node, summary })
-        by_id.insert(cu.id, idx)
-        let _ = seen_nodes.insert(node)
-    }
+priv fn emit_finish_direct_input(
+    move prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    move all_refs: Vec<Vec<Option<blood.link.DefRef>>>,
+    flags: EmitFlags,
+    leaf_cands: Vec<LeafCandSummary>,
+    rel_hints: ReleaseShardHints,
+    target: compiler.LlvmTarget,
+    purpose: blood.drive_core.EmitPurpose,
+    cc_path: str,
+    cc: CcIdentity,
+    objs_dir: str,
+    emitter: compiler.UnitEmitterId,
+    workers: u64,
+    host_cache: Option<str>,
+    nominal_labels: Map<blood.link.LayoutId, str>,
+    mut cache: Map<blood.link.UnitId, ResolvedCallee>,
+    move stackless: Option<StacklessPlan> = .None,
+) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>) fails { EmitFault } {
+    let (plan, inp, shared_rt, fn_rows, _, _) = emit_finish_direct_input_with(
+        move prog, const_by_hash, move all_refs, flags, leaf_cands.clone(), rel_hints.clone(),
+        target, purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, nominal_labels,
+        false, true, Option.None, Option.None, false, mut cache, false, .Drop, move stackless,
+    )?
+    (plan, inp, shared_rt, fn_rows)
 }
 
 /// Release-only `$own` move specialization of a closed program (`blood.link.specialize_owned_units`,
@@ -1015,7 +1043,7 @@ priv fn emit_specialize_owned_with_roots(mut prog: blood.query.ClosedBundle, can
     let i = emit_repack_final_units(mut prog, kept, move links, touched.view_of())
     if i > orig_n && prog.graph_nodes.len() > 0 {
         let nodes = std.mem.take(mut prog.graph_nodes)
-        emit_append_own_sink_nodes(mut nodes, prog.units, prog.unit_by_id)
+        emit_append_twin_nodes(mut nodes, prog.units, prog.unit_by_id)
         prog.graph_nodes = move nodes
     }
     (touched, orig_n)
@@ -1036,12 +1064,15 @@ priv fn emit_is_release_lto(purpose: blood.drive_core.EmitPurpose, cc: CcIdentit
 /// non-`LinkOrigin.Plain` units (K2 specialized generics, impl/layer/service ops, and lifted
 /// closures carry `SymbolName.Public { qualified: "...#<hash>", inst: None }` with
 /// `LinkOrigin.Instance`/`Lifted` and cannot declare `@export`/`@c_fn`), `inst: Some`, synthetic
-/// `$$own` twins, and empty/stringless units before falling back to `blood.link.decode_unit_body`
+/// `$$own`/`$$res`/`$$sync` twins, and empty/stringless units before falling back to
+/// `blood.link.decode_unit_body`
 /// (without cloning `unit.types`) and propagating `EmitFault`.
 priv fn emit_collect_export_units(prog: blood.query.ClosedBundle) -> Vec<blood.link.UnitId> fails { EmitFault } {
     let out: Vec<blood.link.UnitId> = []
     let sig_n = prog.sigs.sig_count()
-    for cu in prog.units {
+    let twin_roots: Option<Map<u64, u64>> = .None
+    for ui in 0..prog.units.len() {
+        let cu = prog.units[ui]
         if !(cu.id is blood.link.UnitId.Symbol) { continue }
         if prog.def_rows.get_cloned(cu.content) is Option.Some(sr) && sr.to_u64() < sig_n {
             if prog.sigs.sig_view(sr.to_u64()).node is blood.SigNode.Fn { export_name: Option.Some(_), .. } {
@@ -1052,7 +1083,16 @@ priv fn emit_collect_export_units(prog: blood.query.ClosedBundle) -> Vec<blood.l
         if !(cu.unit.origin is blood.link.LinkOrigin.Plain) { continue }
         let may_export: bool = match cu.unit.symbol {
             Option.Some(compiler.SymbolName.Public { inst: Option.None, .. }) => true
-            Option.Some(compiler.SymbolName.Private { file, inst: Option.None, .. }) => file != "$$own"
+            Option.Some(compiler.SymbolName.Private { file, inst: Option.None, .. }) => {
+                if !is_twin_file(file) {
+                    true
+                } else {
+                    if twin_roots is .None {
+                        twin_roots = .Some(resolve_twin_roots(prog.units, prog.unit_by_id, .None))
+                    }
+                    !(twin_roots is .Some(roots) && roots.contains(ui))
+                }
+            }
             _ => false
         }
         if !may_export { continue }
@@ -1092,6 +1132,7 @@ priv fn emit_finish_direct_input_with(
     mut cache: Map<blood.link.UnitId, ResolvedCallee>,
     omit_blames: bool = false,
     row_stamps: RowStampRetention = .Drop,
+    move stackless: Option<StacklessPlan> = .None,
 ) -> (
     ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>,
     Option<CachedEntryUnit>, Option<CachedPlanStamps>,
@@ -1160,8 +1201,9 @@ priv fn emit_finish_direct_input_with(
     let table = emit_build_frozen_table(
         prog, move consts, const_by_hash, simd_isa, move target_attrs, emitter.clone(),
         move rt_bindings, move rt_callees, move rt_failures, move nominals, move nom_label_rows,
-        move labels, apple_objc, flags.step_impure, drain_cache, mut cache,
+        move labels, apple_objc, flags.step_impure, drain_cache, mut cache, move stackless,
     )?
+    leaf_cands = stackless_filter_leaf_cands(move leaf_cands, table.stackless)
     let const_units = Map.new<u8, Vec<EmittedUnit>>()
     if is_lib { const_units.insert(EMIT_LIBRARY_META_BUCKET, [entry_unit.clone()]) }
     let plan_roots = prog.roots(); let plan_target = prog.target.clone()

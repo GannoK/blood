@@ -1,0 +1,904 @@
+/// Slot storage descriptors, disjoint-lifetime bucket coloring, alignment-hole-filling frame
+/// placement, hoisted `MakeStackFn` capture-backing planning, canonical `FrameStruct` layout
+/// hashing, and shared CFG/type-reach/site-classification helpers.
+namespace blood.emit
+
+priv struct SlotSpec {
+    priv size: u64,
+    priv align: u64,
+    priv carrier: FrameCarrier,
+    priv borrowed: bool,
+    priv owns_buf: bool,
+    priv linear: bool,
+    priv holds_str: bool,
+    priv ephemeral: Option<EphemeralParamKind>,
+}
+
+priv fn check_valid_align(align: u64) -> u64 fails { compiler.BodyGap } {
+    let al = if align == 0 { 1u64 } else { align }
+    if al > FRAME_MAX_ALIGN || (al & (al - 1u64)) != 0u64 {
+        fail compiler.BodyGap { reason: "invalid FrameStruct field alignment $al" }
+    }
+    al
+}
+
+priv fn checked_type_layout(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, ty: u32,
+) -> compiler.TypeLayout fails { compiler.BodyGap } {
+    let .Some(sa) = compiler.type_layout(m, mut memo, ty) else {
+        fail compiler.BodyGap { reason: "missing type layout for BIR type $ty in FrameStruct" }
+    }
+    compiler.TypeLayout { size: sa.size, align: check_valid_align(sa.align)? }
+}
+
+priv fn typed_or_raw_carrier(
+    m: compiler.BirModule, memo: compiler.AbiMemo, ty: u32,
+) -> FrameCarrier {
+    // On B32, `@repr(C)` compacts transparent handles (`Ptr`/`MutPtr`/`CFn`) to 4 B, while
+    // `Frame.Store`/`Frame.Load` transfer the full 8 B Blood value; keep raw bytes so layout fits.
+    if compiler.compact_c_words(m, memo, .C { nopad: false }, ty) is .Some {
+        .RawBytes
+    } else { .Typed { ty } }
+}
+
+@inline
+priv fn borrowed_slot_spec(size: u64, align: u64, carrier: FrameCarrier) -> SlotSpec {
+    SlotSpec {
+        size, align, carrier, borrowed: true, owns_buf: false, linear: false,
+        holds_str: false, ephemeral: .None,
+    }
+}
+
+priv fn describe_slot_storage(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    live: SuspendLiveness, slot: u32,
+) -> SlotSpec fails { compiler.BodyGap } {
+    let su = slot.to_u64()
+    let sl = f.slots[su]
+    if live.param_of_slot[su] is .Some(pi) {
+        let info = live.params[pi.to_u64()]
+        if info.ephemeral is .Some(eph) {
+            return match eph {
+                .ByValStr => SlotSpec {
+                    size: 24u64, align: 8u64, carrier: .Typed { ty: sl.ty }, borrowed: true,
+                    owns_buf: false, linear: false, holds_str: true, ephemeral: .Some(eph),
+                }
+                .ByValPlain { size, align, .. } => SlotSpec {
+                    size, align: check_valid_align(align)?,
+                    carrier: typed_or_raw_carrier(m, memo, sl.ty), borrowed: true,
+                    owns_buf: false, linear: false,
+                    holds_str: compiler.holds_inline_str(m, sl.ty, mut memo),
+                    ephemeral: .Some(eph),
+                }
+                .AggregateByMovePtr { size, align } => {
+                    let sa = checked_type_layout(m, mut memo, sl.ty)?
+                    SlotSpec {
+                        size: std.num.max<u64>(sa.size, size),
+                        align: check_valid_align(std.num.max<u64>(sa.align, align))?,
+                        carrier: typed_or_raw_carrier(m, memo, sl.ty), borrowed: false,
+                        owns_buf: compiler.owns_buf_or_unknown(m, sl.ty, mut memo),
+                        linear: compiler.type_is_linear_in(m, memo, sl.ty),
+                        holds_str: compiler.holds_inline_str(m, sl.ty, mut memo),
+                        ephemeral: .Some(eph),
+                    }
+                }
+            }
+        }
+        if sl.kind is .ParamInout { return borrowed_slot_spec(8u64, 8u64, .U64Addr) }
+        if sl.kind is .ParamBorrow {
+            let pb = compiler.ptr_bytes(memo.ptr)
+            if info.is_ssa_slice { return borrowed_slot_spec(16u64, 8u64, .Typed { ty: sl.ty }) }
+            if info.is_ssa_view { return borrowed_slot_spec(pb, pb, .Typed { ty: sl.ty }) }
+            if info.is_stable_place_ptr {
+                let wide = sl.ty.to_u64() < m.types.len() && compiler.view_is_pair(m, sl.ty)
+                return if wide { borrowed_slot_spec(8u64, 8u64, .U64Addr) }
+                    else { borrowed_slot_spec(pb, pb, .ThinPtr) }
+            }
+            let sa = checked_type_layout(m, mut memo, sl.ty)?
+            return SlotSpec {
+                size: sa.size, align: sa.align, carrier: typed_or_raw_carrier(m, memo, sl.ty),
+                borrowed: true, owns_buf: false, linear: false,
+                holds_str: compiler.holds_inline_str(m, sl.ty, mut memo), ephemeral: .None,
+            }
+        }
+    }
+    let sa = checked_type_layout(m, mut memo, sl.ty)?
+    let borrowed = slot_is_borrowed(f, slot)
+    let raw_owns = compiler.owns_buf_or_unknown(m, sl.ty, mut memo)
+    let raw_lin = compiler.type_is_linear_in(m, memo, sl.ty)
+    SlotSpec {
+        size: sa.size, align: sa.align, carrier: typed_or_raw_carrier(m, memo, sl.ty),
+        borrowed, owns_buf: !borrowed && raw_owns, linear: !borrowed && raw_lin,
+        holds_str: raw_owns || compiler.holds_inline_str(m, sl.ty, mut memo), ephemeral: .None,
+    }
+}
+
+priv struct PendingItem {
+    priv name: str,
+    priv kind: FrameFieldKind,
+    priv carrier: FrameCarrier,
+    priv size: u64,
+    priv align: u64,
+    priv is_meta: bool = false,
+    priv pinned: bool = false,
+    priv colorable: bool = false,
+    priv borrowed: bool = true,
+    priv owns_buf: bool = false,
+    priv linear: bool = false,
+    priv maybe_init: bool = false,
+    priv copy_at_entry: bool = false,
+    priv drop_after_call: bool = false,
+    priv ephemeral: Option<EphemeralParamKind> = .None,
+    priv live_row: Option<u64> = .None,
+}
+
+priv struct PhysicalBucket {
+    priv name: str,
+    priv size: u64,
+    priv align: u64,
+    priv carrier: FrameCarrier,
+    priv is_meta: bool,
+    priv colorable: bool,
+    priv members: Vec<u64>,
+    priv mask_row: u64,
+}
+
+priv struct PlacedLayout {
+    priv struct_fields: Vec<FrameStructSlot>,
+    priv bucket_struct_idx: Vec<u32>,
+    priv bucket_offset: Vec<u64>,
+    priv raw_end: u64,
+    priv frame_size: u64,
+    priv frame_align: u64,
+    priv payload_align: u64,
+}
+
+priv struct CollectedItems {
+    priv items: Vec<PendingItem>, priv owned_count: u32, priv mask_words: u32,
+    priv ret_size: u64, priv ret_align: u64, priv ret_owns: bool,
+}
+
+priv fn peel_thin_view_ty(m: compiler.BirModule, ty: u32, want_depth: u64) -> u32 {
+    let cur = ty
+    while compiler.thin_depth(m, cur) > want_depth {
+        let cu = cur.to_u64()
+        if cu >= m.types.len() { break }
+        let .View { elem } = m.types[cu] else { break }
+        cur = elem
+    }
+    cur
+}
+
+priv fn capture_text_adapter_size(m: compiler.BirModule, held: u32, want_ty: u32) -> Option<u64> {
+    let hu = held.to_u64()
+    let wu = want_ty.to_u64()
+    if hu >= m.types.len() || wu >= m.types.len() { return .None }
+    if m.types[hu] is .Str && compiler.is_view_str(m, want_ty) { return .Some(16u64) }
+    if compiler.is_view_str(m, held) && m.types[wu] is .Str { return .Some(24u64) }
+    .None
+}
+
+priv fn push_capture_adapter(
+    mut items: Vec<PendingItem>, fi: u64, ci: u64, reg: Option<u32>,
+    size: u64, align: u64, carrier: FrameCarrier,
+) {
+    items.push(PendingItem {
+        name: "cap_ad_${fi}_${ci}",
+        kind: .StackFnCapVal {
+            stack_fn_idx: fi.to_u32(), cap_idx: ci.to_u32(), reg, is_adapter: true,
+        },
+        carrier, size, align, pinned: true,
+    })
+}
+
+priv fn push_capture_type_adapter(
+    m: compiler.BirModule, mut items: Vec<PendingItem>, fi: u64, ci: u64,
+    reg: Option<u32>, have_ty: u32, want_ty: Option<u32>, pb: u64, fallback_ptr: bool,
+) {
+    match want_ty {
+        .Some(wt) => {
+            let wd = compiler.thin_depth(m, wt)
+            if wd == compiler.thin_depth(m, have_ty) + 1 {
+                push_capture_adapter(mut items, fi, ci, reg, pb, pb, .ThinPtr)
+            } else {
+                let held = peel_thin_view_ty(m, have_ty, wd)
+                if capture_text_adapter_size(m, held, wt) is .Some(asz) {
+                    push_capture_adapter(mut items, fi, ci, reg, asz, 8u64, .RawBytes)
+                }
+            }
+        }
+        .None => {
+            if compiler.peels_to_view_str(m, have_ty) {
+                push_capture_adapter(mut items, fi, ci, reg, 24u64, 8u64, .RawBytes)
+            } else if have_ty.to_u64() < m.types.len() && m.types[have_ty.to_u64()] is .Str {
+                push_capture_adapter(mut items, fi, ci, reg, 16u64, 8u64, .RawBytes)
+            } else if fallback_ptr {
+                push_capture_adapter(mut items, fi, ci, reg, pb, pb, .ThinPtr)
+            }
+        }
+    }
+}
+
+/// Reserves stable `Pinned` frame backing for every non-owning (borrowed, plain scalar, or plain
+/// aggregate) `ByValue` capture of a hoisted `MakeStackFn`, plus adapter cells matching
+/// `compiler/llvm/calls/captures.blood` (`%ecpv_`, `%etv_`, `%etc_`, and `ByPlace` `SsaSlice` /
+/// thin-view-wrap `%ecap_`) so zero OS-stack capture scratch crosses `Suspend`.
+priv fn collect_closure_capture_items(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    fn_index: Map<u32, u64>, live: SuspendLiveness, fi: u64, sf: StackFnInfo,
+    mut items: Vec<PendingItem>,
+) fails { compiler.BodyGap } {
+    let bu = sf.bb_idx.to_u64()
+    let iu = sf.inst_idx.to_u64()
+    if bu >= f.blocks.len() || iu >= f.blocks[bu].insts.len() {
+        fail compiler.BodyGap { reason: "hoisted MakeStackFn index out of range" }
+    }
+    let .MakeStackFn { captures, .. } = f.blocks[bu].insts[iu].op else {
+        fail compiler.BodyGap { reason: "hoisted StackFnInfo does not reference MakeStackFn" }
+    }
+    let pb = compiler.ptr_bytes(memo.ptr)
+    let cidx = fn_index.get_cloned(sf.code)
+    let ncaps = captures.len()
+    let params_view = live.params.view_of()
+    let pos_view = live.param_of_slot.view_of()
+    for ci in 0..ncaps {
+        let want_ty: Option<u32> = match cidx {
+            .Some(idx) => {
+                let cf = m.functions[idx].function
+                if cf.params.len() >= ncaps {
+                    .Some(cf.params[cf.params.len() - ncaps + ci].ty)
+                } else { .None }
+            }
+            .None => .None
+        }
+        match captures[ci] {
+            .ByValue { reg, .. } => {
+                let ru = reg.to_u64()
+                if ru >= f.reg_types.len() {
+                    fail compiler.BodyGap { reason: "hoisted MakeStackFn capture reg out of range" }
+                }
+                let rt = f.reg_types[ru]
+                let borrowed = compiler.reg_is_borrowed(f, reg)
+                let is_owned = !borrowed && compiler.owns_buf_or_linear(m, rt, mut memo)
+                if !is_owned {
+                    let sa = checked_type_layout(m, mut memo, rt)?
+                    items.push(PendingItem {
+                        name: "cap_${fi}_${ci}",
+                        kind: .StackFnCapVal {
+                            stack_fn_idx: fi.to_u32(), cap_idx: ci.to_u32(),
+                            reg: .Some(reg), is_adapter: false,
+                        },
+                        carrier: typed_or_raw_carrier(m, memo, rt),
+                        size: sa.size, align: sa.align, pinned: true,
+                    })
+                }
+                push_capture_type_adapter(
+                    m, mut items, fi, ci, .Some(reg), rt, want_ty, pb, true,
+                )
+            }
+            .ByPlace { place, .. } => {
+                let cty = compiler.place_cell_ty(m, f, place, compiler.place_type(f, place))
+                if place.projections.len() == 0
+                    && slot_is_ssa_slice(params_view, pos_view, place.root)
+                {
+                    let as_str = match want_ty {
+                        .Some(wt) => wt.to_u64() < m.types.len() && m.types[wt.to_u64()] is .Str
+                        .None => compiler.peels_to_view_str(m, cty)
+                    }
+                    let asz = if as_str { 24u64 } else { 16u64 }
+                    push_capture_adapter(mut items, fi, ci, .None, asz, 8u64, .RawBytes)
+                    continue
+                }
+                push_capture_type_adapter(
+                    m, mut items, fi, ci, .None, cty, want_ty, pb, true,
+                )
+            }
+        }
+    }
+}
+
+priv fn fill_missing_layout_ref(
+    mut refs: Vec<Option<blood.link.DefRef>>, computed: Map<u32, compiler.LayoutHash>, def: u32,
+) {
+    let .Some(lh) = computed.get_cloned(def) else { return }
+    let du = def.to_u64()
+    if refs.len() <= du {
+        refs.reserve(du + 1u64 - refs.len())
+        while refs.len() <= du { refs.push(.None) }
+    }
+    if !(refs[du] is .Some(.Layout)) {
+        let h = blood.Hash { a: lh.a, b: lh.b, c: lh.c, d: lh.d }
+        refs[du] = .Some(.Layout { id: blood.link.layout_id_content(h) })
+    }
+}
+
+/// Packs `carrier` without module-local `types` or `def` indices, reusing [[hash_canonical_type]]
+/// against resolved `LayoutId` refs and lazily filling unresolved nominals via
+/// `compiler.compute_nominal_layouts` (plus `state_abi_hash_ty` if nesting exceeds the depth cap).
+priv fn pack_canonical_carrier(
+    m: compiler.BirModule, carrier: FrameCarrier,
+    mut refs: Vec<Option<blood.link.DefRef>>, mut filled_nom: bool, mut out: Vec<u8>,
+) {
+    match carrier {
+        .Typed { ty } => {
+            out.push(1u8)
+            let tu = ty.to_u64()
+            let ctag: u8 = if tu < m.types.len()
+                && m.types[tu] is .Closure { forwards_fails, .. }
+            { if forwards_fails { 2u8 } else { 1u8 } } else { 0u8 }
+            out.push(ctag)
+            let sig_memo = type_sig_memo_new()
+            if hash_canonical_type(m.types.view_of(), refs.view_of(), ty, 0u32, mut sig_memo)
+                is .Ok { hash, .. }
+            {
+                out.push(0xFEu8)
+                bind.Pack.pack(hash, mut out.items)
+                return
+            }
+            if !filled_nom {
+                filled_nom = true
+                let computed = compiler.compute_nominal_layouts(compiler.layout_env_from_module(m))
+                for s in m.structs { fill_missing_layout_ref(mut refs, computed, s.def) }
+                for e in m.enums { fill_missing_layout_ref(mut refs, computed, e.def) }
+                let retry_memo = type_sig_memo_new()
+                if hash_canonical_type(m.types.view_of(), refs.view_of(), ty, 0u32, mut retry_memo)
+                    is .Ok { hash, .. }
+                {
+                    out.push(0xFEu8)
+                    bind.Pack.pack(hash, mut out.items)
+                    return
+                }
+            }
+            if compiler.state_abi_hash_ty(compiler.layout_env_from_module(m), ty) is .Some(sh) {
+                out.push(0xFDu8)
+                bind.Pack.pack(sh, mut out.items)
+            } else { out.push(0u8) }
+        }
+        .U64Addr => out.push(2u8)
+        .ThinPtr => out.push(3u8)
+        .U64Array { len } => {
+            out.push(4u8)
+            bind.Pack.pack(len, mut out.items)
+        }
+        .RawBytes => out.push(5u8)
+    }
+}
+
+priv fn color_into_buckets(
+    items: [PendingItem], item_masks: BitTable, num_sites: u64, allow_color: bool,
+) -> (Vec<PhysicalBucket>, u32) {
+    let n = items.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        items[b].align.cmp(items[a].align)
+            .then(items[b].size.cmp(items[a].size))
+            .then(a.cmp(b))
+    })
+    let buckets: Vec<PhysicalBucket> = []
+    let colorable_buckets: Vec<u64> = []
+    let bucket_masks = bitset_new(n, num_sites)
+    let reuses: u32 = 0u32
+    for idx in order {
+        let it = items[idx]
+        let chosen: Option<u64> = .None
+        if allow_color && it.colorable && !it.is_meta && it.size > 0
+            && it.live_row is .Some(lr) && num_sites > 0
+        {
+            let best_waste: u64 = std.u64.MAX
+            for bi in colorable_buckets {
+                let bk = buckets[bi]
+                if bk.align < it.align { continue }
+                if bitset_intersects_from(bucket_masks, bk.mask_row, item_masks, lr) { continue }
+                let waste = if bk.size >= it.size { bk.size - it.size } else { it.size - bk.size }
+                if chosen is .None || waste < best_waste {
+                    chosen = .Some(bi)
+                    best_waste = waste
+                    if waste == 0u64 { break }
+                }
+            }
+        }
+        match chosen {
+            .Some(bi) => {
+                if it.size > buckets[bi].size { buckets[bi].size = it.size }
+                if it.align > buckets[bi].align { buckets[bi].align = it.align }
+                buckets[bi].carrier = .RawBytes
+                buckets[bi].members.push(idx)
+                if it.live_row is .Some(lr) {
+                    let mr = buckets[bi].mask_row
+                    let _ = bitset_union_from(mut bucket_masks, mr, item_masks, lr)
+                }
+                reuses += 1u32
+            }
+            .None => {
+                let mr = buckets.len()
+                if it.live_row is .Some(lr) {
+                    bitset_copy_from(mut bucket_masks, mr, item_masks, lr)
+                }
+                let can_color = it.colorable && !it.is_meta
+                if can_color { colorable_buckets.push(mr) }
+                buckets.push(PhysicalBucket {
+                    name: it.name.clone(), size: it.size, align: it.align, carrier: it.carrier,
+                    is_meta: it.is_meta, colorable: can_color, members: [idx], mask_row: mr,
+                })
+            }
+        }
+    }
+    (buckets, reuses)
+}
+
+priv fn push_placed_bucket(
+    mut struct_fields: Vec<FrameStructSlot>, mut bucket_struct_idx: Vec<u32>,
+    mut bucket_offset: Vec<u64>, mut max_align: u64,
+    bi: u64, bk: PhysicalBucket, at: u64, al: u64,
+) {
+    if al > max_align { max_align = al }
+    let sfi = struct_fields.len()
+    bucket_struct_idx[bi] = sfi.to_u32()
+    bucket_offset[bi] = at
+    let shared = bk.members.len() > 1
+    let name = if shared { "shared_$sfi" } else { bk.name.clone() }
+    struct_fields.push(FrameStructSlot {
+        name, offset: at, size: bk.size, align: al, carrier: bk.carrier, is_shared: shared,
+    })
+}
+
+priv fn place_buckets(
+    buckets: [PhysicalBucket], align_payload_64: bool, ptr_width: compiler.PtrWidth,
+) -> PlacedLayout fails { compiler.BodyGap } {
+    let nb = buckets.len()
+    let struct_fields: Vec<FrameStructSlot> = Vec.with_capacity(nb + 1)
+    let bucket_struct_idx = Vec.filled(nb, 0u32)
+    let bucket_offset = Vec.filled(nb, 0u64)
+    struct_fields.push(FrameStructSlot {
+        name: "hdr", offset: 0u64, size: STACKLESS_FRAME_HDR_BYTES, align: 8u64,
+        carrier: .U64Array { len: 4u32 }, is_shared: false,
+    })
+    let cursor: u64 = STACKLESS_FRAME_HDR_BYTES
+    let max_align: u64 = if align_payload_64 { FRAME_LARGE_ALIGN } else { FRAME_MIN_ALIGN }
+    let placed = Vec.filled(nb, false)
+    let meta_order: Vec<u64> = []
+    let pay_order: Vec<u64> = []
+    let eff_align: Vec<u64> = Vec.with_capacity(nb)
+    for bi in 0..nb {
+        let bk = buckets[bi]
+        let al = check_valid_align(bk.align)?
+        if bk.is_meta {
+            meta_order.push(bi)
+            eff_align.push(al)
+        } else {
+            let raise = align_payload_64 && bk.size >= FRAME_LARGE_ALIGN && al < FRAME_LARGE_ALIGN
+            pay_order.push(bi)
+            eff_align.push(if raise { FRAME_LARGE_ALIGN } else { al })
+        }
+    }
+    meta_order.sort_by(|a: u64, b: u64| -> Ordering {
+        buckets[a].members[0].cmp(buckets[b].members[0])
+    })
+    for bi in meta_order {
+        let al = eff_align[bi]
+        let at = compiler.align_up(cursor, al)
+            ?? fail compiler.BodyGap { reason: "FrameStruct metadata offset overflows u64" }
+        cursor = compiler.checked_add(at, buckets[bi].size)
+            ?? fail compiler.BodyGap { reason: "FrameStruct metadata size overflows u64" }
+        push_placed_bucket(
+            mut struct_fields, mut bucket_struct_idx, mut bucket_offset, mut max_align,
+            bi, buckets[bi], at, al,
+        )
+        placed[bi] = true
+    }
+    // Sort payload by `(eff_align desc, size desc, first_member asc)` and greedily fill alignment
+    // holes (keeps `hdr + u64 + [u8; 4096]` inside slab class 15 = 4160 B).
+    pay_order.sort_by(|a: u64, b: u64| -> Ordering {
+        eff_align[b].cmp(eff_align[a])
+            .then(buckets[b].size.cmp(buckets[a].size))
+            .then(buckets[a].members[0].cmp(buckets[b].members[0]))
+    })
+    for bi in pay_order {
+        if placed[bi] { continue }
+        let al = eff_align[bi]
+        let target_at = compiler.align_up(cursor, al)
+            ?? fail compiler.BodyGap { reason: "FrameStruct field alignment overflows u64" }
+        if target_at > cursor {
+            for gi in pay_order {
+                if placed[gi] || gi == bi { continue }
+                let gal = eff_align[gi]
+                let .Some(gat) = compiler.align_up(cursor, gal) else { continue }
+                let .Some(gend) = compiler.checked_add(gat, buckets[gi].size) else { continue }
+                if gend <= target_at {
+                    push_placed_bucket(
+                        mut struct_fields, mut bucket_struct_idx, mut bucket_offset, mut max_align,
+                        gi, buckets[gi], gat, gal,
+                    )
+                    cursor = gend
+                    placed[gi] = true
+                    if cursor == target_at { break }
+                }
+            }
+        }
+        let at = compiler.align_up(cursor, al)
+            ?? fail compiler.BodyGap { reason: "FrameStruct field offset overflows u64" }
+        cursor = compiler.checked_add(at, buckets[bi].size)
+            ?? fail compiler.BodyGap { reason: "FrameStruct size overflows u64" }
+        push_placed_bucket(
+            mut struct_fields, mut bucket_struct_idx, mut bucket_offset, mut max_align,
+            bi, buckets[bi], at, al,
+        )
+        placed[bi] = true
+    }
+    let frame_align = check_valid_align(max_align)?
+    let frame_size = compiler.align_up(cursor, frame_align)
+        ?? fail compiler.BodyGap { reason: "FrameStruct total size overflows u64" }
+    if !compiler.layout_fits_ptr(frame_size, frame_align, ptr_width) {
+        fail compiler.BodyGap { reason: "FrameStruct ($frame_size B) exceeds target layout limit" }
+    }
+    PlacedLayout {
+        struct_fields, bucket_struct_idx, bucket_offset, raw_end: cursor,
+        frame_size, frame_align, payload_align: frame_align,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TypePredicate {
+    /// Transitively contains a `ThreadPinned` nominal (trusting `plan.thread_pinned_layouts` for
+    /// `DefRef.Layout` nominals so `TaskPinned`'s direct `_pin` marker stays skipped).
+    ThreadPinned,
+    /// Transitively contains a `Closure` or `Fn` (matching `Portable`'s callable exclusion, since
+    /// BIR `MakeFn` may populate either with captures).
+    Callable,
+}
+
+/// Flat reverse-edge graph for cycle-safe `O(V_reach + E_reach)` type predicate evaluation.
+priv struct TypeReachGraph {
+    priv nt: u64,
+    priv visited: Vec<bool>,
+    priv work: Vec<u32>,
+    priv head: Vec<u32>,
+    priv to: Vec<u32>,
+    priv next: Vec<u32>,
+    priv flags: Vec<bool>,
+    priv true_q: Vec<u32>,
+}
+
+@inline
+priv fn TypeReachGraph.mark_true(mut g: TypeReachGraph, ty: u32) {
+    let tu = ty.to_u64()
+    if !g.flags[tu] {
+        g.flags[tu] = true
+        g.true_q.push(ty)
+    }
+}
+
+@inline
+priv fn TypeReachGraph.seed(mut g: TypeReachGraph, ty: u32) {
+    let tu = ty.to_u64()
+    if tu < g.nt && !g.visited[tu] {
+        g.visited[tu] = true
+        g.work.push(ty)
+    }
+}
+
+@inline
+priv fn TypeReachGraph.add_edge(mut g: TypeReachGraph, parent: u32, child: u32) {
+    let cu = child.to_u64()
+    if cu >= g.nt {
+        g.mark_true(parent)
+        return
+    }
+    let ei = g.to.len().to_u32()
+    g.to.push(parent)
+    g.next.push(g.head[cu])
+    g.head[cu] = ei
+    g.seed(child)
+}
+
+@inline
+priv fn def_is_known_thread_pinned(
+    refs: [Option<blood.link.DefRef>], plan: StacklessPlan, ctx: LivenessContext, def: u32,
+) -> Option<bool> {
+    if ctx.thread_pinned_defs.contains(def) { return .Some(true) }
+    let du = def.to_u64()
+    if du < refs.len() && refs[du] is .Some(.Layout { id }) {
+        return .Some(plan.thread_pinned_layouts.contains(id))
+    }
+    .None
+}
+
+/// Computes `pred` over all `m.types` reachable from `f.slots` and `f.reg_types` in one
+/// non-recursive forward-BFS + reverse-BFS pass (no cache resets on recursive synthetic types;
+/// missing nominal rows fail closed to `true`).
+priv fn compute_type_predicate(
+    m: compiler.BirModule, memo: compiler.AbiMemo, f: compiler.BirFunction,
+    refs: [Option<blood.link.DefRef>], plan: StacklessPlan, ctx: LivenessContext,
+    pred: TypePredicate,
+) -> Vec<bool> {
+    let nt = m.types.len()
+    if nt == 0 { return [] }
+    let none_edge = std.u32.MAX
+    let g = TypeReachGraph {
+        nt, visited: Vec.filled(nt, false), work: [], head: Vec.filled(nt, none_edge),
+        to: [], next: [], flags: Vec.filled(nt, false), true_q: [],
+    }
+    for sl in f.slots { g.seed(sl.ty) }
+    for ty in f.reg_types { g.seed(ty) }
+    let wi: u64 = 0
+    while wi < g.work.len() {
+        let ty = g.work[wi]
+        wi += 1
+        match m.types[ty.to_u64()] {
+            .Unit | .Bool | .Scalar | .Simd | .Str => ()
+            .Fn | .Closure => if pred is .Callable { g.mark_true(ty) }
+            .Slice { elem } | .View { elem } | .Mut { elem } | .Buf { elem }
+            | .Array { elem, .. } | .RuntimeCell { elem, .. } => g.add_edge(ty, elem)
+            .Tuple { items } => for it in items { g.add_edge(ty, it) }
+            .Struct { def } => {
+                if pred is .ThreadPinned
+                    && def_is_known_thread_pinned(refs, plan, ctx, def) is .Some(hit)
+                {
+                    if hit { g.mark_true(ty) }
+                } else if compiler.memo_struct_row(memo, def) is .Some(ri)
+                    && ri.to_u64() < m.structs.len()
+                {
+                    for fld in m.structs[ri.to_u64()].fields { g.add_edge(ty, fld.ty) }
+                } else { g.mark_true(ty) }
+            }
+            .Enum { def } => {
+                if pred is .ThreadPinned
+                    && def_is_known_thread_pinned(refs, plan, ctx, def) is .Some(hit)
+                {
+                    if hit { g.mark_true(ty) }
+                } else if compiler.memo_enum_row(memo, def) is .Some(ri)
+                    && ri.to_u64() < m.enums.len()
+                {
+                    let ed = m.enums[ri.to_u64()]
+                    if pred is .ThreadPinned {
+                        for gd in ed.group {
+                            if def_is_known_thread_pinned(refs, plan, ctx, gd) is .Some(gh) && gh {
+                                g.mark_true(ty)
+                            }
+                        }
+                    }
+                    for v in ed.variants {
+                        for fld in v.fields { g.add_edge(ty, fld.ty) }
+                    }
+                } else { g.mark_true(ty) }
+            }
+        }
+    }
+    let qi: u64 = 0
+    while qi < g.true_q.len() {
+        let ei = g.head[g.true_q[qi].to_u64()]
+        qi += 1
+        while ei != none_edge {
+            let eu = ei.to_u64()
+            let parent = g.to[eu]
+            g.mark_true(parent)
+            ei = g.next[eu]
+        }
+    }
+    g.flags
+}
+
+@inline
+priv fn type_flag_at(flags: [bool], ty: u32) -> bool {
+    let tu = ty.to_u64()
+    tu >= flags.len() || flags[tu]
+}
+
+priv struct CfgGraph {
+    priv nb: u64,
+    priv succs: Vec<Vec<u64>>,
+    priv preds: Vec<Vec<u64>>,
+    priv reachable: Vec<bool>,
+}
+
+priv fn build_cfg_graph(f: compiler.BirFunction, live: Option<Vec<bool>>) -> CfgGraph {
+    let nb = f.blocks.len()
+    let id_to_idx = Map.with_capacity<u32, u64>(nb)
+    for bi in 0..nb { id_to_idx.insert(f.blocks[bi].id, bi) }
+    let succs: Vec<Vec<u64>> = Vec.with_capacity(nb)
+    let preds: Vec<Vec<u64>> = Vec.filled(nb, [])
+    let raw: Vec<u32> = []
+    for bi in 0..nb {
+        let row: Vec<u64> = []
+        if is_block_target_live(live, bi) {
+            raw.clear()
+            compiler.term_push_succs(f.blocks[bi].term, mut raw)
+            for sid in raw {
+                if id_to_idx.get_cloned(sid) is .Some(si)
+                    && is_block_target_live(live, si) && !row.contains(si)
+                {
+                    row.push(si)
+                    preds[si].push(bi)
+                }
+            }
+        }
+        succs.push(move row)
+    }
+    let reachable = Vec.filled(nb, false)
+    if nb > 0 && is_block_target_live(live, 0) {
+        let queue: Vec<u64> = [0u64]
+        reachable[0] = true
+        let head: u64 = 0
+        while head < queue.len() {
+            let bi = queue[head]
+            head += 1
+            for si in succs[bi] {
+                if !reachable[si] {
+                    reachable[si] = true
+                    queue.push(si)
+                }
+            }
+        }
+    }
+    CfgGraph { nb, succs, preds, reachable }
+}
+
+priv fn build_module_fn_index(m: compiler.BirModule) -> Map<u32, u64> {
+    let out = Map.with_capacity<u32, u64>(m.functions.len())
+    for i in 0..m.functions.len() {
+        let d = m.functions[i].def
+        if !out.contains(d) { out.insert(d, i) }
+    }
+    out
+}
+
+priv fn derive_module_refs(m: compiler.BirModule) -> Vec<Option<blood.link.DefRef>> {
+    let out: Vec<Option<blood.link.DefRef>> = Vec.with_capacity(m.refs.len())
+    for r in m.refs {
+        let mapped: Option<blood.link.DefRef> = match r {
+            .Callee { sym } => .Some(.Unit { id: blood.link.unit_id_symbol(sym) })
+            .Layout { id } => {
+                let h = blood.Hash { a: id.a, b: id.b, c: id.c, d: id.d }
+                .Some(.Layout { id: blood.link.layout_id_content(h) })
+            }
+            .Lineage { lin } => .Some(.Quote { lin })
+            .Closure => .None
+        }
+        out.push(mapped)
+    }
+    out
+}
+
+@inline
+priv fn min_opt_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (.None, x) | (x, .None) => x
+        (.Some(x), .Some(y)) => .Some(if x <= y { x } else { y })
+    }
+}
+
+@inline
+priv fn reg_may_hold_callable(f: compiler.BirFunction, callable_tys: [bool], reg: u32) -> bool {
+    let ru = reg.to_u64()
+    ru < f.reg_types.len() && type_flag_at(callable_tys, f.reg_types[ru])
+}
+
+/// True when `set` is non-empty and any wired target of `callee` is in `set` or fails to resolve
+/// (fail-closed, matching `joined_callee_param_escape`).
+priv fn callee_in_unit_set(
+    f: compiler.BirFunction, refs: [Option<blood.link.DefRef>],
+    callee: u32, set: Set<blood.link.UnitId>, mut wired: Vec<u32>,
+) -> bool {
+    if set.len() == 0 { return false }
+    collect_wired_targets(build_wired_index(f), callee, mut wired)
+    for tref in wired {
+        let .Some(cid) = resolve_ref_unit_id(refs, tref) else { return true }
+        if set.contains(cid) { return true }
+    }
+    false
+}
+
+/// True when `root_idx` is reachable from any register, slot, call argument, callee, or escaped
+/// set active at a suspend site.
+priv fn site_has_provenance_root(
+    ps: ProvenanceState, f: compiler.BirFunction, types: [compiler.BirTypeNode],
+    raw_regs: [u32], live_slots: [u32], args: [compiler.BirCallArg], callee_reg: Option<u32>,
+    cur_esc: BitTable, root_idx: u64, mut scratch: BitTable,
+) -> bool {
+    if bitset_get(cur_esc, 0, root_idx) { return true }
+    for r in raw_regs {
+        if bitset_get(ps.reg_prov, r.to_u64(), root_idx) { return true }
+    }
+    for s in live_slots {
+        if bitset_get(ps.slot_prov, s.to_u64(), root_idx) { return true }
+    }
+    for a in args {
+        provenance_load_arg(ps, f, types, a, true, true, mut scratch)
+        if bitset_get(scratch, 0, root_idx) { return true }
+    }
+    callee_reg is .Some(cr) && cr.to_u64() < f.reg_types.len()
+        && bitset_get(ps.reg_prov, cr.to_u64(), root_idx)
+}
+
+@inline
+priv fn any_reg_flagged(regs: [u32], flags: [bool]) -> bool {
+    for r in regs { if r.to_u64() < flags.len() && flags[r.to_u64()] { return true } }
+    false
+}
+
+/// True when `reg` has a zero-field `Struct` type backed by a `DefRef.Layout` and not explicitly
+/// forced via `ctx.thread_pinned_defs` (the shape of a bare `std.Pinned` marker field).
+@inline
+priv fn reg_is_empty_layout_struct(
+    m: compiler.BirModule, memo: compiler.AbiMemo, f: compiler.BirFunction,
+    refs: [Option<blood.link.DefRef>], ctx: LivenessContext, reg: u32,
+) -> bool {
+    let ru = reg.to_u64()
+    if ru >= f.reg_types.len() { return false }
+    let tu = f.reg_types[ru].to_u64()
+    if tu >= m.types.len() { return false }
+    let .Struct { def } = m.types[tu] else { return false }
+    if ctx.thread_pinned_defs.contains(def) { return false }
+    let du = def.to_u64()
+    if du >= refs.len() || !(refs[du] is .Some(.Layout)) { return false }
+    compiler.memo_struct_row(memo, def) is .Some(ri)
+        && ri.to_u64() < m.structs.len()
+        && m.structs[ri.to_u64()].fields.len() == 0
+}
+
+/// True when `MakeStruct { struct_hash, fields }` must inherit `ThreadPinned` taint from a field
+/// register. When `struct_hash` is a `DefRef.Layout` excluded from `plan.thread_pinned_layouts`
+/// (e.g. a `TaskPinned` container such as `ChanParkNode` or `ScopeFrame`),
+/// `nominal_thread_pinned_set` has already cleared all static fields except a direct zero-field
+/// `std.Pinned` marker, so skip zero-field non-callable `DefRef.Layout` marker fields while still
+/// propagating tainted callables and any non-empty or `ctx.thread_pinned_defs`-marked field.
+priv fn make_struct_inherits_thread_pinned(
+    m: compiler.BirModule, memo: compiler.AbiMemo, f: compiler.BirFunction,
+    refs: [Option<blood.link.DefRef>], plan: StacklessPlan, ctx: LivenessContext,
+    cview: [bool], reg_tp: [bool], struct_hash: u32, fields: [u32],
+) -> bool {
+    let known_unpinned = def_is_known_thread_pinned(refs, plan, ctx, struct_hash) is .Some(hit)
+        && !hit
+    for r in fields {
+        let ru = r.to_u64()
+        if ru >= reg_tp.len() || !reg_tp[ru] { continue }
+        if !known_unpinned || reg_may_hold_callable(f, cview, r) { return true }
+        if !reg_is_empty_layout_struct(m, memo, f, refs, ctx, r) { return true }
+    }
+    false
+}
+
+/// True when a `needs_drop` slot `s` holds no owned value while the suspend call at `(bi, ii)`
+/// runs: `SlotState.Uninit` entering the call or via the site's own `counted` `changes`, or
+/// (defensive fallback for unverified BIR, since `vb_req_call_arg` rejects `ByPlace Move`) a
+/// whole-slot `ByPlace Move` argument of the suspend site's own call.
+priv fn slot_uninit_at_site(
+    s: u32, counted_state: [compiler.SlotState], counted: Option<compiler.FnOwnership>,
+    bi: u64, ii: u64, args: [compiler.BirCallArg],
+) -> bool {
+    let su = s.to_u64()
+    if su < counted_state.len() && counted_state[su] is .Uninit { return true }
+    let is_uninit = false
+    if counted is .Some(own) && bi < own.blocks.len() && ii < own.blocks[bi].insts.len() {
+        for ch in own.blocks[bi].insts[ii].changes {
+            if ch.slot == s { is_uninit = ch.state is .Uninit }
+        }
+    }
+    if is_uninit { return true }
+    args.any(|a| match a {
+        .ByPlace { place, convention: .Move } =>
+            place.root == s && place.projections.len() == 0
+        _ => false
+    })
+}
+
+/// Subset of finalized `live_slots` with `needs_drop` that hold no owned value while the suspend
+/// call runs (not may-init or [[slot_uninit_at_site]]).
+priv fn collect_uninit_live_slots(
+    live_slots: [u32], needs_drop: [bool], counted_state: [compiler.SlotState],
+    counted: Option<compiler.FnOwnership>, bi: u64, ii: u64,
+    cur_init: BitTable, args: [compiler.BirCallArg],
+) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for s in live_slots {
+        let su = s.to_u64()
+        if su >= needs_drop.len() || !needs_drop[su] { continue }
+        if !bitset_get(cur_init, 0, su)
+            || slot_uninit_at_site(s, counted_state, counted, bi, ii, args)
+        {
+            out.push(s)
+        }
+    }
+    out
+}

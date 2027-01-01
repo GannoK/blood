@@ -222,7 +222,7 @@ priv fn op_is_operand_barrier(op: BirOp) -> bool {
         | BirOp.RtFree { .. } | BirOp.RtFreeGuarded { .. } | BirOp.RtAtomicStoreU64 { .. } | BirOp.RtAtomicAddI64 { .. }
         | BirOp.RtStateSet { .. } | BirOp.AtomicStore { .. } | BirOp.AtomicRmw { .. }
         | BirOp.AtomicCmpXchg { .. } | BirOp.CellLoad { .. } | BirOp.CellStore { .. } | .VolatileLoad | .VolatileStore | BirOp.Park { .. } | BirOp.SwapPlaces { .. }
-        | .Fork
+        | .Fork | .Frame
         | BirOp.BufIntoStr { .. } | BirOp.VolatileZero { .. } | BirOp.CryptoSha256Blocks { .. } | BirOp.CryptoAesCtrXor { .. } | BirOp.CryptoGhashBlocks { .. } | BirOp.CryptoSha512Blocks { .. } | BirOp.CryptoSha1Blocks { .. } => true,
     }
 }
@@ -538,6 +538,182 @@ pub fn owns_buf_or_unknown(m: BirModule, ty: u32, mut memo: AbiMemo) -> bool {
     !(value_reaches_status(m, ty, mut memo, false) is ValueReach.No)
 }
 
+/// Whether `ty` is or contains by value a `linear` struct or enum (fail-closed when a type index
+/// or nominal row is missing from `m`). Stops at borrowed/indirect handles (`View`, `Mut`, `Slice`,
+/// `Fn`, `Closure`).
+pub fn type_is_linear_in(m: BirModule, abi: AbiMemo, ty: u32) -> bool {
+    let seen: Vec<u32> = Vec.new()
+    let spill = SpillU32Set {}
+    type_is_linear_walk(m, abi, ty, mut seen, mut spill)
+}
+
+priv fn type_is_linear_walk(
+    m: BirModule, abi: AbiMemo, ty: u32, mut seen: Vec<u32>, mut spill: SpillU32Set,
+) -> bool {
+    if ty.to_u64() >= m.types.len() { return true }
+    if spill_u32_has(seen, mut spill, ty) { return false }
+    spill_u32_push(mut seen, mut spill, ty)
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Buf { elem } => type_is_linear_walk(m, abi, elem, mut seen, mut spill)
+        BirTypeNode.Array { elem, len } =>
+            len > 0 && type_is_linear_walk(m, abi, elem, mut seen, mut spill)
+        BirTypeNode.Tuple { items } => {
+            for idx in 0..items.len() {
+                if type_is_linear_walk(m, abi, items[idx], mut seen, mut spill) { return true }
+            }
+            false
+        }
+        BirTypeNode.Struct { def } => {
+            let Option.Some(row) = memo_struct_row(abi, def) else { return true }
+            let s = m.structs[row.to_u64()]
+            if s.linear { return true }
+            if s.repr is BirRepr.Union { return false }
+            for fi in 0..s.fields.len() {
+                if type_is_linear_walk(m, abi, s.fields[fi].ty, mut seen, mut spill) { return true }
+            }
+            false
+        }
+        BirTypeNode.Enum { def } => {
+            let Option.Some(row) = memo_enum_row(abi, def) else { return true }
+            let e = m.enums[row.to_u64()]
+            if e.linear { return true }
+            for vi in 0..e.variants.len() {
+                for fi in 0..e.variants[vi].fields.len() {
+                    let fty = e.variants[vi].fields[fi].ty
+                    if type_is_linear_walk(m, abi, fty, mut seen, mut spill) { return true }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Fail-closed check for whether `ty` owns a buffer/cell or contains a `linear` value.
+pub fn owns_buf_or_linear(m: BirModule, ty: u32, mut memo: AbiMemo) -> bool {
+    owns_buf_or_unknown(m, ty, mut memo) || type_is_linear_in(m, memo, ty)
+}
+
+/// Whether `reg` is an in-bounds register of `f` typed `u64` (required for `BirFrameOp` addresses).
+pub fn frame_reg_is_u64(m: BirModule, f: BirFunction, reg: u32) -> bool {
+    let ru = reg.to_u64()
+    if ru >= f.reg_types.len() { return false }
+    let tu = f.reg_types[ru].to_u64()
+    tu < m.types.len() && m.types[tu] is BirTypeNode.Scalar { scalar: BirScalar.U64 }
+}
+
+/// Outcome of validating an owning or `linear` `Frame.Store(consume: true)` source register.
+@derive(Copy, Eq)
+pub enum FrameConsumeCheck { Ok, MissingDeadOrZero, LaterSemanticUse }
+
+/// Reachable post-store use of a consumed `Frame.Store` source register before redefinition.
+@derive(Copy, Eq)
+pub enum FrameRegUse { None, CleanupOnly, Semantic }
+
+priv fn frame_inst_defines_reg(inst: BirInst, reg: u32) -> bool {
+    let (d0, d1) = op_defs(inst.op)
+    if d0 is .Some(r) && r == reg { return true }
+    if d1 is .Some(r) && r == reg { return true }
+    if own_def_reg(inst.ownership) is .Some(r) && r == reg { return true }
+    inst.ownership is .Some(.BeginEdit { dst, .. }) && dst == reg
+}
+
+priv fn frame_inst_reg_use(
+    inst: BirInst, reg: u32, mut reads: Vec<u32>,
+) -> FrameRegUse {
+    // `ContractEnd` + `DropValue(Consume)` is cleanup-only and safely drops a zeroed cell.
+    if is_consume_drop_value(inst, reg) { return .CleanupOnly }
+    reads.clear()
+    op_push_reads(inst.op, mut reads)
+    if has_index(reads, reg) { return .Semantic }
+    if inst.ownership is .Some(row) {
+        reads.clear()
+        BirIds.push_reads(row, mut reads)
+        if has_index(reads, reg) { return .Semantic }
+    }
+    .None
+}
+
+/// Classifies reachable uses of `reg` after `(start_bi, start_ii)` before redefinition.
+/// `dead_on_entry` (on successor entries, including loop back-edges), `dead_uses`,
+/// `single_use_dead`, non-redefining `unused_def`, and `ContractEnd` + `DropValue(Consume)`
+/// report `.CleanupOnly`; any other read reports `.Semantic`. Fails closed (`.Semantic`) on
+/// invalid indices, mismatched ownership tables, or non-dense block IDs.
+pub fn frame_reg_use_after(
+    f: BirFunction, own: FnOwnership, start_bi: u64, start_ii: u64, reg: u32,
+) -> FrameRegUse {
+    let nb = f.blocks.len()
+    if start_bi >= nb || own.blocks.len() != nb { return .Semantic }
+    if start_ii >= f.blocks[start_bi].insts.len() { return .Semantic }
+    if own.blocks[start_bi].insts.len() != f.blocks[start_bi].insts.len() { return .Semantic }
+    let seen_cleanup = own.blocks[start_bi].insts[start_ii].unused_def is .Some(r) && r == reg
+    let reads: Vec<u32> = Vec.new()
+    let succs: Vec<u32> = Vec.new()
+    let visited: Vec<bool> = Vec.filled(nb, false)
+    let work: Vec<(u64, u64)> = [(start_bi, start_ii + 1)]
+    while work.len() > 0 {
+        let (bi, from_ii) = work.pop() ?? break
+        let blk = f.blocks[bi]
+        let own_blk = own.blocks[bi]
+        if blk.id.to_u64() != bi || own_blk.insts.len() != blk.insts.len() { return .Semantic }
+        if from_ii == 0 && has_index(own_blk.dead_on_entry, reg) { seen_cleanup = true }
+        let killed = for ii in from_ii..blk.insts.len() {
+            let inst = blk.insts[ii]
+            let info = own_blk.insts[ii]
+            match frame_inst_reg_use(inst, reg, mut reads) {
+                .Semantic => return .Semantic
+                .CleanupOnly => seen_cleanup = true
+                .None => ()
+            }
+            if has_index(info.dead_uses, reg) || has_index(info.single_use_dead, reg) {
+                seen_cleanup = true
+            }
+            if frame_inst_defines_reg(inst, reg) { break true }
+            if info.unused_def is .Some(r) && r == reg { seen_cleanup = true }
+        } else {
+            false
+        }
+        if killed { continue }
+        reads.clear()
+        BirIds.push_reads(blk.term, mut reads)
+        if has_index(reads, reg) { return .Semantic }
+        succs.clear()
+        term_push_succs(blk.term, mut succs)
+        for target in succs {
+            let idx = target.to_u64()
+            if idx >= nb || f.blocks[idx].id != target { return .Semantic }
+            if !visited[idx] {
+                visited[idx] = true
+                work.push((idx, 0))
+            }
+        }
+    }
+    if seen_cleanup { .CleanupOnly } else { .None }
+}
+
+/// Validates an owning or `linear` `Frame.Store(consume: true)` of non-borrowed `val` at
+/// `(bi, ii)`. Rejects any reachable semantic read, and permits reachable cleanup-only uses only
+/// when `needs_zero && !is_dead` so both LLVM and native ASM zero the moved register.
+pub fn check_frame_store_consume(
+    f: BirFunction, own: FnOwnership, bi: u64, ii: u64, val: u32,
+) -> FrameConsumeCheck {
+    let vu = val.to_u64()
+    if vu >= own.regs.len() || bi >= own.blocks.len() || ii >= own.blocks[bi].insts.len() {
+        return .MissingDeadOrZero
+    }
+    let is_dead = has_index(own.blocks[bi].insts[ii].dead_uses, val)
+    let needs_zero = own.regs[vu].needs_zero
+    if !is_dead && !needs_zero {
+        return .MissingDeadOrZero
+    }
+    match frame_reg_use_after(f, own, bi, ii, val) {
+        .None => .Ok
+        // LLVM zeroes only when `needs_zero`; native ASM zeroes only when `needs_zero && !is_dead`.
+        .CleanupOnly => if needs_zero && !is_dead { .Ok } else { .LaterSemanticUse }
+        .Semantic => .LaterSemanticUse
+    }
+}
+
 /// Whether `inst` is a storage-death marker with nothing to free: a `DropSlot` of a plain
 /// (`Ordinary`) slot whose type is known to own no buffer (failing closed when a nominal or type
 /// row is missing), paired with a whole-slot `Drop` row with no flag or reuse (`DropKind.ScopeEnd`
@@ -556,6 +732,12 @@ pub fn ownership_row_storage_end(m: BirModule, mut memo: AbiMemo, f: BirFunction
 
 pub fn holds_inline_str(m: BirModule, ty: u32, mut memo: AbiMemo) -> bool {
     value_reaches_status(m, ty, mut memo, true) is ValueReach.Yes
+}
+
+/// Like [[holds_inline_str]], but fails closed to `true` when a type or nominal row is missing
+/// (`ValueReach.Unknown`).
+pub fn holds_inline_str_or_unknown(m: BirModule, ty: u32, mut memo: AbiMemo) -> bool {
+    !(value_reaches_status(m, ty, mut memo, true) is ValueReach.No)
 }
 
 @inline priv fn value_answer(memo: AbiMemo, ty: u32, inline_only: bool) -> Option<bool> {

@@ -1,0 +1,119 @@
+/// Lexical `TLS_PIN_DEPTH` boundary, leading-alloca charge, and Darwin EH cleanup helpers shared by
+/// framed `@export` / `@c_fn` wrappers in `compiler/llvm/unit/export.blood`.
+namespace compiler
+
+/// Reserved stackless carrier-thread C entrypoints, matched by `c_name` (reserved for the runtime
+/// in `compiler/ir/export_name.blood` and enforced at resolution, matching
+/// [[bare_runtime_export_hook]]; this helper does not independently verify unit identity). Exempt
+/// from the `@export`/`@c_fn` `TLS_PIN_DEPTH` lexical pin in every `RtMode` so pool workers start
+/// with `TLS_PIN_DEPTH == 0` on both POSIX (`pool_thread_entry`) and Windows
+/// (`pool_worker_main_win`).
+priv fn export_is_carrier_entry(c_name: str) -> bool {
+    c_name == "blood_rt_pool_entry" || c_name == "blood_rt_pool_entry_win"
+}
+
+/// Appends the framed-wrapper lexical `TLS_PIN_DEPTH` entry save/increment onto `insts`.
+priv fn push_export_pin_enter(mut insts: Vec<str>, mode: RtMode, target: LlvmTarget) {
+    let pin_in = tls_pin_enter_insts(mode, target, "exp", .VolatileSlot("%pin_save"))
+    for i in move pin_in { insts.push(move i) }
+}
+
+/// Appends the framed-wrapper lexical `TLS_PIN_DEPTH` low-32-bit restore onto `insts`.
+priv fn push_export_pin_restore(mut insts: Vec<str>, mode: RtMode, target: LlvmTarget, pfx: str) {
+    let pin_r = tls_pin_restore_slot_insts(mode, target, pfx, "%pin_save")
+    for i in move pin_r { insts.push(move i) }
+}
+
+/// Append the head of [[export_cont_restore_blocks]] to `entry` and push the entry plus its
+/// `cs_rs_st_<pfx>` and `cs_rs_done_<pfx>` blocks onto `blocks`.
+priv fn push_cont_restore_blocks(
+    mut blocks: Vec<(str, Vec<str>)>, mode: RtMode, target: LlvmTarget, pfx: str,
+    move entry: Vec<str>, entry_lbl: str, move done_insts: Vec<str>,
+) {
+    let (head, st_insts) = export_cont_restore_blocks(mode, target, pfx, "%cs_save")
+    for i in move head { entry.push(i) }
+    blocks.push((entry_lbl.clone(), entry))
+    blocks.push(("cs_rs_st_$pfx", st_insts))
+    blocks.push(("cs_rs_done_$pfx", done_insts))
+}
+
+/// Leading entry-alloca descriptor for [[charge_export_leading_allocas]].
+@derive(Copy)
+priv struct ExportLeadingSpec {
+    priv rt_mode: RtMode
+    priv eh: ExportEh
+    priv firewall: bool
+    priv pin_tls: bool
+}
+
+/// Charges `export_framed_wrapper`'s leading entry allocas (emitted before `t.allocas`) in exact
+/// emission order so frame-size alignment checks match the generated entry block.
+priv fn charge_export_leading_allocas(
+    mut t: Tramp, target: LlvmTarget, pal: u64, spec: ExportLeadingSpec,
+) fails { BodyGap } {
+    fn_frame_charge(mut t.frame_bytes, mut t.frame_align, EXPORT_FRAME_WORDS * 8, 8, "trampoline")?
+    if (spec.eh is ExportEh.Frame) && !spec.firewall {
+        fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 5 * pal, 8, "trampoline")?
+    }
+    let is_host_or_shared = spec.rt_mode is RtMode.HostExport || spec.rt_mode is RtMode.Shared
+    let mask_node = !spec.firewall && is_host_or_shared && !target_is_wasm(target)
+    if mask_node {
+        fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 4 * pal, pal, "trampoline")?
+    }
+    if spec.eh is ExportEh.MaskOnly {
+        fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 8, 8, "trampoline")?
+    }
+    fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 8, 8, "trampoline")?
+    if spec.pin_tls {
+        fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 8, 8, "trampoline")?
+    }
+    if mask_node {
+        fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 4 * pal + 8, 8, "trampoline")?
+    }
+}
+
+/// Emits the Darwin `eh_cleanup` landing pad for a framed `@export` / `@c_fn` wrapper.
+/// Both the ObjC and libobjc-free `HostExport` personalities install this pad on phase-2 unwind
+/// after running `@__blood_export_unwind_frame`, so the low-32-bit `TLS_PIN_DEPTH` restore always
+/// executes before `resume`.
+priv fn push_export_eh_cleanup(
+    mut blocks: Vec<(str, Vec<str>)>, target: LlvmTarget, spec: ExportFrameSpec,
+) {
+    if spec.eh is ExportEh.None { return }
+    let resume_inst = "resume { ptr, i32 } %eh_lp"
+    if spec.firewall {
+        // `@__blood_export_unwind_frame` ran with `@__blood_export_jmp = null` so a nested trap
+        // during teardown cannot `_longjmp` to the enclosing wrapper; restore it here before
+        // `resume` (matching `trap_exit`).
+        let re_insts = embed_unwind_restore_insts(spec.rt_mode, target, "e")
+        let eh_cleanup: Vec<str> = [
+            "%eh_lp = landingpad { ptr, i32 } cleanup",
+            "%jp_ep = ${rt_tls_addr_call(spec.rt_mode, target, "@__blood_export_jmp")}",
+            "%jp_eb = load volatile ptr, ptr %jp_save, align 8",
+            "store ptr %jp_eb, ptr %jp_ep, align 8",
+        ]
+        for i in move re_insts { eh_cleanup.push(move i) }
+        if spec.pin_tls { push_export_pin_restore(mut eh_cleanup, spec.rt_mode, target, "e") }
+        push_cont_restore_blocks(
+            mut blocks, spec.rt_mode, target, "e", move eh_cleanup, "eh_cleanup", [resume_inst],
+        )
+    } else if spec.eh is ExportEh.MaskOnly {
+        let re_insts = embed_unwind_restore_insts(spec.rt_mode, target, "e")
+        let eh_cleanup: Vec<str> = ["%eh_lp = landingpad { ptr, i32 } cleanup"]
+        for i in move re_insts { eh_cleanup.push(move i) }
+        if spec.pin_tls { push_export_pin_restore(mut eh_cleanup, spec.rt_mode, target, "e") }
+        push_cont_restore_blocks(
+            mut blocks, spec.rt_mode, target, "e", move eh_cleanup, "eh_cleanup", [resume_inst],
+        )
+    } else {
+        // Keep a zero-instruction side-effect barrier so SimplifyCFG cannot fold the cleanup pad
+        // away into a plain call; `@__blood_export_personality` already ran the frame teardown.
+        let eh_cleanup: Vec<str> = [
+            "%eh_lp = landingpad { ptr, i32 } cleanup",
+            "call void asm sideeffect \"\", \"\"() nounwind",
+        ]
+        if spec.pin_tls { push_export_pin_restore(mut eh_cleanup, spec.rt_mode, target, "e") }
+        eh_cleanup.push(resume_inst)
+        blocks.push(("eh_cleanup", eh_cleanup))
+    }
+}

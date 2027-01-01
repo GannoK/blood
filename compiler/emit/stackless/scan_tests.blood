@@ -1,0 +1,1124 @@
+/// Unit and bundle-level tests for Phase 1 stackless scanning (`ParkScan`), interprocedural
+/// `ParamEscape`, `CallbackFlow`, `ForkRole.Sink` separation, safe-by-default HOF 2-cloning,
+/// recursive-`MayPark` SCCs, pinned runtime hook dispatchers, tiny suspending leaf-wrapper
+/// fusion, `stackless_compiler_cap` rewriting, and `CachedUnitScan` v27 round-tripping.
+namespace blood.emit
+
+priv fn sample_blood_hash(seed: u64) -> blood.Hash {
+    blood.Hash { a: seed, b: seed ^ 0x1111_2222u64, c: seed ^ 0x3333_4444u64, d: 0x5555_6666u64 }
+}
+
+priv fn public_unit_id(name: str) -> blood.link.UnitId {
+    blood.link.unit_id_name(compiler.public_symbol(name))
+}
+
+priv fn make_bir_inst(move op: compiler.BirOp) -> compiler.BirInst {
+    compiler.BirInst { ownership: .None, origin: .None, op, body_start: 0, body_len: 0 }
+}
+
+priv fn make_owned_bir_inst(
+    move op: compiler.BirOp,
+    move ownership: compiler.OwnershipOp,
+) -> compiler.BirInst {
+    compiler.BirInst {
+        ownership: .Some(ownership), origin: .None, op, body_start: 0, body_len: 0,
+    }
+}
+
+priv fn make_slot_load_inst(dst: u32, slot: u32) -> compiler.BirInst {
+    let pl = compiler.BirPlace { root: slot, projections: [] }
+    make_owned_bir_inst(
+        .LoadPlace { dst, place: pl.clone() },
+        .Copy { dst, access: .Root { at: pl } },
+    )
+}
+
+priv fn make_slot_store_inst(slot: u32, src: u32) -> compiler.BirInst {
+    make_bir_inst(.StorePlace { place: compiler.BirPlace { root: slot, projections: [] }, src })
+}
+
+priv fn make_bir_block(
+    id: u32,
+    move insts: Vec<compiler.BirInst>,
+    move term: compiler.BirTerminator,
+) -> compiler.BirBlock {
+    compiler.BirBlock { id, label: "b$id", insts, term, loop_origin: .None }
+}
+
+priv fn make_bir_slot(id: u32, ty: u32, kind: compiler.BirSlotKind) -> compiler.BirSlot {
+    compiler.BirSlot { id, name: "", ty, kind }
+}
+
+priv fn make_bir_param(
+    slot: u32,
+    ty: u32,
+    convention: compiler.ParamConvention,
+) -> compiler.BirParam {
+    compiler.BirParam { name: "", slot, ty, convention }
+}
+
+/// Builds a `BirFunction` with plain `FnOwnership` and matching exact `BirFrames`.
+priv fn make_plain_bir_fn(
+    def: u32,
+    move params: Vec<compiler.BirParam>,
+    return_type: u32,
+    move slots: Vec<compiler.BirSlot>,
+    move reg_types: Vec<u32>,
+    move blocks: Vec<compiler.BirBlock>,
+) -> (compiler.BirFunction, compiler.BirFrames) {
+    let ns = slots.len()
+    let nr = reg_types.len()
+    let plain = compiler.RcFlags { borrowed: false, needs_zero: false }
+    let own_blocks: Vec<compiler.BlockOwnership> = Vec.with_capacity(blocks.len())
+    let fr_blocks: Vec<compiler.BirBlockEffects> = Vec.with_capacity(blocks.len())
+    let empty_fx = compiler.BirInstEffects { before: [], after: [] }
+    for blk in blocks {
+        let ni = blk.insts.len()
+        let entry: Vec<compiler.SlotState> = Vec.filled(ns, compiler.SlotState.Init)
+        let ios: Vec<compiler.InstOwnership> = Vec.filled(ni, qo_empty_io())
+        own_blocks.push(compiler.BlockOwnership { dead_on_entry: [], entry, insts: ios })
+        let res: Option<compiler.BirValueUse> = match blk.term {
+            .Return { value, .. } => .Some(.Inspect { reg: value })
+            _ => .None
+        }
+        let ec = term_edge_count(blk.term)
+        fr_blocks.push(compiler.BirBlockEffects {
+            insts: Vec.filled(ni, empty_fx.clone()),
+            result: res,
+            edges: Vec.filled(ec, []),
+        })
+    }
+    let counted = compiler.FnOwnership {
+        regs: Vec.filled(nr, plain),
+        slots: Vec.filled(ns, plain),
+        blocks: own_blocks,
+    }
+    let f = compiler.BirFunction {
+        counted: .Some(counted),
+        def,
+        always_inline: false,
+        budget: .None,
+        overflow: .None,
+        params,
+        return_type,
+        slots,
+        reg_types,
+        blocks,
+        uses_arena: false,
+        fails: .None,
+        wired: [],
+        needs: [],
+        call_caps: [],
+    }
+    let fr = compiler.BirFrames {
+        slots: Vec.filled(ns, compiler.BirSlotOwn.Ordinary),
+        regs: Vec.filled(nr, compiler.BirRegOwn.Plain),
+        loans: 0,
+        flags: [],
+        pairs: 0,
+        tokens: 0,
+        blocks: fr_blocks,
+    }
+    (f, fr)
+}
+
+/// Builds a minimal `() -> ()` function that returns `Unit`.
+priv fn make_noop_bir_fn() -> (compiler.BirFunction, compiler.BirFrames) {
+    make_plain_bir_fn(
+        0, [], 0, [], [0],
+        [make_bir_block(
+            0, [make_bir_inst(.Const { dst: 0, value: .Unit })],
+            .Return { value: 0, origin: .None },
+        )],
+    )
+}
+
+/// Builds a `() -> ()` function that directly calls ref `1` (`() -> ()`).
+priv fn make_call_first_ref_fn() -> (compiler.BirFunction, compiler.BirFrames) {
+    make_plain_bir_fn(
+        0, [], 0, [], [0],
+        [make_bir_block(
+            0,
+            [make_bir_inst(.Call { dst: 0, callee: 1, args: [] })],
+            .Return { value: 0, origin: .None },
+        )],
+    )
+}
+
+/// Encodes `(f, fr)` into a `FinalUnit` with canonical `SymbolName.Public` and `sym_unit_id`.
+priv fn make_stackless_final_unit(
+    name: str,
+    move types: Vec<compiler.BirTypeNode>,
+    move ref_hashes: Vec<blood.Hash>,
+    f: compiler.BirFunction,
+    fr: compiler.BirFrames,
+) -> blood.query.FinalUnit fails { std.Malformed } {
+    let sym = compiler.public_symbol(name)
+    let sh = compiler.symbol_hash(sym)
+    let content = blood.link.sym_unit_id(sh)
+    let uid = blood.link.unit_id_symbol(sh)
+    let urefs: Vec<blood.UnitRef> = Vec.with_capacity(ref_hashes.len())
+    let rrefs: Vec<Option<blood.Hash>> = Vec.with_capacity(ref_hashes.len())
+    for i in 0..ref_hashes.len() {
+        if i == f.def.to_u64() {
+            urefs.push(.Here)
+            rrefs.push(.Some(content))
+        } else {
+            urefs.push(.Member { index: i.to_u32(), type_args: [], evidence: [] })
+            rrefs.push(.Some(ref_hashes[i]))
+        }
+    }
+    let strings: Vec<str> = []
+    let index = blood.link.string_index(strings)
+    let body = blood.link.write_exact_indexed(f, fr, mut strings, mut index)?
+    let hash = compute_solved_unit_hash(strings, types, urefs, body, [], .None, 0)
+        ?? fail std.Malformed { at: 99 }
+    let unit = blood.Unit { hash, strings, types, refs: urefs, body, type_args: [] }
+    let lu = blood.link.LinkUnit {
+        id: content, unit, refs: rrefs, symbol: .Some(sym), origin: .Plain,
+    }
+    let digest = blood.query.raw_unit_content_digest(lu.unit)
+    blood.query.FinalUnit { id: uid, content, content_digest: digest, unit: lu }
+}
+
+priv fn public_symbol_content(name: str) -> blood.Hash {
+    blood.link.sym_unit_id(compiler.symbol_hash(compiler.public_symbol(name)))
+}
+
+priv fn make_stackless_bundle(
+    target: str,
+    entry_unit: u64,
+    move units: Vec<blood.query.FinalUnit>,
+) -> blood.query.ClosedBundle {
+    let n = units.len()
+    let unit_by_id = Map.with_capacity<blood.link.UnitId, u64>(n)
+    let unit_by_hash = Map.with_capacity<blood.Hash, u64>(n)
+    for i in 0..n {
+        unit_by_id.insert(units[i].id, i)
+        unit_by_hash.insert(units[i].content, i)
+    }
+    let empty_sigs = blood.Sigs { slot: [], defs: [], sigs: [], edges: [] }
+    blood.query.ClosedBundle {
+        target: target.clone(),
+        entry: .Main {
+            lineage: blood.ingest.Lineage { hi: 0, lo: 1 },
+            name: "app.main",
+            entry_unit,
+        },
+        units,
+        unit_by_id,
+        unit_by_hash,
+        consts: [],
+        const_by_id: Map.new(),
+        nominals: Map.new(),
+        nominal_order: [],
+        runtime: [],
+        rt_by_name: Map.new(),
+        sigs: empty_sigs,
+        def_rows: Map.new(),
+    }
+}
+
+priv fn make_cap_bir_fn(bits: u64) -> (compiler.BirFunction, compiler.BirFrames) {
+    let (f, fr) = make_plain_bir_fn(
+        0, [], 0, [], [0],
+        [make_bir_block(
+            0,
+            [make_bir_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits } })],
+            .Return { value: 0, origin: .None },
+        )],
+    )
+    f.inline_never = true
+    (f, fr)
+}
+
+priv fn contains_dollar_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == '$' { return true }
+    }
+    false
+}
+
+priv fn collect_called_unit_ids(
+    prog: blood.query.ClosedBundle,
+    uid: blood.link.UnitId,
+) -> Vec<blood.link.UnitId> fails { EmitFault } {
+    let ui = prog.unit_by_id.get_cloned(uid)
+        ?? fail EmitFault.BodyGap { item: "test", reason: "missing unit" }
+    let cu = prog.units[ui]
+    let (f, _) = decode_exact_link_unit(cu.unit)?
+    let out: Vec<blood.link.UnitId> = []
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst.op is .Call { callee, .. } {
+                let ci = callee.to_u64()
+                if ci < cu.unit.refs.len() && cu.unit.refs[ci] is .Some(h)
+                    && prog.unit_by_hash.get_cloned(h) is .Some(ti)
+                {
+                    out.push(prog.units[ti].id)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn suspend_leaf_scan_entry() -> ParkScanEntry {
+    ParkScanEntry {
+        id: public_unit_id("std.rt.task_suspend_now"),
+        scan: ParkScan { is_leaf: true },
+    }
+}
+
+/// Mandatory `std.rt` stackless helper names (excluding `task_suspend_now` and
+/// `stackless_compiler_cap`, which have distinct roles/signatures).
+priv const STACKLESS_TEST_RT_HELPERS: [str; 10] = [
+    "std.rt.frame_alloc",
+    "std.rt.frame_free",
+    "std.rt.frame_cap_push",
+    "std.rt.frame_cap_mark_init",
+    "std.rt.frame_cap_drain",
+    "std.rt.cap_free",
+    "std.rt.task_resume_entry",
+    "std.rt.task_bounce_now",
+    "std.rt.task_pin_enter",
+    "std.rt.task_pin_leave",
+]
+
+/// Appends minimal stub units for any missing mandatory `StacklessRtSyms` helpers and registers
+/// them in `prog.rt_by_name` so `cap_mask != 0` bundle tests satisfy the complete-runtime gate.
+priv fn append_stackless_rt_stubs(
+    mut prog: blood.query.ClosedBundle,
+    include_cap: bool = true,
+) fails { std.Malformed } {
+    let (fn_noop, fr_noop) = make_noop_bir_fn()
+    for name in STACKLESS_TEST_RT_HELPERS {
+        let id = public_unit_id(name)
+        if !prog.unit_by_id.contains(id) {
+            let h = public_symbol_content(name)
+            let u = make_stackless_final_unit(name, [.Unit], [h], fn_noop, fr_noop)?
+            let at = prog.units.len()
+            prog.unit_by_id.insert(u.id, at)
+            prog.unit_by_hash.insert(u.content, at)
+            prog.units.push(move u)
+        }
+        prog.rt_by_name.insert(name.clone(), id)
+    }
+    if include_cap {
+        let cap_name = "std.rt.stackless_compiler_cap"
+        let cap_id = public_unit_id(cap_name)
+        if !prog.unit_by_id.contains(cap_id) {
+            let (f_cap, fr_cap) = make_cap_bir_fn(0)
+            let h = public_symbol_content(cap_name)
+            let u = make_stackless_final_unit(
+                cap_name, [.Scalar { scalar: .U32 }], [h], f_cap, fr_cap,
+            )?
+            let at = prog.units.len()
+            prog.unit_by_id.insert(u.id, at)
+            prog.unit_by_hash.insert(u.content, at)
+            prog.units.push(move u)
+        }
+        prog.rt_by_name.insert(cap_name.clone(), cap_id)
+    }
+}
+
+test "bundle without task_suspend_now exits with zero stackless tax and untouched cap" {
+    let h_main = public_symbol_content("app.main")
+    let h_cap = public_symbol_content("std.rt.stackless_compiler_cap")
+    let (fm, frm) = make_noop_bir_fn()
+    let (fc, frc) = make_cap_bir_fn(0)
+    let u_main = make_stackless_final_unit("app.main", [.Unit], [h_main], fm, frm)?
+    let u_cap = make_stackless_final_unit(
+        "std.rt.stackless_compiler_cap", [.Scalar { scalar: .U32 }], [h_cap], fc, frc,
+    )?
+    let orig_main_dig = u_main.content_digest
+    let orig_cap_dig = u_cap.content_digest
+    let main_id = u_main.id
+    let cap_id = u_cap.id
+    let prog = make_stackless_bundle("x86_64-unknown-linux-gnu", 0, [u_main, u_cap])
+    let plan = emit_prepare_stackless_bundle(mut prog, STACKLESS_CAP_LLVM)?
+    assert plan.cap_mask == 0u32
+    assert plan.stackless_rt is .None
+    assert plan.may_park_ids.len() == 0
+    assert plan.plan_digest_by_id.len() == 0
+    assert unit_lowering_plan_digest(main_id, plan)? is .None
+    assert unit_lowering_plan_digest(cap_id, plan)? is .None
+    assert prog.units[0].content_digest.eq(orig_main_dig)
+    assert prog.units[1].content_digest.eq(orig_cap_dig)
+}
+
+test "target-live pruning ignores task_suspend_now on a dead OS branch" {
+    let h_main = public_symbol_content("app.main")
+    let h_leaf = public_symbol_content("std.rt.task_suspend_now")
+    let types: Vec<compiler.BirTypeNode> = [.Unit, .Bool, .Scalar { scalar: .U8 }]
+    // b0: r0 = TargetLinux; branch r0 ? b1 : b2
+    // b1: r1 = Call(leaf); return r1
+    // b2: r2 = Const(Unit); return r2
+    let (fm, frm) = make_plain_bir_fn(
+        0, [], 0, [], [1, 0, 0],
+        [
+            make_bir_block(
+                0,
+                [make_bir_inst(.TargetLinux { dst: 0 })],
+                .Branch { cond: 0, then_bb: 1, else_bb: 2, weights: .None },
+            ),
+            make_bir_block(
+                1,
+                [make_bir_inst(.Call { dst: 1, callee: 1, args: [] })],
+                .Return { value: 1, origin: .None },
+            ),
+            make_bir_block(
+                2,
+                [make_bir_inst(.Const { dst: 2, value: .Unit })],
+                .Return { value: 2, origin: .None },
+            ),
+        ],
+    )
+    let (fl, frl) = make_noop_bir_fn()
+    let u_main_mac = make_stackless_final_unit(
+        "app.main", types.clone(), [h_main, h_leaf], fm, frm,
+    )?
+    let u_leaf_mac = make_stackless_final_unit(
+        "std.rt.task_suspend_now", [.Unit], [h_leaf], fl, frl,
+    )?
+    let main_id = u_main_mac.id
+    let leaf_id = u_leaf_mac.id
+    let prog_mac = make_stackless_bundle("aarch64-apple-darwin", 0, [u_main_mac, u_leaf_mac])
+    prog_mac.rt_by_name.insert("std.rt.task_suspend_now", leaf_id)
+    let plan_mac = emit_prepare_stackless_bundle(mut prog_mac, STACKLESS_CAP_LLVM)?
+    assert plan_mac.cap_mask == 0u32
+    assert plan_mac.may_park_ids.len() == 0
+    assert unit_lowering_plan_digest(main_id, plan_mac)? is .None
+
+    let u_main_lin = make_stackless_final_unit("app.main", types, [h_main, h_leaf], fm, frm)?
+    let u_leaf_lin = make_stackless_final_unit(
+        "std.rt.task_suspend_now", [.Unit], [h_leaf], fl, frl,
+    )?
+    let prog_lin = make_stackless_bundle("x86_64-unknown-linux-gnu", 0, [u_main_lin, u_leaf_lin])
+    append_stackless_rt_stubs(mut prog_lin)?
+    let plan_lin = emit_prepare_stackless_bundle(mut prog_lin, STACKLESS_CAP_LLVM)?
+    assert plan_lin.cap_mask == STACKLESS_CAP_LLVM
+    assert plan_lin.may_park_ids.contains(main_id)
+    assert plan_lin.may_park_ids.contains(leaf_id)
+    assert unit_lowering_plan_digest(main_id, plan_lin)? is .Some
+}
+
+test "sole suspend leaf is task_suspend_now and RtInternal helpers stay Sync" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, .Scalar { scalar: .U64 }]
+    let (fp, _) = make_plain_bir_fn(
+        0, [], 0, [], [1, 0],
+        [make_bir_block(
+            0,
+            [
+                make_bir_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 0 } }),
+                make_bir_inst(.Park { op: .Wait, addr: 0, expected: .None }),
+                make_bir_inst(.Const { dst: 1, value: .Unit }),
+            ],
+            .Return { value: 1, origin: .None },
+        )],
+    )
+    let raw_names: [str; 8] = [
+        "std.rt.park_u32_raw",
+        "std.rt.park_u32_timeout_raw",
+        "std.rt.wait_round_wait_published",
+        "std.rt.wait_round_retire",
+        "std.rt.pool_block_hint",
+        "std.rt.enter_blocking",
+        "std.rt.exit_blocking",
+        "std.rt.mutex_lock_slow_raw",
+    ]
+    let entries: Vec<ParkScanEntry> = [suspend_leaf_scan_entry()]
+    for name in raw_names {
+        let sym = compiler.public_symbol(name)
+        let scan = scan_unit_park(fp, types, [], .Some(sym), .None)
+        assert !scan.is_leaf
+        entries.push(ParkScanEntry { id: public_unit_id(name), scan })
+    }
+    let plan = solve_may_park(entries.view_of(), MayParkInput { cap_mask: STACKLESS_CAP_LLVM })?
+    for name in raw_names {
+        let id = public_unit_id(name)
+        assert plan.mode_of(id) is .Sync
+        assert unit_lowering_plan_digest(id, plan)? is .None
+    }
+    // Spoofed package-prefixed symbols must never obtain vouched std.rt roles.
+    let spoof_leaf = scan_unit_park(
+        fp, types, [], .Some(compiler.public_symbol("evil:std.rt.task_suspend_now")), .None,
+    )
+    let spoof_root = scan_unit_park(
+        fp, types, [], .Some(compiler.public_symbol("evil:std.rt.task_resume_entry")), .None,
+    )
+    let spoof_carrier = scan_unit_park(
+        fp, types, [], .Some(compiler.public_symbol("evil:std.rt.pool_thread_entry")), .None,
+    )
+    assert !spoof_leaf.is_leaf
+    assert !spoof_root.is_sched_root
+    assert !spoof_carrier.is_carrier_entry
+    // Real carrier entries are exempt from export pinning.
+    let (fn0, _) = make_noop_bir_fn()
+    fn0.export_name = .Some("blood_rt_pool_entry")
+    let ce1 = scan_unit_park(
+        fn0, [.Unit], [], .Some(compiler.public_symbol("std.rt.pool_thread_entry")), .None,
+    )
+    let ce2 = scan_unit_park(
+        fn0, [.Unit], [], .Some(compiler.public_symbol("std.rt.pool_worker_main_win")), .None,
+    )
+    assert ce1.is_carrier_entry && ce2.is_carrier_entry
+}
+
+test "ParamEscape classifies ByValue u64/i64, aggregates, inline str, inout, and slices" {
+    // types: 0=Unit, 1=U64, 2=I64, 3=Bool, 4=(U64, U64), 5=Str, 6=[U8], 7=[U64; 4], 8=U8
+    let types: Vec<compiler.BirTypeNode> = [
+        .Unit,
+        .Scalar { scalar: .U64 },
+        .Scalar { scalar: .I64 },
+        .Bool,
+        .Tuple { items: [1, 1] },
+        .Str,
+        .Slice { elem: 8 },
+        .Array { elem: 1, len: 4 },
+        .Scalar { scalar: .U8 },
+    ]
+    // 1. u64 stored to TLS via RtCellAddr(Tls) + RtStoreU64 -> ToGlobal.
+    let (f_tls, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read)], 0, [make_bir_slot(0, 1, .ParamValue)], [1, 1, 1, 0],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_bir_inst(.RtCellAddr { dst: 1, ty: 1, cell: .Tls }),
+            make_bir_inst(.Const { dst: 2, value: .Scalar { scalar: .U64, bits: 8 } }),
+            make_bir_inst(.RtStoreU64 { base: 1, off: 2, val: 0 }),
+            make_bir_inst(.Const { dst: 3, value: .Unit }),
+        ], .Return { value: 3, origin: .None })],
+    )
+    let s_tls = scan_unit_park(f_tls, types, [], .None, .None)
+    assert s_tls.param_escape == [blood.link.EscapeKind.ToGlobal]
+
+    // 2. i64 arithmetic + cast returned -> ToReturn.
+    let (f_ret, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 2, .Read)], 1, [make_bir_slot(0, 2, .ParamValue)], [2, 2, 2, 1],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_bir_inst(.Const { dst: 1, value: .Scalar { scalar: .I64, bits: 8 } }),
+            make_bir_inst(.Binary { dst: 2, operand_ty: 2, op: .IntAddWrap, lhs: 0, rhs: 1 }),
+            make_bir_inst(.Cast { dst: 3, src_ty: 2, dst_ty: 1, kind: .Bitcast, src: 2 }),
+        ], .Return { value: 3, origin: .None })],
+    )
+    let s_ret = scan_unit_park(f_ret, types, [], .None, .None)
+    assert s_ret.param_escape == [blood.link.EscapeKind.ToReturn]
+
+    // 3. u64 compared against 0 -> NoEscape.
+    let (f_cmp, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read)], 3, [make_bir_slot(0, 1, .ParamValue)], [1, 1, 3],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_bir_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 0 } }),
+            make_bir_inst(.Binary { dst: 2, operand_ty: 1, op: .Eq, lhs: 0, rhs: 1 }),
+        ], .Return { value: 2, origin: .None })],
+    )
+    let s_cmp = scan_unit_park(f_cmp, types, [], .None, .None)
+    assert s_cmp.param_escape == [blood.link.EscapeKind.NoEscape]
+
+    // 4. AtomicCmpXchg: expected -> NoEscape, desired -> ToGlobal, addr (only written) -> NoEscape.
+    let (f_cas, _) = make_plain_bir_fn(
+        0,
+        [make_bir_param(0, 1, .Read), make_bir_param(1, 1, .Read), make_bir_param(2, 1, .Read)],
+        0,
+        [
+            make_bir_slot(0, 1, .ParamValue),
+            make_bir_slot(1, 1, .ParamValue),
+            make_bir_slot(2, 1, .ParamValue),
+        ],
+        [1, 1, 1, 1, 4, 0],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_slot_load_inst(1, 1),
+            make_slot_load_inst(2, 2),
+            make_bir_inst(.Const { dst: 3, value: .Scalar { scalar: .U64, bits: 0 } }),
+            make_bir_inst(.AtomicCmpXchg {
+                dst: 4, target: .Addr { addr: 0 }, expected: 1, desired: 2,
+                width: .U64, ok: 3, fail_order: 3,
+            }),
+            make_bir_inst(.Const { dst: 5, value: .Unit }),
+        ], .Return { value: 5, origin: .None })],
+    )
+    let s_cas = scan_unit_park(f_cas, types, [], .None, .None)
+    assert s_cas.param_escape == [
+        blood.link.EscapeKind.NoEscape,
+        blood.link.EscapeKind.NoEscape,
+        blood.link.EscapeKind.ToGlobal,
+    ]
+
+    // 5. Tuple carrier: p0 -> (p0, 0) -> ExtractField -> RtStateSet -> ToGlobal.
+    let (f_tup, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read)], 0, [make_bir_slot(0, 1, .ParamValue)], [1, 1, 4, 1, 0],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_bir_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 0 } }),
+            make_bir_inst(.MakeTuple { dst: 2, ty: 4, elems: [0, 1] }),
+            make_bir_inst(.ExtractField { dst: 3, base_ty: 4, base: 2, field_idx: 0 }),
+            make_bir_inst(.RtStateSet { slot: 1, val: 3 }),
+            make_bir_inst(.Const { dst: 4, value: .Unit }),
+        ], .Return { value: 4, origin: .None })],
+    )
+    assert scan_unit_park(f_tup, types, [], .None, .None).param_escape
+        == [blood.link.EscapeKind.ToGlobal]
+
+    // 6. Borrowed inline str load returned -> ToReturn; AtomicAddr of param returned -> ToReturn.
+    let (f_str, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 5, .Read)], 5, [make_bir_slot(0, 5, .ParamBorrow)], [5],
+        [make_bir_block(0, [make_slot_load_inst(0, 0)], .Return { value: 0, origin: .None })],
+    )
+    assert scan_unit_park(f_str, types, [], .None, .None).param_escape
+        == [blood.link.EscapeKind.ToReturn]
+
+    let (f_addr, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read)], 1, [make_bir_slot(0, 1, .ParamBorrow)], [1],
+        [make_bir_block(0, [
+            make_bir_inst(.AtomicAddr {
+                dst: 0, place: compiler.BirPlace { root: 0, projections: [] },
+            }),
+        ], .Return { value: 0, origin: .None })],
+    )
+    assert scan_unit_park(f_addr, types, [], .None, .None).param_escape
+        == [blood.link.EscapeKind.ToReturn]
+
+    // 7. ParamInout write: out = val -> [NoEscape, ToGlobal].
+    let (f_io, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Inout), make_bir_param(1, 1, .Read)], 0,
+        [make_bir_slot(0, 1, .ParamInout), make_bir_slot(1, 1, .ParamValue)], [1, 0],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 1),
+            make_slot_store_inst(0, 0),
+            make_bir_inst(.Const { dst: 1, value: .Unit }),
+        ], .Return { value: 1, origin: .None })],
+    )
+    assert scan_unit_park(f_io, types, [], .None, .None).param_escape
+        == [blood.link.EscapeKind.NoEscape, blood.link.EscapeKind.ToGlobal]
+
+    // 8. StoreLe into local [u8] slice -> ToGlobal; local [u64; 4] write dropped -> NoEscape.
+    let (f_sle, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read), make_bir_param(1, 1, .Read)], 0,
+        [
+            make_bir_slot(0, 1, .ParamValue),
+            make_bir_slot(1, 1, .ParamValue),
+            make_bir_slot(2, 6, .Local),
+            make_bir_slot(3, 7, .Local),
+        ],
+        [1, 1, 1, 0],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_slot_load_inst(1, 1),
+            make_bir_inst(.Const { dst: 2, value: .Scalar { scalar: .U64, bits: 0 } }),
+            make_bir_inst(.StoreLe {
+                place: compiler.BirPlace { root: 2, projections: [] },
+                width: .U64, value: 0, index: 2, bounds: .Checked,
+            }),
+            make_bir_inst(.StorePlace {
+                place: compiler.BirPlace {
+                    root: 3,
+                    projections: [.Index { index: 2, elem_ty: 1, bounds: .Checked }],
+                },
+                src: 1,
+            }),
+            make_bir_inst(.Const { dst: 3, value: .Unit }),
+        ], .Return { value: 3, origin: .None })],
+    )
+    assert scan_unit_park(f_sle, types, [], .None, .None).param_escape
+        == [blood.link.EscapeKind.ToGlobal, blood.link.EscapeKind.NoEscape]
+}
+
+test "ParamEscape fails closed on unknown/indirect/FFI/stub and solves SCCs and >64 params" {
+    let types: Vec<compiler.BirTypeNode> = [
+        .Unit,
+        .Scalar { scalar: .U64 },
+        .Fn { params: [compiler.BirFnParam { ty: 1, convention: .Read }], ret: 0 },
+    ]
+    let id_id = public_unit_id("app.id")
+    let id_noop = public_unit_id("app.noop")
+    let id_sink = public_unit_id("app.sink")
+    let id_chain_ret = public_unit_id("app.chain_ret")
+    let id_chain_glb = public_unit_id("app.chain_glb")
+    let id_chain_no = public_unit_id("app.chain_no")
+    let id_missing_caller = public_unit_id("app.missing_caller")
+    let id_missing = public_unit_id("app.missing")
+    let id_rec_a = public_unit_id("app.rec_a")
+    let id_rec_b = public_unit_id("app.rec_b")
+
+    let (f_id, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read)], 1, [make_bir_slot(0, 1, .ParamValue)], [1],
+        [make_bir_block(0, [make_slot_load_inst(0, 0)], .Return { value: 0, origin: .None })],
+    )
+    let (f_noop, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read)], 1, [make_bir_slot(0, 1, .ParamValue)], [1],
+        [make_bir_block(0, [
+            make_bir_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 0 } }),
+        ], .Return { value: 0, origin: .None })],
+    )
+    let (f_sink, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read)], 0, [make_bir_slot(0, 1, .ParamValue)], [1, 1, 0],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_bir_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 0 } }),
+            make_bir_inst(.RtStateSet { slot: 1, val: 0 }),
+            make_bir_inst(.Const { dst: 2, value: .Unit }),
+        ], .Return { value: 2, origin: .None })],
+    )
+    // chain_ret(x) = id(id(x))
+    let (f_cr, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read)], 1, [make_bir_slot(0, 1, .ParamValue)], [1, 1, 1],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_bir_inst(.Call {
+                dst: 1, callee: 1, args: [.ByValue { reg: 0, convention: .Read }],
+            }),
+            make_bir_inst(.Call {
+                dst: 2, callee: 1, args: [.ByValue { reg: 1, convention: .Read }],
+            }),
+        ], .Return { value: 2, origin: .None })],
+    )
+    // chain_glb(x) = sink(id(x))
+    let (f_cg, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read)], 0, [make_bir_slot(0, 1, .ParamValue)], [1, 1, 0],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_bir_inst(.Call {
+                dst: 1, callee: 1, args: [.ByValue { reg: 0, convention: .Read }],
+            }),
+            make_bir_inst(.Call {
+                dst: 2, callee: 2, args: [.ByValue { reg: 1, convention: .Read }],
+            }),
+        ], .Return { value: 2, origin: .None })],
+    )
+    // rec_a(x) = rec_b(x); rec_b(x) = rec_a(x) + x (returns x)
+    let (f_ra, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read)], 1, [make_bir_slot(0, 1, .ParamValue)], [1, 1],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_bir_inst(.Call {
+                dst: 1, callee: 1, args: [.ByValue { reg: 0, convention: .Read }],
+            }),
+        ], .Return { value: 1, origin: .None })],
+    )
+    let (f_rb, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read)], 1, [make_bir_slot(0, 1, .ParamValue)], [1, 1, 1],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_bir_inst(.Call {
+                dst: 1, callee: 1, args: [.ByValue { reg: 0, convention: .Read }],
+            }),
+            make_bir_inst(.Binary { dst: 2, operand_ty: 1, op: .IntAddWrap, lhs: 0, rhs: 1 }),
+        ], .Return { value: 2, origin: .None })],
+    )
+    let r_id: Vec<Option<blood.link.DefRef>> = [.None, .Some(.Unit { id: id_id })]
+    let r_id_sink: Vec<Option<blood.link.DefRef>> = [
+        .None, .Some(.Unit { id: id_id }), .Some(.Unit { id: id_sink }),
+    ]
+    let r_noop_sink: Vec<Option<blood.link.DefRef>> = [
+        .None, .Some(.Unit { id: id_noop }), .Some(.Unit { id: id_sink }),
+    ]
+    let r_miss: Vec<Option<blood.link.DefRef>> = [.None, .Some(.Unit { id: id_missing })]
+    let r_ab: Vec<Option<blood.link.DefRef>> = [.None, .Some(.Unit { id: id_rec_b })]
+    let r_ba: Vec<Option<blood.link.DefRef>> = [.None, .Some(.Unit { id: id_rec_a })]
+
+    let entries: Vec<ParkScanEntry> = [
+        ParkScanEntry { id: id_id, scan: scan_unit_park(f_id, types, [], .None, .None) },
+        ParkScanEntry { id: id_noop, scan: scan_unit_park(f_noop, types, [], .None, .None) },
+        ParkScanEntry { id: id_sink, scan: scan_unit_park(f_sink, types, [], .None, .None) },
+        ParkScanEntry {
+            id: id_chain_ret, scan: scan_unit_park(f_cr, types, r_id.view_of(), .None, .None),
+        },
+        ParkScanEntry {
+            id: id_chain_glb, scan: scan_unit_park(f_cg, types, r_id_sink.view_of(), .None, .None),
+        },
+        ParkScanEntry {
+            id: id_chain_no, scan: scan_unit_park(f_cg, types, r_noop_sink.view_of(), .None, .None),
+        },
+        ParkScanEntry {
+            id: id_missing_caller,
+            scan: scan_unit_park(f_ra, types, r_miss.view_of(), .None, .None),
+        },
+        ParkScanEntry {
+            id: id_rec_a, scan: scan_unit_park(f_ra, types, r_ab.view_of(), .None, .None),
+        },
+        ParkScanEntry {
+            id: id_rec_b, scan: scan_unit_park(f_rb, types, r_ba.view_of(), .None, .None),
+        },
+    ]
+    let solved = solve_param_escape(entries.view_of())
+    assert solved.get_cloned(id_chain_ret) == .Some([blood.link.EscapeKind.ToReturn])
+    assert solved.get_cloned(id_chain_glb) == .Some([blood.link.EscapeKind.ToGlobal])
+    assert solved.get_cloned(id_chain_no) == .Some([blood.link.EscapeKind.NoEscape])
+    assert solved.get_cloned(id_missing_caller) == .Some([blood.link.EscapeKind.ToGlobal])
+    assert solved.get_cloned(id_rec_a) == .Some([blood.link.EscapeKind.ToReturn])
+    assert solved.get_cloned(id_rec_b) == .Some([blood.link.EscapeKind.ToReturn])
+
+    // Indirect CallFn and CCall and signature stub fail closed to ToGlobal.
+    let (f_ind, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 2, .Read), make_bir_param(1, 1, .Read)], 0,
+        [make_bir_slot(0, 2, .ParamValue), make_bir_slot(1, 1, .ParamValue)], [2, 1, 0],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_slot_load_inst(1, 1),
+            make_bir_inst(.CallFn {
+                dst: 2, callee: 0, args: [.ByValue { reg: 1, convention: .Read }],
+            }),
+        ], .Return { value: 2, origin: .None })],
+    )
+    assert scan_unit_park(f_ind, types, [], .None, .None).param_escape
+        == [blood.link.EscapeKind.ToGlobal, blood.link.EscapeKind.ToGlobal]
+
+    let csig = compiler.CSignature {
+        symbol: "ext_sink", kind: .Plain, params: [.Int { scalar: .U64 }], ret: .Void,
+        errno: false, variadic_from: .None, callbacks: [],
+    }
+    let (f_cc, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read)], 0, [make_bir_slot(0, 1, .ParamValue)], [1, 0],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_bir_inst(.CCall {
+                dst: 1, errno: .None, sig: csig, args: [.ByValue { reg: 0, convention: .Read }],
+            }),
+        ], .Return { value: 1, origin: .None })],
+    )
+    assert scan_unit_park(f_cc, types, [], .None, .None).param_escape
+        == [blood.link.EscapeKind.ToGlobal]
+
+    let (f_stub, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read)], 0, [make_bir_slot(0, 1, .ParamValue)], [], [],
+    )
+    f_stub.counted = .None
+    let s_stub = scan_unit_park(f_stub, types, [], .None, .None)
+    assert s_stub.param_escape == [blood.link.EscapeKind.ToGlobal]
+    assert s_stub.has_unknown_indirect
+
+    // > 64 parameters: param 69 -> ToReturn, param 70 -> ToGlobal, param 0 -> NoEscape.
+    let ps: Vec<compiler.BirParam> = [make_bir_param(i.to_u32(), 1, .Read) for i in 0u64..72u64]
+    let sls: Vec<compiler.BirSlot> = [
+        make_bir_slot(i.to_u32(), 1, .ParamValue) for i in 0u64..72u64
+    ]
+    let (f_wide, _) = make_plain_bir_fn(
+        0, ps, 1, sls, [1, 1, 1],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 69),
+            make_slot_load_inst(1, 70),
+            make_bir_inst(.Const { dst: 2, value: .Scalar { scalar: .U64, bits: 0 } }),
+            make_bir_inst(.RtStateSet { slot: 2, val: 1 }),
+        ], .Return { value: 0, origin: .None })],
+    )
+    let s_wide = scan_unit_park(f_wide, types, [], .None, .None)
+    assert s_wide.param_escape.len() == 72
+    assert s_wide.param_escape[0] is .NoEscape
+    assert s_wide.param_escape[69] is .ToReturn
+    assert s_wide.param_escape[70] is .ToGlobal
+}
+
+test "canonical_fn_sig_hash unifies Fn and Closure across distinct local def indices" {
+    let lid_a = blood.link.layout_id_content(sample_blood_hash(10))
+    let lid_b = blood.link.layout_id_content(sample_blood_hash(20))
+    let types_1: Vec<compiler.BirTypeNode> = [
+        .Unit,
+        .Struct { def: 0 },
+        .Fn { params: [compiler.BirFnParam { ty: 1, convention: .Read }], ret: 0 },
+    ]
+    let refs_1: Vec<Option<blood.link.DefRef>> = [.Some(.Layout { id: lid_a })]
+    let types_2: Vec<compiler.BirTypeNode> = [
+        .Struct { def: 1 },
+        .Unit,
+        .Closure {
+            params: [compiler.BirFnParam { ty: 0, convention: .Read }],
+            ret: 1,
+            forwards_fails: true,
+        },
+        .Closure {
+            params: [compiler.BirFnParam { ty: 0, convention: .Move }],
+            ret: 1,
+            forwards_fails: false,
+        },
+    ]
+    let refs_2: Vec<Option<blood.link.DefRef>> = [.None, .Some(.Layout { id: lid_a })]
+    let refs_2b: Vec<Option<blood.link.DefRef>> = [.None, .Some(.Layout { id: lid_b })]
+    let refs_bad: Vec<Option<blood.link.DefRef>> = [.None, .None]
+
+    let h1 = canonical_fn_sig_hash(types_1.view_of(), refs_1.view_of(), 2)
+    let h2 = canonical_fn_sig_hash(types_2.view_of(), refs_2.view_of(), 2)
+    let h_move = canonical_fn_sig_hash(types_2.view_of(), refs_2.view_of(), 3)
+    let h_other = canonical_fn_sig_hash(types_2.view_of(), refs_2b.view_of(), 2)
+    assert h1 is .Some(v1) && v1 != 0u64
+    assert h1 == h2
+    assert h1 != h_move
+    assert h1 != h_other
+    assert canonical_fn_sig_hash(types_2.view_of(), refs_bad.view_of(), 2) is .None
+}
+
+test "CallbackFlow tracks aggregates, fails closed on CellLoad and zero-target CallFn" {
+    let lid_sf = blood.link.layout_id_content(sample_blood_hash(77))
+    // 0=Unit, 1=U64, 2=fn()->(), 3=(fn()->(), u64), 4=Struct(StepFn), 5=View(StepFn)
+    let types: Vec<compiler.BirTypeNode> = [
+        .Unit,
+        .Scalar { scalar: .U64 },
+        .Fn { params: [], ret: 0 },
+        .Tuple { items: [2, 1] },
+        .Struct { def: 0 },
+        .View { elem: 4 },
+    ]
+    let refs: Vec<Option<blood.link.DefRef>> = [.Some(.Layout { id: lid_sf })]
+    let sig = canonical_fn_sig_hash(types.view_of(), refs.view_of(), 2) ?? 0u64
+    assert sig != 0u64
+
+    // Param(0) through MakeTuple -> StorePlace -> LoadPlace -> ExtractField -> CallFn.
+    let (f_tup, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 2, .Read)], 0,
+        [make_bir_slot(0, 2, .ParamValue), make_bir_slot(1, 3, .Local)],
+        [2, 1, 3, 3, 2, 0],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 0),
+            make_bir_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 7 } }),
+            make_bir_inst(.MakeTuple { dst: 2, ty: 3, elems: [0, 1] }),
+            make_slot_store_inst(1, 2),
+            make_slot_load_inst(3, 1),
+            make_bir_inst(.ExtractField { dst: 4, base_ty: 3, base: 3, field_idx: 0 }),
+            make_bir_inst(.CallFn { dst: 5, callee: 4, args: [] }),
+        ], .Return { value: 5, origin: .None })],
+    )
+    let s_tup = scan_unit_park(f_tup, types, refs.view_of(), .None, .None)
+    assert s_tup.calls_cb_param(0)
+    assert s_tup.is_hof()
+    assert s_tup.indirect_sites.len() == 1
+    assert s_tup.indirect_sites[0].callee_flow == ClosureArg.Param { idx: 0 }
+
+    // CellLoad<StepFn> -> ExtractField -> CallFn yields Unknown (even if sync target exists).
+    let (f_cl, _) = make_plain_bir_fn(
+        0, [], 0, [], [1, 4, 2, 0],
+        [make_bir_block(0, [
+            make_bir_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 0 } }),
+            make_bir_inst(.CellLoad { dst: 1, addr: 0 }),
+            make_bir_inst(.ExtractField { dst: 2, base_ty: 4, base: 1, field_idx: 0 }),
+            make_bir_inst(.CallFn { dst: 3, callee: 2, args: [] }),
+        ], .Return { value: 3, origin: .None })],
+    )
+    let s_cl = scan_unit_park(f_cl, types, refs.view_of(), .None, .None)
+    assert s_cl.has_unknown_indirect
+    assert s_cl.indirect_sites[0].callee_flow is .Unknown
+
+    // Zero-target AnySig fails closed; sync-only AnySig stays Sync; Unknown stays MayPark.
+    let id_zero = public_unit_id("app.zero")
+    let id_sync_t = public_unit_id("app.sync_t")
+    let id_any_sync = public_unit_id("app.any_sync")
+    let id_unk = public_unit_id("app.unk")
+    let p_zero = solve_may_park([
+        suspend_leaf_scan_entry(),
+        ParkScanEntry {
+            id: id_zero,
+            scan: ParkScan {
+                indirect_sites: [IndirectSite {
+                    bb: 0, ii: 0, sig_hash: sig, callee_flow: .AnySig { sig_hash: sig },
+                }],
+            },
+        },
+    ], MayParkInput {})?
+    assert p_zero.may_park_ids.contains(id_zero)
+    assert p_zero.may_park_fn_sigs.contains(sig)
+
+    let p_sync = solve_may_park([
+        suspend_leaf_scan_entry(),
+        ParkScanEntry { id: id_sync_t, scan: ParkScan {} },
+        ParkScanEntry {
+            id: id_any_sync,
+            scan: ParkScan {
+                addr_taken_targets: [(sig, id_sync_t, false)],
+                indirect_sites: [IndirectSite {
+                    bb: 0, ii: 0, sig_hash: sig, callee_flow: .AnySig { sig_hash: sig },
+                }],
+            },
+        },
+        ParkScanEntry { id: id_unk, scan: s_cl },
+    ], MayParkInput {})?
+    assert p_sync.mode_of(id_any_sync) is .Sync
+    assert !p_sync.may_park_fn_sigs.contains(sig)
+    assert p_sync.mode_of(id_unk) is .MayPark
+}
+
+test "ForkRole.Sink keeps spawned worker out of user () -> () and rejects escaping reuse" {
+    let types: Vec<compiler.BirTypeNode> = [
+        .Unit,
+        .Scalar { scalar: .U64 },
+        .Closure { params: [], ret: 0 },
+        .Tuple { items: [1, 1, 1] },
+    ]
+    let id_sink = public_unit_id("std.tasks.pool_fork_id")
+    let id_worker = public_unit_id("app.worker")
+    let id_sync_cb = public_unit_id("app.sync_cb")
+    let id_spawner = public_unit_id("app.spawner")
+    let id_user = public_unit_id("app.user_ind")
+    let id_fake = public_unit_id("app.fake_sink")
+    let id_leaf = public_unit_id("std.rt.task_suspend_now")
+    let sig = canonical_fn_sig_hash(types.view_of(), [], 2) ?? 0u64
+
+    let refs: Vec<Option<blood.link.DefRef>> = [
+        .Some(.Unit { id: id_spawner }),
+        .Some(.Unit { id: id_sink }),
+        .Some(.Unit { id: id_worker }),
+    ]
+    let sink_params = Map.new<blood.link.UnitId, u32>()
+    sink_params.insert(id_sink, 1u32)
+
+    // Staged MakeStackFn -> StorePlace(spill) -> Call(sink, [frame, ByPlace(spill, Read)]).
+    let (f_spawn, _) = make_plain_bir_fn(
+        0, [], 0, [make_bir_slot(0, 2, .Temp)], [1, 2, 0],
+        [make_bir_block(0, [
+            make_bir_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 0 } }),
+            make_bir_inst(.MakeStackFn { dst: 1, code: 2, captures: [] }),
+            make_slot_store_inst(0, 1),
+            make_bir_inst(.Call {
+                dst: 2, callee: 1,
+                args: [
+                    .ByValue { reg: 0, convention: .Read },
+                    .ByPlace {
+                        place: compiler.BirPlace { root: 0, projections: [] },
+                        convention: .Read,
+                    },
+                ],
+            }),
+        ], .Return { value: 2, origin: .None })],
+    )
+    let s_spawn = scan_unit_park(f_spawn, types, refs.view_of(), .None, .None)
+    assert s_spawn.addr_taken_targets == [(sig, id_worker, true)]
+
+    // Queueing sink (like `pool_fork_id`) inspects `RtJobParts` without calling `job()` inline:
+    // stays non-HOF & Sync and keeps the spawned worker out of user `() -> ()`.
+    let (f_sink, _) = make_plain_bir_fn(
+        0, [make_bir_param(0, 1, .Read), make_bir_param(1, 2, .Read)], 0,
+        [make_bir_slot(0, 1, .ParamValue), make_bir_slot(1, 2, .ParamBorrow)], [2, 3, 0],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 1),
+            make_bir_inst(.RtJobParts { dst: 1, src: 0 }),
+            make_bir_inst(.Const { dst: 2, value: .Unit }),
+        ], .Return { value: 2, origin: .None })],
+    )
+    f_sink.fork_role = .Sink
+    let s_sink = scan_unit_park(f_sink, types, [], .None, .None)
+    assert s_sink.is_fork_sink && !s_sink.is_hof()
+
+    let plan = solve_may_park([
+        suspend_leaf_scan_entry(),
+        ParkScanEntry { id: id_worker, scan: ParkScan { direct_callees: [id_leaf] } },
+        ParkScanEntry { id: id_sink, scan: s_sink },
+        ParkScanEntry { id: id_spawner, scan: s_spawn },
+        ParkScanEntry { id: id_sync_cb, scan: ParkScan {} },
+        ParkScanEntry {
+            id: id_user,
+            scan: ParkScan {
+                addr_taken_targets: [(sig, id_sync_cb, false)],
+                indirect_sites: [IndirectSite {
+                    bb: 0, ii: 0, sig_hash: sig, callee_flow: .AnySig { sig_hash: sig },
+                }],
+            },
+        },
+    ], MayParkInput { sink_params: sink_params.clone() })?
+    assert plan.mode_of(id_worker) is .MayPark
+    assert plan.mode_of(id_sink) is .Sync
+    assert plan.mode_of(id_spawner) is .Sync
+    assert plan.mode_of(id_user) is .Sync
+    assert !plan.may_park_fn_sigs.contains(sig)
+
+    // Reusing the same MakeStackFn in a CallFn clears is_sink_only.
+    let (f_leak, _) = make_plain_bir_fn(
+        0, [], 0, [], [1, 2, 0, 0],
+        [make_bir_block(0, [
+            make_bir_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 0 } }),
+            make_bir_inst(.MakeStackFn { dst: 1, code: 2, captures: [] }),
+            make_bir_inst(.Call {
+                dst: 2, callee: 1,
+                args: [
+                    .ByValue { reg: 0, convention: .Read },
+                    .ByValue { reg: 1, convention: .Read },
+                ],
+            }),
+            make_bir_inst(.CallFn { dst: 3, callee: 1, args: [] }),
+        ], .Return { value: 3, origin: .None })],
+    )
+    let s_leak = scan_unit_park(f_leak, types, refs.view_of(), .None, .None)
+    assert s_leak.addr_taken_targets == [(sig, id_worker, false)]
+
+    // Forwarding a sink-only candidate to a non-sink callee fails closed in solve_may_park.
+    let p_fake = solve_may_park([
+        suspend_leaf_scan_entry(),
+        ParkScanEntry { id: id_worker, scan: ParkScan { direct_callees: [id_leaf] } },
+        ParkScanEntry { id: id_fake, scan: ParkScan { is_fork_sink: false } },
+        ParkScanEntry {
+            id: id_spawner,
+            scan: ParkScan {
+                direct_callees: [id_fake],
+                addr_taken_targets: [(sig, id_worker, true)],
+                cb_forwards: [ClosureForward {
+                    callee: id_fake, callee_param: 1, arg: .Target { id: id_worker },
+                }],
+            },
+        },
+        ParkScanEntry { id: id_sync_cb, scan: ParkScan {} },
+        ParkScanEntry {
+            id: id_user,
+            scan: ParkScan {
+                addr_taken_targets: [(sig, id_sync_cb, false)],
+                indirect_sites: [IndirectSite {
+                    bb: 0, ii: 0, sig_hash: sig, callee_flow: .AnySig { sig_hash: sig },
+                }],
+            },
+        },
+    ], MayParkInput {})?
+    assert p_fake.may_park_fn_sigs.contains(sig)
+    assert p_fake.mode_of(id_user) is .MayPark
+}
+
+test "HOF with more than 64 callback params works without truncation" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, .Fn { params: [], ret: 0 }]
+    let ps: Vec<compiler.BirParam> = [make_bir_param(i.to_u32(), 1, .Read) for i in 0u64..72u64]
+    let sls: Vec<compiler.BirSlot> = [
+        make_bir_slot(i.to_u32(), 1, .ParamBorrow) for i in 0u64..72u64
+    ]
+    let (f_hof, _) = make_plain_bir_fn(
+        0, ps, 0, sls, [1, 0],
+        [make_bir_block(0, [
+            make_slot_load_inst(0, 70),
+            make_bir_inst(.CallFn { dst: 1, callee: 0, args: [] }),
+        ], .Return { value: 1, origin: .None })],
+    )
+    let s_hof = scan_unit_park(f_hof, types, [], .None, .None)
+    assert s_hof.calls_cb_param(70)
+    assert !s_hof.calls_cb_param(6)
+    assert s_hof.is_hof()
+
+    let id_hof = public_unit_id("app.wide_hof")
+    let id_sync_cb = public_unit_id("app.sync_cb")
+    let id_park_cb = public_unit_id("app.park_cb")
+    let id_cs = public_unit_id("app.caller_sync")
+    let id_cp = public_unit_id("app.caller_park")
+    let id_leaf = public_unit_id("std.rt.task_suspend_now")
+    let plan = solve_may_park([
+        suspend_leaf_scan_entry(),
+        ParkScanEntry { id: id_hof, scan: s_hof },
+        ParkScanEntry { id: id_sync_cb, scan: ParkScan {} },
+        ParkScanEntry { id: id_park_cb, scan: ParkScan { direct_callees: [id_leaf] } },
+        ParkScanEntry {
+            id: id_cs,
+            scan: ParkScan {
+                direct_callees: [id_hof],
+                cb_forwards: [ClosureForward {
+                    callee: id_hof, callee_param: 70, arg: .Target { id: id_sync_cb },
+                }],
+            },
+        },
+        ParkScanEntry {
+            id: id_cp,
+            scan: ParkScan {
+                direct_callees: [id_hof],
+                cb_forwards: [ClosureForward {
+                    callee: id_hof, callee_param: 70, arg: .Target { id: id_park_cb },
+                }],
+            },
+        },
+    ], MayParkInput {})?
+    assert plan.mode_of(id_hof) is .Sync
+    assert plan.mode_of(id_cs) is .Sync
+    assert plan.mode_of(id_cp) is .MayPark
+    assert plan.res_twin_by_base.contains(id_hof)
+}

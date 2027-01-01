@@ -1,0 +1,851 @@
+/// Shared stackless continuation scan, lowering-plan, digest, twin, and post-split certificate
+/// contracts for `blood.emit`.
+///
+/// Layering note: `blood.own.PinAffinity` lives in `compiler/own/types.blood`, and
+/// `blood.link.EscapeKind` and `blood.link.StacklessRtSyms` live in `compiler/link/prepare.blood`
+/// (alongside `DirectEmitEnv`) so `own -> link -> emit` stays strictly acyclic.
+namespace blood.emit
+
+/// Version of the stackless BIR-to-BIR lowering transform folded into every non-empty plan digest.
+pub const STACKLESS_TRANSFORM_VERSION: u32 = 3
+
+/// BLAKE3 derive-key domain for [[unit_lowering_plan_digest]].
+pub const STACKLESS_PLAN_DOMAIN: str = "blood.emit.stackless-plan.v1"
+
+/// BLAKE3 derive-key domain for [[fold_plan_digest]].
+pub const STACKLESS_FOLD_DOMAIN: str = "blood.emit.stackless-fold.v1"
+
+/// BLAKE3 derive-key domain for [[param_escape_digest]].
+pub const STACKLESS_ESCAPE_DOMAIN: str = "blood.emit.stackless-escape.v1"
+
+/// BLAKE3 derive-key domain for multi-target wired call escape-summary digests.
+pub const STACKLESS_WIRED_ESCAPE_DOMAIN: str = "blood.emit.stackless-wired-escape.v1"
+
+/// Compiler/runtime capability bits returned by rewritten `std.rt.stackless_compiler_cap()`.
+pub const STACKLESS_CAP_LLVM: u32 = 1
+pub const STACKLESS_CAP_DEVASM: u32 = 2
+pub const STACKLESS_CAP_CDYLIB: u32 = 4
+pub const STACKLESS_CAP_WASM: u32 = 8
+
+/// Maximum `sizeof(FrameStruct)` eligible for `LazyFrame` (when `Pinned` is strictly empty).
+pub const STACKLESS_LAZY_FRAME_MAX_BYTES: u64 = 512
+/// Fixed `FrameHdr` size in bytes (field 0 of every synthesized `FrameStruct`, `[u64; 4]`).
+pub const STACKLESS_FRAME_HDR_BYTES: u64 = 32
+/// `FrameHdr.state` sentinel dispatched to the recoverable-unwind cleanup arm.
+pub const STACKLESS_FRAME_STATE_ABORT: u32 = 0xFFFF_FFFF
+/// `FrameHdr.state` sentinel marking `RetArea` as holding the function's own owned/linear return
+/// value during `recoverable_unwind` exit cleanup (saved to `F.ret_slot` by `abort_one_frame`).
+pub const STACKLESS_FRAME_STATE_EXIT_RET: u32 = 0xFFFF_FFFE
+/// Transient `TLS_CONT_CHILD` sentinel set by a synchronous `EagerFrame` `StepReturnIrq` and
+/// cleared immediately by `eager_start`'s `irq_bb`, distinguishing it from `StepReturnOk` keeping a
+/// pre-existing `-1` in `TLS_CONT_STATE`. Never a valid aligned `FrameHdr*`; never reaches resume.
+pub const STACKLESS_EAGER_IRQ_CHILD: u64 = 1
+
+/// `SymbolName.Private.file` tags for synthetic emit-time twins.
+pub const STACKLESS_TWIN_OWN_FILE: str = "$$own"
+pub const STACKLESS_TWIN_RES_FILE: str = "$$res"
+pub const STACKLESS_TWIN_SYNC_FILE: str = "$$sync"
+
+/// Bitmask for ABI/effect overrides forced on `MayPark` units and folded into plan digests.
+pub const ABI_OVERRIDE_BODY_NOCAPTURE: u32 = 1
+pub const ABI_OVERRIDE_MEMORY_IMPURE: u32 = 2
+pub const ABI_OVERRIDE_NO_WILLRETURN: u32 = 4
+pub const ABI_OVERRIDE_DECL_ATTRS: u32 = 8
+pub const ABI_OVERRIDE_NO_SWITCH_INLINE: u32 = 16
+/// Forces `AliasContract.FrameAliasable` on a `CallFn` site that may invoke a `MayPark` target
+/// (including pinned or scheduler-root indirect calls inside a `Sync` unit).
+pub const ABI_OVERRIDE_INDIRECT_FRAME_ALIAS: u32 = 32
+
+/// Kind of synthetic emit-time unit twin sharing its base unit's metadata and `fail_exit_owner`.
+@derive(bind.Pack, Copy, Eq)
+pub enum TwinKind {
+    /// Release move-specialized twin (`$$own`, `<s|c><64hex>_<mask>`).
+    Own,
+    /// Resumable-callback HOF twin (`$$res`, `<s|c><64hex>`).
+    Res,
+    /// Proven-synchronous-callback HOF twin (`$$sync`, `<s|c><64hex>`).
+    Sync,
+}
+
+/// Returns the `SymbolName.Private.file` tag for `kind`.
+@inline
+pub fn TwinKind.file_tag(kind: TwinKind) -> str {
+    match kind {
+        .Own => STACKLESS_TWIN_OWN_FILE
+        .Res => STACKLESS_TWIN_RES_FILE
+        .Sync => STACKLESS_TWIN_SYNC_FILE
+    }
+}
+
+/// Parses a `SymbolName.Private.file` tag into its [[TwinKind]].
+@inline
+pub fn TwinKind.from_file(file: str) -> Option<TwinKind> {
+    if file == STACKLESS_TWIN_OWN_FILE { .Some(.Own) }
+    else if file == STACKLESS_TWIN_RES_FILE { .Some(.Res) }
+    else if file == STACKLESS_TWIN_SYNC_FILE { .Some(.Sync) }
+    else { .None }
+}
+
+/// Formats `base` as `<s|c><64 lower hex>` (`blood.Hash.hex` byte order) so `Symbol` and `Content`
+/// bases never collide.
+priv fn tagged_unit_id_hex(base: blood.link.UnitId) -> str {
+    match base {
+        .Symbol { sym } => {
+            let h = blood.Hash { a: sym.a, b: sym.b, c: sym.c, d: sym.d }
+            "s${blood.Hash.hex(h)}"
+        }
+        .Content { hash } => "c${blood.Hash.hex(hash)}"
+    }
+}
+
+/// Canonical `SymbolName.Private` for a `$$res` HOF twin of `base`.
+pub fn TwinKind.res_symbol(base: blood.link.UnitId) -> compiler.SymbolName {
+    compiler.private_symbol(STACKLESS_TWIN_RES_FILE, tagged_unit_id_hex(base))
+}
+
+/// Canonical `SymbolName.Private` for a `$$sync` HOF twin of `base`.
+pub fn TwinKind.sync_symbol(base: blood.link.UnitId) -> compiler.SymbolName {
+    compiler.private_symbol(STACKLESS_TWIN_SYNC_FILE, tagged_unit_id_hex(base))
+}
+
+/// Abstract callable value flowing into a `CallFn` or forwarded callback parameter.
+/// Uses a full `u32` parameter index (no `u8` or 63-parameter truncation).
+@derive(bind.Pack, Copy, Eq)
+pub enum ClosureArg {
+    Param { idx: u32 },
+    Target { id: blood.link.UnitId },
+    AnySig { sig_hash: u64 },
+    Unknown,
+}
+
+/// One callable argument forwarded to a direct callee parameter (96 B; omits `Copy` for the
+/// 64 B `large_copy_struct` limit).
+@derive(bind.Pack, Eq)
+pub struct ClosureForward {
+    pub callee: blood.link.UnitId,
+    pub callee_param: u32,
+    pub arg: ClosureArg,
+}
+
+/// One target-live indirect `CallFn` site in a unit.
+@derive(bind.Pack, Copy, Eq)
+pub struct IndirectSite {
+    pub bb: u32,
+    pub ii: u32,
+    /// Canonical `(params, ret)` signature hash shared by `BirTypeNode.Fn` and `Closure`.
+    pub sig_hash: u64,
+    pub callee_flow: ClosureArg,
+}
+
+/// Source node for cached intraprocedural parameter-escape constraints.
+@derive(bind.Pack, Copy, Eq)
+pub enum EscapeSrc {
+    /// Caller parameter index (any type, including `ByValue` `u64`/`i64` and aggregates).
+    Param { idx: u32 },
+    /// Caller parameter's own storage-cell address (distinct from values loaded out of it).
+    ParamAddr { idx: u32 },
+    /// Return value of `ParkScan.escape_calls[call_idx]`.
+    CallRet { call_idx: u32 },
+}
+
+/// One tracked direct call site in a unit's cached parameter-escape summary.
+@derive(bind.Pack, Copy, Eq)
+pub struct EscapeCall {
+    pub callee: blood.link.UnitId,
+    /// Direct local escape of this call's return value inside the caller.
+    pub ret_escape: blood.link.EscapeKind,
+    /// True when this call's return value flows into a local address-identity observation
+    /// (`AtomicAddr`, `RtSlicePtr`, `RtStrParts`, `RtJobParts`).
+    pub ret_addr_obs: bool = false,
+}
+
+/// Dataflow edge from a caller parameter or prior call return into a direct callee parameter.
+@derive(bind.Pack, Copy, Eq)
+pub struct EscapeEdge {
+    pub src: EscapeSrc,
+    pub call_idx: u32,
+    pub callee_param: u32,
+    /// True when the edge passes a storage-cell address into `callee_param`'s own cell (composes
+    /// with `param_addr_escape` rather than `param_escape`).
+    pub is_addr: bool = false,
+}
+
+/// Per-unit stackless scan summary stored in `CachedUnitScan`, computed strictly over
+/// `compiler.target_live_blocks`.
+@derive(bind.Pack)
+pub struct ParkScan {
+    /// True only for `std.rt.task_suspend_now` (the sole suspend leaf).
+    pub is_leaf: bool = false,
+    /// True only for `std.rt.stackless_compiler_cap`.
+    pub is_cap_fn: bool = false,
+    /// Scheduler roots handling `CONT_STATE_PARKING` directly (`task_resume_entry`,
+    /// `pool_run_on_exec`, `pool_run_inline`, `wasm_sched_step_one`, `rt_try_run_sched`).
+    pub is_sched_root: bool = false,
+    /// `ForkRole.Sink` / `JobOnce` boundary (from typed BIR role, never name-based).
+    pub is_fork_sink: bool = false,
+    pub is_signal_safe: bool = false,
+    pub is_export: bool = false,
+    pub is_c_fn: bool = false,
+    /// Exempt from the `@c_fn` `TLS_PIN_DEPTH` wrapper: `std.rt.pool_thread_entry` and
+    /// `std.rt.pool_worker_main_win` only.
+    pub is_carrier_entry: bool = false,
+    /// True when `f.budget` is `.Some`.
+    pub has_budget: bool = false,
+    pub has_unknown_indirect: bool = false,
+    /// True when marked `@inline` (candidate for pre-split tiny suspending leaf-wrapper fusion).
+    pub is_inline_hint: bool = false,
+    /// Target-live BIR instruction count (for the `<= 24` leaf-wrapper fusion gate).
+    pub inst_count: u32 = 0,
+    /// Unbounded dynamic bitset of directly invoked callback parameter indices
+    /// (`word = idx >> 6`, `bit = idx & 63`).
+    pub called_cb_params: Vec<u64> = [],
+    /// One entry per parameter for ALL parameter types (including `ByValue` `u64`/`i64` scalars
+    /// and aggregate/tuple/enum carriers); local direct escape before SCC closure.
+    pub param_escape: Vec<blood.link.EscapeKind> = [],
+    /// Per-parameter storage-cell address escape and identity observation (excluding plain value
+    /// loads/field reads). Address-observing ops mark the cell `ToGlobal` so callers never copy
+    /// address-sensitive `RefPtr` parameters. Callers also join `param_escape` for
+    /// `holds_inline_str_or_unknown` and representation-changing ABI edges.
+    pub param_addr_escape: Vec<blood.link.EscapeKind> = [],
+    /// Per-parameter flag: true when a pointer flowing into the parameter's value can have its
+    /// address identity observed (e.g. `AtomicAddr(*v)`, `RtSlicePtr`, `RtStrParts`, `RtJobParts`).
+    /// Used during SCC closure to fold transitive observation into `param_addr_escape` without
+    /// altering `param_escape`.
+    pub param_addr_obs: Vec<bool> = [],
+    /// Direct call sites and flow edges enabling cached interprocedural `ParamEscape` SCC closure
+    /// without re-decoding unit bodies.
+    pub escape_calls: Vec<EscapeCall> = [],
+    pub escape_edges: Vec<EscapeEdge> = [],
+    pub direct_callees: Vec<blood.link.UnitId> = [],
+    pub cb_forwards: Vec<ClosureForward> = [],
+    pub indirect_sites: Vec<IndirectSite> = [],
+    /// `(canonical_sig_hash, target_id, is_sink_only)` for both `MakeFn` (`Fn` or `Closure`) and
+    /// `MakeStackFn`.
+    pub addr_taken_targets: Vec<(u64, blood.link.UnitId, bool)> = [],
+    pub ffi_cb_targets: Vec<blood.link.UnitId> = [],
+}
+
+/// Marks callback parameter `idx` as directly invoked in `s.called_cb_params` (unbounded `u32`).
+pub fn ParkScan.mark_cb_param(mut s: ParkScan, idx: u32) {
+    let word = idx.to_u64() >> 6
+    let bit = 1u64 << (idx.to_u64() & 63)
+    if s.called_cb_params.len() <= word {
+        s.called_cb_params.reserve(word + 1 - s.called_cb_params.len())
+        while s.called_cb_params.len() <= word {
+            s.called_cb_params.push(0u64)
+        }
+    }
+    s.called_cb_params[word] = s.called_cb_params[word] | bit
+}
+
+/// Returns `true` iff callback parameter `idx` is set in `s.called_cb_params`.
+@inline
+pub fn ParkScan.calls_cb_param(s: ParkScan, idx: u32) -> bool {
+    let word = idx.to_u64() >> 6
+    if word >= s.called_cb_params.len() { return false }
+    (s.called_cb_params[word] & (1u64 << (idx.to_u64() & 63))) != 0u64
+}
+
+/// Returns `true` iff any bit in `s.called_cb_params` is set.
+@inline
+pub fn ParkScan.has_called_cb_params(s: ParkScan) -> bool {
+    for w in s.called_cb_params {
+        if w != 0u64 { return true }
+    }
+    false
+}
+
+/// Returns `true` iff `s` invokes or forwards any of its own callback parameters.
+pub fn ParkScan.is_hof(s: ParkScan) -> bool {
+    if s.has_called_cb_params() { return true }
+    for fwd in s.cb_forwards {
+        if fwd.arg is .Param { return true }
+    }
+    false
+}
+
+/// Three-class stackless suspension mode assigned to a unit.
+@derive(bind.Pack, Copy, Eq)
+pub enum ParkMode {
+    /// Class 1 (or synchronous-callback HOF entry).
+    Sync,
+    /// Class 3; own callback parameters are proven `Sync`.
+    MayPark,
+    /// Class 3; own callback parameters may park (safe default for address-taken HOFs).
+    MayParkResCb,
+}
+
+/// Returns `true` for `MayPark` and `MayParkResCb`.
+@inline
+pub fn ParkMode.may_park(mode: ParkMode) -> bool {
+    !(mode is .Sync)
+}
+
+/// Least upper bound in `Sync < MayPark < MayParkResCb`.
+@inline
+pub fn ParkMode.join(a: ParkMode, b: ParkMode) -> ParkMode {
+    match (a, b) {
+        (.MayParkResCb, _) | (_, .MayParkResCb) => .MayParkResCb
+        (.MayPark, _) | (_, .MayPark) => .MayPark
+        (.Sync, .Sync) => .Sync
+    }
+}
+
+/// Lowering classification of one target-live call/closure site in a unit's plan digest.
+@derive(bind.Pack, Copy, Eq)
+pub enum PlanSiteKind {
+    Sync,
+    Suspend,
+    TailElided,
+    Pinned,
+    Bounce,
+}
+
+/// Why a `MayPark` or foreign call site is dynamically pinned with `TLS_PIN_DEPTH`.
+@derive(bind.Pack, Copy, Eq)
+pub enum SitePinReason {
+    None,
+    Arena,
+    ThreadPinned,
+    ArenaAndThreadPinned,
+    Budget,
+    CCall,
+    SchedRoot,
+}
+
+/// Canonical per-site lowering decision for one `Call`, `CallFn`, `MakeFn`, `MakeStackFn`, or
+/// `CCall` in `target_live_blocks`.
+@derive(bind.Pack, Eq)
+pub struct PlanSite {
+    pub bb_id: u32,
+    pub inst_idx: u32,
+    pub site_kind: PlanSiteKind = .Sync,
+    pub rewritten_callee_id: Option<blood.link.UnitId> = .None,
+    pub indirect_sig_hash: u64 = 0,
+    pub indirect_may_park: bool = false,
+    pub callee_param_escape_digest: Option<blood.Hash> = .None,
+    pub callee_abi_override_bits: u32 = 0,
+    pub pin_reason: SitePinReason = .None,
+}
+
+/// Whether `s` leaves a `Sync` caller's emitted code completely untouched.
+@inline
+priv fn PlanSite.is_unchanged_sync(s: PlanSite) -> bool {
+    s.site_kind is .Sync
+        && s.rewritten_callee_id is .None
+        && !s.indirect_may_park
+        && s.callee_abi_override_bits == 0
+        && s.pin_reason is .None
+}
+
+/// Per-unit lowering-plan metadata hashed by [[unit_lowering_plan_digest]].
+/// Leave `res_twin_sym` / `sync_twin_sym` as `.None` on an untouched non-address-taken `Sync` HOF
+/// base so it keeps a `.None` digest and full `std_archive` reuse.
+@derive(bind.Pack, Eq)
+pub struct UnitLoweringPlan {
+    pub self_mode: ParkMode = .Sync,
+    pub is_cap_fn: bool = false,
+    pub is_addr_taken_hof: bool = false,
+    pub is_recursive_scc: bool = false,
+    pub is_ffi_cb: bool = false,
+    pub is_export_pinned: bool = false,
+    pub is_budget_pinned: bool = false,
+    pub is_sched_root: bool = false,
+    pub inlined_wrapper_digests: Vec<blood.Hash> = [],
+    pub step_sym: Option<str> = .None,
+    pub res_twin_sym: Option<str> = .None,
+    pub sync_twin_sym: Option<str> = .None,
+    pub own_abi_override_bits: u32 = 0,
+    pub sites: Vec<PlanSite> = [],
+    pub thread_pinned_layouts: Vec<blood.link.LayoutId> = [],
+}
+
+/// Whole-bundle Phase 1 stackless lowering plan shared by LLVM and direct `asm` emission.
+/// Membership sets contain only planned units (each member must have a `unit_plans` row), and
+/// `plan_digest_by_id` matches the exact non-`.None` [[unit_lowering_plan_digest]] of each row.
+pub struct StacklessPlan {
+    pub target: str = "",
+    pub ptr_width: compiler.PtrWidth = compiler.PtrWidth.B64,
+    pub recoverable_unwind: bool = false,
+    pub cap_mask: u32 = 0,
+    pub cap_fn_id: Option<blood.link.UnitId> = .None,
+    pub stackless_rt: Option<blood.link.StacklessRtSyms> = .None,
+    pub may_park_ids: Set<blood.link.UnitId> = Set.new(),
+    pub res_cb_ids: Set<blood.link.UnitId> = Set.new(),
+    pub recursive_may_park_ids: Set<blood.link.UnitId> = Set.new(),
+    pub addr_taken_hof_ids: Set<blood.link.UnitId> = Set.new(),
+    pub direct_only_may_park_ids: Set<blood.link.UnitId> = Set.new(),
+    pub may_park_fn_sigs: Set<u64> = Set.new(),
+    pub ffi_cb_ids: Set<blood.link.UnitId> = Set.new(),
+    pub res_twin_by_base: Map<blood.link.UnitId, blood.link.UnitId> = Map.new(),
+    pub sync_twin_by_base: Map<blood.link.UnitId, blood.link.UnitId> = Map.new(),
+    pub param_escape_by_id: Map<blood.link.UnitId, Vec<blood.link.EscapeKind>> = Map.new(),
+    pub param_addr_escape_by_id: Map<blood.link.UnitId, Vec<blood.link.EscapeKind>> = Map.new(),
+    pub thread_pinned_layouts: Set<blood.link.LayoutId> = Set.new(),
+    pub unit_plans: Map<blood.link.UnitId, UnitLoweringPlan> = Map.new(),
+    pub plan_digest_by_id: Map<blood.link.UnitId, blood.Hash> = Map.new(),
+    pub signal_safe_violations: Vec<blood.link.UnitId> = [],
+}
+
+/// Returns `u`'s [[ParkMode]] from `plan`'s membership sets.
+@inline
+pub fn StacklessPlan.mode_of(plan: StacklessPlan, u: blood.link.UnitId) -> ParkMode {
+    if plan.res_cb_ids.contains(u) { .MayParkResCb }
+    else if plan.may_park_ids.contains(u) { .MayPark }
+    else { .Sync }
+}
+
+priv fn unit_gap(u: blood.link.UnitId, reason: str) -> EmitFault {
+    EmitFault.BodyGap { item: emit_unit_file_name(u), reason: reason.clone() }
+}
+
+/// Whether `u` is `plan`'s single consistent `std.rt.stackless_compiler_cap` unit.
+@inline
+priv fn StacklessPlan.is_cap_unit(plan: StacklessPlan, u: blood.link.UnitId) -> bool {
+    match (plan.cap_fn_id, plan.stackless_rt) {
+        (.Some(cid), .Some(rt)) => cid == rt.stackless_compiler_cap && cid == u
+        (.Some(cid), .None) => cid == u
+        (.None, .Some(rt)) => rt.stackless_compiler_cap == u
+        (.None, .None) => false
+    }
+}
+
+/// Resolves `plan`'s single capability unit, rejecting conflicting `cap_fn_id` / `stackless_rt`
+/// and requiring both when `require_both` is true.
+priv fn StacklessPlan.cap_unit_checked(
+    plan: StacklessPlan,
+    require_both: bool,
+) -> Option<blood.link.UnitId> fails { EmitFault } {
+    let item = "std.rt.stackless_compiler_cap"
+    if plan.cap_fn_id is .Some(cid) && plan.stackless_rt is .Some(rt) {
+        if cid != rt.stackless_compiler_cap {
+            fail EmitFault.BodyGap { item, reason: "cap_fn_id disagrees with stackless_rt" }
+        }
+        return .Some(cid)
+    }
+    if require_both {
+        fail EmitFault.BodyGap { item, reason: "nonzero cap_mask needs cap_fn_id and stackless_rt" }
+    }
+    if plan.cap_fn_id is .Some(cid) { return .Some(cid) }
+    if plan.stackless_rt is .Some(rt) { return .Some(rt.stackless_compiler_cap) }
+    .None
+}
+
+/// Validates `u`'s `unit_plans` row against `plan`'s membership sets, capability identity,
+/// `thread_pinned_layouts`, and [[StacklessPlan.effective_param_escape_digest]] on rewritten calls.
+pub fn StacklessPlan.validate_unit(plan: StacklessPlan, u: blood.link.UnitId) fails { EmitFault } {
+    let is_cap = plan.cap_unit_checked(false)? == .Some(u)
+    let in_mp = plan.may_park_ids.contains(u)
+    let in_res = plan.res_cb_ids.contains(u)
+    let in_rec = plan.recursive_may_park_ids.contains(u)
+    let in_hof = plan.addr_taken_hof_ids.contains(u)
+    let in_ffi = plan.ffi_cb_ids.contains(u)
+    if in_res && !in_mp { fail unit_gap(u, "res_cb_ids member absent from may_park_ids") }
+    if in_rec && !in_mp { fail unit_gap(u, "recursive_may_park_ids absent from may_park_ids") }
+    if plan.direct_only_may_park_ids.contains(u) && !in_mp {
+        fail unit_gap(u, "direct_only_may_park_ids absent from may_park_ids")
+    }
+    let mode = plan.mode_of(u)
+    let active = mode.may_park() || in_hof || in_rec || in_ffi || (is_cap && plan.cap_mask != 0)
+    let .Some(up) = plan.unit_plans.get_view(u) else {
+        if active { fail unit_gap(u, "stackless plan is missing unit_plans row for active unit") }
+        return
+    }
+    if up.self_mode != mode { fail unit_gap(u, "unit_plans.self_mode disagrees with plan sets") }
+    if up.is_cap_fn != is_cap { fail unit_gap(u, "unit_plans.is_cap_fn disagrees with cap unit") }
+    if up.is_addr_taken_hof != in_hof { fail unit_gap(u, "is_addr_taken_hof disagrees with plan") }
+    if up.is_recursive_scc != in_rec { fail unit_gap(u, "is_recursive_scc disagrees with plan") }
+    if up.is_ffi_cb != in_ffi { fail unit_gap(u, "unit_plans.is_ffi_cb disagrees with ffi_cb_ids") }
+    for lid in up.thread_pinned_layouts {
+        if !plan.thread_pinned_layouts.contains(lid) {
+            fail unit_gap(u, "unit_plans.thread_pinned_layouts entry missing from plan")
+        }
+    }
+    for s in up.sites {
+        if s.rewritten_callee_id is .Some(cid)
+            && s.callee_param_escape_digest != .Some(plan.effective_param_escape_digest(cid))
+        {
+            fail unit_gap(u, "unit_plans site callee_param_escape_digest disagrees with plan")
+        }
+    }
+}
+
+priv fn StacklessPlan.require_planned(
+    plan: StacklessPlan,
+    ids: Set<blood.link.UnitId>,
+) fails { EmitFault } {
+    for u in ids.items_view() {
+        if !plan.unit_plans.contains(u) { plan.validate_unit(u)? }
+    }
+}
+
+/// Validates capability identity, membership-set coverage, each `unit_plans` row once, and exact
+/// equality of `plan_digest_by_id` with the non-`.None` [[unit_lowering_plan_digest]] of each row.
+pub fn StacklessPlan.validate(plan: StacklessPlan) fails { EmitFault } {
+    let cap_id = plan.cap_unit_checked(plan.cap_mask != 0)?
+    plan.require_planned(plan.may_park_ids)?
+    plan.require_planned(plan.res_cb_ids)?
+    plan.require_planned(plan.recursive_may_park_ids)?
+    plan.require_planned(plan.addr_taken_hof_ids)?
+    plan.require_planned(plan.direct_only_may_park_ids)?
+    plan.require_planned(plan.ffi_cb_ids)?
+    if plan.cap_mask != 0 && cap_id is .Some(cid) && !plan.unit_plans.contains(cid) {
+        plan.validate_unit(cid)?
+    }
+    let expected: u64 = 0
+    let ks = plan.unit_plans.keys_view()
+    let vs = plan.unit_plans.values_view()
+    for i in 0..ks.len() {
+        let u = ks[i]
+        plan.validate_unit(u)?
+        let want = UnitLoweringPlan.digest_for(vs[i], u, plan)
+        if plan.plan_digest_by_id.get_cloned(u) != want {
+            fail unit_gap(u, "plan_digest_by_id entry is missing, stale, or extraneous")
+        }
+        if want is .Some { expected += 1 }
+    }
+    if plan.plan_digest_by_id.len() != expected {
+        for u in plan.plan_digest_by_id.keys_view() {
+            if !plan.unit_plans.contains(u) {
+                fail unit_gap(u, "plan_digest_by_id has extraneous entry absent from unit_plans")
+            }
+        }
+    }
+}
+
+/// Validates `plan` (including exact `plan_digest_by_id`) and copies all 12 fields onto `env`.
+pub fn StacklessPlan.apply_to_env(
+    plan: StacklessPlan,
+    mut env: blood.link.DirectEmitEnv,
+) fails { EmitFault } {
+    plan.validate()?
+    env.may_park_ids = plan.may_park_ids.clone()
+    env.res_cb_ids = plan.res_cb_ids.clone()
+    env.recursive_may_park_ids = plan.recursive_may_park_ids.clone()
+    env.addr_taken_hof_ids = plan.addr_taken_hof_ids.clone()
+    env.direct_only_may_park_ids = plan.direct_only_may_park_ids.clone()
+    env.may_park_fn_sigs = plan.may_park_fn_sigs.clone()
+    env.ffi_cb_ids = plan.ffi_cb_ids.clone()
+    env.param_escape_by_id = plan.param_escape_by_id.clone()
+    env.param_addr_escape_by_id = plan.param_addr_escape_by_id.clone()
+    env.thread_pinned_layouts = plan.thread_pinned_layouts.clone()
+    env.plan_digest_by_id = plan.plan_digest_by_id.clone()
+    env.cap_mask = plan.cap_mask
+    env.stackless_rt = plan.stackless_rt.clone()
+}
+
+/// Canonical digest of a known callee's per-param escape summary (tag `1`, order/len-sensitive).
+pub fn param_escape_digest(escapes: [blood.link.EscapeKind]) -> blood.Hash {
+    let out: Vec<u8> = Vec.with_capacity(escapes.len() + 9)
+    out.push(1u8)
+    bind.Pack.pack(escapes.len(), mut out.items)
+    for k in escapes { out.push(k.to_u8()) }
+    blood.digest(STACKLESS_ESCAPE_DOMAIN, out.view_of())
+}
+
+/// Canonical conservative digest for a callee absent from `param_escape_by_id` (tag `0`, != `[]`).
+pub fn unknown_param_escape_digest() -> blood.Hash {
+    blood.digest(STACKLESS_ESCAPE_DOMAIN, [0u8])
+}
+
+/// Canonical effective escape digest for `callee` under `plan.param_escape_by_id` and
+/// `plan.param_addr_escape_by_id` (tag `0` = both absent, tag `1` = value only, tag `2` = paired
+/// with explicit presence tags so absent and `[]` stay distinct on both channels).
+pub fn StacklessPlan.effective_param_escape_digest(
+    plan: StacklessPlan,
+    callee: blood.link.UnitId,
+) -> blood.Hash {
+    let pe_opt = plan.param_escape_by_id.get_view(callee)
+    let ae_opt = plan.param_addr_escape_by_id.get_view(callee)
+    if ae_opt is .Some {
+        let out: Vec<u8> = Vec.with_capacity(67)
+        out.push(2u8)
+        pack_opt_escape_vec(pe_opt, mut out)
+        pack_opt_escape_vec(ae_opt, mut out)
+        return blood.digest(STACKLESS_ESCAPE_DOMAIN, out.view_of())
+    }
+    match pe_opt {
+        .Some(escs) => param_escape_digest(escs.view_of())
+        .None => unknown_param_escape_digest()
+    }
+}
+
+/// Packs and hashes a validated `up` using `plan`'s authoritative membership sets under
+/// [[STACKLESS_PLAN_DOMAIN]], returning `.None` iff `u` is a pure, untouched Class 1 `Sync` unit.
+/// Callers MUST invoke [[StacklessPlan.validate_unit]] first so `up` and `plan` cannot disagree.
+priv fn UnitLoweringPlan.digest_for(
+    up: UnitLoweringPlan,
+    u: blood.link.UnitId,
+    plan: StacklessPlan,
+) -> Option<blood.Hash> {
+    let self_mode = plan.mode_of(u)
+    let is_cap_fn = plan.is_cap_unit(u)
+    let is_addr_taken_hof = plan.addr_taken_hof_ids.contains(u)
+    let is_recursive_scc = plan.recursive_may_park_ids.contains(u)
+    let is_ffi_cb = plan.ffi_cb_ids.contains(u)
+    let cap_rewritten = is_cap_fn && plan.cap_mask != 0
+    let pure_header = self_mode is .Sync
+        && !cap_rewritten
+        && !is_addr_taken_hof
+        && !is_recursive_scc
+        && !is_ffi_cb
+        && !up.is_export_pinned
+        && !up.is_budget_pinned
+        && !up.is_sched_root
+        && up.inlined_wrapper_digests.len() == 0
+        && up.step_sym is .None
+        && up.res_twin_sym is .None
+        && up.sync_twin_sym is .None
+        && up.own_abi_override_bits == 0
+    if pure_header {
+        let all_sync = for s in up.sites {
+            if !s.is_unchanged_sync() { break false }
+        } else { true }
+        if all_sync { return .None }
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(256)
+    // 1. Transform version, target triple/pointer width, unwind mode, and capability mask.
+    bind.Pack.pack(STACKLESS_TRANSFORM_VERSION, mut out.items)
+    bind.Pack.pack(plan.target, mut out.items)
+    let pw_tag: u8 = match plan.ptr_width { .B64 => 0u8, .B32 => 1u8 }
+    out.push(pw_tag)
+    bind.Pack.pack(plan.recoverable_unwind, mut out.items)
+    bind.Pack.pack(plan.cap_mask, mut out.items)
+
+    // 2. Unit mode, boundary flags, and ordered inlined wrapper digests.
+    bind.Pack.pack(self_mode, mut out.items)
+    bind.Pack.pack(is_cap_fn, mut out.items)
+    bind.Pack.pack(is_addr_taken_hof, mut out.items)
+    bind.Pack.pack(plan.direct_only_may_park_ids.contains(u), mut out.items)
+    bind.Pack.pack(is_recursive_scc, mut out.items)
+    bind.Pack.pack(is_ffi_cb, mut out.items)
+    bind.Pack.pack(up.is_export_pinned, mut out.items)
+    bind.Pack.pack(up.is_budget_pinned, mut out.items)
+    bind.Pack.pack(up.is_sched_root, mut out.items)
+    bind.Pack.pack(up.inlined_wrapper_digests, mut out.items)
+    // Own `param_addr_escape` drives callee-copied plain `RefPtr` classification (absent != []).
+    pack_opt_escape_vec(plan.param_addr_escape_by_id.get_view(u), mut out)
+
+    // 3. Runtime helper symbols, generated step/twin names, and own ABI/effect override bits.
+    bind.Pack.pack(plan.stackless_rt, mut out.items)
+    bind.Pack.pack(up.step_sym, mut out.items)
+    bind.Pack.pack(up.res_twin_sym, mut out.items)
+    bind.Pack.pack(up.sync_twin_sym, mut out.items)
+    bind.Pack.pack(up.own_abi_override_bits, mut out.items)
+
+    // 4. Every target-live call/closure site in canonical `(bb_id, inst_idx)` order.
+    let ns = up.sites.len()
+    let order: Vec<u64> = Vec.with_capacity(ns)
+    for i in 0..ns { order.push(i) }
+    // cache-key: order-independent: canonical (bb_id, inst_idx) site order with stable index tie
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let sa = up.sites[a]
+        let sb = up.sites[b]
+        sa.bb_id.cmp(sb.bb_id).then(sa.inst_idx.cmp(sb.inst_idx)).then(a.cmp(b))
+    })
+    bind.Pack.pack(ns, mut out.items)
+    for idx in order {
+        bind.Pack.pack(up.sites[idx], mut out.items)
+    }
+
+    // 5. Bundle-wide non-empty `thread_pinned_layouts` bit (controls conservative opaque-callable
+    // pinning even when `u` names no pinned layout) plus sorted, deduplicated
+    // `thread_pinned_layouts` referenced by `u`'s types.
+    let has_any_thread_pinned = plan.thread_pinned_layouts.len() > 0
+    bind.Pack.pack(has_any_thread_pinned, mut out.items)
+    let layouts = up.thread_pinned_layouts.clone()
+    // cache-key: order-independent: canonical sorted deduplicated LayoutId set
+    layouts.sort_by(|x: blood.link.LayoutId, y: blood.link.LayoutId| -> Ordering {
+        emit_hash_cmp(x.hash, y.hash)
+    })
+    let unique: Vec<blood.link.LayoutId> = Vec.with_capacity(layouts.len())
+    for lid in layouts {
+        if unique.len() == 0 || unique[unique.len() - 1] != lid {
+            unique.push(lid)
+        }
+    }
+    bind.Pack.pack(unique, mut out.items)
+
+    .Some(blood.digest(STACKLESS_PLAN_DOMAIN, out.view_of()))
+}
+
+/// Computes the canonical lowering-plan digest for `u` under `plan`.
+///
+/// Returns `.None` iff `u` is `ParkMode.Sync`, is not `std.rt.stackless_compiler_cap` with
+/// `cap_mask != 0`, has `is_addr_taken_hof == false`, carries no boundary pin, wrapper inline,
+/// generated step/twin symbol, or own ABI override, and every site in `u`'s `target_live_blocks`
+/// is an un-rewritten, un-pinned `Sync` site with unchanged callee ABI/effect attributes.
+/// Pure Class 1 units therefore keep bit-identical cache stamps. Fails with `EmitFault.BodyGap`
+/// when `u` is active without a `unit_plans` row or when `u`'s row disagrees with `plan`'s
+/// authoritative membership sets, `thread_pinned_layouts`, or `param_escape_by_id`.
+pub fn unit_lowering_plan_digest(
+    u: blood.link.UnitId,
+    plan: StacklessPlan,
+) -> Option<blood.Hash> fails { EmitFault } {
+    plan.validate_unit(u)?
+    match plan.unit_plans.get_view(u) {
+        .Some(up) => UnitLoweringPlan.digest_for(up, u, plan)
+        .None => .None
+    }
+}
+
+/// Folds an optional lowering-plan digest into a base content or row-stamp hash.
+/// Returns `base` bit-for-bit unchanged when `plan_digest` is `.None`.
+pub fn fold_plan_digest(base: blood.Hash, plan_digest: Option<blood.Hash>) -> blood.Hash {
+    let .Some(d) = plan_digest else { return base }
+    let raw: [u8; 64] = [0u8; 64]
+    let bb = blood.hash_to_bytes(base)
+    let db = blood.hash_to_bytes(d)
+    for i in 0..32 {
+        raw[i] = bb[i]
+        raw[32 + i] = db[i]
+    }
+    blood.digest(STACKLESS_FOLD_DOMAIN, raw)
+}
+
+/// Abstract initialization state of one `FrameStruct` field in the post-split verifier.
+@derive(bind.Pack, Copy, Eq)
+pub enum FieldInit {
+    Uninit,
+    Zeroed,
+    InitOwned,
+    InitBorrowed,
+    InitLinear,
+    MaybeZeroed,
+}
+
+/// Provenance root for a borrow or address tracked across a suspend site.
+@derive(bind.Pack, Copy, Eq)
+pub enum LocalRoot {
+    Slot { slot: u32 },
+    EphemeralParam { param: u32 },
+    ParamBorrow { param: u32 },
+    ParamInout { param: u32 },
+    HeapOrStatic,
+}
+
+/// `ForkProtocol` span phase at a suspend site.
+@derive(bind.Pack, Copy, Eq)
+pub enum ForkSpanPhase {
+    None,
+    Open,
+    SinkCalled,
+    Sealed,
+}
+
+/// `ForkProtocol` state recorded at a suspend site for post-split verification.
+@derive(bind.Pack, Copy, Eq)
+pub struct ForkPhaseCert {
+    pub span: ForkSpanPhase = .None,
+    /// Worker phase (`0`, `1`, or `2` after `Fork.Publish`).
+    pub worker_phase: u8 = 0,
+    pub open_tickets: u32 = 0,
+}
+
+/// Which physical unit emitted by `split_may_park_unit` a certificate entry refers to.
+@derive(bind.Pack, Copy, Eq)
+pub enum SplitUnitKind {
+    Start,
+    Step,
+}
+
+/// Labeled CFG successor or exit edge for bidirectional correspondence verification.
+@derive(bind.Pack, Copy, Eq)
+pub enum SplitEdgeLabel {
+    Goto,
+    Branch { taken: bool },
+    SwitchCase { value: u64 },
+    SwitchDefault,
+    Interrupt,
+    Return,
+    Trap,
+}
+
+/// Mapping from one original basic block to a generated block in `start_uin` or `step_uin`.
+@derive(bind.Pack, Copy, Eq)
+pub struct SplitBlockEntry {
+    pub orig_bb: u32,
+    pub unit: SplitUnitKind,
+    pub gen_bb: u32,
+}
+
+/// Mapping from one original `(bb, ii)` instruction to its generated `(unit, bb, ii)` instruction.
+@derive(bind.Pack, Copy, Eq)
+pub struct SplitOpEntry {
+    pub orig_bb: u32,
+    pub orig_ii: u32,
+    pub unit: SplitUnitKind,
+    pub gen_bb: u32,
+    pub gen_ii: u32,
+}
+
+/// Generated representation of an original SSA register.
+@derive(bind.Pack, Copy, Eq)
+pub enum SplitValTarget {
+    Reg { unit: SplitUnitKind, reg: u32 },
+    FrameField { field_idx: u32, offset: u64 },
+    Reload { unit: SplitUnitKind, bb: u32, reg: u32, field_idx: u32 },
+    RematTls { unit: SplitUnitKind, bb: u32, reg: u32 },
+}
+
+/// Mapping from one original SSA register to a generated value or frame-reload equivalent.
+@derive(bind.Pack, Copy, Eq)
+pub struct SplitValEntry {
+    pub orig_reg: u32,
+    pub target: SplitValTarget,
+}
+
+/// Mapping from one labeled original CFG edge (or exit) to its generated labeled edge/path.
+@derive(bind.Pack, Eq)
+pub struct SplitEdgeEntry {
+    pub orig_bb: u32,
+    pub orig_target: Option<u32> = .None,
+    pub label: SplitEdgeLabel,
+    pub unit: SplitUnitKind,
+    pub gen_bb: u32,
+    pub gen_target: Option<u32> = .None,
+    pub gen_label: SplitEdgeLabel,
+    pub via_bbs: Vec<u32> = [],
+}
+
+/// Per-suspend-site proof obligations checked by `verify_split_unit`.
+@derive(bind.Pack, Eq)
+pub struct SuspendSiteCert {
+    pub state_id: u32 = 0,
+    pub orig_bb: u32,
+    pub orig_ii: u32,
+    pub callee_ret_ty: u32,
+    pub ret_off: Option<u64> = .None,
+    pub start_park_bb: Option<u32> = .None,
+    pub start_cont_bb: Option<u32> = .None,
+    pub step_park_bb: Option<u32> = .None,
+    pub step_cont_bb: Option<u32> = .None,
+    pub step_res_bb: Option<u32> = .None,
+    pub step_after_bb: Option<u32> = .None,
+    pub live_regs: Vec<u32> = [],
+    pub live_slots: Vec<u32> = [],
+    pub field_init: Vec<FieldInit> = [],
+    pub active_loans: Vec<(u32, LocalRoot)> = [],
+    pub fork_phase: ForkPhaseCert = ForkPhaseCert {},
+    pub is_tail_elided: bool = false,
+    pub is_bounce: bool = false,
+}
+
+/// Correspondence certificate returned by `split_may_park_unit` and independently checked by
+/// `verify_split_unit`.
+@derive(bind.Pack, Eq)
+pub struct SplitCert {
+    pub is_eager: bool = false,
+    pub frame_struct_def: Option<u32> = .None,
+    pub frame_ptr_slot: Option<u32> = .None,
+    pub frame_size: u64 = 0,
+    pub frame_align: u64 = 0,
+    pub recoverable_unwind: bool = false,
+    pub abort_bb: Option<u32> = .None,
+    pub block_map: Vec<SplitBlockEntry> = [],
+    pub op_map: Vec<SplitOpEntry> = [],
+    pub val_map: Vec<SplitValEntry> = [],
+    pub edge_map: Vec<SplitEdgeEntry> = [],
+    pub sites: Vec<SuspendSiteCert> = [],
+}

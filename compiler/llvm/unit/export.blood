@@ -99,7 +99,7 @@ priv fn export_term_is_scope_free(term: BirTerminator) -> bool {
         | BirTerminator.Switch { .. }
         | BirTerminator.Return { .. }
         | BirTerminator.Trap { .. } => true
-        BirTerminator.Interrupt { .. } => false
+        BirTerminator.Interrupt { .. } | BirTerminator.Suspend => false
     }
 }
 
@@ -370,7 +370,7 @@ priv fn export_term_is_trap_free(term: BirTerminator) -> bool {
         | BirTerminator.Switch { .. }
         | BirTerminator.Return { .. } => true
         BirTerminator.Trap { .. }
-        | BirTerminator.Interrupt { .. } => false
+        | BirTerminator.Interrupt { .. } | BirTerminator.Suspend => false
     }
 }
 
@@ -598,6 +598,7 @@ priv struct ExportFrameSpec {
     priv firewall: bool
     priv eh: ExportEh
     priv track_arena: bool = true
+    priv pin_tls: bool = true
 }
 
 /// Freezes, foreign-tag-checks, and cell-loads a non-null `StructPtr` into `out`.
@@ -924,19 +925,6 @@ priv fn export_bare_wrapper(spec: GuardedLeafSpec) -> str {
     out
 }
 
-/// Append the head of [[export_cont_restore_blocks]] to `entry` and push the entry plus its
-/// `cs_rs_st_<pfx>` and `cs_rs_done_<pfx>` blocks onto `blocks`.
-priv fn push_cont_restore_blocks(
-    mut blocks: Vec<(str, Vec<str>)>, mode: RtMode, target: LlvmTarget, pfx: str,
-    move entry: Vec<str>, entry_lbl: str, move done_insts: Vec<str>,
-) {
-    let (head, st_insts) = export_cont_restore_blocks(mode, target, pfx, "%cs_save")
-    for i in move head { entry.push(i) }
-    blocks.push((entry_lbl.clone(), entry))
-    blocks.push(("cs_rs_st_$pfx", st_insts))
-    blocks.push(("cs_rs_done_$pfx", done_insts))
-}
-
 /// Renders a framed `@export` wrapper with `%xframe`, explicit `std.rt.TLS_CONT_STATE` boundary
 /// save/clear/restore, optional `setjmp` trap firewall, arena restore/release, epilogue, and
 /// optional Darwin EH cleanup landing pad.
@@ -978,6 +966,7 @@ priv fn export_framed_wrapper(
     if mask_node { entry_head.push("\n  %uwnode = alloca [4 x ptr], align $pal") }
     if mask_eh { entry_head.push("\n  %uw_save = alloca i64, align 8") }
     entry_head.push("\n  %cs_save = alloca i64, align 8")
+    if spec.pin_tls { entry_head.push("\n  %pin_save = alloca i64, align 8") }
     if mask_node { entry_head.push("\n  %csnode = alloca { [4 x ptr], i64 }, align 8") }
     if spec.allocas.len() > 0 { entry_head.push("\n"); entry_head.push(spec.allocas[0..(spec.allocas.len() - 1)]) }
     if frame_eh {
@@ -994,6 +983,11 @@ priv fn export_framed_wrapper(
     let mask_push: str = if mask_node { export_mask_node_push_ir("", "%uwnode", spec.rt_mode, target) } else { "" }
     let mask_pop: str = if mask_node && !eh_mark { export_mask_node_pop_ir("", pal) } else { "" }
     let cs_save_ir: str = if !spec.firewall { "${export_cont_save_clear_ir(spec.rt_mode, target, "%cs_save", "cs_sv_done")}cs_sv_done:\n" } else { "" }
+    let pin_save_ir: str = if spec.pin_tls && !spec.firewall {
+        tls_pin_enter_ir(spec.rt_mode, target, "exp", .VolatileSlot("%pin_save"))
+    } else {
+        ""
+    }
     // `cs_push` must stay strictly after `eh_push` and `mask_push`: `eh_pop`/`mask_pop` restore
     // the pre-push head and unlink `%csnode` in one store.
     let cs_push: str = if mask_node { export_cont_node_push_ir("", "%csnode", spec.rt_mode, target, "%cs_save") } else { "" }
@@ -1006,10 +1000,15 @@ priv fn export_framed_wrapper(
         "%owned_arena = select i1 %arena_owned, ptr $owned_sentinel, ptr null",
     ] } else { Vec.new() }
     let eh_mask_save: str = if mask_eh { "${embed_unwind_save_ir(spec.rt_mode, target, "exp_uw_ok")}exp_uw_ok:\n" } else { "" }
+    let enter_mid = "${cs_save_ir}${pin_save_ir}${eh_push}${mask_push}${cs_push}${eh_mask_save}"
     let enter: str = if spec.track_arena {
-        "call void @__blood_export_enter(ptr %xframe, ptr %owned_arena, i64 %wm_in)\n${cs_save_ir}${eh_push}${mask_push}${cs_push}${eh_mask_save}${spec.body}  %base_out = load ptr, ptr %base_ptr, align $pal"
+        let enter_call =
+            "call void @__blood_export_enter(ptr %xframe, ptr %owned_arena, i64 %wm_in)"
+        "${enter_call}\n${enter_mid}${spec.body}  %base_out = load ptr, ptr %base_ptr, align $pal"
     } else {
-        "call void @__blood_export_enter(ptr %xframe, ptr $skip_arena_sentinel, i64 0)\n${cs_save_ir}${eh_push}${mask_push}${cs_push}${eh_mask_save}${spec.body}  br label %done"
+        let enter_call =
+            "call void @__blood_export_enter(ptr %xframe, ptr $skip_arena_sentinel, i64 0)"
+        "${enter_call}\n${enter_mid}${spec.body}  br label %done"
     }
     let blocks: Vec<(str, Vec<str>)> = Vec.new()
     let inner: Vec<str> = if spec.firewall {
@@ -1017,6 +1016,7 @@ priv fn export_framed_wrapper(
         let sj = target_setjmp_abi(target)
         let sv_insts = embed_unwind_save_insts(spec.rt_mode, target, "cs_sv")
         let entry: Vec<str> = [move entry_head, "%jmp = alloca [${sj.jmp_buf_bytes} x i8], align ${sj.jmp_buf_align}", "%jp_save = alloca ptr, align 8", "%uw_save = alloca i64, align 8", "%jp_ptr = ${rt_tls_addr_call(spec.rt_mode, target, "@__blood_export_jmp")}", "%jp_in = load ptr, ptr %jp_ptr, align 8", "store volatile ptr %jp_in, ptr %jp_save, align 8"]
+        if spec.pin_tls { push_export_pin_enter(mut entry, spec.rt_mode, target) }
         for i in move sv_insts { entry.push(move i) }
         blocks.push(("entry", entry))
         let (cs_head, cs_clr) = export_cont_save_clear_blocks(spec.rt_mode, target, "%cs_save", "guard_arm")
@@ -1024,6 +1024,7 @@ priv fn export_framed_wrapper(
         blocks.push(("cs_sv_clr", cs_clr))
         blocks.push(("guard_arm", ["call void @__blood_trap_guard_reset()", export_setjmp_ir(target), "store ptr %jmp, ptr %jp_ptr, align 8", "%caught = icmp ne i32 %sj, 0", "br i1 %caught, label %trap_exit, label %head"]))
         let caught: Vec<str> = ["%jp_tp = ${rt_tls_addr_call(spec.rt_mode, target, "@__blood_export_jmp")}", "%jp_back = load volatile ptr, ptr %jp_save, align 8", "store ptr %jp_back, ptr %jp_tp, align 8"]
+        if spec.pin_tls { push_export_pin_restore(mut caught, spec.rt_mode, target, "t") }
         let rt_insts = embed_unwind_restore_insts(spec.rt_mode, target, "t")
         for i in move trap_zero { rt_insts.push(move i) }
         push_cont_restore_blocks(mut blocks, spec.rt_mode, target, "t", move caught, "trap_exit", move rt_insts)
@@ -1078,51 +1079,25 @@ priv fn export_framed_wrapper(
         blocks.push(("done", ["%jp_c = load ptr, ptr %jp_ptr, align 8", "%mine = icmp eq ptr %jp_c, %jmp", "br i1 %mine, label %disarm, label %leave"]))
         blocks.push(("disarm", ["store ptr %jp_in, ptr %jp_ptr, align 8", "br label %leave"]))
         let leave_head: Vec<str> = ["call void @__blood_export_leave(ptr %xframe)", "call void @__blood_trap_guard_reset()"]
+        if spec.pin_tls { push_export_pin_restore(mut leave_head, spec.rt_mode, target, "n") }
         push_cont_restore_blocks(mut blocks, spec.rt_mode, target, "n", move leave_head, "leave", [move ret_inst])
     } else {
         let done_head: Vec<str> = Vec.new()
         // Keep `%csnode`/`%uwnode`/`%mnode` linked until `done:` so a `_longjmp` trap during
-        // `@__blood_arena_restore` / `@__blood_arena_foreign_exit` still restores
-        // `TLS_CONT_STATE` and `TLS_MASK_DEPTH`, matching `%xframe` above. Both helpers are plain
-        // `call`s (not `invoke`) to `noinline nounwind` runtime functions, so under `apple_objc`
-        // their LSDA has no cleanup entry for Darwin EH: `export_unwind_personality` invokes
-        // `@__blood_export_unwind_frame` only on `_URC_INSTALL_CONTEXT`, which a plain call outside
-        // the body's `invoke` cannot produce, so Darwin EH unwinds there are not covered. Only
-        // `_longjmp` traps and the `apple_objc == false` `HostExport` plain personality unwind
-        // (`export_unwind_personality_plain`) run teardown there. `@__blood_arena_link_drop` only
-        // registers generated `@__blood_drop_slice_*` glue, so no ObjC throw is expected there.
-        // `mask_pop`/`eh_pop` are rendered indented with a trailing newline; `push_cont_restore_blocks`
-        // adds the block indent, so push the bare instruction line.
+        // `@__blood_arena_restore` / `@__blood_arena_foreign_exit` still restores `TLS_CONT_STATE`
+        // and `TLS_MASK_DEPTH`, matching `%xframe`. Both helpers are plain `call`s to `noinline
+        // nounwind` runtime functions, so both Darwin personalities (which invoke
+        // `@__blood_export_unwind_frame` only on `_URC_INSTALL_CONTEXT`) skip them; only `_longjmp`
+        // traps run teardown there, and `@__blood_arena_link_drop` only registers generated
+        // `@__blood_drop_slice_*` glue so no foreign throw is expected. Strip the 2-space indent
+        // and trailing newline because `push_cont_restore_blocks` adds block indentation.
         if mask_pop.len() > 3 { done_head.push(mask_pop[2..(mask_pop.len() - 1)].clone()) }
         if eh_pop.len() > 3 { done_head.push(eh_pop[2..(eh_pop.len() - 1)].clone()) }
         done_head.push("call void @__blood_export_leave(ptr %xframe)")
+        if spec.pin_tls { push_export_pin_restore(mut done_head, spec.rt_mode, target, "n") }
         push_cont_restore_blocks(mut blocks, spec.rt_mode, target, "n", move done_head, "done", [move ret_inst])
     }
-    if !(spec.eh is ExportEh.None) {
-        if spec.firewall {
-            // `@__blood_export_unwind_frame` ran with `@__blood_export_jmp = null` so a nested trap
-            // during teardown cannot `_longjmp` to the enclosing wrapper; restore it here before
-            // `resume` (matching `trap_exit`).
-            let re_insts = embed_unwind_restore_insts(spec.rt_mode, target, "e")
-            let eh_cleanup: Vec<str> = [
-                "%eh_lp = landingpad { ptr, i32 } cleanup",
-                "%jp_ep = ${rt_tls_addr_call(spec.rt_mode, target, "@__blood_export_jmp")}",
-                "%jp_eb = load volatile ptr, ptr %jp_save, align 8",
-                "store ptr %jp_eb, ptr %jp_ep, align 8",
-            ]
-            for i in move re_insts { eh_cleanup.push(move i) }
-            push_cont_restore_blocks(mut blocks, spec.rt_mode, target, "e", move eh_cleanup, "eh_cleanup", ["resume { ptr, i32 } %eh_lp"])
-        } else if mask_eh {
-            let re_insts = embed_unwind_restore_insts(spec.rt_mode, target, "e")
-            let eh_cleanup: Vec<str> = ["%eh_lp = landingpad { ptr, i32 } cleanup"]
-            for i in move re_insts { eh_cleanup.push(move i) }
-            push_cont_restore_blocks(mut blocks, spec.rt_mode, target, "e", move eh_cleanup, "eh_cleanup", ["resume { ptr, i32 } %eh_lp"])
-        } else {
-            // Keep a zero-instruction side-effect barrier so SimplifyCFG cannot fold the cleanup
-            // pad away into a plain call; `@__blood_export_personality` already ran the teardown.
-            blocks.push(("eh_cleanup", ["%eh_lp = landingpad { ptr, i32 } cleanup", "call void asm sideeffect \"\", \"\"() nounwind", "resume { ptr, i32 } %eh_lp"]))
-        }
-    }
+    push_export_eh_cleanup(mut blocks, target, spec)
     let out: str = ""
     push_ir_fn(mut out, spec.header, blocks)
     out.push("\n")
@@ -1200,17 +1175,10 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
         else if target_is_darwin(target) && ctx.apple_objc { ExportEh.MaskOnly }
         else { ExportEh.None }
     let pal = ptr_bytes(pw)
+    let pin_tls = !export_is_carrier_entry(syms.c_name)
     if is_framed {
-        // Match export_framed_wrapper's leading entry allocas emitted before `t.allocas`.
-        fn_frame_charge(mut t.frame_bytes, mut t.frame_align, EXPORT_FRAME_WORDS * 8u64, 8u64, "trampoline")?
-        if (eh is ExportEh.Frame) && !firewall {
-            fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 5u64 * pal, 8u64, "trampoline")?
-        }
-        let mask_node: bool = !firewall && (ctx.rt_mode is RtMode.HostExport || ctx.rt_mode is RtMode.Shared) && !target_is_wasm(target)
-        if mask_node { fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 4u64 * pal, pal, "trampoline")? }
-        if eh is ExportEh.MaskOnly { fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 8u64, 8u64, "trampoline")? }
-        fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 8u64, 8u64, "trampoline")?
-        if mask_node { fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 4u64 * pal + 8u64, 8u64, "trampoline")? }
+        let lead = ExportLeadingSpec { rt_mode: ctx.rt_mode, eh, firewall, pin_tls }
+        charge_export_leading_allocas(mut t, target, pal, lead)?
     }
     let trap_interns_before = e.traps.trap_interns
     let st = export_marshal_params(emit_cx, mut e, sa, pw, mut t)?
@@ -1266,9 +1234,16 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
     let trap_zero: Vec<str> = if firewall { export_trap_zero(m, mut e.memo, plan, sa, c_ret_raw, sret is ExportSret.InMemory)? } else { Vec.new() }
     // `signal_safe` stays bare in every mode (no `setjmp`, frame, arena, or TLS read); a trap inside
     // aborts the process instead of unwinding to a boundary ([[unit_export_need]] refused a body
-    // that needs a frame). Pure leaves and uncounted `Lean` units (outside both cones, even when
-    // returning `fails`) skip the frame and arena TLS while keeping the embedded-library trap
-    // firewall in front of the body; a provably trap-free pure leaf whose wrapper marshaling emits
+    // that needs a frame). Two independent exemptions skip the frame, arena TLS, and
+    // `TLS_PIN_DEPTH` pin while keeping the embedded-library trap firewall in front of the body:
+    // (1) `pure_leaf` ([[export_is_pure_leaf]], `StepCount.Off` only): its recursive traversal
+    // rejects unknown calls, runtime calls, `Park`, `CCall`, `Interrupt`, and TLS-cell acquisition
+    // (`RtCellAddr`), while `export_op_is_scope_free` permits atomics and `RtStateGet`;
+    // (2) `lean_uncounted` (`ExportFrameNeed.Lean` with `StepCount.Off`, even when returning
+    // `fails`): outside both `arena_cone` and `frame_cone` (`unit_local_cones`), which rejects
+    // atomics, `RtCell.Tls`, `RtStateGet`/`RtStateSet`, `Park`, `CCall`, `CallFn`, `Interrupt`,
+    // and missing/unknown callees (while allowing `RtCell.Root`). Neither exemption can reach
+    // `task_suspend_now`. A provably trap-free pure leaf whose wrapper marshaling emits
     // no boundary checks drops `_setjmp` and keeps a single `@__blood_trap_guard_reset()` call so
     // the thread's trap record is still cleared on normal return. A unit sharing a step budget
     // still needs the frame (`FrameOnly`) even when its own ops are pure. Wasm and
@@ -1298,7 +1273,10 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
     if firewall { charge_export_firewall_allocas(mut t, pal)? }
     let out = export_framed_wrapper(
         mut e, target, pw,
-        ExportFrameSpec { header: header, allocas: t.allocas, body: st.body, rt_mode: ctx.rt_mode, firewall, eh, track_arena },
+        ExportFrameSpec {
+            header: header, allocas: t.allocas, body: st.body,
+            rt_mode: ctx.rt_mode, firewall, eh, track_arena, pin_tls,
+        },
         move ret_inst, move trap_zero,
     )
     record_export_sym(mut e.memo, syms.c_name, "${syms.unit_name}:${syms.fn_sym}")

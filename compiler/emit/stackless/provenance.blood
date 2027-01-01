@@ -1,0 +1,1007 @@
+/// Flat bitset matrix and intraprocedural forward provenance dataflow (`ParamEscape` on every
+/// parameter including `ByValue` scalars/aggregates, `holds_inline_str` borrowed-load rehome,
+/// register-cell roots for `uses_reg_cell` and materialized `ByValue` refs, and transitive
+/// global-escape tracking) for stackless lowering.
+namespace blood.emit
+
+/// Flat, contiguous row-major bitset matrix (zero per-row heap allocations).
+priv struct BitTable {
+    priv rows: u64,
+    priv words: u64,
+    priv data: Vec<u64>,
+}
+
+priv fn bitset_new(rows: u64, bits: u64) -> BitTable {
+    let words = if bits == 0 { 0u64 } else { ((bits - 1) >> 6) + 1 }
+    BitTable { rows, words, data: Vec.filled(rows * words, 0u64) }
+}
+
+@inline
+priv fn bitset_get(t: BitTable, row: u64, bit: u64) -> bool {
+    let w = bit >> 6
+    if row >= t.rows || w >= t.words { return false }
+    (t.data[row * t.words + w] & (1u64 << (bit & 63))) != 0u64
+}
+
+@inline
+priv fn bitset_set(mut t: BitTable, row: u64, bit: u64) -> bool {
+    let w = bit >> 6
+    if row >= t.rows || w >= t.words { return false }
+    let idx = row * t.words + w
+    let mask = 1u64 << (bit & 63)
+    if (t.data[idx] & mask) != 0u64 { return false }
+    t.data[idx] = t.data[idx] | mask
+    true
+}
+
+@inline
+priv fn bitset_clear(mut t: BitTable, row: u64, bit: u64) {
+    let w = bit >> 6
+    if row >= t.rows || w >= t.words { return }
+    let idx = row * t.words + w
+    t.data[idx] = t.data[idx] & (std.u64.MAX ^ (1u64 << (bit & 63)))
+}
+
+priv fn bitset_clear_row(mut t: BitTable, row: u64) {
+    if row >= t.rows { return }
+    let base = row * t.words
+    for w in 0..t.words { t.data[base + w] = 0u64 }
+}
+
+@inline
+priv fn bitset_row_empty(t: BitTable, row: u64) -> bool {
+    if row >= t.rows || t.words == 0 { return true }
+    let base = row * t.words
+    for w in 0..t.words { if t.data[base + w] != 0u64 { return false } }
+    true
+}
+
+priv fn bitset_union_into(mut t: BitTable, dst_row: u64, src_row: u64) -> bool {
+    if dst_row == src_row || dst_row >= t.rows || src_row >= t.rows { return false }
+    let db = dst_row * t.words
+    let sb = src_row * t.words
+    let changed = false
+    for w in 0..t.words {
+        let cur = t.data[db + w]
+        let next = cur | t.data[sb + w]
+        if next != cur {
+            t.data[db + w] = next
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn bitset_union_from(mut t: BitTable, dst_row: u64, other: BitTable, src_row: u64) -> bool {
+    if dst_row >= t.rows || src_row >= other.rows || t.words != other.words { return false }
+    let db = dst_row * t.words
+    let sb = src_row * other.words
+    let changed = false
+    for w in 0..t.words {
+        let cur = t.data[db + w]
+        let next = cur | other.data[sb + w]
+        if next != cur {
+            t.data[db + w] = next
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn bitset_copy_from(mut t: BitTable, dst_row: u64, other: BitTable, src_row: u64) {
+    if dst_row >= t.rows || src_row >= other.rows || t.words != other.words { return }
+    let db = dst_row * t.words
+    let sb = src_row * other.words
+    for w in 0..t.words { t.data[db + w] = other.data[sb + w] }
+}
+
+priv fn bitset_intersects_from(t: BitTable, row: u64, other: BitTable, src_row: u64) -> bool {
+    if row >= t.rows || src_row >= other.rows || t.words != other.words { return false }
+    let db = row * t.words
+    let sb = src_row * other.words
+    for w in 0..t.words {
+        if (t.data[db + w] & other.data[sb + w]) != 0u64 { return true }
+    }
+    false
+}
+
+/// Appends every set bit `< limit` of `t[row]` in ascending order using word-at-a-time scanning.
+priv fn bitset_push_bits(t: BitTable, row: u64, limit: u64, mut out: Vec<u32>) {
+    if row >= t.rows || t.words == 0 { return }
+    let base = row * t.words
+    for w in 0..t.words {
+        let word = t.data[base + w]
+        while word != 0u64 {
+            let bit = (w << 6) + word.trailing_zeros()
+            if bit < limit { out.push(bit.to_u32()) }
+            word = word & (word - 1u64)
+        }
+    }
+}
+
+priv fn bitset_collect(t: BitTable, row: u64, limit: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    bitset_push_bits(t, row, limit, mut out)
+    out
+}
+
+/// Internal provenance root distinguishing slot-backed `LocalRoot`s (kept unchanged in
+/// `types.blood`) from address-bearing register cells (`%areg_` or materialized `ByValue` refs).
+@derive(Copy, Eq)
+priv enum ProvenanceRoot {
+    Local { root: LocalRoot, slot: u32 },
+    RegCell { reg: u32 },
+    /// Dedicated entry-block 24 B `ViewStrAsStr` scratch handle (`calls.blood:252,584-596`, one
+    /// `c_scratch` alloca per `(block, inst, next)` with no `lifetime.end`). Dynamically pins any
+    /// suspend site where a derived address is live, passed, or escaped to keep the OS stack alive.
+    SyncAdapter,
+}
+
+/// Compact provenance table tracking only slots and register cells whose address can be formed.
+priv struct ProvenanceState {
+    priv roots: Vec<ProvenanceRoot>,
+    priv root_pinnable: Vec<bool>,
+    priv root_of_slot: Vec<Option<u32>>,
+    priv root_of_reg: Vec<Option<u32>>,
+    priv sync_adapter_root: Option<u32>,
+    priv reg_prov: BitTable,
+    priv slot_prov: BitTable,
+    priv escaped_in: BitTable,
+    priv ephemeral_borrowed_in: BitTable,
+}
+
+priv fn ProvenanceState.new(
+    f: compiler.BirFunction, nb: u64, params: [ParamStorageInfo],
+    param_of_slot: [Option<u32>], tracked_slot: [bool], tracked_reg: [bool],
+    has_sync_adapter: bool,
+) -> ProvenanceState {
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    let roots: Vec<ProvenanceRoot> = []
+    let root_pinnable: Vec<bool> = []
+    let root_of_slot: Vec<Option<u32>> = Vec.filled(ns, .None)
+    let root_of_reg: Vec<Option<u32>> = Vec.filled(nr, .None)
+    for s in 0..ns {
+        if !tracked_slot[s] { continue }
+        let (kind, pinnable): (LocalRoot, bool) = match param_of_slot[s] {
+            .Some(pi) => {
+                let info = params[pi.to_u64()]
+                if info.ephemeral is .Some {
+                    (.EphemeralParam { param: pi }, true)
+                } else if f.slots[s].kind is .ParamInout {
+                    (.ParamInout { param: pi }, false)
+                } else if f.slots[s].kind is .ParamBorrow && info.is_stable_place_ptr {
+                    (.ParamBorrow { param: pi }, false)
+                } else {
+                    (.Slot { slot: s.to_u32() }, true)
+                }
+            }
+            .None => (.Slot { slot: s.to_u32() }, true)
+        }
+        root_of_slot[s] = .Some(roots.len().to_u32())
+        roots.push(.Local { root: kind, slot: s.to_u32() })
+        root_pinnable.push(pinnable)
+    }
+    for r in 0..nr {
+        if !tracked_reg[r] { continue }
+        root_of_reg[r] = .Some(roots.len().to_u32())
+        roots.push(.RegCell { reg: r.to_u32() })
+        root_pinnable.push(true)
+    }
+    let sync_adapter_root: Option<u32> = if has_sync_adapter {
+        let idx = roots.len().to_u32()
+        roots.push(.SyncAdapter)
+        root_pinnable.push(false)
+        .Some(idx)
+    } else { .None }
+    let k = roots.len()
+    ProvenanceState {
+        roots, root_pinnable, root_of_slot, root_of_reg, sync_adapter_root,
+        reg_prov: bitset_new(nr, k),
+        slot_prov: bitset_new(ns, k),
+        escaped_in: bitset_new(nb, k),
+        ephemeral_borrowed_in: bitset_new(nb, k),
+    }
+}
+
+@inline
+priv fn pin_provenance_root(
+    ps: ProvenanceState, ri: u64, mut slot_pinned: Vec<bool>, mut reg_cell_pinned: Vec<bool>,
+) {
+    if !ps.root_pinnable[ri] { return }
+    match ps.roots[ri] {
+        .Local { slot, .. } => { slot_pinned[slot.to_u64()] = true }
+        .RegCell { reg } => { reg_cell_pinned[reg.to_u64()] = true }
+        .SyncAdapter => ()
+    }
+}
+
+priv fn provenance_add_slot_addr(mut ps: ProvenanceState, dst_reg: u32, slot: u32) -> bool {
+    let su = slot.to_u64()
+    if su >= ps.root_of_slot.len() { return false }
+    let .Some(ri) = ps.root_of_slot[su] else { return false }
+    bitset_set(mut ps.reg_prov, dst_reg.to_u64(), ri.to_u64())
+}
+
+priv fn provenance_add_reg_addr(mut ps: ProvenanceState, dst_reg: u32, src_reg: u32) -> bool {
+    let su = src_reg.to_u64()
+    if su >= ps.root_of_reg.len() { return false }
+    let .Some(ri) = ps.root_of_reg[su] else { return false }
+    bitset_set(mut ps.reg_prov, dst_reg.to_u64(), ri.to_u64())
+}
+
+priv fn provenance_add_place_addr(
+    mut ps: ProvenanceState, f: compiler.BirFunction, types: [compiler.BirTypeNode],
+    dst_reg: u32, place: compiler.BirPlace, mut scratch: BitTable,
+) -> bool {
+    bitset_copy_from(mut scratch, 0, ps.slot_prov, place.root.to_u64())
+    let c1 = bitset_union_from(mut ps.reg_prov, dst_reg.to_u64(), scratch, 0)
+    let c2 = if place_is_direct_in_slot(f, types, place) {
+        provenance_add_slot_addr(mut ps, dst_reg, place.root)
+    } else { false }
+    c1 || c2
+}
+
+priv fn provenance_slot_to_reg(
+    mut ps: ProvenanceState, dst_reg: u32, slot: u32, mut scratch: BitTable,
+) -> bool {
+    bitset_copy_from(mut scratch, 0, ps.slot_prov, slot.to_u64())
+    bitset_union_from(mut ps.reg_prov, dst_reg.to_u64(), scratch, 0)
+}
+
+priv fn provenance_write_place(
+    mut ps: ProvenanceState, f: compiler.BirFunction, types: [compiler.BirTypeNode],
+    place: compiler.BirPlace, src: u32, through_pointee: bool,
+    mut esc: BitTable, mut scratch: BitTable,
+) -> bool {
+    if place_writes_external(f, types, place, through_pointee) {
+        let _ = bitset_union_from(mut esc, 0, ps.reg_prov, src.to_u64())
+        false
+    } else {
+        bitset_copy_from(mut scratch, 0, ps.reg_prov, src.to_u64())
+        bitset_union_from(mut ps.slot_prov, place.root.to_u64(), scratch, 0)
+    }
+}
+
+/// Applies `OwnershipOp.LendValue { src }`: binds `src`'s register-cell root (and existing
+/// provenance) to any non-`Unit` result of `op`, and escapes conservatively when `op` has no
+/// non-`Unit` result (e.g. a bookkeeping witness) or is a call/store.
+priv fn provenance_apply_lend_value(
+    mut ps: ProvenanceState, f: compiler.BirFunction, types: [compiler.BirTypeNode],
+    op: compiler.BirOp, src: u32, mut esc: BitTable,
+) -> bool {
+    let (d0, d1) = compiler.op_defs(op)
+    let ch = false
+    let bound = false
+    for opt in [d0, d1] {
+        let .Some(d) = opt else { continue }
+        let du = d.to_u64()
+        let is_unit = du < f.reg_types.len() && f.reg_types[du].to_u64() < types.len()
+            && types[f.reg_types[du].to_u64()] is .Unit
+        if is_unit { continue }
+        bound = true
+        if bitset_union_into(mut ps.reg_prov, du, src.to_u64()) { ch = true }
+        if provenance_add_reg_addr(mut ps, d, src) { ch = true }
+    }
+    if !bound || op is .Call | .CallFn | .CCall {
+        let su = src.to_u64()
+        let _ = bitset_union_from(mut esc, 0, ps.reg_prov, su)
+        if su < ps.root_of_reg.len() && ps.root_of_reg[su] is .Some(ri) {
+            let _ = bitset_set(mut esc, 0, ri.to_u64())
+        }
+    }
+    ch
+}
+
+/// Transitively escapes any root stored inside an already-escaped local slot or register cell
+/// (e.g. a linked node whose `next` field is updated with `atomic_addr(other)` after escape).
+priv fn provenance_close_escaped(ps: ProvenanceState, mut esc: BitTable) {
+    let k = ps.roots.len()
+    if k == 0 || bitset_row_empty(esc, 0) { return }
+    let grew = true
+    while grew {
+        grew = false
+        for w in 0..esc.words {
+            let word = esc.data[w]
+            while word != 0u64 {
+                let ri = (w << 6) + word.trailing_zeros()
+                word = word & (word - 1u64)
+                if ri >= k { continue }
+                let added = match ps.roots[ri] {
+                    .Local { slot, .. } =>
+                        bitset_union_from(mut esc, 0, ps.slot_prov, slot.to_u64())
+                    .RegCell { reg } =>
+                        bitset_union_from(mut esc, 0, ps.reg_prov, reg.to_u64())
+                    .SyncAdapter => false
+                }
+                if added { grew = true }
+            }
+        }
+    }
+}
+
+@inline
+priv fn mark_ephemeral_borrow(ps: ProvenanceState, slot: u32, mut eph_borrow: BitTable) {
+    let su = slot.to_u64()
+    if su < ps.root_of_slot.len() && ps.root_of_slot[su] is .Some(ri) {
+        let ru = ri.to_u64()
+        if ps.roots[ru] is .Local { root: .EphemeralParam, .. } {
+            let _ = bitset_set(mut eph_borrow, 0, ru)
+        }
+    }
+}
+
+/// Exhaustive single-instruction provenance and global-escape transfer (no wildcard arm).
+priv fn provenance_step_op(
+    mut ps: ProvenanceState, m: compiler.BirModule, mut memo: compiler.AbiMemo,
+    f: compiler.BirFunction, fn_index: Map<u32, u64>, refs: [Option<blood.link.DefRef>],
+    plan: StacklessPlan, params: [ParamStorageInfo], param_of_slot: [Option<u32>],
+    inst: compiler.BirInst, mut esc: BitTable, mut eph: BitTable,
+    mut scratch: BitTable, mut wired: Vec<u32>,
+) -> bool {
+    let types = m.types.view_of()
+    let op_ch = match inst.op {
+        .Copy { dst, src } | .Cast { dst, src, .. } | .MathUnary { dst, src, .. }
+        | .BlackBox { dst, src, .. } | .LaneSplat { dst, src, .. } | .LaneGet { dst, src, .. }
+        | .ExtractEnumField { dst, src, .. } | .ExtractField { dst, base: src, .. }
+        | .StrByte { dst, src, .. } | .StrFromChar { dst, src }
+        | .StrFromUtf8Unchecked { dst, src } | .LoadLe { dst, src, .. }
+        | .BufIntoStr { dst, src, .. } | .RtJobParts { dst, src } | .RtSlicePtr { dst, src }
+        | .MakeArrayRepeat { dst, elem: src, .. } | .BufFilled { dst, elem: src, .. }
+        | .RtLoadU8 { dst, base: src, .. } | .RtLoadU64 { dst, base: src, .. }
+        | .RtAtomicLoadU64 { dst, base: src, .. } | .CellLoad { dst, addr: src }
+        | .VolatileLoad { dst, addr: src, .. } =>
+            bitset_union_into(mut ps.reg_prov, dst.to_u64(), src.to_u64())
+        .RtStrParts { dst, src } => {
+            // LLVM `rt_str_parts` returns `reg_cell(src)` directly for inline SSO `str` values.
+            let a = bitset_union_into(mut ps.reg_prov, dst.to_u64(), src.to_u64())
+            let b = provenance_add_reg_addr(mut ps, dst, src)
+            a || b
+        }
+        .StrSlice { dst, src, .. } => {
+            let a = bitset_union_into(mut ps.reg_prov, dst.to_u64(), src.to_u64())
+            let du = dst.to_u64()
+            let dst_borrows = du >= f.reg_types.len()
+                || f.reg_types[du].to_u64() >= types.len()
+                || types[f.reg_types[du].to_u64()] is .View | .Slice
+                || compiler.reg_is_borrowed(f, dst)
+            let b = if dst_borrows && reg_is_str_type(f, types, src) {
+                provenance_add_reg_addr(mut ps, dst, src)
+            } else { false }
+            a || b
+        }
+        .SliceSub { dst, src, .. } => {
+            let a = bitset_union_into(mut ps.reg_prov, dst.to_u64(), src.to_u64())
+            let b = if reg_is_str_type(f, types, src) {
+                provenance_add_reg_addr(mut ps, dst, src)
+            } else { false }
+            a || b
+        }
+        .Unary { dst, op, src, .. } =>
+            if op is .BoolNot { false }
+            else { bitset_union_into(mut ps.reg_prov, dst.to_u64(), src.to_u64()) }
+        .Binary { dst, op, lhs, rhs, .. } => {
+            if binop_is_comparison(op) { false } else {
+                let a = bitset_union_into(mut ps.reg_prov, dst.to_u64(), lhs.to_u64())
+                let b = bitset_union_into(mut ps.reg_prov, dst.to_u64(), rhs.to_u64())
+                a || b
+            }
+        }
+        .CarryArith { dst, lhs, rhs, .. } | .LaneBinary { dst, lhs, rhs, .. }
+        | .StrConcat { dst, lhs, rhs } => {
+            let a = bitset_union_into(mut ps.reg_prov, dst.to_u64(), lhs.to_u64())
+            let b = bitset_union_into(mut ps.reg_prov, dst.to_u64(), rhs.to_u64())
+            a || b
+        }
+        .MakeStruct { dst, fields, .. } | .MakeEnum { dst, fields, .. }
+        | .ConstructRec { dst, fields, .. } | .MakeFn { dst, captures: fields, .. }
+        | .MakeTuple { dst, elems: fields, .. } => {
+            let ch = false
+            for r in fields {
+                if bitset_union_into(mut ps.reg_prov, dst.to_u64(), r.to_u64()) { ch = true }
+            }
+            ch
+        }
+        .TakeSlot { dst, slot } | .TakeRec { dst, owner: slot, .. } =>
+            provenance_slot_to_reg(mut ps, dst, slot, mut scratch)
+        .BufPop { dst, place, .. } | .BufGet { dst, source: .Place { place }, .. }
+        | .AtomicLoad { dst, target: .Place { place }, .. } =>
+            provenance_slot_to_reg(mut ps, dst, place.root, mut scratch)
+        .AtomicLoad { dst, target: .Addr { addr }, .. } =>
+            bitset_union_into(mut ps.reg_prov, dst.to_u64(), addr.to_u64())
+        .LoadPlace { dst, place } => {
+            let c1 = provenance_slot_to_reg(mut ps, dst, place.root, mut scratch)
+            let c2 = if place_is_direct_in_slot(f, types, place)
+                && load_is_borrowed_inline_str(m, mut memo, f, inst, dst)
+            {
+                mark_ephemeral_borrow(ps, place.root, mut eph)
+                provenance_add_slot_addr(mut ps, dst, place.root)
+            } else { false }
+            c1 || c2
+        }
+        .LendPlace { dst, place } => {
+            let is_ssa_pair = place.projections.len() == 0
+                && slot_is_ssa_slice(params, param_of_slot, place.root)
+                && dst.to_u64() < f.reg_types.len()
+                && is_slice_header_type(m, f.reg_types[dst.to_u64()])
+            if is_ssa_pair {
+                provenance_slot_to_reg(mut ps, dst, place.root, mut scratch)
+            } else {
+                if place_is_direct_in_slot(f, types, place) {
+                    mark_ephemeral_borrow(ps, place.root, mut eph)
+                }
+                provenance_add_place_addr(mut ps, f, types, dst, place, mut scratch)
+            }
+        }
+        .AtomicAddr { dst, place } | .BufSlice { dst, place, .. }
+        | .BufStrView { dst, place, .. } => {
+            if place_is_direct_in_slot(f, types, place) {
+                mark_ephemeral_borrow(ps, place.root, mut eph)
+            }
+            provenance_add_place_addr(mut ps, f, types, dst, place, mut scratch)
+        }
+        .RtSliceFromParts { dst, place, data, len, .. } => {
+            // Also escape `len` provenance so `SliceLen` cannot smuggle a local address.
+            let _ = bitset_union_from(mut esc, 0, ps.reg_prov, len.to_u64())
+            if place_is_direct_in_slot(f, types, place) {
+                mark_ephemeral_borrow(ps, place.root, mut eph)
+            }
+            let a = provenance_add_place_addr(mut ps, f, types, dst, place, mut scratch)
+            let b = bitset_union_into(mut ps.reg_prov, dst.to_u64(), data.to_u64())
+            let c = bitset_union_into(mut ps.reg_prov, dst.to_u64(), len.to_u64())
+            a || b || c
+        }
+        .RtBindBorrow { dst, place, src } => {
+            if place_is_direct_in_slot(f, types, place) {
+                mark_ephemeral_borrow(ps, place.root, mut eph)
+            }
+            let a = provenance_add_place_addr(mut ps, f, types, dst, place, mut scratch)
+            let b = bitset_union_into(mut ps.reg_prov, dst.to_u64(), src.to_u64())
+            a || b
+        }
+        .RtStrFromParts { dst, data, len, owner } => {
+            let _ = bitset_union_from(mut esc, 0, ps.reg_prov, len.to_u64())
+            let a = bitset_union_into(mut ps.reg_prov, dst.to_u64(), data.to_u64())
+            let b = bitset_union_into(mut ps.reg_prov, dst.to_u64(), owner.to_u64())
+            let c = bitset_union_into(mut ps.reg_prov, dst.to_u64(), len.to_u64())
+            a || b || c
+        }
+        .RtBufFromParts { dst, data, len, cap, .. } => {
+            let _ = bitset_union_from(mut esc, 0, ps.reg_prov, len.to_u64())
+            let _ = bitset_union_from(mut esc, 0, ps.reg_prov, cap.to_u64())
+            let a = bitset_union_into(mut ps.reg_prov, dst.to_u64(), data.to_u64())
+            let b = bitset_union_into(mut ps.reg_prov, dst.to_u64(), len.to_u64())
+            let c = bitset_union_into(mut ps.reg_prov, dst.to_u64(), cap.to_u64())
+            a || b || c
+        }
+        .MakeStackFn { dst, captures, .. } => {
+            let ch = false
+            for cap in captures {
+                provenance_load_arg(ps, f, types, cap, true, true, mut scratch)
+                if bitset_union_from(mut ps.reg_prov, dst.to_u64(), scratch, 0) { ch = true }
+            }
+            ch
+        }
+        .StorePlace { place, src } | .StrPush { place, src } =>
+            provenance_write_place(mut ps, f, types, place, src, false, mut esc, mut scratch)
+        .StoreLe { place, value: src, .. } | .BufSet { place, elem: src, .. }
+        | .BufPush { place, elem: src } =>
+            provenance_write_place(mut ps, f, types, place, src, true, mut esc, mut scratch)
+        .BufPushWithinCap { dst, place, elem, .. } => {
+            let a = provenance_write_place(
+                mut ps, f, types, place, elem, true, mut esc, mut scratch,
+            )
+            let b = bitset_union_into(mut ps.reg_prov, dst.to_u64(), elem.to_u64())
+            a || b
+        }
+        .BufCopyBytes { place, src, .. } => match src {
+            .Some(s) => provenance_write_place(
+                mut ps, f, types, place, s, true, mut esc, mut scratch,
+            )
+            .None => false
+        }
+        .SwapPlaces { a, b } => {
+            let ca = if place_writes_external(f, types, a, false) {
+                let _ = bitset_union_from(mut esc, 0, ps.slot_prov, b.root.to_u64())
+                false
+            } else { bitset_union_into(mut ps.slot_prov, a.root.to_u64(), b.root.to_u64()) }
+            let cb = if place_writes_external(f, types, b, false) {
+                let _ = bitset_union_from(mut esc, 0, ps.slot_prov, a.root.to_u64())
+                false
+            } else { bitset_union_into(mut ps.slot_prov, b.root.to_u64(), a.root.to_u64()) }
+            ca || cb
+        }
+        .LaneOp { dst, args, place, .. } => {
+            let ch = false
+            if dst is .Some(d) {
+                for a in args {
+                    if bitset_union_into(mut ps.reg_prov, d.to_u64(), a.to_u64()) { ch = true }
+                }
+            }
+            if place is .Some(p) {
+                for a in args {
+                    if provenance_write_place(
+                        mut ps, f, types, p, a, true, mut esc, mut scratch,
+                    ) { ch = true }
+                }
+            }
+            ch
+        }
+        .CryptoAesCtrXor { dst, rk, iv_ctr, src, .. } => {
+            let a = provenance_write_place(mut ps, f, types, dst, rk, true, mut esc, mut scratch)
+            let b = provenance_write_place(
+                mut ps, f, types, dst, iv_ctr, true, mut esc, mut scratch,
+            )
+            let c = provenance_write_place(mut ps, f, types, dst, src, true, mut esc, mut scratch)
+            a || b || c
+        }
+        .CryptoGhashBlocks { tag, h, blocks, .. } => {
+            let a = provenance_write_place(mut ps, f, types, tag, h, true, mut esc, mut scratch)
+            let b = provenance_write_place(
+                mut ps, f, types, tag, blocks, true, mut esc, mut scratch,
+            )
+            a || b
+        }
+        .CryptoSha256Blocks { state, blocks, .. } | .CryptoSha512Blocks { state, blocks, .. }
+        | .CryptoSha1Blocks { state, blocks, .. } =>
+            provenance_write_place(mut ps, f, types, state, blocks, true, mut esc, mut scratch)
+        .ArenaAllocSlice { init: val, .. } | .RtStoreU8 { val, .. } | .RtStoreU64 { val, .. }
+        | .RtAtomicStoreU64 { val, .. } | .RtStateSet { val, .. } | .CellStore { val, .. }
+        | .VolatileStore { val, .. } | .AtomicStore { val, .. } | .RtMemcpy { src: val, .. }
+        | .RtMemmove { src: val, .. } | .UnwindEnd { prev: val } => {
+            let _ = bitset_union_from(mut esc, 0, ps.reg_prov, val.to_u64())
+            false
+        }
+        .RtAtomicAddI64 { dst, base, delta, .. } => {
+            let _ = bitset_union_from(mut esc, 0, ps.reg_prov, delta.to_u64())
+            bitset_union_into(mut ps.reg_prov, dst.to_u64(), base.to_u64())
+        }
+        .AtomicRmw { dst, target, val, .. }
+        | .AtomicCmpXchg { dst, target, desired: val, .. } => {
+            let _ = bitset_union_from(mut esc, 0, ps.reg_prov, val.to_u64())
+            match target {
+                .Place { place } => provenance_slot_to_reg(mut ps, dst, place.root, mut scratch)
+                .Addr { addr } => bitset_union_into(mut ps.reg_prov, dst.to_u64(), addr.to_u64())
+            }
+        }
+        .HostIo { args, .. } => {
+            for a in args { let _ = bitset_union_from(mut esc, 0, ps.reg_prov, a.to_u64()) }
+            false
+        }
+        .Fork { step } => match step {
+            .Open { token, .. } => {
+                let _ = bitset_union_from(mut esc, 0, ps.reg_prov, token.to_u64())
+                false
+            }
+            .Seal { dst, raw_task, ticket, .. } => {
+                let a = bitset_union_into(mut ps.reg_prov, dst.to_u64(), raw_task.to_u64())
+                let b = bitset_union_into(mut ps.reg_prov, dst.to_u64(), ticket.to_u64())
+                a || b
+            }
+            .ReadToken { dst, cell } =>
+                bitset_union_into(mut ps.reg_prov, dst.to_u64(), cell.to_u64())
+            .Publish { outcome: .Value { reg }, .. } => {
+                let _ = bitset_union_from(mut esc, 0, ps.reg_prov, reg.to_u64())
+                false
+            }
+            .Publish { outcome: .Interrupted, .. } | .DropBox => false
+        }
+        .Frame { step } => match step {
+            .AddrAsMut { dst, addr } | .Load { dst, addr, .. } =>
+                bitset_union_into(mut ps.reg_prov, dst.to_u64(), addr.to_u64())
+            .Store { val, .. } => {
+                let _ = bitset_union_from(mut esc, 0, ps.reg_prov, val.to_u64())
+                false
+            }
+        }
+        .Call { dst, callee, args } => provenance_step_direct_call(
+            mut ps, m, mut memo, f, types, fn_index, refs, plan, params, param_of_slot,
+            dst, callee, args.view_of(), mut esc, mut scratch, mut wired,
+        )
+        .CallFn { dst, callee, args } => {
+            let _ = bitset_union_from(mut esc, 0, ps.reg_prov, callee.to_u64())
+            let ch = bitset_union_into(mut ps.reg_prov, dst.to_u64(), callee.to_u64())
+            for ai in 0..args.len() {
+                let want = indirect_param_sig(m, f, callee, ai)
+                let takes_place = arg_takes_place_addr_for_param(
+                    m, mut memo, f, want, args[ai], params, param_of_slot,
+                )
+                let takes_reg = arg_takes_reg_addr_for_param(m, mut memo, f, want, args[ai])
+                provenance_load_arg(ps, f, types, args[ai], takes_place, takes_reg, mut scratch)
+                if ps.sync_adapter_root is .Some(ari)
+                    && arg_needs_place_str_adapter(m, f, want, args[ai])
+                { let _ = bitset_set(mut scratch, 0, ari.to_u64()) }
+                let _ = bitset_union_from(mut esc, 0, scratch, 0)
+                if bitset_union_from(mut ps.reg_prov, dst.to_u64(), scratch, 0) { ch = true }
+            }
+            ch
+        }
+        .CCall { dst, args, .. } => {
+            let ch = false
+            for arg in args {
+                provenance_load_arg(ps, f, types, arg, true, true, mut scratch)
+                let _ = bitset_union_from(mut esc, 0, scratch, 0)
+                if bitset_union_from(mut ps.reg_prov, dst.to_u64(), scratch, 0) { ch = true }
+            }
+            ch
+        }
+        .Const | .LoadConstDef | .QuoteDef | .ContractBegin | .ContractEnd | .UnwindBegin
+        | .TraceFail | .MonotonicNs | .WallNs | .PerfCounter | .TestCheck | .TargetLinux
+        | .SiteHere | .ExtractEnumTag | .ReadRecTag | .DropSlot | .CheckBounds | .StrConst
+        | .StrLen | .StrEq | .BufNew | .BufLen | .BufTruncate | .BufDropFrom | .BufGrowU8
+        | .SliceLen | .ArenaSave | .ArenaRestore | .ArenaEmptySlice | .RtMemcmp | .RtAlloc
+        | .RtFree | .RtFreeGuarded | .RtStateGet | .RtTrap | .AtomicFence | .Park
+        | .VolatileZero | .TypeSize | .RtCellAddr | .CurrentTid | .TargetOs | .Crc32Ieee
+        | .InterruptTake | .CpuHas | .BufGet { source: .Const, .. } => false
+    }
+    let own_ch = if inst.ownership is .Some(.LendValue { src, .. }) {
+        provenance_apply_lend_value(mut ps, f, types, inst.op, src, mut esc)
+    } else { false }
+    op_ch || own_ch
+}
+
+priv fn compute_provenance(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    cfg: CfgGraph, fn_index: Map<u32, u64>, refs: [Option<blood.link.DefRef>],
+    plan: StacklessPlan, params: [ParamStorageInfo], param_of_slot: [Option<u32>],
+    tracked_slot: [bool], tracked_reg: [bool], has_sync_adapter: bool,
+) -> ProvenanceState {
+    let ps = ProvenanceState.new(
+        f, cfg.nb, params, param_of_slot, tracked_slot, tracked_reg, has_sync_adapter,
+    )
+    let k = ps.roots.len()
+    if k == 0 { return ps }
+    let esc = bitset_new(1, k)
+    let eph = bitset_new(1, k)
+    let scratch = bitset_new(1, k)
+    let wired: Vec<u32> = []
+    let changed = true
+    while changed {
+        changed = false
+        for bi in 0..cfg.nb {
+            if !cfg.reachable[bi] { continue }
+            for inst in f.blocks[bi].insts {
+                if provenance_step_op(
+                    mut ps, m, mut memo, f, fn_index, refs, plan, params, param_of_slot,
+                    inst, mut esc, mut eph, mut scratch, mut wired,
+                ) { changed = true }
+            }
+        }
+    }
+    // Precompute closed per-block generated escapes and ephemeral borrows once, then propagate via
+    // dirty-flag forward dataflow; closure distributes over union so `escaped_in` stays closed.
+    let gen_esc = bitset_new(cfg.nb, k)
+    let gen_eph = bitset_new(cfg.nb, k)
+    for bi in 0..cfg.nb {
+        if !cfg.reachable[bi] { continue }
+        bitset_clear_row(mut esc, 0)
+        bitset_clear_row(mut eph, 0)
+        for inst in f.blocks[bi].insts {
+            let _ = provenance_step_op(
+                mut ps, m, mut memo, f, fn_index, refs, plan, params, param_of_slot,
+                inst, mut esc, mut eph, mut scratch, mut wired,
+            )
+        }
+        provenance_close_escaped(ps, mut esc)
+        bitset_copy_from(mut gen_esc, bi, esc, 0)
+        bitset_copy_from(mut gen_eph, bi, eph, 0)
+    }
+    let dirty = cfg.reachable.clone()
+    let more = true
+    while more {
+        more = false
+        for bi in 0..cfg.nb {
+            if !dirty[bi] { continue }
+            dirty[bi] = false
+            bitset_copy_from(mut esc, 0, ps.escaped_in, bi)
+            let _ = bitset_union_from(mut esc, 0, gen_esc, bi)
+            bitset_copy_from(mut eph, 0, ps.ephemeral_borrowed_in, bi)
+            let _ = bitset_union_from(mut eph, 0, gen_eph, bi)
+            for si in cfg.succs[bi] {
+                let c1 = bitset_union_from(mut ps.escaped_in, si, esc, 0)
+                let c2 = bitset_union_from(mut ps.ephemeral_borrowed_in, si, eph, 0)
+                if c1 || c2 {
+                    dirty[si] = true
+                    more = true
+                }
+            }
+        }
+    }
+    ps
+}
+
+/// Whether `MakeStackFn` result `root_reg` flows exclusively (via `Copy` and unprojected
+/// `Local`/`Temp` slot staging) into the `Read` `job` parameter of a `ForkRole.Sink`/`JobOnce`
+/// direct call in target-live blocks.
+priv fn is_stack_fn_sink_only(
+    f: compiler.BirFunction,
+    refs: [Option<blood.link.DefRef>],
+    live: Option<Vec<bool>>,
+    sink_params: Map<blood.link.UnitId, u32>,
+    root_reg: u32,
+) -> bool {
+    let nr = f.reg_types.len()
+    let ns = f.slots.len()
+    if root_reg.to_u64() >= nr { return false }
+    let tracked_regs: Vec<bool> = Vec.filled(nr, false)
+    let tracked_slots: Vec<bool> = Vec.filled(ns, false)
+    tracked_regs[root_reg.to_u64()] = true
+    let grew = true
+    while grew {
+        grew = false
+        for bi in 0..f.blocks.len() {
+            if !is_block_target_live(live, bi) { continue }
+            for inst in f.blocks[bi].insts {
+                match inst.op {
+                    .Copy { dst, src }
+                        if src.to_u64() < nr && tracked_regs[src.to_u64()]
+                            && dst.to_u64() < nr && !tracked_regs[dst.to_u64()] =>
+                    {
+                        tracked_regs[dst.to_u64()] = true
+                        grew = true
+                    }
+                    .StorePlace { place, src }
+                        if place.projections.len() == 0 && src.to_u64() < nr
+                            && tracked_regs[src.to_u64()] =>
+                    {
+                        let su = place.root.to_u64()
+                        if su >= ns || !(f.slots[su].kind is .Local | .Temp) { return false }
+                        if !tracked_slots[su] {
+                            tracked_slots[su] = true
+                            grew = true
+                        }
+                    }
+                    .LoadPlace { dst, place }
+                        if place.projections.len() == 0 && place.root.to_u64() < ns
+                            && tracked_slots[place.root.to_u64()]
+                            && dst.to_u64() < nr && !tracked_regs[dst.to_u64()] =>
+                    {
+                        tracked_regs[dst.to_u64()] = true
+                        grew = true
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    let wired = build_wired_index(f)
+    let sink_uses: u64 = 0
+    let reads: Vec<u32> = []
+    let wired_buf: Vec<u32> = []
+    for bi in 0..f.blocks.len() {
+        if !is_block_target_live(live, bi) { continue }
+        let blk = f.blocks[bi]
+        for inst in blk.insts {
+            reads.clear()
+            compiler.op_push_reads(inst.op, mut reads)
+            let touches_reg = for r in reads {
+                if r.to_u64() < nr && tracked_regs[r.to_u64()] { break true }
+            } else { false }
+            let touches_slot = compiler.any_op_place(inst.op, |pl, _| {
+                pl.root.to_u64() < ns && tracked_slots[pl.root.to_u64()]
+            }) || compiler.any_op_bare_slot(inst.op, |s| {
+                s.to_u64() < ns && tracked_slots[s.to_u64()]
+            })
+            if !touches_reg && !touches_slot { continue }
+            match inst.op {
+                .Copy { dst, .. } if dst.to_u64() < nr && tracked_regs[dst.to_u64()] => ()
+                .StorePlace { place, src }
+                    if place.projections.len() == 0
+                        && place.root.to_u64() < ns && tracked_slots[place.root.to_u64()]
+                        && src.to_u64() < nr && tracked_regs[src.to_u64()] => ()
+                .LoadPlace { dst, place }
+                    if place.projections.len() == 0
+                        && dst.to_u64() < nr && tracked_regs[dst.to_u64()] => ()
+                .DropSlot { slot } if slot.to_u64() < ns && tracked_slots[slot.to_u64()] => ()
+                .Call { callee, args, .. } => {
+                    collect_wired_targets(wired, callee, mut wired_buf)
+                    let want_jp: Option<u32> = .None
+                    for tref in wired_buf {
+                        let .Some(cid) = resolve_ref_unit_id(refs, tref) else { return false }
+                        let .Some(jp) = sink_params.get_cloned(cid) else { return false }
+                        if want_jp is .Some(prev) && prev != jp { return false }
+                        want_jp = .Some(jp)
+                    }
+                    let .Some(jp) = want_jp else { return false }
+                    for ai in 0..args.len() {
+                        let hit = match args[ai] {
+                            .ByValue { reg, convention } => {
+                                if reg.to_u64() < nr && tracked_regs[reg.to_u64()] {
+                                    if !(convention is .Read) { return false }
+                                    true
+                                } else { false }
+                            }
+                            .ByPlace { place, convention } => {
+                                if place.root.to_u64() < ns && tracked_slots[place.root.to_u64()] {
+                                    if !(convention is .Read) || place.projections.len() != 0 {
+                                        return false
+                                    }
+                                    true
+                                } else { false }
+                            }
+                        }
+                        if hit {
+                            if ai != jp.to_u64() { return false }
+                            sink_uses += 1
+                        }
+                    }
+                }
+                _ => return false
+            }
+        }
+        let term_hits = match blk.term {
+            .Return { value, .. } => value.to_u64() < nr && tracked_regs[value.to_u64()]
+            .Branch { cond, .. } => cond.to_u64() < nr && tracked_regs[cond.to_u64()]
+            .Switch { discr, .. } => discr.to_u64() < nr && tracked_regs[discr.to_u64()]
+            .Jump | .Trap | .Interrupt | .Suspend => false
+        }
+        if term_hits { return false }
+    }
+    sink_uses > 0
+}
+
+priv struct SlotFacts {
+    priv needs_drop: Vec<bool>,
+    priv ret_drop: Vec<bool>,
+    priv maybe_init: Vec<bool>,
+    priv used: Vec<bool>,
+    priv addr_taken: Vec<bool>,
+    priv tracked: Vec<bool>,
+    priv tracked_reg: Vec<bool>,
+    priv has_sync_adapter: bool,
+}
+
+/// True when `arg` is a `ByPlace` `Read` `view str` (including projected/thin-wrapped places)
+/// passed to a `str` (or unknown) formal, causing LLVM to stage a 24 B `ViewStrAsStr` scratch slot.
+priv fn arg_needs_place_str_adapter(
+    m: compiler.BirModule, f: compiler.BirFunction,
+    want: Option<(u32, compiler.ParamConvention)>, arg: compiler.BirCallArg,
+) -> bool {
+    let .ByPlace { place, convention: .Read } = arg else { return false }
+    let cty = compiler.place_cell_ty(m, f, place, compiler.place_type(f, place))
+    if !compiler.peels_to_view_str(m, cty) { return false }
+    match want {
+        .Some((wt, _)) => wt.to_u64() < m.types.len() && m.types[wt.to_u64()] is .Str
+        .None => true
+    }
+}
+
+@inline
+priv fn mark_tracked_reg_cell(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    reg: u32, mut tracked_reg: Vec<bool>,
+) {
+    let ru = reg.to_u64()
+    if ru < tracked_reg.len() && compiler.uses_reg_cell(m, mut memo, f.reg_types[ru]) {
+        tracked_reg[ru] = true
+    }
+}
+
+priv fn collect_slot_facts(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    cfg: CfgGraph, fn_index: Map<u32, u64>,
+    params: [ParamStorageInfo], param_of_slot: [Option<u32>],
+) -> SlotFacts {
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    let needs_drop = Vec.filled(ns, false)
+    let ret_drop = Vec.filled(ns, false)
+    let maybe_init = Vec.filled(ns, false)
+    let used = Vec.filled(ns, false)
+    let addr_taken = Vec.filled(ns, false)
+    let tracked = Vec.filled(ns, false)
+    let tracked_reg = Vec.filled(nr, false)
+    let has_sync_adapter = false
+    for s in 0..ns {
+        let sl = f.slots[s]
+        let owns_or_lin = !slot_is_borrowed(f, s.to_u32())
+            && compiler.owns_buf_or_linear(m, sl.ty, mut memo)
+        needs_drop[s] = owns_or_lin
+        ret_drop[s] = owns_or_lin && compiler.dropped_at_return(sl)
+        if sl.guarded { maybe_init[s] = true }
+        if param_of_slot[s] is .Some(pi) && params[pi.to_u64()].ephemeral is .Some {
+            tracked[s] = true
+        }
+        if ret_drop[s] && !(sl.kind is .Local | .Temp) { used[s] = true }
+    }
+    let tview = m.types.view_of()
+    for bi in 0..cfg.nb {
+        if !cfg.reachable[bi] { continue }
+        if f.counted is .Some(own) && bi < own.blocks.len() {
+            let ob = own.blocks[bi]
+            for s in 0..std.num.min<u64>(ns, ob.entry.len()) {
+                if ob.entry[s] is .Maybe { maybe_init[s] = true }
+            }
+            for io in ob.insts {
+                for ch in io.changes {
+                    if ch.state is .Maybe && ch.slot.to_u64() < ns {
+                        maybe_init[ch.slot.to_u64()] = true
+                    }
+                }
+            }
+        }
+        for inst in f.blocks[bi].insts {
+            compiler.for_each_op_place(inst.op, |pl, acc| {
+                let su = pl.root.to_u64()
+                if su < ns {
+                    used[su] = true
+                    if acc is .Lend | .AtomicAddr | .BufSliceWrite | .Call | .StackCapture {
+                        tracked[su] = true
+                        if acc is .Lend | .AtomicAddr | .StackCapture { addr_taken[su] = true }
+                    }
+                }
+            })
+            let _ = compiler.any_op_bare_slot(inst.op, |s| {
+                if s.to_u64() < ns { used[s.to_u64()] = true }
+                false
+            })
+            if inst.ownership is .Some(.LendValue { src, .. }) {
+                mark_tracked_reg_cell(m, mut memo, f, src, mut tracked_reg)
+            }
+            match inst.op {
+                .LoadPlace { dst, place } => {
+                    if place.root.to_u64() < ns
+                        && load_is_borrowed_inline_str(m, mut memo, f, inst, dst)
+                    { tracked[place.root.to_u64()] = true }
+                }
+                .BufSlice { place, .. } | .BufStrView { place, .. }
+                | .RtSliceFromParts { place, .. } | .RtBindBorrow { place, .. } => {
+                    if place.root.to_u64() < ns {
+                        tracked[place.root.to_u64()] = true
+                        addr_taken[place.root.to_u64()] = true
+                    }
+                }
+                .RtStrParts { src, .. } =>
+                    mark_tracked_reg_cell(m, mut memo, f, src, mut tracked_reg)
+                .StrSlice { src, .. } | .SliceSub { src, .. } =>
+                    if reg_is_str_type(f, tview, src) {
+                        mark_tracked_reg_cell(m, mut memo, f, src, mut tracked_reg)
+                    }
+                .MakeStackFn { captures: args, .. } | .CCall { args, .. } => {
+                    for a in args {
+                        if a is .ByValue { reg, .. } {
+                            mark_tracked_reg_cell(m, mut memo, f, reg, mut tracked_reg)
+                        }
+                    }
+                }
+                .Call { callee, args, .. } | .CallFn { callee, args, .. } => {
+                    let is_ind = inst.op is .CallFn
+                    let cidx: Option<u64> = if is_ind { .None } else { fn_index.get_cloned(callee) }
+                    for ai in 0..args.len() {
+                        let want = if is_ind { indirect_param_sig(m, f, callee, ai) }
+                            else { direct_param_sig(m, cidx, ai) }
+                        let takes_reg = if is_ind {
+                            arg_takes_reg_addr_for_param(m, mut memo, f, want, args[ai])
+                        } else {
+                            call_arg_takes_reg_addr(m, mut memo, f, fn_index, callee, ai, args[ai])
+                        }
+                        if args[ai] is .ByValue { reg, .. } && reg.to_u64() < nr && takes_reg {
+                            tracked_reg[reg.to_u64()] = true
+                        } else if arg_needs_place_str_adapter(m, f, want, args[ai]) {
+                            has_sync_adapter = true
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    SlotFacts {
+        needs_drop, ret_drop, maybe_init, used, addr_taken, tracked, tracked_reg, has_sync_adapter,
+    }
+}
+
+priv fn pin_provenance_row(
+    ps: ProvenanceState, table: BitTable, row: u64, borrow_reg: Option<u32>,
+    mut seen_loans: Set<u64>, mut loan_keys: Vec<u64>, mut bits: Vec<u32>,
+    mut slot_pinned: Vec<bool>, mut reg_cell_pinned: Vec<bool>,
+) {
+    let k = ps.roots.len()
+    if k == 0 { return }
+    bits.clear()
+    bitset_push_bits(table, row, k, mut bits)
+    for ri in bits {
+        if borrow_reg is .Some(br) { record_loan_key(br, ri, mut seen_loans, mut loan_keys) }
+        pin_provenance_root(ps, ri.to_u64(), mut slot_pinned, mut reg_cell_pinned)
+    }
+}

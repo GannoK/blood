@@ -1,0 +1,590 @@
+/// Unit tests for `compiler/emit/stackless/types.blood` and synthetic twin resolution in
+/// `compiler/emit/shard/plan/twins.blood` (`ParkScan`, `EscapeKind`, `StacklessPlan.validate`,
+/// `unit_lowering_plan_digest`, `fold_plan_digest`, `apply_to_env`, and `$$own`/`$$res`/`$$sync`).
+namespace blood.emit
+
+priv fn sample_hash(tag: u64) -> blood.Hash {
+    blood.Hash { a: tag, b: tag + 1, c: 0, d: 0 }
+}
+
+priv fn sample_unit_id(name: str) -> blood.link.UnitId {
+    blood.link.unit_id_name(compiler.public_symbol(name))
+}
+
+priv fn sample_rt_syms(drain_abort: Option<blood.link.UnitId>) -> blood.link.StacklessRtSyms {
+    blood.link.StacklessRtSyms {
+        task_suspend_now: sample_unit_id("std.rt.task_suspend_now"),
+        frame_alloc: sample_unit_id("std.rt.frame_alloc"),
+        frame_free: sample_unit_id("std.rt.frame_free"),
+        frame_cap_push: sample_unit_id("std.rt.frame_cap_push"),
+        frame_cap_mark_init: sample_unit_id("std.rt.frame_cap_mark_init"),
+        frame_cap_drain: sample_unit_id("std.rt.frame_cap_drain"),
+        frame_cap_drain_abort: drain_abort,
+        cap_free: sample_unit_id("std.rt.cap_free"),
+        task_resume_entry: sample_unit_id("std.rt.task_resume_entry"),
+        task_bounce_now: sample_unit_id("std.rt.task_bounce_now"),
+        task_pin_enter: sample_unit_id("std.rt.task_pin_enter"),
+        task_pin_leave: sample_unit_id("std.rt.task_pin_leave"),
+        stackless_compiler_cap: sample_unit_id("std.rt.stackless_compiler_cap"),
+    }
+}
+
+priv fn sample_final_unit(
+    sym: compiler.SymbolName,
+    content: blood.Hash,
+    digest: blood.Hash,
+) -> blood.query.FinalUnit fails { std.Malformed } {
+    let id = blood.link.unit_id_name(sym)
+    let u = blood.link.entry_test_unit(digest, false)?
+    blood.query.FinalUnit {
+        id,
+        content,
+        content_digest: digest,
+        unit: blood.link.LinkUnit {
+            id: content, symbol: .Some(sym.clone()), unit: u, refs: [.Some(content)],
+        },
+    }
+}
+
+priv fn insert_fallible_callee(
+    mut cache: Map<blood.link.UnitId, ResolvedCallee>,
+    id: blood.link.UnitId,
+    lay: blood.link.LayoutId,
+) {
+    cache.insert(id, ResolvedCallee {
+        abi: blood.link.CalleeAbi {
+            id, params: [], return_type: 0, caller_site: false, fork_role: .Ordinary,
+            types: [.Unit], defs: [],
+        },
+        failure: .Some(blood.link.FailureSet {
+            result_layout: lay, ok_type: 0, error_types: [], group: [],
+            types: [.Unit], defs: [],
+        }),
+    })
+}
+
+priv fn empty_bundle_with(
+    move units: Vec<blood.query.FinalUnit>,
+    move unit_by_id: Map<blood.link.UnitId, u64>,
+) -> blood.query.ClosedBundle {
+    blood.query.ClosedBundle {
+        target: "x86_64-unknown-linux-gnu",
+        entry: .Exports { exports: [] },
+        units, unit_by_id, unit_by_hash: Map.new(),
+        consts: [], const_by_id: Map.new(), nominals: Map.new(), nominal_order: [],
+        runtime: [], rt_by_name: Map.new(), sigs: blood.Sigs.empty(), def_rows: Map.new(),
+    }
+}
+
+test "stackless types: ParkScan unbounded bitset, EscapeKind, and bind.Pack round-trip" {
+    let scan = ParkScan {}
+    assert !scan.has_called_cb_params() && !scan.is_hof()
+    for idx in [0u32, 63u32, 64u32, 130u32, 500u32] {
+        scan.mark_cb_param(idx)
+        assert scan.calls_cb_param(idx)
+    }
+    assert !scan.calls_cb_param(1) && !scan.calls_cb_param(62) && !scan.calls_cb_param(501)
+    assert scan.has_called_cb_params() && scan.is_hof()
+
+    let fwd_only = ParkScan {
+        cb_forwards: [ClosureForward {
+            callee: sample_unit_id("app.g"), callee_param: 2, arg: .Param { idx: 300 },
+        }],
+    }
+    assert !fwd_only.has_called_cb_params() && fwd_only.is_hof()
+
+    let ek = blood.link.EscapeKind.join(.NoEscape, .ToReturn)
+    assert ek is .ToReturn
+    assert blood.link.EscapeKind.join(ek, .ToGlobal) is .ToGlobal
+    assert blood.link.EscapeKind.compose(.NoEscape, .ToGlobal) is .NoEscape
+    assert blood.link.EscapeKind.compose(.ToReturn, .ToGlobal) is .ToGlobal
+    assert blood.link.EscapeKind.compose(.ToGlobal, .NoEscape) is .ToGlobal
+    let escs: [blood.link.EscapeKind] = [.NoEscape, .ToReturn, .ToGlobal]
+    assert blood.link.EscapeKind.at_or_global(escs, 1) is .ToReturn
+    assert blood.link.EscapeKind.at_or_global(escs, 3) is .ToGlobal
+    let d_ng = param_escape_digest([.NoEscape, .ToGlobal])
+    let d_gn = param_escape_digest([.ToGlobal, .NoEscape])
+    let d_n = param_escape_digest([.NoEscape])
+    assert d_ng != d_gn && d_ng != d_n
+
+    let g_id = sample_unit_id("app.g")
+    scan.param_escape = [.NoEscape, .ToReturn, .ToGlobal]
+    scan.escape_calls = [EscapeCall { callee: g_id, ret_escape: .ToReturn }]
+    scan.escape_edges = [
+        EscapeEdge { src: .Param { idx: 0 }, call_idx: 0, callee_param: 1 },
+        EscapeEdge { src: .CallRet { call_idx: 0 }, call_idx: 0, callee_param: 2 },
+    ]
+    scan.indirect_sites = [IndirectSite {
+        bb: 3, ii: 7, sig_hash: 0xfeed, callee_flow: .Param { idx: 300 },
+    }]
+    scan.addr_taken_targets = [(0xfeed, g_id, true)]
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(scan, mut bytes.items)
+    let rd: bind.Reader = bind.reader(bytes.view_of())?
+    let back: ParkScan = bind.Pack.unpack(bytes.view_of(), mut rd)?
+    assert rd.at == bytes.len()
+    assert back.calls_cb_param(500) && !back.calls_cb_param(499)
+    assert back.param_escape.len() == 3 && back.param_escape[2] is .ToGlobal
+    assert back.escape_calls.len() == 1 && back.escape_edges.len() == 2
+    assert back.indirect_sites[0].callee_flow == .Param { idx: 300 }
+    assert back.addr_taken_targets[0].2
+}
+
+test "stackless types: unit_lowering_plan_digest, validate, fold_plan_digest, and apply_to_env" {
+    let u_sync = sample_unit_id("app.sync")
+    let u_cap = sample_unit_id("std.rt.stackless_compiler_cap")
+    let u_mp = sample_unit_id("app.mp")
+    let u_twin = sample_unit_id("app.sync_res")
+    let l1 = blood.link.layout_id_content(sample_hash(10))
+    let l2 = blood.link.layout_id_content(sample_hash(20))
+
+    let plan = StacklessPlan {
+        target: "aarch64-apple-darwin",
+        ptr_width: .B64,
+        cap_mask: 0,
+        cap_fn_id: .Some(u_cap),
+    }
+    // Absent inactive unit, pure Class 1 Sync unit, and cap fn when cap_mask == 0 return None.
+    assert unit_lowering_plan_digest(u_sync, plan)? is .None
+    assert unit_lowering_plan_digest(u_cap, plan)? is .None
+    plan.cap_mask = STACKLESS_CAP_LLVM
+    plan.res_twin_by_base.insert(u_sync, u_twin)
+    plan.unit_plans.insert(u_sync, UnitLoweringPlan {
+        self_mode: .Sync,
+        sites: [PlanSite {
+            bb_id: 0, inst_idx: 0, site_kind: .Sync,
+            callee_param_escape_digest: .Some(param_escape_digest([.ToGlobal])),
+        }],
+    })
+    assert unit_lowering_plan_digest(u_sync, plan)? is .None
+    let base_h = sample_hash(99)
+    assert fold_plan_digest(base_h, .None) == base_h
+
+    // Active cap_fn without a unit_plans row is rejected; with a matching row it changes per mask.
+    assert (try unit_lowering_plan_digest(u_cap, plan)).is_err()
+    plan.unit_plans.insert(u_cap, UnitLoweringPlan { self_mode: .Sync, is_cap_fn: true })
+    let cap_d1 = unit_lowering_plan_digest(u_cap, plan)? ?? fail std.Malformed { at: 1 }
+    plan.cap_mask = STACKLESS_CAP_DEVASM
+    let cap_d2 = unit_lowering_plan_digest(u_cap, plan)? ?? fail std.Malformed { at: 2 }
+    assert cap_d1 != cap_d2
+    assert fold_plan_digest(base_h, .Some(cap_d1)) != base_h
+    assert fold_plan_digest(base_h, .Some(cap_d1)) != fold_plan_digest(base_h, .Some(cap_d2))
+
+    // Missing unit_plans row for a MayPark member fails closed (never hashes empty sites).
+    let _ = plan.may_park_ids.insert(u_mp)
+    assert (try unit_lowering_plan_digest(u_mp, plan)).is_err()
+    assert (try plan.validate()).is_err()
+    let env_bad = blood.link.DirectEmitEnv {}
+    assert (try plan.apply_to_env(mut env_bad)).is_err()
+
+    // Disagreement between row self_mode and membership sets is rejected instead of colliding.
+    let _ = plan.may_park_ids.remove(u_mp)
+    plan.unit_plans.insert(u_mp, UnitLoweringPlan { self_mode: .MayPark })
+    assert plan.mode_of(u_mp) is .Sync
+    assert (try unit_lowering_plan_digest(u_mp, plan)).is_err()
+    assert (try plan.apply_to_env(mut env_bad)).is_err()
+    // Inserting into may_park_ids makes the plan consistent and produces a digest.
+    let _ = plan.may_park_ids.insert(u_mp)
+    assert plan.mode_of(u_mp) is .MayPark
+    let d_mp_empty = unit_lowering_plan_digest(u_mp, plan)? ?? fail std.Malformed { at: 3 }
+
+    // res_cb_ids / recursive_may_park_ids without may_park_ids, and flag mismatches, fail closed.
+    let _ = plan.res_cb_ids.insert(u_sync)
+    assert (try unit_lowering_plan_digest(u_sync, plan)).is_err()
+    let _ = plan.res_cb_ids.remove(u_sync)
+    let _ = plan.addr_taken_hof_ids.insert(u_sync)
+    assert (try unit_lowering_plan_digest(u_sync, plan)).is_err()
+    let _ = plan.addr_taken_hof_ids.remove(u_sync)
+
+    // Unlisted thread_pinned_layouts and mismatched rewritten-callee escape digest fail closed.
+    plan.unit_plans.insert(u_mp, UnitLoweringPlan {
+        self_mode: .MayPark, thread_pinned_layouts: [l1],
+    })
+    assert (try unit_lowering_plan_digest(u_mp, plan)).is_err()
+    let _ = plan.thread_pinned_layouts.insert(l1)
+    let _ = plan.thread_pinned_layouts.insert(l2)
+    // Rewritten-call escape digest fails closed for known (mismatch/None/unknown) and absent
+    // (None/stale known/empty) callees, and distinguishes unknown from known `[]`.
+    let d_unk = unknown_param_escape_digest()
+    assert d_unk != param_escape_digest([])
+    let d_ne = param_escape_digest([.NoEscape])
+    plan.param_escape_by_id.insert(u_twin, [.NoEscape])
+    let no_esc: Option<blood.Hash> = .None
+    for bad_esc in [no_esc, .Some(param_escape_digest([.ToGlobal])), .Some(d_unk)] {
+        plan.unit_plans.insert(u_mp, UnitLoweringPlan {
+            self_mode: .MayPark,
+            sites: [PlanSite {
+                bb_id: 0, inst_idx: 0, site_kind: .Suspend,
+                rewritten_callee_id: .Some(u_twin),
+                callee_param_escape_digest: bad_esc,
+            }],
+        })
+        assert (try unit_lowering_plan_digest(u_mp, plan)).is_err()
+    }
+    plan.unit_plans.insert(u_mp, UnitLoweringPlan {
+        self_mode: .MayPark,
+        sites: [PlanSite {
+            bb_id: 0, inst_idx: 0, site_kind: .Suspend,
+            rewritten_callee_id: .Some(u_twin),
+            callee_param_escape_digest: .Some(d_ne),
+        }],
+    })
+    let d_rw_known = unit_lowering_plan_digest(u_mp, plan)? ?? fail std.Malformed { at: 31 }
+    let _ = plan.param_escape_by_id.remove(u_twin)
+    // Removing the callee summary rejects the stale digest, None, and known `[]`.
+    assert (try unit_lowering_plan_digest(u_mp, plan)).is_err()
+    for bad_abs in [no_esc, .Some(param_escape_digest([]))] {
+        plan.unit_plans.insert(u_mp, UnitLoweringPlan {
+            self_mode: .MayPark,
+            sites: [PlanSite {
+                bb_id: 0, inst_idx: 0, site_kind: .Suspend,
+                rewritten_callee_id: .Some(u_twin),
+                callee_param_escape_digest: bad_abs,
+            }],
+        })
+        assert (try unit_lowering_plan_digest(u_mp, plan)).is_err()
+    }
+    plan.unit_plans.insert(u_mp, UnitLoweringPlan {
+        self_mode: .MayPark,
+        sites: [PlanSite {
+            bb_id: 0, inst_idx: 0, site_kind: .Suspend,
+            rewritten_callee_id: .Some(u_twin),
+            callee_param_escape_digest: .Some(d_unk),
+        }],
+    })
+    let d_rw_unk = unit_lowering_plan_digest(u_mp, plan)? ?? fail std.Malformed { at: 32 }
+    assert d_rw_unk != d_rw_known
+    plan.param_escape_by_id.insert(u_twin, [.NoEscape])
+
+    // Canonical order invariance over sites (bb_id, inst_idx) and thread_pinned_layouts set.
+    let s_a = PlanSite { bb_id: 0, inst_idx: 2, site_kind: .Suspend, indirect_sig_hash: 11 }
+    let s_b = PlanSite {
+        bb_id: 2, inst_idx: 0, site_kind: .Pinned, pin_reason: .Arena,
+        callee_abi_override_bits: ABI_OVERRIDE_MEMORY_IMPURE,
+    }
+    plan.stackless_rt = .Some(sample_rt_syms(.None))
+    plan.unit_plans.insert(u_mp, UnitLoweringPlan {
+        self_mode: .MayPark,
+        step_sym: .Some("@qfn_mp_step"),
+        sites: [s_a.clone(), s_b.clone()],
+        thread_pinned_layouts: [l1, l2],
+    })
+    let d_ord1 = unit_lowering_plan_digest(u_mp, plan)? ?? fail std.Malformed { at: 4 }
+    assert d_ord1 != d_mp_empty
+    plan.unit_plans.insert(u_mp, UnitLoweringPlan {
+        self_mode: .MayPark,
+        step_sym: .Some("@qfn_mp_step"),
+        sites: [s_b.clone(), s_a.clone()],
+        thread_pinned_layouts: [l2, l1, l2],
+    })
+    let d_ord2 = unit_lowering_plan_digest(u_mp, plan)? ?? fail std.Malformed { at: 5 }
+    assert d_ord1 == d_ord2
+
+    // Sensitivity to indirect_may_park, ptr_width, recoverable_unwind, and stackless_rt.
+    plan.unit_plans.insert(u_mp, UnitLoweringPlan {
+        self_mode: .MayPark,
+        step_sym: .Some("@qfn_mp_step"),
+        sites: [PlanSite { indirect_may_park: true, ..s_a }, s_b],
+        thread_pinned_layouts: [l1, l2],
+    })
+    let d_ind = unit_lowering_plan_digest(u_mp, plan)? ?? fail std.Malformed { at: 6 }
+    assert d_ind != d_ord1
+    plan.ptr_width = .B32
+    let d_b32 = unit_lowering_plan_digest(u_mp, plan)? ?? fail std.Malformed { at: 7 }
+    assert d_b32 != d_ind
+    plan.recoverable_unwind = true
+    let d_rec = unit_lowering_plan_digest(u_mp, plan)? ?? fail std.Malformed { at: 8 }
+    assert d_rec != d_b32
+    plan.stackless_rt = .Some(sample_rt_syms(.Some(sample_unit_id("std.rt.frame_cap_drain_abort"))))
+    let d_rt = unit_lowering_plan_digest(u_mp, plan)? ?? fail std.Malformed { at: 9 }
+    assert d_rt != d_rec
+
+    // Nonzero cap_mask requires matching cap_fn_id and stackless_rt, plus its row and digest.
+    let bare_cap = StacklessPlan { cap_mask: STACKLESS_CAP_LLVM }
+    assert (try bare_cap.validate()).is_err()
+    let no_rt = StacklessPlan { cap_mask: STACKLESS_CAP_LLVM, cap_fn_id: .Some(u_cap) }
+    assert (try no_rt.validate()).is_err()
+    let no_cid = StacklessPlan {
+        cap_mask: STACKLESS_CAP_LLVM, stackless_rt: .Some(sample_rt_syms(.None)),
+    }
+    assert (try no_cid.validate()).is_err()
+    let conflict_cap = StacklessPlan {
+        cap_mask: 0, cap_fn_id: .Some(u_sync), stackless_rt: .Some(sample_rt_syms(.None)),
+    }
+    assert (try conflict_cap.validate()).is_err()
+    assert (try unit_lowering_plan_digest(u_cap, conflict_cap)).is_err()
+
+    // apply_to_env rejects stale, missing, and extraneous plan_digest_by_id entries.
+    let _ = plan.res_cb_ids.insert(u_mp)
+    let _ = plan.recursive_may_park_ids.insert(u_mp)
+    let _ = plan.may_park_fn_sigs.insert(0x1234)
+    let _ = plan.ffi_cb_ids.insert(u_sync)
+    plan.unit_plans.insert(u_mp, UnitLoweringPlan {
+        self_mode: .MayParkResCb, is_recursive_scc: true,
+    })
+    plan.unit_plans.insert(u_sync, UnitLoweringPlan { self_mode: .Sync, is_ffi_cb: true })
+    plan.param_escape_by_id.insert(u_mp, [.ToGlobal])
+    let d_mp_final = unit_lowering_plan_digest(u_mp, plan)? ?? fail std.Malformed { at: 10 }
+    let d_ffi_final = unit_lowering_plan_digest(u_sync, plan)? ?? fail std.Malformed { at: 11 }
+    let d_cap_final = unit_lowering_plan_digest(u_cap, plan)? ?? fail std.Malformed { at: 12 }
+    assert d_mp_final != d_rt
+    let env = blood.link.DirectEmitEnv {}
+    // Stale u_mp digest with missing cap/FFI digests fails.
+    plan.plan_digest_by_id.insert(u_mp, d_rt)
+    assert (try plan.apply_to_env(mut env)).is_err()
+    // Populating cap/FFI while keeping stale u_mp still fails.
+    plan.plan_digest_by_id.insert(u_sync, d_ffi_final)
+    plan.plan_digest_by_id.insert(u_cap, d_cap_final)
+    assert (try plan.apply_to_env(mut env)).is_err()
+    // Missing active cap digest fails.
+    plan.plan_digest_by_id.insert(u_mp, d_mp_final)
+    let _ = plan.plan_digest_by_id.remove(u_cap)
+    assert (try plan.apply_to_env(mut env)).is_err()
+    plan.plan_digest_by_id.insert(u_cap, d_cap_final)
+    // Extraneous entry (absent from unit_plans, or untouched Sync row) fails.
+    plan.plan_digest_by_id.insert(u_twin, d_rt)
+    assert (try plan.apply_to_env(mut env)).is_err()
+    plan.unit_plans.insert(u_twin, UnitLoweringPlan { self_mode: .Sync })
+    assert (try plan.apply_to_env(mut env)).is_err()
+    let _ = plan.plan_digest_by_id.remove(u_twin)
+    // Exact digest map validates and transfers all 11 stackless fields.
+    plan.apply_to_env(mut env)?
+    assert env.may_park_ids.contains(u_mp) && env.res_cb_ids.contains(u_mp)
+    assert env.recursive_may_park_ids.contains(u_mp) && env.ffi_cb_ids.contains(u_sync)
+    assert env.may_park_fn_sigs.contains(0x1234) && env.thread_pinned_layouts.contains(l1)
+    assert env.param_escape_by_id.contains(u_mp)
+    assert env.plan_digest_by_id.len() == 3
+    assert env.plan_digest_by_id.get_cloned(u_mp) == .Some(d_mp_final)
+    assert env.plan_digest_by_id.get_cloned(u_sync) == .Some(d_ffi_final)
+    assert env.plan_digest_by_id.get_cloned(u_cap) == .Some(d_cap_final)
+    assert env.cap_mask == STACKLESS_CAP_DEVASM && env.stackless_rt is .Some
+}
+
+test "stackless twins: reversed chains, deep chains, cycles, forged twins, and unit_name_ok" {
+    let rt_sym = compiler.public_symbol("std.rt.hof_helper")
+    let rt_sh = compiler.symbol_hash(rt_sym)
+    let rt_id = blood.link.unit_id_symbol(rt_sh)
+    let rt_hex = blood.Hash.hex(blood.Hash { a: rt_sh.a, b: rt_sh.b, c: rt_sh.c, d: rt_sh.d })
+    let c_id = blood.link.unit_id_content(sample_hash(77))
+
+    let res_sym = TwinKind.res_symbol(rt_id)
+    let sync_sym = TwinKind.sync_symbol(rt_id)
+    let c_res_sym = TwinKind.res_symbol(c_id)
+    // Twin file tags contain `$` and are rejected as physical unit names; `emit_unit_file_name`
+    // emits `fn_<hex>` which passes `unit_name_ok`.
+    for tag in [TwinKind.Own.file_tag(), TwinKind.Res.file_tag(), TwinKind.Sync.file_tag()] {
+        assert !compiler.unit_name_ok(tag)
+        assert !compiler.unit_name_ok("${tag}_s${rt_hex}")
+    }
+    assert compiler.unit_name_ok(emit_unit_file_name(blood.link.unit_id_name(res_sym)))
+    assert compiler.unit_name_ok(emit_unit_file_name(blood.link.unit_id_name(sync_sym)))
+    assert emit_parse_twin_base("$$res", "s${rt_hex}") == .Some(rt_id)
+    assert emit_parse_twin_base("$$sync", "s${rt_hex}") == .Some(rt_id)
+    assert emit_parse_twin_base("$$res", "c${blood.Hash.hex(sample_hash(77))}") == .Some(c_id)
+    assert emit_parse_twin_base("$$res", "s${rt_hex}_1") is .None
+    assert emit_parse_twin_base("$$sync", "x${rt_hex}") is .None
+    assert emit_parse_twin_base("$$res", "sA${rt_hex[1..64]}") is .None
+    assert emit_parse_twin_base("$$own", "s${rt_hex}") is .None
+    assert emit_parse_twin_base("$$other", "s${rt_hex}") is .None
+
+    let own_sym = compiler.private_symbol("$$own", "s${rt_hex}_1")
+    let own_id = blood.link.unit_id_name(own_sym)
+    let chain_res_sym = TwinKind.res_symbol(own_id)
+    let app_sym = compiler.public_symbol("app.hof")
+    let app_id = blood.link.unit_id_name(app_sym)
+    let app_res_sym = TwinKind.res_symbol(app_id)
+    let bad_tag_sym = compiler.private_symbol("$$res", "c${rt_hex}")
+    let forged_rt_sym = compiler.private_symbol("$$own", "s${rt_hex}_2")
+    let forged_rt_id = blood.link.unit_id_name(forged_rt_sym)
+    let child_of_forged_sym = TwinKind.res_symbol(forged_rt_id)
+    let missing_mid_id = blood.link.unit_id_name(compiler.private_symbol("$$own", "s${rt_hex}_9"))
+    let broken_sym = TwinKind.res_symbol(missing_mid_id)
+
+    let fu_rt = sample_final_unit(rt_sym, sample_hash(1), sample_hash(101))?
+    let fu_app = sample_final_unit(app_sym, sample_hash(2), sample_hash(102))?
+    let fu_own = sample_final_unit(
+        own_sym, blood.link.sym_unit_id(compiler.symbol_hash(own_sym)), sample_hash(103),
+    )?
+    let fu_chain = sample_final_unit(
+        chain_res_sym, blood.link.sym_unit_id(compiler.symbol_hash(chain_res_sym)),
+        sample_hash(104),
+    )?
+    let fu_res = sample_final_unit(
+        res_sym, blood.link.sym_unit_id(compiler.symbol_hash(res_sym)), sample_hash(105),
+    )?
+    let fu_sync = sample_final_unit(
+        sync_sym, blood.link.sym_unit_id(compiler.symbol_hash(sync_sym)), sample_hash(106),
+    )?
+    let fu_app_res = sample_final_unit(
+        app_res_sym, blood.link.sym_unit_id(compiler.symbol_hash(app_res_sym)), sample_hash(107),
+    )?
+    let fu_bad_tag = sample_final_unit(
+        bad_tag_sym, blood.link.sym_unit_id(compiler.symbol_hash(bad_tag_sym)), sample_hash(108),
+    )?
+    // Forged runtime twin (wrong content hash) and an otherwise valid child pointing to it.
+    let fu_forged_rt = sample_final_unit(forged_rt_sym, sample_hash(999), sample_hash(109))?
+    let fu_child_forged = sample_final_unit(
+        child_of_forged_sym,
+        blood.link.sym_unit_id(compiler.symbol_hash(child_of_forged_sym)),
+        sample_hash(110),
+    )?
+    let fu_broken = sample_final_unit(
+        broken_sym, blood.link.sym_unit_id(compiler.symbol_hash(broken_sym)), sample_hash(111),
+    )?
+    assert validated_twin_parent(fu_forged_rt) is .None
+    assert validated_twin_parent(fu_own) == .Some(rt_id)
+
+    // Reversed chain order: [h, app, h$$own$$res, h$$own, ...].
+    let units: Vec<blood.query.FinalUnit> = [
+        fu_rt, fu_app, fu_chain, fu_own, fu_res, fu_sync,
+        fu_app_res, fu_bad_tag, fu_forged_rt, fu_child_forged, fu_broken,
+    ]
+    let unit_by_id = Map.new<blood.link.UnitId, u64>()
+    for i in 0..units.len() { unit_by_id.insert(units[i].id, i) }
+
+    // Graph-row propagation stamps fail_exit_owner on $$own/$$res/$$sync from canonical root rt_sh
+    // and rejects forged, child-of-forged, wrong-tag, and broken-chain twins.
+    let lay = blood.link.layout_id_content(sample_hash(555))
+    let rt_node = blood.query.ClosedNodeEntry {
+        node: .Inst { memo: units[0].content },
+        summary: blood.query.UnitSummary {
+            id: rt_id, bucket: 0, unit_digest: sample_hash(101),
+            abi: .Some(blood.link.CalleeAbi {
+                id: rt_id, params: [], return_type: 0, caller_site: false, fork_role: .Ordinary,
+                types: [.Unit], defs: [],
+            }),
+            failure: .Some(blood.link.FailureSet {
+                result_layout: lay, ok_type: 0, error_types: [], group: [],
+                types: [.Unit], defs: [],
+            }),
+            flags: blood.query.UnitFlags { bits: blood.query.UNIT_FLAG_ARENA },
+            callees: [], consts: [], layouts: [],
+        },
+    }
+    let app_node = blood.query.ClosedNodeEntry {
+        node: .Inst { memo: units[1].content },
+        summary: blood.query.UnitSummary {
+            id: app_id, bucket: 1, unit_digest: sample_hash(102),
+            abi: .None, failure: .None,
+            flags: blood.query.UnitFlags { bits: blood.query.UNIT_FLAG_PROCESS },
+            callees: [], consts: [], layouts: [],
+        },
+    }
+    let nodes: Vec<blood.query.ClosedNodeEntry> = [rt_node, app_node]
+    emit_append_twin_nodes(mut nodes, units, unit_by_id)
+    assert nodes.len() == 7
+    for ni in 2..6 {
+        assert nodes[ni].summary.flags.bits == blood.query.UNIT_FLAG_ARENA
+        assert nodes[ni].summary.abi is .None
+        assert nodes[ni].summary.failure is .Some(fs) && fs.fail_exit_owner == .Some(rt_sh)
+    }
+    assert nodes[6].summary.id == units[6].id
+
+    // Order-independent source_base resolves reversed [h, h$$own$$res, h$$own] and rejects forged.
+    let srcs = twin_source_bases(units, unit_by_id, .None)
+    for i in [2u64, 3u64, 4u64, 5u64] { assert srcs.get_cloned(i) == .Some(rt_id) }
+    assert srcs.get_cloned(6) == .Some(app_id)
+    for i in [7u64, 8u64, 9u64, 10u64] { assert srcs.get_cloned(i) is .None }
+
+    // UncountedBody rejects forged runtime twins and children of forged runtime twins.
+    let prog = empty_bundle_with(move units, move unit_by_id)
+    let uncounted = emit_uncounted_own_bases(prog)
+    for (idx, want) in [
+        (0u64, true), (1u64, false), (2u64, true), (3u64, true), (4u64, true), (5u64, true),
+        (6u64, false), (7u64, false), (8u64, false), (9u64, false), (10u64, false),
+    ] {
+        let e = blood.link.UnitEdges {
+            id: prog.units[idx].id, step_budget: .None, callees: [],
+            indirect_calls: .None, make_fn_targets: [],
+        }
+        emit_stamp_uncounted_body(mut e, prog.units[idx], uncounted)
+        assert (e.step_budget is .UncountedBody) == want
+    }
+
+    // Both specialized-scan `emit_stamp_twin_fail_owners` and prepared
+    // `emit_resolve_and_stamp_twin_fail_owners` stamp root rt_sh even with an unstamped
+    // intermediate before orig_n, and never stamp forged/broken twins sharing the same layout.
+    let cache_a = Map.new<blood.link.UnitId, ResolvedCallee>()
+    let cache_b = Map.new<blood.link.UnitId, ResolvedCallee>()
+    for i in 0..prog.units.len() {
+        insert_fallible_callee(mut cache_a, prog.units[i].id, lay)
+        insert_fallible_callee(mut cache_b, prog.units[i].id, lay)
+    }
+    emit_stamp_twin_fail_owners(prog, 2u64, mut cache_a)
+    emit_resolve_and_stamp_twin_fail_owners(prog, 2u64, Map.new(), mut cache_b)?
+    let app_sh = compiler.symbol_hash(app_sym)
+    for i in [2u64, 3u64, 4u64, 5u64] {
+        assert cache_a.get_view(prog.units[i].id) is .Some(ra)
+            && ra.failure is .Some(fa) && fa.fail_exit_owner == .Some(rt_sh)
+        assert cache_b.get_view(prog.units[i].id) is .Some(rb)
+            && rb.failure is .Some(fb) && fb.fail_exit_owner == .Some(rt_sh)
+    }
+    assert cache_a.get_view(prog.units[6].id) is .Some(r6)
+        && r6.failure is .Some(f6) && f6.fail_exit_owner == .Some(app_sh)
+    for i in [7u64, 8u64, 9u64, 10u64] {
+        assert cache_a.get_view(prog.units[i].id) is .Some(ra)
+            && ra.failure is .Some(fa) && fa.fail_exit_owner is .None
+        assert cache_b.get_view(prog.units[i].id) is .Some(rb)
+            && rb.failure is .Some(fb) && fb.fail_exit_owner is .None
+    }
+
+    // Export-scan exemption uses resolved canonical roots: authenticated nested twin `fu_chain` (2)
+    // is skipped, while self-valid `fu_child_forged` (9) and `fu_broken` (10) are inspected.
+    assert validated_twin_parent(prog.units[9]) is .Some
+    assert validated_twin_parent(prog.units[10]) is .Some
+    prog.units[2].unit.unit.body = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    prog.units[2].unit.unit.strings = ["exp"]
+    assert emit_collect_export_units(prog)?.len() == 0
+    for bad_idx in [9u64, 10u64] {
+        prog.units[bad_idx].unit.unit.body = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+        prog.units[bad_idx].unit.unit.strings = ["exp"]
+        let rejected: bool = try {
+            let _ = emit_collect_export_units(prog)?
+            false
+        } catch {
+            EmitFault.Malformed { .. } => true
+            other => fail other
+        }
+        assert rejected
+        prog.units[bad_idx].unit.unit.strings = []
+    }
+
+    // Deep chain (> 16 hops) resolves without truncation in both root and fail_exit_owner paths.
+    let deep_units: Vec<blood.query.FinalUnit> = [
+        sample_final_unit(rt_sym, sample_hash(1), sample_hash(200))?,
+    ]
+    let prev_id = rt_id
+    for step in 1u64..22u64 {
+        let s = TwinKind.res_symbol(prev_id)
+        let sh = compiler.symbol_hash(s)
+        deep_units.push(sample_final_unit(s, blood.link.sym_unit_id(sh), sample_hash(200 + step))?)
+        prev_id = blood.link.unit_id_symbol(sh)
+    }
+    let deep_by_id = Map.new<blood.link.UnitId, u64>()
+    for i in 0..deep_units.len() { deep_by_id.insert(deep_units[i].id, i) }
+    let deep_prog = empty_bundle_with(move deep_units, move deep_by_id)
+    let deep_cache = Map.new<blood.link.UnitId, ResolvedCallee>()
+    for i in 0..deep_prog.units.len() {
+        insert_fallible_callee(mut deep_cache, deep_prog.units[i].id, lay)
+    }
+    // orig_n = 20 leaves 19 unstamped intermediate twins before the final two.
+    emit_stamp_twin_fail_owners(deep_prog, 20u64, mut deep_cache)
+    assert deep_cache.get_view(deep_prog.units[21].id) is .Some(rd)
+        && rd.failure is .Some(fd) && fd.fail_exit_owner == .Some(rt_sh)
+
+    // Explicit cycle in unit_by_id is rejected cleanly without looping.
+    let cyc_a_sym = TwinKind.res_symbol(rt_id)
+    let cyc_a_sh = compiler.symbol_hash(cyc_a_sym)
+    let cyc_a_id = blood.link.unit_id_symbol(cyc_a_sh)
+    let cyc_b_sym = TwinKind.sync_symbol(cyc_a_id)
+    let cyc_b_sh = compiler.symbol_hash(cyc_b_sym)
+    let cyc_units: Vec<blood.query.FinalUnit> = [
+        sample_final_unit(cyc_a_sym, blood.link.sym_unit_id(cyc_a_sh), sample_hash(301))?,
+        sample_final_unit(cyc_b_sym, blood.link.sym_unit_id(cyc_b_sh), sample_hash(302))?,
+    ]
+    let cyc_by_id = Map.new<blood.link.UnitId, u64>()
+    cyc_by_id.insert(cyc_a_id, 0)
+    cyc_by_id.insert(rt_id, 1) // redirect cyc_a's parent lookup to cyc_b -> cycle 0 -> 1 -> 0
+    assert resolve_twin_roots(cyc_units, cyc_by_id, .None).len() == 0
+    let _ = c_res_sym
+}

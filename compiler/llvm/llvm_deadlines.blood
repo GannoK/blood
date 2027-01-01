@@ -199,6 +199,108 @@ priv fn tracks_step_reserve(mode: RtMode) -> bool {
     mode is .Library | .HostExport | .Shared
 }
 
+/// Whether this function narrows a thread-local `@budget` deadline and must pin the lexical low
+/// 32 bits of `TLS_PIN_DEPTH` across its full extent (`StepCount.Shared` stays zero-cost). A
+/// heap/copy budget already elided (`!saves_heap && !saves_copies`) writes and restores no
+/// thread-local deadline, so it has no deadline state to lose. Otherwise-pure, elided heap-only
+/// budgets stay eligible for `memory(none)` / `memory(read)` ([[budget_saves_deadline]] in
+/// `fn_memory_class_in` still marks `max_buffer_copies.isSome` impure, and parking bodies are
+/// independently impure; pinning an elided heap-only budget here without also marking it
+/// `FnMemory.Impure` would violate LLVM's memory attributes). Note
+/// `heap_alloc.blood` rejects `CallFn`, `CCall`, unknown `Call`, and `RtStateSet`, but classifies
+/// bare `BirOp.Park` as `AllocKind.Never`, so this is a deadline-state check rather than a
+/// `Park`-exclusion proof. The direct `asm` backend (`compiler/asm/native.blood`) skips deadline
+/// elision and conservatively pins the superset `f.budget is .Some || steps is .Own`.
+priv fn budget_pins_tls(fe: FnEmitter, steps: StepCount) -> bool {
+    !fe.signal_safe && ((steps is StepCount.Own) || fe.saves_heap || fe.saves_copies)
+}
+
+/// How [[tls_pin_enter_insts]] preserves the caller's prior lexical `TLS_PIN_DEPTH[0..31]`.
+@derive(Copy)
+priv enum TlsPinSave { Ssa, VolatileSlot(view str) }
+
+/// Straight-line LLVM IR instructions that read `std.rt.TLS_PIN_DEPTH`, mask its low 32-bit lexical
+/// depth into `%<pfx>_pin_lo` (optionally spilling it to a `volatile` `i64` slot across `_setjmp`),
+/// and store a full 64-bit word with only the low 32 bits saturating-incremented (never carrying
+/// into resource/sticky bits `32..63`, and avoiding 4B/8B store-to-load forwarding stalls). Callers
+/// must already register `rt_cell_row(mode, target, .Tls)` in `traps.sites`.
+priv fn tls_pin_enter_insts(
+    mode: RtMode, target: LlvmTarget, pfx: str, save: TlsPinSave,
+) -> Vec<str> {
+    let idx_ty = if target_ptr_width(target) is .B32 { "i32" } else { "i64" }
+    let off = std.rt.TLS_PIN_DEPTH
+    let tls_call = rt_tls_addr_call(mode, target, "@__blood_rt_tls")
+    let insts: Vec<str> = [
+        "%${pfx}_pin_tp = $tls_call",
+        "%${pfx}_pin_p = getelementptr inbounds i8, ptr %${pfx}_pin_tp, $idx_ty $off",
+        "%${pfx}_pin_in = load i64, ptr %${pfx}_pin_p, align 8",
+        "%${pfx}_pin_lo32 = trunc i64 %${pfx}_pin_in to i32",
+        "%${pfx}_pin_lo = zext i32 %${pfx}_pin_lo32 to i64",
+    ]
+    if save is .VolatileSlot(slot) {
+        insts.push("store volatile i64 %${pfx}_pin_lo, ptr $slot, align 8")
+    }
+    insts.push("%${pfx}_pin_sat = icmp eq i32 %${pfx}_pin_lo32, -1")
+    insts.push("%${pfx}_pin_sum = add i64 %${pfx}_pin_in, 1")
+    let sel = "%${pfx}_pin_nx = select i1 %${pfx}_pin_sat, i64 %${pfx}_pin_in, i64 %${pfx}_pin_sum"
+    insts.push(sel)
+    insts.push("store i64 %${pfx}_pin_nx, ptr %${pfx}_pin_p, align 8")
+    insts
+}
+
+/// Indented LLVM IR lines for [[tls_pin_enter_insts]].
+priv fn tls_pin_enter_ir(
+    mode: RtMode, target: LlvmTarget, pfx: str, save: TlsPinSave,
+) -> str {
+    let out = ""
+    for i in tls_pin_enter_insts(mode, target, pfx, save) { out.push("  $i\n") }
+    out
+}
+
+/// Full-word masked restore of `TLS_PIN_DEPTH[0..31]` from already-masked `saved_lo`, keeping the
+/// live upper 32 bits (`32..62` resource count and bit `63` sticky hot-box pin) untouched.
+priv fn tls_pin_merge_lo_insts(ptr_ssa: str, saved_lo: str, stem: str) -> Vec<str> {
+    let hi_mask = std.rt.TLS_PIN_HI_MASK
+    [
+        "%${stem}_cur = load i64, ptr $ptr_ssa, align 8",
+        "%${stem}_hi = and i64 %${stem}_cur, $hi_mask",
+        "%${stem}_nv = or i64 %${stem}_hi, $saved_lo",
+        "store i64 %${stem}_nv, ptr $ptr_ssa, align 8",
+    ]
+}
+
+/// Straight-line LLVM IR instructions restoring the low 32-bit lexical `std.rt.TLS_PIN_DEPTH`
+/// saved in a `volatile` stack slot `slot`, preserving bits `32..63` (safe after `_longjmp` and
+/// inside Darwin `eh_cleanup`).
+priv fn tls_pin_restore_slot_insts(
+    mode: RtMode, target: LlvmTarget, pfx: str, slot: str,
+) -> Vec<str> {
+    let idx_ty = if target_ptr_width(target) is .B32 { "i32" } else { "i64" }
+    let off = std.rt.TLS_PIN_DEPTH
+    let tls_call = rt_tls_addr_call(mode, target, "@__blood_rt_tls")
+    let stem = "${pfx}_pinr"
+    let insts: Vec<str> = [
+        "%${stem}_tp = $tls_call",
+        "%${stem}_p = getelementptr inbounds i8, ptr %${stem}_tp, $idx_ty $off",
+        "%${stem}_sv = load volatile i64, ptr $slot, align 8",
+    ]
+    let merged = tls_pin_merge_lo_insts("%${stem}_p", "%${stem}_sv", stem)
+    for i in move merged { insts.push(move i) }
+    insts
+}
+
+/// Indented LLVM IR lines restoring the low 32-bit lexical `std.rt.TLS_PIN_DEPTH` saved in SSA by
+/// [[tls_pin_enter_insts]] with `TlsPinSave.Ssa`, preserving bits `32..63`. `tag` must be unique
+/// per restore site sharing `pfx` within one function (valid where no `_setjmp` intervenes).
+priv fn tls_pin_restore_ssa_ir(pfx: str, tag: str) -> str {
+    let out = ""
+    let stem = "${pfx}_pinr_${tag}"
+    for i in tls_pin_merge_lo_insts("%${pfx}_pin_p", "%${pfx}_pin_lo", stem) {
+        out.push("  $i\n")
+    }
+    out
+}
+
 /// Emits `%__rt_tls_p` once in a function's entry block and registers the `RtTls` declaration.
 priv fn emit_rt_tls_base(mut out: str, mut fe: FnEmitter) {
     let rc = rt_singleton(.Tls)
@@ -241,9 +343,24 @@ pub fn step_entry(mut out: str, mut fe: FnEmitter, steps: StepCount, ops: Vec<Bi
         }
     }
     let is_own = steps is StepCount.Own
-    if track && (is_own || has_contract) {
+    let need_cs = track && (is_own || has_contract)
+    let pin = budget_pins_tls(fe, steps)
+    if need_cs || pin {
         emit_rt_tls_base(mut out, mut fe)
+    }
+    if need_cs {
         emit_rt_tls_word_ptr(mut out, fe, "%__cs_p", std.rt.TLS_CONTRACT_STEPS)
+    }
+    if pin {
+        emit_rt_tls_word_ptr(mut out, fe, "%__pin_p", std.rt.TLS_PIN_DEPTH)
+        inst_push(mut out, fe, "  %__in_pin = load i64, ptr %__pin_p, align 8")
+        inst_push(mut out, fe, "  %__lo32_pin = trunc i64 %__in_pin to i32")
+        inst_push(mut out, fe, "  %__saved_pin = zext i32 %__lo32_pin to i64")
+        inst_push(mut out, fe, "  %__sat_pin = icmp eq i32 %__lo32_pin, -1")
+        inst_push(mut out, fe, "  %__sum_pin = add i64 %__in_pin, 1")
+        let sel = "  %__next_pin = select i1 %__sat_pin, i64 %__in_pin, i64 %__sum_pin"
+        inst_push(mut out, fe, sel)
+        inst_push(mut out, fe, "  store i64 %__next_pin, ptr %__pin_p, align 8")
     }
     match steps {
         StepCount.Own { limit } => {
@@ -395,6 +512,12 @@ pub fn step_restore(mut out: str, mut fe: FnEmitter) {
         inst_ir2(mut out, fe, "  store i64 %sr2_~0, ptr ~1, align 8", nid, l2)
         if tracks_step_reserve(fe.rt_mode) {
             inst_push(mut out, fe, "  store i64 %__saved_sr, ptr %__sr_p, align 8")
+        }
+    }
+    if budget_pins_tls(fe, fe.steps) {
+        let pn = fresh_tmp(mut fe)
+        for i in tls_pin_merge_lo_insts("%__pin_p", "%__saved_pin", "__pinr_$pn") {
+            inst_push(mut out, fe, "  $i")
         }
     }
 }

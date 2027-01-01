@@ -1,0 +1,1017 @@
+/// Intraprocedural suspend-site liveness, dynamic-pin classification (`ArenaState` and
+/// `ThreadPinned`), and `Pinned` promotion driver for stackless lowering.
+///
+/// Arena soundness note (caller without local `ArenaSave`/`ArenaRestore`/`ArenaAllocSlice` ops):
+/// `std.mem.Arena` (`std/mem.blood`) has no default layer, is rejected as an auto-wired entry
+/// need, is not `shareable`, and cannot be forwarded into `fork` or scoped closures
+/// (`compiler/check/conc.blood` resets `in_region = false`; `compiler/check/service.blood`
+/// `service_forwardable` rejects `Arena`). Every `provide { std.mem.Arena }` (or layer for it)
+/// and `region` lowers through `region_enter`/`region_leave` to `ArenaSave`..`ArenaRestore`, and
+/// `compiler/own` tracks slices returned from `needs { std.mem.Arena }` callees as
+/// `OriginSource.ScopedService`, refusing any escape past the enclosing block
+/// (`RegionEscapeReturn` / `RegionEscapeAssign`). Thus a caller without local arena ops that
+/// receives an arena-backed slice from a `needs { std.mem.Arena }` callee necessarily executes
+/// inside an enclosing `ArenaSave`..`ArenaRestore` whose `MayPark` call is dynamically pinned
+/// with `TLS_PIN_DEPTH`. As defense in depth, `LivenessContext.arena_active_on_entry` and an
+/// explicit `std.mem.Arena` ref in `f.needs` also treat `ArenaState` as live across `f`.
+namespace blood.emit
+
+priv const STD_MEM_ARENA_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.mem.Arena"))
+
+/// Optional per-unit metadata bridging `LinkUnit`/`UnitInput` into [[analyze_suspend_liveness]].
+pub struct LivenessContext {
+    /// Unit-local `def -> DefRef` table. When empty, derived from `m.refs`.
+    pub refs: Vec<Option<blood.link.DefRef>> = [],
+    /// Unit-local nominal `def` indices known to be `ThreadPinned` (already transitive).
+    pub thread_pinned_defs: Set<u32> = Set.new(),
+    /// Known closure/factory `UnitId`s capturing or returning a `ThreadPinned` closure.
+    pub thread_pinned_closure_targets: Set<blood.link.UnitId> = Set.new(),
+    /// Callee `UnitId`s proven not to return an opaque `ThreadPinned`-capturing closure (return
+    /// proof only; does not suppress `Inout` taint or explicit `ParamEscape` argument flow).
+    pub unpinned_closure_callees: Set<blood.link.UnitId> = Set.new(),
+    /// Callee `UnitId`s proven not to write an opaque `ThreadPinned`-capturing closure via `Inout`.
+    pub unpinned_closure_inout_callees: Set<blood.link.UnitId> = Set.new(),
+    /// Callee `UnitId`s that may return a fresh `RtCellAddr(Tls)`-derived address.
+    pub tls_source_callees: Set<blood.link.UnitId> = Set.new(),
+    /// Callee `UnitId`s that may write a fresh `RtCellAddr(Tls)`-derived address via `Inout`.
+    pub tls_inout_source_callees: Set<blood.link.UnitId> = Set.new(),
+    /// Whether any closure in the bundle may capture a `ThreadPinned` value. `.None` defaults to
+    /// `true` when `plan.thread_pinned_layouts`, `thread_pinned_defs`, or
+    /// `thread_pinned_closure_targets` is non-empty (conservative only when bundle-complete;
+    /// callers should pass `.Some(...)` from actual `MakeFn`/`MakeStackFn` captures).
+    pub has_any_thread_pinned_closure: Option<bool> = .None,
+    /// Unit-local nominal `def` indices for `std.tasks.ScopeFrame`.
+    pub scope_frame_defs: Set<u32> = Set.new(),
+    /// Additional `scope_exit` callee `UnitId`s (e.g. custom `Tasks` layers).
+    pub scope_exit_ids: Set<blood.link.UnitId> = Set.new(),
+    /// Known `ForkRole.Sink` / `JobOnce` `unit_id -> job_param_idx`.
+    pub sink_params: Map<blood.link.UnitId, u32> = Map.new(),
+    /// Known `Sync`/bundle `UnitId`s; any direct callee absent from `known_ids`,
+    /// `plan.unit_plans`, and `plan.param_escape_by_id` always fails closed to `MayPark`.
+    pub known_ids: Set<blood.link.UnitId> = Set.new(),
+    /// Known address-taken callable signature hashes (zero-target `AnySig` fails closed).
+    pub known_sigs: Set<u64> = Set.new(),
+    /// True when an `UNKNOWN_FN_SIG_HASH` address-taken target may park.
+    pub any_unknown_sig_parks: bool = false,
+    /// Overrides task-packet closure entry detection; `.None` defaults fail-closed to
+    /// `f.fork_role is .Worker || is_task_packet_closure(m, 0, f.return_type, f.params.len())`.
+    pub is_task_packet_entry: Option<bool> = .None,
+    /// Trailing capture parameter count for a task-packet closure (defaults to `f.params.len()`).
+    pub task_packet_ncaps: Option<u64> = .None,
+    pub is_sched_root: bool = false,
+    pub is_pinned_hook: bool = false,
+    /// True when `f` is entered inside an open `std.mem.Arena` region (defense in depth).
+    pub arena_active_on_entry: bool = false,
+    /// Optional `UnitId` of `f` for `plan.unit_plans` and `plan.recursive_may_park_ids` lookup.
+    pub self_id: Option<blood.link.UnitId> = .None,
+    /// Optional target override for `compiler.target_live_blocks`.
+    pub target: Option<compiler.LlvmTarget> = .None,
+}
+
+/// Liveness, provenance, pinning, staging, and tail-elision facts for one `MayPark` call site.
+pub struct SuspendSiteInfo {
+    /// `1..=K` for non-pinned suspend sites; `0` for dynamically or bracket-pinned sites.
+    pub state_id: u32,
+    pub bb_idx: u32,
+    pub bb_id: u32,
+    pub inst_idx: u32,
+    pub is_indirect: bool,
+    pub is_suspend_leaf: bool,
+    pub dst: u32,
+    pub ret_ty: u32,
+    pub ret_is_zst: bool,
+    pub ret_owns_or_linear: bool,
+    pub has_unused_def: bool,
+    /// True when `unused_def` is set, or for a plain (`!ret_owns_or_linear`) return with no live
+    /// use after the call (`reg_plan` only stamps `unused_def` on tracked owning/linear temps).
+    pub ret_discarded: bool,
+    pub ret_needs_slot: bool,
+    pub ret_drop_after_call: bool,
+    pub pin_reason: SitePinReason,
+    pub already_bracket_pinned: bool,
+    /// Non-TLS SSA registers live across this site (excluding `dst`).
+    pub live_regs: Vec<u32>,
+    /// Slots live across this site (including globally escaped slots and use-live `Uninit` slots).
+    pub live_slots: Vec<u32>,
+    /// Subset of `live_slots` with `needs_drop` that are `SlotState.Uninit` (or become `Uninit` in
+    /// this site's `counted` changes), not may-init, or moved by a whole-slot `ByPlace Move` arg:
+    /// keep bytes, skip `init_mask`/drop. `SlotState.Maybe` stays in `live_slots`; consumers must
+    /// check `slot_maybe_init` or the slot's drop guard.
+    pub uninit_live_slots: Vec<u32> = [],
+    /// `RtCellAddr(Tls) + const_off` registers live across this site (rematerialized, not spilled).
+    pub remat_tls_regs: Vec<TlsRematReg>,
+    /// Non-borrowed owning/linear registers from `dead_uses` preserved across `PARKING`.
+    pub lent_dead_regs: Vec<u32>,
+    /// Pre-staged call arguments (and owning `CallFn` callee closure, if dead after call).
+    pub staged_args: Vec<StagedCallArg>,
+    /// Sorted, deduplicated `(borrow_reg, lender_root)` pairs live across or passed into this site.
+    pub active_loans: Vec<(u32, LocalRoot)>,
+    /// Sorted, deduplicated `(borrow_reg, owner_reg)` pairs borrowing a `Pinned` `RegCell` root.
+    pub active_reg_loans: Vec<(u32, u32)> = [],
+    /// `ForkProtocol` span and worker phase observed immediately before this call site.
+    pub fork_phase: ForkPhaseCert = ForkPhaseCert {},
+    /// True when rules (a)-(g) of tail-park elision hold (finalized against `LazyFrame` in layout).
+    pub tail_elide_candidate: bool,
+}
+
+@inline
+pub fn SuspendSiteInfo.is_pinned(site: SuspendSiteInfo) -> bool {
+    !(site.pin_reason is .None) || site.already_bracket_pinned
+}
+
+/// Complete Phase 2 liveness and provenance result consumed by [[build_frame_layout]].
+/// For `ParkMode.Sync`, all per-block/per-slot/per-reg vectors are empty (zero heap allocations).
+pub struct SuspendLiveness {
+    pub mode: ParkMode,
+    pub recoverable_unwind: bool,
+    pub is_recursive_scc: bool,
+    pub is_task_packet_entry: bool,
+    pub non_pinned_count: u32,
+    pub reachable_blocks: Vec<bool>,
+    pub params: Vec<ParamStorageInfo>,
+    pub param_of_slot: Vec<Option<u32>>,
+    pub slot_used: Vec<bool>,
+    pub slot_addr_taken: Vec<bool>,
+    pub slot_pinned: Vec<bool>,
+    pub slot_escaped_global: Vec<bool>,
+    pub slot_maybe_init: Vec<bool>,
+    pub slot_thread_pinned: Vec<bool>,
+    pub reg_thread_pinned: Vec<bool>,
+    pub pinned_slots: Vec<u32>,
+    pub reg_cell_pinned: Vec<bool> = [],
+    pub pinned_reg_cells: Vec<u32> = [],
+    pub has_pinned_staging: bool,
+    pub has_sync_adapter_pin: bool = false,
+    pub tls_remat: Vec<TlsRemat>,
+    pub illegal_tls_regs: Vec<u32>,
+    pub illegal_tls_slots: Vec<u32>,
+    pub scopes: Vec<ScopeCapInfo>,
+    pub stack_fns: Vec<StackFnInfo>,
+    pub sites: Vec<SuspendSiteInfo>,
+}
+
+@inline
+pub fn SuspendLiveness.has_any_pinned(live: SuspendLiveness) -> bool {
+    live.pinned_slots.len() > 0 || live.pinned_reg_cells.len() > 0 || live.has_pinned_staging
+}
+
+@inline
+priv fn empty_sync_liveness(mode: ParkMode, recoverable_unwind: bool) -> SuspendLiveness {
+    SuspendLiveness {
+        mode, recoverable_unwind, is_recursive_scc: false, is_task_packet_entry: false,
+        non_pinned_count: 0u32, reachable_blocks: [], params: [], param_of_slot: [],
+        slot_used: [], slot_addr_taken: [], slot_pinned: [], slot_escaped_global: [],
+        slot_maybe_init: [], slot_thread_pinned: [], reg_thread_pinned: [], pinned_slots: [],
+        reg_cell_pinned: [], pinned_reg_cells: [], has_pinned_staging: false, tls_remat: [],
+        illegal_tls_regs: [], illegal_tls_slots: [], scopes: [], stack_fns: [], sites: [],
+    }
+}
+
+@inline
+priv fn push_unique_u32(mut out: Vec<u32>, v: u32) {
+    if !out.contains(v) { out.push(v) }
+}
+
+@inline
+priv fn record_loan_key(reg: u32, ri: u32, mut seen: Set<u64>, mut keys: Vec<u64>) {
+    let key = (reg.to_u64() << 32) | ri.to_u64()
+    if seen.insert(key) { keys.push(key) }
+}
+
+@inline
+priv fn is_suspend_leaf_unit(id: blood.link.UnitId, plan: StacklessPlan) -> bool {
+    if id is .Symbol { sym } && compiler.bir_is_builtin_suspend_sym(sym) { return true }
+    plan.stackless_rt is .Some(rt) && rt.task_suspend_now == id
+}
+
+@inline
+priv fn is_known_sync_unit(
+    id: blood.link.UnitId, plan: StacklessPlan, ctx: LivenessContext,
+) -> bool {
+    ctx.known_ids.contains(id) || plan.unit_plans.contains(id)
+        || plan.param_escape_by_id.contains(id)
+}
+
+priv fn function_needs_arena(
+    f: compiler.BirFunction, refs: [Option<blood.link.DefRef>],
+) -> bool {
+    for n in f.needs {
+        if resolve_ref_unit_id(refs, n) is .Some(id) && unit_id_matches_sym(id, STD_MEM_ARENA_SYM) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_sink_params(
+    m: compiler.BirModule, refs: [Option<blood.link.DefRef>], ctx: LivenessContext,
+) -> Map<blood.link.UnitId, u32> {
+    let out = ctx.sink_params.clone()
+    for entry in m.functions {
+        if fork_role_job_param(entry.function.fork_role) is .Some(jp)
+            && resolve_ref_unit_id(refs, entry.def) is .Some(cid) && !out.contains(cid)
+        { out.insert(cid, jp) }
+    }
+    out
+}
+
+priv fn direct_call_may_park(
+    f: compiler.BirFunction, refs: [Option<blood.link.DefRef>], plan: StacklessPlan,
+    ctx: LivenessContext, callee: u32, mut wired: Vec<u32>,
+) -> (bool, bool, bool) {
+    collect_wired_targets(build_wired_index(f), callee, mut wired)
+    let mp = false
+    let is_leaf = false
+    let any_unknown = false
+    for tref in wired {
+        let .Some(cid) = resolve_ref_unit_id(refs, tref) else {
+            mp = true
+            any_unknown = true
+            continue
+        }
+        if is_suspend_leaf_unit(cid, plan) {
+            mp = true
+            is_leaf = true
+        } else if plan.may_park_ids.contains(cid) || plan.res_cb_ids.contains(cid) {
+            mp = true
+        } else if !is_known_sync_unit(cid, plan, ctx) {
+            mp = true
+            any_unknown = true
+        }
+    }
+    (mp, is_leaf, any_unknown)
+}
+
+/// Classifies an indirect `CallFn` without exempting a `Sink`/`JobOnce` unit's own job parameter.
+priv fn indirect_call_may_park(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], refs: [Option<blood.link.DefRef>],
+    cf: CallbackFlow, plan: StacklessPlan, ctx: LivenessContext, mode: ParkMode,
+    bb_id: u32, inst_idx: u32, callee: u32, mut sig_memo: TypeSigMemo,
+) -> bool {
+    if ctx.self_id is .Some(sid) && ctx.known_sigs.len() == 0
+        && plan.unit_plans.get_view(sid) is .Some(up) && up.inlined_wrapper_digests.len() == 0
+    {
+        let cur_sig = memo_reg_sig_hash(mut sig_memo, f, types, refs, callee)
+            ?? UNKNOWN_FN_SIG_HASH
+        for s in up.sites {
+            if s.bb_id == bb_id && s.inst_idx == inst_idx {
+                if s.indirect_may_park { return true }
+                if s.indirect_sig_hash != 0u64 && s.indirect_sig_hash == cur_sig { return false }
+            }
+        }
+    }
+    match callback_flow_reg(cf, f, types, refs, callee, mut sig_memo) {
+        .Param => mode is .MayParkResCb
+        .Target { id } => is_suspend_leaf_unit(id, plan) || plan.may_park_ids.contains(id)
+            || plan.res_cb_ids.contains(id) || !is_known_sync_unit(id, plan, ctx)
+        .AnySig { sig_hash } => sig_hash == UNKNOWN_FN_SIG_HASH
+            || ctx.any_unknown_sig_parks
+            || plan.may_park_fn_sigs.contains(sig_hash)
+            || !ctx.known_sigs.contains(sig_hash)
+        .Unknown => true
+    }
+}
+
+@inline
+priv fn drop_is_partial(own: Option<compiler.OwnershipOp>) -> bool {
+    match own {
+        .Some(.Drop { access: .Root { at }, .. }) => at.projections.len() > 0
+        .Some(.Drop { access: .Through, .. }) => true
+        _ => false
+    }
+}
+
+@inline
+priv fn slot_is_ref_param(slots: [compiler.BirSlot], su: u64) -> bool {
+    su < slots.len() && slots[su].kind is .ParamInout | .ParamBorrow
+}
+
+priv fn step_backward_inst(
+    inst: compiler.BirInst, slots: [compiler.BirSlot], slot_needs_drop: [bool], slot_tp: [bool],
+    mut live_regs: BitTable, mut live_slots: BitTable, mut use_slots: BitTable,
+    mut reads: Vec<u32>,
+) {
+    let (d0, d1) = compiler.op_defs(inst.op)
+    if d0 is .Some(r) { bitset_clear(mut live_regs, 0, r.to_u64()) }
+    if d1 is .Some(r) { bitset_clear(mut live_regs, 0, r.to_u64()) }
+    if compiler.own_def_reg(inst.ownership) is .Some(r) {
+        bitset_clear(mut live_regs, 0, r.to_u64())
+    }
+    reads.clear()
+    compiler.op_push_reads(inst.op, mut reads)
+    for r in reads { let _ = bitset_set(mut live_regs, 0, r.to_u64()) }
+    if compiler.own_read_reg(inst.ownership) is .Some(r) {
+        let _ = bitset_set(mut live_regs, 0, r.to_u64())
+    }
+    match inst.op {
+        .StorePlace { place, .. } if place.projections.len() == 0 => {
+            let su = place.root.to_u64()
+            if slot_is_ref_param(slots, su) {
+                // Overwrites the caller's pointee, not the saved caller pointer: address USE.
+                let _ = bitset_set(mut live_slots, 0, su)
+                let _ = bitset_set(mut use_slots, 0, su)
+            } else {
+                let drops_old = su < slot_needs_drop.len() && slot_needs_drop[su]
+                    && !(inst.ownership is .Some(.Fill))
+                bitset_clear(mut live_slots, 0, su)
+                bitset_clear(mut use_slots, 0, su)
+                if drops_old { let _ = bitset_set(mut live_slots, 0, su) }
+            }
+        }
+        .DropSlot { slot } => {
+            let su = slot.to_u64()
+            if !drop_is_partial(inst.ownership) {
+                bitset_clear(mut live_slots, 0, su)
+                bitset_clear(mut use_slots, 0, su)
+            }
+            // Plain storage-end `DropSlot` does NOT keep a dead pre-wait buffer alive.
+            if su < slot_needs_drop.len() && (slot_needs_drop[su] || slot_tp[su]) {
+                let _ = bitset_set(mut live_slots, 0, su)
+                if slot_tp[su] { let _ = bitset_set(mut use_slots, 0, su) }
+            }
+        }
+        .TakeSlot { slot, .. } | .TakeRec { owner: slot, .. } => {
+            let _ = bitset_set(mut live_slots, 0, slot.to_u64())
+            let _ = bitset_set(mut use_slots, 0, slot.to_u64())
+        }
+        _ => compiler.for_each_op_place(inst.op, |pl, _| {
+            let _ = bitset_set(mut live_slots, 0, pl.root.to_u64())
+            let _ = bitset_set(mut use_slots, 0, pl.root.to_u64())
+        })
+    }
+}
+
+priv fn step_forward_may_init(
+    inst: compiler.BirInst, slots: [compiler.BirSlot], mut cur: BitTable,
+) {
+    match inst.op {
+        .DropSlot { slot } => {
+            let su = slot.to_u64()
+            if !drop_is_partial(inst.ownership) && !slot_is_ref_param(slots, su) {
+                bitset_clear(mut cur, 0, su)
+            }
+        }
+        .TakeSlot { slot, .. } => {
+            let su = slot.to_u64()
+            if !slot_is_ref_param(slots, su) { bitset_clear(mut cur, 0, su) }
+        }
+        .BufDropFrom { place, .. } if place.projections.len() == 0 => {
+            let su = place.root.to_u64()
+            if !slot_is_ref_param(slots, su) { bitset_clear(mut cur, 0, su) }
+        }
+        .StorePlace { place, .. } => { let _ = bitset_set(mut cur, 0, place.root.to_u64()) }
+        _ => compiler.for_each_op_place(inst.op, |pl, acc| {
+            let su = pl.root.to_u64()
+            match acc {
+                .Write | .BufSliceWrite | .AtomicWrite | .AtomicAddr
+                | .Call { convention: .Inout } | .StackCapture { convention: .Inout } => {
+                    let _ = bitset_set(mut cur, 0, su)
+                }
+                .Call { convention: .Move } | .StackCapture { convention: .Move } => {
+                    if pl.projections.len() == 0 && !slot_is_ref_param(slots, su) {
+                        bitset_clear(mut cur, 0, su)
+                    }
+                }
+                .Read | .Lend | .Call { convention: .Read }
+                | .StackCapture { convention: .Read } => ()
+            }
+        })
+    }
+}
+
+priv fn seed_term_liveness(
+    ns: u64, term: compiler.BirTerminator, slot_ret_drop: [bool],
+    mut live_regs: BitTable, mut live_slots: BitTable,
+) {
+    match term {
+        .Branch { cond, .. } => { let _ = bitset_set(mut live_regs, 0, cond.to_u64()) }
+        .Switch { discr, .. } => { let _ = bitset_set(mut live_regs, 0, discr.to_u64()) }
+        .Return { value, .. } => {
+            let _ = bitset_set(mut live_regs, 0, value.to_u64())
+            for s in 0..ns { if slot_ret_drop[s] { let _ = bitset_set(mut live_slots, 0, s) } }
+        }
+        .Interrupt => {
+            for s in 0..ns { if slot_ret_drop[s] { let _ = bitset_set(mut live_slots, 0, s) } }
+        }
+        .Jump | .Trap | .Suspend => ()
+    }
+}
+
+priv fn compute_liveness_and_init(
+    f: compiler.BirFunction, cfg: CfgGraph,
+    slot_needs_drop: [bool], slot_ret_drop: [bool], slot_tp: [bool],
+) -> (BitTable, BitTable, BitTable, BitTable) {
+    let nb = cfg.nb
+    let nr = f.reg_types.len()
+    let ns = f.slots.len()
+    let sview = f.slots.view_of()
+    let reg_in = bitset_new(nb, nr)
+    let reg_out = bitset_new(nb, nr)
+    let slot_in = bitset_new(nb, ns)
+    let slot_out = bitset_new(nb, ns)
+    let use_in = bitset_new(nb, ns)
+    let use_out = bitset_new(nb, ns)
+    let cur_r = bitset_new(1, nr)
+    let cur_s = bitset_new(1, ns)
+    let cur_u = bitset_new(1, ns)
+    let reads: Vec<u32> = []
+    // Applies across both .Program and .Library modes to avoid propagating dead_on_entry kills
+    // onto predecessors that cannot hold the register (e.g. before-def or post-consume edges).
+    let doe_out = compute_dead_entry_may_live_out(f, cfg)
+    let dirty = cfg.reachable.clone()
+    let changed = true
+    while changed {
+        changed = false
+        let bi_rev = nb
+        while bi_rev > 0 {
+            bi_rev -= 1
+            let bi = bi_rev
+            if !dirty[bi] { continue }
+            dirty[bi] = false
+            for si in cfg.succs[bi] {
+                let _ = bitset_union_from(mut reg_out, bi, reg_in, si)
+                let _ = bitset_union_from(mut slot_out, bi, slot_in, si)
+                let _ = bitset_union_from(mut use_out, bi, use_in, si)
+                if doe_out is .Some(do_) && f.counted is .Some(own) && si < own.blocks.len() {
+                    for r in own.blocks[si].dead_on_entry {
+                        if bitset_get(do_, bi, r.to_u64()) {
+                            let _ = bitset_set(mut reg_out, bi, r.to_u64())
+                        }
+                    }
+                }
+            }
+            bitset_copy_from(mut cur_r, 0, reg_out, bi)
+            bitset_copy_from(mut cur_s, 0, slot_out, bi)
+            bitset_copy_from(mut cur_u, 0, use_out, bi)
+            let blk = f.blocks[bi]
+            seed_term_liveness(ns, blk.term, slot_ret_drop, mut cur_r, mut cur_s)
+            let ii = blk.insts.len()
+            while ii > 0 {
+                ii -= 1
+                step_backward_inst(
+                    blk.insts[ii], sview, slot_needs_drop, slot_tp,
+                    mut cur_r, mut cur_s, mut cur_u, mut reads,
+                )
+            }
+            let cr = bitset_union_from(mut reg_in, bi, cur_r, 0)
+            let cs = bitset_union_from(mut slot_in, bi, cur_s, 0)
+            let cu = bitset_union_from(mut use_in, bi, cur_u, 0)
+            if cr || cs || cu {
+                for pi in cfg.preds[bi] {
+                    if cfg.reachable[pi] {
+                        dirty[pi] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    let init_in = bitset_new(nb, ns)
+    if nb > 0 && cfg.reachable[0] {
+        for s in 0..ns {
+            if !(f.slots[s].kind is .Local | .Temp) { let _ = bitset_set(mut init_in, 0, s) }
+        }
+        let fdirty = cfg.reachable.clone()
+        let more = true
+        while more {
+            more = false
+            for bi in 0..nb {
+                if !fdirty[bi] { continue }
+                fdirty[bi] = false
+                bitset_copy_from(mut cur_s, 0, init_in, bi)
+                for inst in f.blocks[bi].insts { step_forward_may_init(inst, sview, mut cur_s) }
+                for si in cfg.succs[bi] {
+                    if bitset_union_from(mut init_in, si, cur_s, 0) {
+                        fdirty[si] = true
+                        more = true
+                    }
+                }
+            }
+        }
+    }
+    (reg_out, slot_out, use_out, init_in)
+}
+
+priv fn compute_worker_phase_entries(f: compiler.BirFunction, cfg: CfgGraph) -> Vec<u8> {
+    if !(f.fork_role is .Worker) || cfg.nb == 0 { return [] }
+    let entry = Vec.filled(cfg.nb, 0u8)
+    let dirty = cfg.reachable.clone()
+    let more = true
+    while more {
+        more = false
+        for bi in 0..cfg.nb {
+            if !dirty[bi] { continue }
+            dirty[bi] = false
+            let ph = entry[bi]
+            for inst in f.blocks[bi].insts {
+                match inst.op {
+                    .Fork { step: .ReadToken } if ph < 1u8 => { ph = 1u8 }
+                    .Fork { step: .Publish } => { ph = 2u8 }
+                    _ => ()
+                }
+            }
+            for si in cfg.succs[bi] {
+                if ph > entry[si] {
+                    entry[si] = ph
+                    dirty[si] = true
+                    more = true
+                }
+            }
+        }
+    }
+    entry
+}
+
+priv fn advance_fork_phase(
+    mut fp: ForkPhaseCert, f: compiler.BirFunction, refs: [Option<blood.link.DefRef>],
+    sink_params: Map<blood.link.UnitId, u32>, op: compiler.BirOp, mut wired: Vec<u32>,
+) {
+    match op {
+        .Fork { step: .Open } => {
+            fp.span = .Open
+            fp.open_tickets += 1u32
+        }
+        .Fork { step: .Seal } => {
+            if fp.open_tickets > 0u32 { fp.open_tickets -= 1u32 }
+            fp.span = if fp.open_tickets == 0u32 { .Sealed } else { .Open }
+        }
+        .Fork { step: .ReadToken } => if fp.worker_phase < 1u8 { fp.worker_phase = 1u8 }
+        .Fork { step: .Publish } => { fp.worker_phase = 2u8 }
+        .Call { callee, args, .. } if fp.span is .Open && args.len() >= 2 => {
+            if sink_job_param_of_call(f, refs, sink_params, callee, false, mut wired) is .Some {
+                fp.span = .SinkCalled
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Analyzes suspend-site liveness, provenance, `ParamEscape`, `ThreadPinned`, `ArenaState`,
+/// `RtCellAddr(Tls)` rematerialization, `CallStage` staging, and per-scope `CapNode` heads.
+pub fn analyze_suspend_liveness(
+    m: compiler.BirModule, f: compiler.BirFunction, mode: ParkMode, plan: StacklessPlan,
+    ctx: LivenessContext = LivenessContext {},
+) -> SuspendLiveness {
+    if !mode.may_park() { return empty_sync_liveness(mode, plan.recoverable_unwind) }
+    let memo = compiler.abi_memo_at(m, plan.ptr_width)
+    analyze_suspend_liveness_with_memo(m, mut memo, f, mode, plan, ctx)
+}
+
+/// [[analyze_suspend_liveness]] reusing a caller-owned `AbiMemo`.
+pub fn analyze_suspend_liveness_with_memo(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    mode: ParkMode, plan: StacklessPlan, ctx: LivenessContext = LivenessContext {},
+) -> SuspendLiveness {
+    if !mode.may_park() { return empty_sync_liveness(mode, plan.recoverable_unwind) }
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    let sview = f.slots.view_of()
+    let tview = m.types.view_of()
+    let is_rec = ctx.self_id is .Some(sid) && plan.recursive_may_park_ids.contains(sid)
+    let self_ae = self_param_addr_escape(plan, ctx.self_id)
+    let (is_pkt_entry, params, param_of_slot) = classify_function_params(
+        m, mut memo, f, ctx.is_task_packet_entry, ctx.task_packet_ncaps, self_ae.view_of(),
+    )
+    let derived_refs: Vec<Option<blood.link.DefRef>> =
+        if ctx.refs.len() == 0 { derive_module_refs(m) } else { [] }
+    let refs = if ctx.refs.len() > 0 { ctx.refs.view_of() } else { derived_refs.view_of() }
+    let target: Option<compiler.LlvmTarget> = if ctx.target is .Some { ctx.target }
+        else if plan.target.len() > 0 { compiler.target_from_triple(plan.target) } else { .None }
+    let live_mask: Option<Vec<bool>> = if target is .Some(t) {
+        compiler.target_live_blocks(f, m.types, t)
+    } else { .None }
+    let cfg = build_cfg_graph(f, live_mask)
+    let fn_index = build_module_fn_index(m)
+    let facts = collect_slot_facts(
+        m, mut memo, f, cfg, fn_index, params.view_of(), param_of_slot.view_of(),
+    )
+    let ps = compute_provenance(
+        m, mut memo, f, cfg, fn_index, refs, plan, params.view_of(), param_of_slot.view_of(),
+        facts.tracked.view_of(), facts.tracked_reg.view_of(), facts.has_sync_adapter,
+    )
+    let (slot_tp, reg_tp) = compute_thread_pinned_taint(
+        m, memo, f, cfg.reachable.view_of(), ps, refs, plan, ctx,
+    )
+    let (reg_out, slot_out, use_out, init_in) = compute_liveness_and_init(
+        f, cfg, facts.needs_drop.view_of(), facts.ret_drop.view_of(), slot_tp.view_of(),
+    )
+    let (tls, tls_consts) = compute_tls_remat(m, f, cfg, ps, refs, plan, ctx)
+    let (tp_roots, any_tp_root) = build_thread_pinned_root_mask(
+        ps, slot_tp.view_of(), reg_tp.view_of(),
+    )
+    let sig_memo = type_sig_memo_new()
+    let cf = compute_callback_flow(f, tview, refs, live_mask, mut sig_memo)
+    let pin_entries = compute_strict_pin_brackets(f, tview, cfg, refs, facts.needs_drop.view_of())
+    let worker_entries = compute_worker_phase_entries(f, cfg)
+    let arena_always = ctx.arena_active_on_entry || function_needs_arena(f, refs)
+    let track_arena = !arena_always && compiler.arena_has_ops(f)
+    let arena_entries = if track_arena { compiler.arena_entry_states(f) } else { [] }
+    let sink_params = collect_sink_params(m, refs, ctx)
+
+    let slot_pinned = Vec.filled(ns, false)
+    let reg_cell_pinned = Vec.filled(nr, false)
+    let slot_escaped_global = Vec.filled(ns, false)
+    let illegal_tls_regs: Vec<u32> = []
+    let illegal_tls_slots: Vec<u32> = []
+    let sites: Vec<SuspendSiteInfo> = []
+    let site_unknown: Vec<bool> = []
+    let site_inits: Vec<BitTable> = []
+    let has_pinned_staging = false
+    let has_sync_adapter_pin = false
+    let next_state: u32 = 1u32
+    let k_roots = ps.roots.len()
+    let cur_esc = bitset_new(1, k_roots)
+    let cur_eph = bitset_new(1, k_roots)
+    let scratch = bitset_new(1, k_roots)
+    let cur_init = bitset_new(1, ns)
+    let live_s_bits = bitset_new(1, ns)
+    let cur_r = bitset_new(1, nr)
+    let cur_s = bitset_new(1, ns)
+    let cur_u = bitset_new(1, ns)
+    let reads: Vec<u32> = []
+    let bits: Vec<u32> = []
+    let wired: Vec<u32> = []
+    let seen_loans = Set.new<u64>()
+    let loan_keys: Vec<u64> = []
+    let empty_args: Vec<compiler.BirCallArg> = []
+
+    for bi in 0..cfg.nb {
+        if !cfg.reachable[bi] { continue }
+        let blk = f.blocks[bi]
+        let ni = blk.insts.len()
+        let cands: Vec<(u64, bool, bool, bool)> = []
+        for ii in 0..ni {
+            match blk.insts[ii].op {
+                .Call { callee, .. } => {
+                    let (mp, is_leaf, unk) = direct_call_may_park(
+                        f, refs, plan, ctx, callee, mut wired,
+                    )
+                    if mp { cands.push((ii, false, is_leaf, unk)) }
+                }
+                .CallFn { callee, .. } => {
+                    if indirect_call_may_park(
+                        f, tview, refs, cf, plan, ctx, mode, blk.id, ii.to_u32(), callee,
+                        mut sig_memo,
+                    ) { cands.push((ii, true, false, false)) }
+                }
+                _ => ()
+            }
+        }
+        if cands.len() == 0 { continue }
+
+        let after_r = bitset_new(cands.len(), nr)
+        let after_s = bitset_new(cands.len(), ns)
+        let after_u = bitset_new(cands.len(), ns)
+        bitset_copy_from(mut cur_r, 0, reg_out, bi)
+        bitset_copy_from(mut cur_s, 0, slot_out, bi)
+        bitset_copy_from(mut cur_u, 0, use_out, bi)
+        seed_term_liveness(ns, blk.term, facts.ret_drop.view_of(), mut cur_r, mut cur_s)
+        let ci_rev = cands.len()
+        let ii_rev = ni
+        while ii_rev > 0 {
+            ii_rev -= 1
+            if ci_rev > 0 && cands[ci_rev - 1].0 == ii_rev {
+                ci_rev -= 1
+                bitset_copy_from(mut after_r, ci_rev, cur_r, 0)
+                bitset_copy_from(mut after_s, ci_rev, cur_s, 0)
+                bitset_copy_from(mut after_u, ci_rev, cur_u, 0)
+            }
+            step_backward_inst(
+                blk.insts[ii_rev], sview, facts.needs_drop.view_of(), slot_tp.view_of(),
+                mut cur_r, mut cur_s, mut cur_u, mut reads,
+            )
+        }
+
+        // Forward sweep tracks `may_init`, `SlotState`, escapes, TLS, `ArenaState`, pin, and fork.
+        bitset_copy_from(mut cur_init, 0, init_in, bi)
+        bitset_copy_from(mut cur_esc, 0, ps.escaped_in, bi)
+        bitset_copy_from(mut cur_eph, 0, ps.ephemeral_borrowed_in, bi)
+        let cur_tls_esc = if tls.has_tls { tls.esc_in[bi] } else { TlsEscape {} }
+        let counted_state: Vec<compiler.SlotState> =
+            if f.counted is .Some(own) && bi < own.blocks.len() {
+                own.blocks[bi].entry.clone()
+            } else { [] }
+        let a_st = if track_arena {
+            compiler.arena_state_clone(arena_entries[bi])
+        } else { compiler.ArenaState.Unvisited }
+        let pin_d: u8 = if pin_entries.len() > 0 && pin_entries[bi] < 255u8 {
+            pin_entries[bi]
+        } else { 0u8 }
+        let fork_ph = ForkPhaseCert {
+            worker_phase: if worker_entries.len() > 0 { worker_entries[bi] } else { 0u8 },
+        }
+        let ci: u64 = 0
+        for ii in 0..ni {
+            let inst = blk.insts[ii]
+            if ci < cands.len() && cands[ci].0 == ii {
+                let (_, is_ind, is_leaf, is_unk) = cands[ci]
+                provenance_close_escaped(ps, mut cur_esc)
+                let (dst, callee_reg, args_view) = match inst.op {
+                    .Call { dst, args, .. } => (dst, Option<u32>.None, args.view_of())
+                    .CallFn { dst, callee, args } => (dst, Option.Some(callee), args.view_of())
+                    _ => (0u32, Option<u32>.None, empty_args.view_of())
+                }
+                let dst_live_after = bitset_get(after_r, ci, dst.to_u64())
+                bitset_clear(mut after_r, ci, dst.to_u64())
+                let raw_regs = bitset_collect(after_r, ci, nr)
+                let live_slots: Vec<u32> = []
+                bitset_clear_row(mut live_s_bits, 0)
+                let ab = ci * after_s.words
+                for w in 0..after_s.words {
+                    let word = after_s.data[ab + w] & cur_init.data[w]
+                    while word != 0u64 {
+                        let s = (w << 6) + word.trailing_zeros()
+                        word = word & (word - 1u64)
+                        if s >= ns { continue }
+                        // `SlotState.Uninit` means no counted child is held, not dead plain bytes
+                        // (`holes.blood:264-283,472-487`); filter only drop-induced liveness.
+                        let uninit = facts.needs_drop[s] && s < counted_state.len()
+                            && counted_state[s] is .Uninit
+                        if !uninit || bitset_get(after_u, ci, s) {
+                            let _ = bitset_set(mut live_s_bits, 0, s)
+                            live_slots.push(s.to_u32())
+                        }
+                    }
+                }
+                let tp_live = site_has_thread_pinned(
+                    ps, f, tview, raw_regs.view_of(), live_slots.view_of(), args_view,
+                    callee_reg, cur_esc, slot_tp.view_of(), reg_tp.view_of(),
+                    tp_roots, any_tp_root, mut scratch,
+                )
+                if tp_live && !has_sync_adapter_pin && ps.sync_adapter_root is .Some(ari) {
+                    has_sync_adapter_pin = site_has_provenance_root(
+                        ps, f, tview, raw_regs.view_of(), live_slots.view_of(), args_view,
+                        callee_reg, cur_esc, ari.to_u64(), mut scratch,
+                    )
+                }
+                let arena_live = arena_always || (track_arena && compiler.arena_is_live(a_st))
+                // `@export`/`@c_fn` and C callbacks pin in their C boundary wrappers only; direct
+                // Blood calls bypass those wrappers, so inner bodies must still split.
+                let pin_reason: SitePinReason = if ctx.is_sched_root { .SchedRoot }
+                    else if f.budget is .Some { .Budget }
+                    else if arena_live && tp_live { .ArenaAndThreadPinned }
+                    else if arena_live { .Arena }
+                    else if tp_live { .ThreadPinned }
+                    else { .None }
+                let bracket_pinned = ctx.is_pinned_hook || pin_d > 0u8
+                let pinned = !(pin_reason is .None) || bracket_pinned
+
+                let ret_ty = if dst.to_u64() < nr { f.reg_types[dst.to_u64()] } else { 0u32 }
+                let ret_is_zst = compiler.type_size_align(m, mut memo, ret_ty).size == 0
+                let ret_owns_or_lin = compiler.owns_buf_or_linear(m, ret_ty, mut memo)
+                let has_unused_def = f.counted is .Some(own) && bi < own.blocks.len()
+                    && ii < own.blocks[bi].insts.len()
+                    && own.blocks[bi].insts[ii].unused_def is .Some
+                let ret_discarded = has_unused_def || (!ret_owns_or_lin && !dst_live_after)
+                let ret_needs_slot = !pinned && !ret_is_zst && (ret_owns_or_lin || !ret_discarded)
+                let ret_drop_after = !pinned && ret_owns_or_lin && has_unused_def
+
+                let live_regs: Vec<u32> = []
+                let remat_tls: Vec<TlsRematReg> = []
+                let active_loans: Vec<(u32, LocalRoot)> = []
+                let active_reg_loans: Vec<(u32, u32)> = []
+                let lent_dead: Vec<u32> = []
+                let staged: Vec<StagedCallArg> = []
+                let state_id: u32 = 0u32
+                if !pinned {
+                    state_id = next_state
+                    next_state += 1
+                    seen_loans.clear()
+                    loan_keys.clear()
+                    if cur_tls_esc.reg is .Some(er) { push_unique_u32(mut illegal_tls_regs, er) }
+                    if cur_tls_esc.slot is .Some(es) { push_unique_u32(mut illegal_tls_slots, es) }
+                    for r in raw_regs {
+                        match tls.regs[r.to_u64()] {
+                            .None => live_regs.push(r)
+                            .BasePlusOffset { ty, offset } =>
+                                remat_tls.push(TlsRematReg { reg: r, ty, offset })
+                            .Tainted => push_unique_u32(mut illegal_tls_regs, r)
+                        }
+                        pin_provenance_row(
+                            ps, ps.reg_prov, r.to_u64(), .Some(r), mut seen_loans, mut loan_keys,
+                            mut bits, mut slot_pinned, mut reg_cell_pinned,
+                        )
+                    }
+                    for s in live_slots {
+                        if tls.slots[s.to_u64()] { push_unique_u32(mut illegal_tls_slots, s) }
+                        pin_provenance_row(
+                            ps, ps.slot_prov, s.to_u64(), .None, mut seen_loans, mut loan_keys,
+                            mut bits, mut slot_pinned, mut reg_cell_pinned,
+                        )
+                    }
+                    if k_roots > 0 {
+                        bits.clear()
+                        bitset_push_bits(cur_esc, 0, k_roots, mut bits)
+                        for ri in bits {
+                            let ru = ri.to_u64()
+                            if !ps.root_pinnable[ru] { continue }
+                            match ps.roots[ru] {
+                                .Local { slot, .. } => {
+                                    let su = slot.to_u64()
+                                    slot_pinned[su] = true
+                                    slot_escaped_global[su] = true
+                                    if bitset_set(mut live_s_bits, 0, su) { live_slots.push(slot) }
+                                }
+                                .RegCell { reg } => { reg_cell_pinned[reg.to_u64()] = true }
+                                .SyncAdapter => ()
+                            }
+                        }
+                        pin_provenance_row(
+                            ps, cur_eph, 0, .None, mut seen_loans, mut loan_keys,
+                            mut bits, mut slot_pinned, mut reg_cell_pinned,
+                        )
+                    }
+                    let (st_args, ld_regs) = collect_site_staging(
+                        m, mut memo, f, fn_index, bi, ii, inst.op,
+                        params.view_of(), param_of_slot.view_of(), refs, plan,
+                    )
+                    for ai in 0..args_view.len() {
+                        let arg = args_view[ai]
+                        // Reject ANY TLS-derived argument passed into a suspending callee (even
+                        // `BasePlusOffset`, since the callee cannot rematerialize a plain param).
+                        match arg {
+                            .ByValue { reg, .. } => if reg_has_tls(tls.regs.view_of(), reg) {
+                                push_unique_u32(mut illegal_tls_regs, reg)
+                            }
+                            .ByPlace { place, .. } => if place.root.to_u64() < ns
+                                && tls.slots[place.root.to_u64()]
+                            { push_unique_u32(mut illegal_tls_slots, place.root) }
+                        }
+                        if k_roots == 0 { continue }
+                        let (takes_place, takes_reg) = match callee_reg {
+                            .Some(cr) => {
+                                let want = indirect_param_sig(m, f, cr, ai)
+                                (
+                                    arg_takes_place_addr_for_param(
+                                        m, mut memo, f, want, arg,
+                                        params.view_of(), param_of_slot.view_of(),
+                                    ),
+                                    arg_takes_reg_addr_for_param(m, mut memo, f, want, arg),
+                                )
+                            }
+                            .None => match inst.op {
+                                .Call { callee, .. } => if direct_call_arg_callee_copies(
+                                    m, mut memo, f, fn_index, refs, plan, callee, ai, arg,
+                                    mut wired,
+                                ) {
+                                    (false, false)
+                                } else {
+                                    (
+                                        call_arg_takes_place_addr(
+                                            m, mut memo, f, fn_index, callee, ai, arg,
+                                            params.view_of(), param_of_slot.view_of(),
+                                        ),
+                                        call_arg_takes_reg_addr(
+                                            m, mut memo, f, fn_index, callee, ai, arg,
+                                        ),
+                                    )
+                                }
+                                _ => (arg is .ByPlace, arg is .ByValue)
+                            }
+                        }
+                        let pin_own_reg = takes_reg && match arg {
+                            .ByValue { reg, .. } =>
+                                !staged_covers_arg(st_args.view_of(), ai.to_u32(), reg)
+                            .ByPlace => false
+                        }
+                        provenance_load_arg(
+                            ps, f, tview, arg, takes_place, pin_own_reg, mut scratch,
+                        )
+                        let br: Option<u32> = if arg is .ByValue { reg, .. } { .Some(reg) }
+                            else { .None }
+                        pin_provenance_row(
+                            ps, scratch, 0, br, mut seen_loans, mut loan_keys,
+                            mut bits, mut slot_pinned, mut reg_cell_pinned,
+                        )
+                    }
+                    if callee_reg is .Some(cr) {
+                        if reg_has_tls(tls.regs.view_of(), cr) {
+                            push_unique_u32(mut illegal_tls_regs, cr)
+                        }
+                        pin_provenance_row(
+                            ps, ps.reg_prov, cr.to_u64(), .None, mut seen_loans, mut loan_keys,
+                            mut bits, mut slot_pinned, mut reg_cell_pinned,
+                        )
+                    }
+                    loan_keys.sort_by(|a: u64, b: u64| -> Ordering { a.cmp(b) })
+                    for key in loan_keys {
+                        let br = (key >> 32).to_u32()
+                        let ri = key & 0xFFFF_FFFFu64
+                        match ps.roots[ri] {
+                            .Local { root, .. } => active_loans.push((br, root))
+                            .RegCell { reg } => active_reg_loans.push((br, reg))
+                            .SyncAdapter => ()
+                        }
+                    }
+                    if st_args.len() > 0 { has_pinned_staging = true }
+                    staged = move st_args
+                    lent_dead = move ld_regs
+                }
+                let uninit_live_slots = collect_uninit_live_slots(
+                    live_slots.view_of(), facts.needs_drop.view_of(),
+                    counted_state.view_of(), f.counted, bi, ii, cur_init, args_view,
+                )
+                let snap_init = bitset_new(1, ns)
+                for w in 0..cur_init.words {
+                    let word = cur_init.data[w]
+                    while word != 0u64 {
+                        let s = (w << 6) + word.trailing_zeros()
+                        word = word & (word - 1u64)
+                        if s >= ns { continue }
+                        // `site_inits` tracks held counted/drop state for tail-elision checks.
+                        let uninit = facts.needs_drop[s] && slot_uninit_at_site(
+                            s.to_u32(), counted_state.view_of(), f.counted, bi, ii, args_view,
+                        )
+                        if !uninit { let _ = bitset_set(mut snap_init, 0, s) }
+                    }
+                }
+                sites.push(SuspendSiteInfo {
+                    state_id, bb_idx: bi.to_u32(), bb_id: blk.id, inst_idx: ii.to_u32(),
+                    is_indirect: is_ind, is_suspend_leaf: is_leaf, dst, ret_ty, ret_is_zst,
+                    ret_owns_or_linear: ret_owns_or_lin, has_unused_def, ret_discarded,
+                    ret_needs_slot, ret_drop_after_call: ret_drop_after, pin_reason,
+                    already_bracket_pinned: bracket_pinned, live_regs, live_slots,
+                    uninit_live_slots, remat_tls_regs: remat_tls, lent_dead_regs: lent_dead,
+                    staged_args: staged, active_loans, active_reg_loans, fork_phase: fork_ph,
+                    tail_elide_candidate: false,
+                })
+                site_unknown.push(is_unk)
+                site_inits.push(move snap_init)
+                ci += 1
+            }
+            if k_roots > 0 {
+                let _ = provenance_step_op(
+                    mut ps, m, mut memo, f, fn_index, refs, plan,
+                    params.view_of(), param_of_slot.view_of(),
+                    inst, mut cur_esc, mut cur_eph, mut scratch, mut wired,
+                )
+            }
+            if tls.has_tls {
+                let _ = propagate_tls_op(
+                    m, f, ps, refs, plan, ctx, inst.op, mut tls_consts, mut tls,
+                    mut cur_tls_esc, mut bits, mut wired,
+                )
+            }
+            step_forward_may_init(inst, sview, mut cur_init)
+            if f.counted is .Some(own) && bi < own.blocks.len() && ii < own.blocks[bi].insts.len() {
+                for ch in own.blocks[bi].insts[ii].changes {
+                    if ch.slot.to_u64() < counted_state.len() {
+                        counted_state[ch.slot.to_u64()] = ch.state
+                    }
+                }
+            }
+            if track_arena { a_st = compiler.arena_step(move a_st, inst.op) }
+            if pin_entries.len() > 0 {
+                pin_d = step_strict_pin_depth(
+                    pin_d, f, tview, inst, refs, facts.needs_drop.view_of(),
+                )
+            }
+            advance_fork_phase(mut fork_ph, f, refs, sink_params, inst.op, mut wired)
+        }
+    }
+
+    let (scopes, stack_fns, any_owned_stack_cap) = collect_scopes_and_stack_fns(
+        m, mut memo, f, cfg, live_mask, refs, plan, ctx, sink_params, ps,
+        facts.used.view_of(), slot_tp.view_of(), reg_tp.view_of(), sites.view_of(),
+        mut slot_pinned, mut reg_cell_pinned, mut has_pinned_staging,
+    )
+    let pinned_slots: Vec<u32> = []
+    for s in 0..ns {
+        if !slot_pinned[s] { continue }
+        let is_stable = param_of_slot[s] is .Some(pi)
+            && params[pi.to_u64()].ephemeral is .None
+            && (f.slots[s].kind is .ParamInout
+                || (f.slots[s].kind is .ParamBorrow && params[pi.to_u64()].is_stable_place_ptr))
+        if is_stable {
+            slot_pinned[s] = false
+        } else {
+            pinned_slots.push(s.to_u32())
+            if tls.slots[s] { push_unique_u32(mut illegal_tls_slots, s.to_u32()) }
+        }
+    }
+    let pinned_reg_cells: Vec<u32> = []
+    for r in 0..nr {
+        if !reg_cell_pinned[r] { continue }
+        pinned_reg_cells.push(r.to_u32())
+        if !(tls.regs[r] is .None) { push_unique_u32(mut illegal_tls_regs, r.to_u32()) }
+    }
+    let has_stack_caps = any_owned_stack_cap || scopes.len() > 0 || stack_fns.len() > 0
+    for si in 0..sites.len() {
+        sites[si].tail_elide_candidate = check_tail_elide_candidate(
+            m, mut memo, f, fn_index, sites[si], site_unknown[si],
+            facts.needs_drop.view_of(), site_inits[si], has_stack_caps,
+        )
+    }
+    SuspendLiveness {
+        mode, recoverable_unwind: plan.recoverable_unwind, is_recursive_scc: is_rec,
+        is_task_packet_entry: is_pkt_entry, non_pinned_count: next_state - 1u32,
+        reachable_blocks: cfg.reachable, params, param_of_slot,
+        slot_used: facts.used, slot_addr_taken: facts.addr_taken,
+        slot_pinned, slot_escaped_global, slot_maybe_init: facts.maybe_init,
+        slot_thread_pinned: slot_tp, reg_thread_pinned: reg_tp, pinned_slots,
+        reg_cell_pinned, pinned_reg_cells, has_pinned_staging, has_sync_adapter_pin,
+        tls_remat: tls.regs, illegal_tls_regs, illegal_tls_slots,
+        scopes, stack_fns, sites,
+    }
+}

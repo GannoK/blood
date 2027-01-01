@@ -1,0 +1,989 @@
+/// Cached per-unit verifier facts, O(1) edge accounting, exact TLS/depth predicates, every-path
+/// `LinkLazy`/`LinkRepark`/`LinkEagerFirst` park-region proofs, exhaustive `step_uin` and
+/// loop-header `Switch` dispatch + `resume_tag = 0` dominance, `cap_drop_T` helper verification,
+/// and synthesized-op target checks.
+namespace blood.emit
+
+/// Precomputed single-pass indexes for one generated physical unit (`start_uin` or `step_uin`).
+priv struct UnitVerifyFacts {
+    priv defs: Vec<Option<(u64, u64)>>,
+    priv consts: Vec<Option<u64>>,
+    priv tls: Vec<TlsRemat>,
+    priv fp_offs: Vec<Option<u64>>,
+    priv fn_index: Map<u32, u64>,
+    priv rt: ResolvedRtDefs,
+}
+
+/// O(1) indexed set of accounted CFG edges and approved `Suspend` blocks (dense block IDs).
+priv struct EdgeSet {
+    priv small: Vec<Vec<LabeledEdge>>,
+    priv switch_idx: Vec<Option<u64>>,
+    priv switch_tables: Vec<Map<u64, u32>>,
+    priv suspend_bbs: Set<u32>,
+}
+
+priv fn create_edge_set(nb: u64) -> EdgeSet {
+    EdgeSet {
+        small: Vec.filled(nb, []), switch_idx: Vec.filled(nb, .None),
+        switch_tables: [], suspend_bbs: Set.new(),
+    }
+}
+
+priv fn insert_accounted_edge(mut es: EdgeSet, e: LabeledEdge) {
+    let fu = e.from.to_u64()
+    if fu >= es.small.len() { return }
+    if e.label is .SwitchCase { value } && e.target is .Some(tgt) {
+        let ti = match es.switch_idx[fu] {
+            .Some(i) => i
+            .None => {
+                let i = es.switch_tables.len()
+                es.switch_tables.push(Map.new<u64, u32>())
+                es.switch_idx[fu] = .Some(i)
+                i
+            }
+        }
+        es.switch_tables[ti].insert(value, tgt)
+        return
+    }
+    for prev in es.small[fu] { if prev == e { return } }
+    es.small[fu].push(e)
+}
+
+priv fn contains_accounted_edge(es: EdgeSet, e: LabeledEdge) -> bool {
+    let fu = e.from.to_u64()
+    if fu >= es.small.len() { return false }
+    if e.label is .SwitchCase { value } && e.target is .Some(tgt) {
+        let .Some(ti) = es.switch_idx[fu] else { return false }
+        return es.switch_tables[ti].get_cloned(value) == .Some(tgt)
+    }
+    for prev in es.small[fu] { if prev == e { return true } }
+    false
+}
+
+priv fn insert_all_block_edges(mut es: EdgeSet, f: compiler.BirFunction, bb: u32) {
+    if bb.to_u64() >= f.blocks.len() { return }
+    for e in collect_terminator_edges(bb, f.blocks[bb.to_u64()].term) {
+        insert_accounted_edge(mut es, e)
+    }
+}
+
+@inline
+priv fn register_is_tls_base(facts: UnitVerifyFacts, r: u32) -> bool {
+    r.to_u64() < facts.tls.len() && facts.tls[r.to_u64()] is .BasePlusOffset { offset: 0, .. }
+}
+
+priv fn register_is_tls_load(
+    f: compiler.BirFunction, facts: UnitVerifyFacts, r: u32, want_off: u64,
+) -> bool {
+    let ru = r.to_u64()
+    if ru >= facts.defs.len() { return false }
+    let .Some((db, di)) = facts.defs[ru] else { return false }
+    let .RtLoadU64 { base, off, .. } = f.blocks[db].insts[di].op else { return false }
+    register_is_tls_base(facts, base) && facts.consts[off.to_u64()] == .Some(want_off)
+}
+
+priv fn register_is_fp_load(
+    f: compiler.BirFunction, facts: UnitVerifyFacts, r: u32, want_off: u64,
+) -> bool {
+    let ru = r.to_u64()
+    if ru >= facts.defs.len() { return false }
+    let .Some((db, di)) = facts.defs[ru] else { return false }
+    let .RtLoadU64 { base, off, .. } = f.blocks[db].insts[di].op else { return false }
+    facts.fp_offs[base.to_u64()] == .Some(0u64) && facts.consts[off.to_u64()] == .Some(want_off)
+}
+
+priv fn condition_is_tls_eq(
+    f: compiler.BirFunction, facts: UnitVerifyFacts, cond: u32, tls_off: u64, want_val: u64,
+) -> bool {
+    let .Some((db, di)) = facts.defs[cond.to_u64()] else { return false }
+    let .Binary { op: .Eq, lhs, rhs, .. } = f.blocks[db].insts[di].op else { return false }
+    (register_is_tls_load(f, facts, lhs, tls_off) && facts.consts[rhs.to_u64()] == .Some(want_val))
+        || (register_is_tls_load(f, facts, rhs, tls_off)
+            && facts.consts[lhs.to_u64()] == .Some(want_val))
+}
+
+priv fn condition_is_depth_ge(
+    f: compiler.BirFunction, facts: UnitVerifyFacts, cond: u32, want_weight: u64,
+) -> bool {
+    let .Some((db, di)) = facts.defs[cond.to_u64()] else { return false }
+    let .Binary { op: .Ge, lhs, rhs, .. } = f.blocks[db].insts[di].op else { return false }
+    if facts.consts[rhs.to_u64()] != .Some(STACKLESS_MAX_NATIVE_DEPTH) { return false }
+    let .Some((ab, ai)) = facts.defs[lhs.to_u64()] else { return false }
+    let .Binary { op: .IntAddWrap, lhs: cur_d, rhs: wv, .. } = f.blocks[ab].insts[ai].op
+        else { return false }
+    if facts.consts[wv.to_u64()] != .Some(want_weight) { return false }
+    let .Some((mb, mi)) = facts.defs[cur_d.to_u64()] else { return false }
+    let .Binary { op: .BitAnd, lhs: raw, rhs: mask, .. } = f.blocks[mb].insts[mi].op
+        else { return false }
+    register_is_tls_load(f, facts, raw, STACKLESS_TLS_CALL_DEPTH)
+        && facts.consts[mask.to_u64()] == .Some(STACKLESS_CALL_DEPTH_LOW_MASK)
+}
+
+@derive(Copy, Eq)
+priv enum ParkLinkKind {
+    Lazy { state_id: u32, ret_off: Option<u64> },
+    Repark { state_id: u32, ret_off: Option<u64> },
+    EagerFirst,
+    TailElide,
+    TailForward,
+}
+
+priv const PARK_BIT_ALLOC: u32 = 1
+priv const PARK_BIT_RESUME_FN: u32 = 2
+priv const PARK_BIT_PARENT: u32 = 4
+priv const PARK_BIT_RET_ZERO: u32 = 8
+priv const PARK_BIT_STATE: u32 = 16
+priv const PARK_BIT_CH_PAR: u32 = 32
+priv const PARK_BIT_CH_RET: u32 = 64
+priv const PARK_BIT_LINKED: u32 = 128
+priv const PARK_BIT_CHILD_SET: u32 = 256
+priv const PARK_BIT_FREE: u32 = 512
+priv const PARK_BIT_FRAME_RESTORE: u32 = 1024
+priv const PARK_BIT_LEAF_ARM: u32 = 2048
+priv const PARK_BIT_CHILD_ARM: u32 = 4096
+priv const PARK_BIT_EAGER_CLEAR: u32 = 8192
+
+priv fn advance_park_link_mask(
+    f: compiler.BirFunction, facts: UnitVerifyFacts, kind: ParkLinkKind,
+    mask0: u32, op: compiler.BirOp, label: str,
+) -> u32 fails { compiler.BodyGap } {
+    let mask = mask0
+    let (want_state, want_ret): (Option<u32>, Option<u64>) = match kind {
+        .Lazy { state_id, ret_off } | .Repark { state_id, ret_off } => (.Some(state_id), ret_off)
+        _ => (.None, .None)
+    }
+    match op {
+        .Call { callee, args, .. } => {
+            if facts.rt.frame_alloc == .Some(callee) {
+                if kind is .TailElide {
+                    fail compiler.BodyGap { reason: "$label TailElide must not call frame_alloc" }
+                }
+                mask = mask | PARK_BIT_ALLOC
+            }
+            if facts.rt.frame_free == .Some(callee) && args.len() == 1
+                && args[0] is .ByValue { reg, .. } && facts.fp_offs[reg.to_u64()] == .Some(0u64)
+            {
+                mask = mask | PARK_BIT_FREE
+            }
+        }
+        .Frame { step: .Store { addr, val, consume: false } } => {
+            let ao = facts.fp_offs[addr.to_u64()]
+            if ao == .Some(FRAME_HDR_STATE_OFF)
+                && want_state is .Some(ws) && facts.consts[val.to_u64()] == .Some(ws.to_u64())
+            {
+                mask = mask | PARK_BIT_STATE
+            }
+            let keep = (FRAME_FLAG_EAGER ^ 0xFFFFu16).to_u64()
+            if ao == .Some(FRAME_HDR_FLAGS_OFF)
+                && facts.defs[val.to_u64()] is .Some((vb, vi))
+                && f.blocks[vb].insts[vi].op is .Binary { op: .BitAnd, lhs, rhs, .. }
+                && facts.consts[rhs.to_u64()] == .Some(keep)
+                && facts.defs[lhs.to_u64()] is .Some((lb, li))
+                && f.blocks[lb].insts[li].op is .Frame { step: .Load { addr: la, take: false, .. } }
+                && facts.fp_offs[la.to_u64()] == .Some(FRAME_HDR_FLAGS_OFF)
+            {
+                mask = mask | PARK_BIT_EAGER_CLEAR
+            }
+        }
+        .RtStoreU64 { base, off, val } => {
+            let co = facts.consts[off.to_u64()]
+            let is_fp = facts.fp_offs[base.to_u64()] == .Some(0u64)
+            let val_is_fp = facts.fp_offs[val.to_u64()] == .Some(0u64)
+            if is_fp {
+                if co == .Some(FRAME_HDR_RESUME_FN_OFF) { mask = mask | PARK_BIT_RESUME_FN }
+                if co == .Some(FRAME_HDR_PARENT_OFF) {
+                    if kind is .Repark {
+                        fail compiler.BodyGap { reason: "$label LinkRepark overwrote F.parent" }
+                    }
+                    if register_is_tls_load(f, facts, val, STACKLESS_TLS_CONT_FRAME) {
+                        mask = mask | PARK_BIT_PARENT
+                    }
+                }
+                if co == .Some(FRAME_HDR_RET_SLOT_OFF) {
+                    if kind is .Repark {
+                        fail compiler.BodyGap { reason: "$label LinkRepark overwrote F.ret_slot" }
+                    }
+                    if facts.consts[val.to_u64()] == .Some(0u64) {
+                        mask = mask | PARK_BIT_RET_ZERO
+                    }
+                }
+            } else if register_is_tls_base(facts, base) {
+                if co == .Some(STACKLESS_TLS_CONT_LEAF) {
+                    if kind is .TailElide {
+                        fail compiler.BodyGap { reason: "$label TailElide wrote TLS_CONT_LEAF" }
+                    }
+                    if val_is_fp && (mask & PARK_BIT_LEAF_ARM) != 0 {
+                        mask = mask | PARK_BIT_LINKED
+                    }
+                } else if co == .Some(STACKLESS_TLS_CONT_CHILD) {
+                    if kind is .TailElide {
+                        fail compiler.BodyGap { reason: "$label TailElide wrote TLS_CONT_CHILD" }
+                    }
+                    if val_is_fp && (mask & PARK_BIT_LINKED) != 0 {
+                        mask = mask | PARK_BIT_CHILD_SET
+                    }
+                } else if co == .Some(STACKLESS_TLS_CONT_FRAME) {
+                    let ok = match kind {
+                        .EagerFirst => register_is_tls_load(f, facts, val, STACKLESS_TLS_CONT_FRAME)
+                        .TailForward => (mask & PARK_BIT_FREE) != 0
+                            && register_is_fp_load(f, facts, val, FRAME_HDR_PARENT_OFF)
+                        _ => false
+                    }
+                    if ok { mask = mask | PARK_BIT_FRAME_RESTORE }
+                }
+            } else if register_is_tls_load(f, facts, base, STACKLESS_TLS_CONT_CHILD) {
+                if kind is .TailForward {
+                    if co == .Some(FRAME_HDR_PARENT_OFF)
+                        && register_is_fp_load(f, facts, val, FRAME_HDR_PARENT_OFF)
+                    { mask = mask | PARK_BIT_CH_PAR }
+                    if co == .Some(FRAME_HDR_RET_SLOT_OFF)
+                        && register_is_fp_load(f, facts, val, FRAME_HDR_RET_SLOT_OFF)
+                    { mask = mask | PARK_BIT_CH_RET }
+                } else if (mask & PARK_BIT_CHILD_ARM) != 0 {
+                    if co == .Some(FRAME_HDR_PARENT_OFF) && val_is_fp {
+                        mask = mask | PARK_BIT_CH_PAR
+                    }
+                    if co == .Some(FRAME_HDR_RET_SLOT_OFF) {
+                        let ret_ok = match want_ret {
+                            .Some(ro) => facts.fp_offs[val.to_u64()] == .Some(ro)
+                            .None => facts.consts[val.to_u64()] == .Some(0u64)
+                        }
+                        if ret_ok { mask = mask | PARK_BIT_CH_RET }
+                    }
+                    if (mask & (PARK_BIT_CH_PAR | PARK_BIT_CH_RET))
+                        == (PARK_BIT_CH_PAR | PARK_BIT_CH_RET)
+                    { mask = mask | PARK_BIT_LINKED }
+                }
+            }
+        }
+        _ => ()
+    }
+    mask
+}
+
+priv fn check_park_suspend_mask(
+    kind: ParkLinkKind, mask: u32, label: str,
+) fails { compiler.BodyGap } {
+    match kind {
+        .Lazy => {
+            let need = PARK_BIT_ALLOC | PARK_BIT_RESUME_FN | PARK_BIT_PARENT | PARK_BIT_RET_ZERO
+                | PARK_BIT_STATE | PARK_BIT_LINKED | PARK_BIT_CHILD_SET
+            if (mask & PARK_BIT_CHILD_SET) == 0 {
+                fail compiler.BodyGap { reason: "$label missing TLS_CONT_CHILD link store" }
+            }
+            if (mask & PARK_BIT_STATE) == 0 {
+                fail compiler.BodyGap { reason: "$label missing exact FrameHdr.state store" }
+            }
+            if (mask & need) != need {
+                fail compiler.BodyGap { reason: "$label incomplete LinkLazy header/link writes" }
+            }
+        }
+        .Repark => {
+            if (mask & PARK_BIT_CHILD_SET) == 0 {
+                fail compiler.BodyGap { reason: "$label missing TLS_CONT_CHILD link store" }
+            }
+            if (mask & PARK_BIT_STATE) == 0 {
+                fail compiler.BodyGap { reason: "$label missing exact FrameHdr.state store" }
+            }
+            if (mask & PARK_BIT_LINKED) == 0 {
+                fail compiler.BodyGap { reason: "$label incomplete LinkRepark link writes" }
+            }
+        }
+        .EagerFirst => {
+            if (mask & PARK_BIT_RET_ZERO) == 0 {
+                fail compiler.BodyGap { reason: "EagerFrame park must clear F.ret_slot = 0" }
+            }
+            if (mask & PARK_BIT_EAGER_CLEAR) == 0 {
+                fail compiler.BodyGap { reason: "EagerFrame park must clear FRAME_FLAG_EAGER" }
+            }
+            if (mask & PARK_BIT_FRAME_RESTORE) == 0 {
+                fail compiler.BodyGap { reason: "EagerFrame park must restore TLS_CONT_FRAME" }
+            }
+        }
+        .TailElide => ()
+        .TailForward => {
+            let need = PARK_BIT_CH_PAR | PARK_BIT_CH_RET | PARK_BIT_FREE | PARK_BIT_FRAME_RESTORE
+            if (mask & need) != need {
+                fail compiler.BodyGap { reason: "$label incomplete step tail-forward writes" }
+            }
+        }
+    }
+}
+
+/// Verifies a closed park region starting at `root` via forward must-dataflow: every outgoing path
+/// must stay outside `forbidden`, end in `Suspend` (only `TailForward` may guard-trap on `ch==0`),
+/// and execute the exact `LinkLazy`/`LinkRepark`/`LinkEagerFirst`/`TailElide`/`TailForward` writes.
+priv fn verify_park_region(
+    f: compiler.BirFunction, facts: UnitVerifyFacts, root: u32, forbidden: Set<u32>,
+    kind: ParkLinkKind, mut accounted: EdgeSet, label: str,
+) -> Vec<u32> fails { compiler.BodyGap } {
+    let in_mask = Map.new<u32, u32>()
+    let out_mask = Map.new<u32, u32>()
+    let visited: Vec<u32> = []
+    let suspends: Vec<u32> = []
+    let work: Vec<u32> = [root]
+    in_mask.insert(root, 0u32)
+    while work.len() > 0 {
+        let u = work.pop() ?? break
+        if u.to_u64() >= f.blocks.len() {
+            fail compiler.BodyGap { reason: "park block out of range in $label" }
+        }
+        if !out_mask.contains(u) { visited.push(u) }
+        let mask = in_mask.get_cloned(u) ?? 0u32
+        for inst in f.blocks[u.to_u64()].insts {
+            mask = advance_park_link_mask(f, facts, kind, mask, inst.op, label)?
+        }
+        out_mask.insert(u, mask)
+        let term = f.blocks[u.to_u64()].term
+        match term {
+            .Suspend => {
+                if !suspends.contains(u) { suspends.push(u) }
+                let _ = accounted.suspend_bbs.insert(u)
+            }
+            .Trap => {
+                if !(kind is .TailForward) {
+                    fail compiler.BodyGap { reason: "unexpected Trap in park region ($label)" }
+                }
+                insert_all_block_edges(mut accounted, f, u)
+            }
+            .Return | .Interrupt => fail compiler.BodyGap {
+                reason: "park path in $label must end in Suspend, not Return/Interrupt",
+            }
+            .Jump | .Branch => {
+                let is_ch_zero = term is .Branch { cond, .. }
+                    && condition_is_tls_eq(f, facts, cond, STACKLESS_TLS_CONT_CHILD, 0)
+                for e in collect_terminator_edges(u, term) {
+                    let .Some(v) = e.target else { continue }
+                    if forbidden.contains(v) {
+                        fail compiler.BodyGap {
+                            reason: "park region in $label jumps into mapped block $v",
+                        }
+                    }
+                    insert_accounted_edge(mut accounted, e)
+                    let emask = if is_ch_zero && e.label is .Branch { taken } {
+                        mask | (if taken { PARK_BIT_LEAF_ARM } else { PARK_BIT_CHILD_ARM })
+                    } else { mask }
+                    match in_mask.get_cloned(v) {
+                        .None => {
+                            in_mask.insert(v, emask)
+                            work.push(v)
+                        }
+                        .Some(prev) => {
+                            let joined = prev & emask
+                            if joined != prev {
+                                in_mask.insert(v, joined)
+                                work.push(v)
+                            }
+                        }
+                    }
+                }
+            }
+            .Switch => fail compiler.BodyGap { reason: "unexpected Switch in park region ($label)" }
+        }
+    }
+    if suspends.len() == 0 {
+        fail compiler.BodyGap { reason: "park region in $label has no Suspend terminator" }
+    }
+    for sb in suspends {
+        check_park_suspend_mask(kind, out_mask.get_cloned(sb) ?? 0u32, label)?
+    }
+    visited
+}
+
+priv fn block_calls_def(f: compiler.BirFunction, bb: u32, want: u32) -> bool {
+    for inst in f.blocks[bb.to_u64()].insts {
+        if inst.op is .Call { callee, .. } && callee == want { return true }
+    }
+    false
+}
+
+/// Follows a chain of `builder_zero_bytes` loops (`cur -> hdr -> (body -> hdr, done)`) and returns
+/// the final non-loop block.
+priv fn follow_zero_byte_loops(
+    f: compiler.BirFunction, facts: UnitVerifyFacts, start_bb: u32, mut acc: EdgeSet,
+) -> u32 fails { compiler.BodyGap } {
+    let cur = start_bb
+    let steps: u64 = 0
+    while steps <= f.blocks.len() {
+        let .Jump { target: hdr } = f.blocks[cur.to_u64()].term else { return cur }
+        let .Branch { cond, then_bb: body, else_bb: done, .. } = f.blocks[hdr.to_u64()].term
+            else { return cur }
+        let is_lt = facts.defs[cond.to_u64()] is .Some((db, di))
+            && f.blocks[db].insts[di].op is .Binary { op: .Lt, .. }
+        let loops_back = f.blocks[body.to_u64()].term is .Jump { target } && target == hdr
+        if !is_lt || !loops_back {
+            fail compiler.BodyGap { reason: "unexpected jump/branch in eager start bb $cur" }
+        }
+        insert_all_block_edges(mut acc, f, cur)
+        insert_all_block_edges(mut acc, f, hdr)
+        insert_all_block_edges(mut acc, f, body)
+        cur = done
+        steps += 1
+    }
+    fail compiler.BodyGap { reason: "unbounded zero-loop chain in eager start_uin" }
+}
+
+priv fn verify_recursive_bounce_entry(
+    start: compiler.BirFunction, facts: UnitVerifyFacts, frame_plan: FramePlan,
+    cert: SplitCert, forbid_base: Set<u32>, mut acc: EdgeSet, label: str,
+) -> u32 fails { compiler.BodyGap } {
+    let .Branch { cond, then_bb: bcall, else_bb: enter_bb, .. } = start.blocks[0].term else {
+        fail compiler.BodyGap { reason: "$label missing depth check branch" }
+    }
+    if !condition_is_depth_ge(start, facts, cond, frame_plan.depth_weight) {
+        fail compiler.BodyGap { reason: "$label depth predicate mismatch" }
+    }
+    let bdef = facts.rt.bounce_now ?? fail compiler.BodyGap {
+        reason: "$label missing task_bounce_now callee",
+    }
+    if !block_calls_def(start, bcall, bdef) {
+        fail compiler.BodyGap { reason: "$label missing task_bounce_now call" }
+    }
+    let .Branch { cond: bc, then_bb: bp, else_bb: be, .. } = start.blocks[bcall.to_u64()].term
+        else { fail compiler.BodyGap { reason: "$label bounce_call missing PARKING branch" } }
+    if be != enter_bb || !condition_is_tls_eq(
+        start, facts, bc, STACKLESS_TLS_CONT_STATE, STACKLESS_CONT_PARKING,
+    ) {
+        fail compiler.BodyGap { reason: "$label bounce_call PARKING predicate mismatch" }
+    }
+    let forbid = forbid_base.clone()
+    let _ = forbid.insert(enter_bb)
+    insert_all_block_edges(mut acc, start, 0)
+    insert_all_block_edges(mut acc, start, bcall)
+    let _ = verify_park_region(
+        start, facts, bp, forbid, .Lazy { state_id: 0, ret_off: .None }, mut acc, label,
+    )?
+    let cert_bp: Option<u32> = for sc in cert.sites {
+        if sc.is_bounce { break sc.start_park_bb }
+    } else { .None }
+    if cert_bp != .Some(bp) {
+        fail compiler.BodyGap { reason: "$label bounce_park disagrees with SplitCert" }
+    }
+    enter_bb
+}
+
+priv fn account_eager_start_edges(
+    start: compiler.BirFunction, facts: UnitVerifyFacts, step_def: u32,
+    frame_plan: FramePlan, cert: SplitCert, mut acc: EdgeSet,
+) -> Option<u32> fails { compiler.BodyGap } {
+    if frame_plan.is_recursive_scc && frame_plan.exceeds_pinned_depth {
+        if !(start.blocks[0].term is .Trap { kind: .HostDepthLimit, .. }) {
+            fail compiler.BodyGap { reason: "oversized recursive start must trap HostDepthLimit" }
+        }
+        insert_all_block_edges(mut acc, start, 0)
+        return .None
+    }
+    let cur: u32 = 0
+    let forbid = Set.new<u32>()
+    if frame_plan.is_recursive_scc {
+        cur = verify_recursive_bounce_entry(
+            start, facts, frame_plan, cert, forbid, mut acc, "eager_bounce",
+        )?
+        let _ = forbid.insert(cur)
+    }
+    cur = follow_zero_byte_loops(start, facts, cur, mut acc)?
+    if !block_calls_def(start, cur, step_def) {
+        fail compiler.BodyGap { reason: "eager start_uin missing call to step_uin" }
+    }
+    let .Branch { cond: pc, then_bb: park_bb, else_bb: check_irq, .. } =
+        start.blocks[cur.to_u64()].term
+        else { fail compiler.BodyGap { reason: "eager start_uin missing PARKING branch" } }
+    if !condition_is_tls_eq(start, facts, pc, STACKLESS_TLS_CONT_STATE, STACKLESS_CONT_PARKING) {
+        fail compiler.BodyGap { reason: "eager start_uin PARKING predicate mismatch" }
+    }
+    insert_all_block_edges(mut acc, start, cur)
+    let _ = forbid.insert(check_irq)
+    let _ = verify_park_region(start, facts, park_bb, forbid, .EagerFirst, mut acc, "eager_park")?
+    let .Branch { cond: ic, then_bb: irq_bb, else_bb: ok_bb, .. } =
+        start.blocks[check_irq.to_u64()].term
+        else { fail compiler.BodyGap { reason: "eager start_uin missing INTERRUPTED branch" } }
+    if !condition_is_tls_eq(
+        start, facts, ic, STACKLESS_TLS_CONT_CHILD, STACKLESS_EAGER_IRQ_CHILD,
+    ) {
+        fail compiler.BodyGap { reason: "eager start_uin INTERRUPTED predicate mismatch" }
+    }
+    let clears_ch = for inst in start.blocks[irq_bb.to_u64()].insts {
+        if inst.op is .RtStoreU64 { base, off, val }
+            && register_is_tls_base(facts, base)
+            && facts.consts[off.to_u64()] == .Some(STACKLESS_TLS_CONT_CHILD)
+            && facts.consts[val.to_u64()] == .Some(0u64)
+        { break true }
+    } else { false }
+    if !clears_ch {
+        fail compiler.BodyGap { reason: "eager start_uin irq_bb must clear TLS_CONT_CHILD" }
+    }
+    if !(start.blocks[irq_bb.to_u64()].term is .Interrupt) {
+        fail compiler.BodyGap { reason: "eager start_uin irq_bb must end in Interrupt" }
+    }
+    if !(start.blocks[ok_bb.to_u64()].term is .Return) {
+        fail compiler.BodyGap { reason: "eager start_uin ok_bb must end in Return" }
+    }
+    insert_all_block_edges(mut acc, start, check_irq)
+    insert_all_block_edges(mut acc, start, irq_bb)
+    insert_all_block_edges(mut acc, start, ok_bb)
+    .Some(park_bb)
+}
+
+priv fn account_lazy_start_edges(
+    orig: compiler.BirFunction, orig_id_to_idx: Map<u32, u64>,
+    start: compiler.BirFunction, facts: UnitVerifyFacts,
+    bmap: Map<u32, u32>, forbid: Set<u32>, start_ops: Map<u64, (u32, u32)>,
+    frame_plan: FramePlan, cert: SplitCert, mut acc: EdgeSet,
+) fails { compiler.BodyGap } {
+    if frame_plan.is_recursive_scc && frame_plan.exceeds_pinned_depth {
+        if !(start.blocks[0].term is .Trap { kind: .HostDepthLimit, .. }) {
+            fail compiler.BodyGap { reason: "oversized recursive start must trap HostDepthLimit" }
+        }
+        insert_all_block_edges(mut acc, start, 0)
+        return
+    }
+    let orig0: Option<u32> = if orig.blocks.len() > 0 {
+        bmap.get_cloned(orig.blocks[0].id)
+    } else { .None }
+    if frame_plan.is_recursive_scc {
+        let enter_bb = verify_recursive_bounce_entry(
+            start, facts, frame_plan, cert, forbid, mut acc, "start_bounce",
+        )?
+        if !(start.blocks[enter_bb.to_u64()].term is .Jump { target } && orig0 == .Some(target)) {
+            fail compiler.BodyGap { reason: "lazy depth_enter must jump to mapped orig entry" }
+        }
+        insert_all_block_edges(mut acc, start, enter_bb)
+    } else if start.blocks[0].term is .Jump { target } && orig0 == .Some(target) {
+        insert_all_block_edges(mut acc, start, 0)
+    } else {
+        fail compiler.BodyGap { reason: "lazy start_entry must jump to mapped orig entry" }
+    }
+    for sc in cert.sites {
+        if sc.is_bounce { continue }
+        let pk = sc.start_park_bb ?? fail compiler.BodyGap {
+            reason: "missing start_park_bb for site ${sc.state_id}",
+        }
+        let ct = sc.start_cont_bb ?? fail compiler.BodyGap {
+            reason: "missing start_cont_bb for site ${sc.state_id}",
+        }
+        let obi = orig_id_to_idx.get_cloned(sc.orig_bb) ?? fail compiler.BodyGap {
+            reason: "unknown orig_bb ${sc.orig_bb} in SplitCert site ${sc.state_id}",
+        }
+        let (cbb, _) = start_ops.get_cloned((obi << 32) | sc.orig_ii.to_u64())
+            ?? fail compiler.BodyGap {
+                reason: "missing mapped start op for site ${sc.state_id}",
+            }
+        if start.blocks[cbb.to_u64()].term is .Branch { cond, then_bb, else_bb, .. }
+            && then_bb == pk && else_bb == ct
+            && condition_is_tls_eq(
+                start, facts, cond, STACKLESS_TLS_CONT_STATE, STACKLESS_CONT_PARKING,
+            )
+        {
+            insert_all_block_edges(mut acc, start, cbb)
+            let kind: ParkLinkKind = if sc.is_tail_elided { .TailElide }
+                else { .Lazy { state_id: sc.state_id, ret_off: sc.ret_off } }
+            let _ = verify_park_region(start, facts, pk, forbid, kind, mut acc, "start_park")?
+        } else {
+            fail compiler.BodyGap { reason: "start suspend site ${sc.state_id} branch mismatch" }
+        }
+    }
+}
+
+priv fn locate_resume_tag_slot(
+    step: compiler.BirFunction, step_types: [compiler.BirTypeNode], state_reg: u32,
+) -> Option<u32> {
+    let found: Option<u32> = .None
+    for inst in step.blocks[0].insts {
+        if inst.op is .StorePlace { place, src } && place.projections.len() == 0
+            && src == state_reg
+        {
+            let sl = step.slots[place.root.to_u64()]
+            if sl.kind is .Local && step_types[sl.ty.to_u64()] is .Scalar { scalar: .U32 } {
+                if found is .Some { return .None }
+                found = .Some(place.root)
+            }
+        }
+    }
+    found
+}
+
+/// Verifies `resume_tag_slot` is guaranteed `0` on exit of `state0_entry` and every `res_k`, and on
+/// every forward (non-dispatch) edge entering any suspending loop-header `Switch`.
+priv fn verify_resume_tag_zero_on_forward_edges(
+    step: compiler.BirFunction, facts: UnitVerifyFacts, tag_slot: u32,
+    state0_bb: Option<u32>, cert: SplitCert, loop_hdrs: Set<u32>, abort_bbs: [u32],
+) fails { compiler.BodyGap } {
+    let nb = step.blocks.len()
+    let in_zero: Vec<Option<bool>> = Vec.filled(nb, .None)
+    let work: Vec<u64> = []
+    if state0_bb is .Some(s0) {
+        in_zero[s0.to_u64()] = .Some(false)
+        work.push(s0.to_u64())
+    }
+    let res_set = Set.new<u32>()
+    for sc in cert.sites {
+        if !sc.is_bounce && !sc.is_tail_elided && sc.step_res_bb is .Some(rb) {
+            let _ = res_set.insert(rb)
+            in_zero[rb.to_u64()] = .Some(false)
+            work.push(rb.to_u64())
+        }
+    }
+    let succs: Vec<u32> = []
+    while work.len() > 0 {
+        let bi = work.pop() ?? break
+        if slice_contains_u32(abort_bbs, bi.to_u32()) { continue }
+        let .Some(z0) = in_zero[bi] else { continue }
+        let z = z0
+        for inst in step.blocks[bi].insts {
+            match inst.op {
+                .StorePlace { place, src }
+                    if place.root == tag_slot && place.projections.len() == 0 =>
+                { z = facts.consts[src.to_u64()] == .Some(0u64) }
+                .AtomicAddr { place, .. } | .LendPlace { place, .. } if place.root == tag_slot =>
+                { z = false }
+                .SwapPlaces { a, b } if a.root == tag_slot || b.root == tag_slot =>
+                { z = false }
+                _ => ()
+            }
+        }
+        if (state0_bb == .Some(bi.to_u32()) || res_set.contains(bi.to_u32())) && !z {
+            fail compiler.BodyGap {
+                reason: "step_uin block $bi must clear resume_tag = 0 before continuing",
+            }
+        }
+        let term = step.blocks[bi].term
+        succs.clear()
+        if loop_hdrs.contains(bi.to_u32()) && term is .Switch { cases, .. } {
+            for c in cases { if c.case == 0 { succs.push(c.block) } }
+        } else { compiler.term_push_succs(term, mut succs) }
+        for sid in succs {
+            if loop_hdrs.contains(sid) && !z {
+                fail compiler.BodyGap {
+                    reason: "forward edge $bi -> loop_hdr $sid lacks dominating resume_tag = 0",
+                }
+            }
+            let si = sid.to_u64()
+            match in_zero[si] {
+                .None => {
+                    in_zero[si] = .Some(z)
+                    work.push(si)
+                }
+                .Some(prev) => if prev && !z {
+                    in_zero[si] = .Some(false)
+                    work.push(si)
+                }
+            }
+        }
+    }
+}
+
+priv fn account_step_split_edges(
+    orig: compiler.BirFunction, orig_cfg: CfgGraph, orig_id_to_idx: Map<u32, u64>,
+    step: compiler.BirFunction, step_types: [compiler.BirTypeNode], facts: UnitVerifyFacts,
+    bmap: Map<u32, u32>, forbid: Set<u32>, step_ops: Map<u64, (u32, u32)>,
+    step_reach: Option<StepReachability>, nest: LoopNest, loop_hdrs: Set<u32>,
+    frame_plan: FramePlan, cert: SplitCert, edge_by_bb: Map<u32, Vec<u64>>,
+    mut acc: EdgeSet,
+) -> (Vec<u32>, u32, Map<u32, u32>) fails { compiler.BodyGap } {
+    let orig0: Option<u32> = if orig.blocks.len() > 0 {
+        bmap.get_cloned(orig.blocks[0].id)
+    } else { .None }
+    let res_by_state = Map.new<u64, u32>()
+    let obi_by_state = Map.new<u64, u64>()
+    let expected_states: Vec<u64> = []
+    let hdr_expected: Vec<Vec<u64>> = Vec.filled(orig.blocks.len(), [])
+    for sc in cert.sites {
+        if sc.is_bounce || sc.is_tail_elided { continue }
+        let rb = sc.step_res_bb ?? fail compiler.BodyGap {
+            reason: "missing step_res_bb for site ${sc.state_id}",
+        }
+        let obi = orig_id_to_idx.get_cloned(sc.orig_bb) ?? fail compiler.BodyGap {
+            reason: "unknown orig_bb ${sc.orig_bb} for site ${sc.state_id}",
+        }
+        let sid = sc.state_id.to_u64()
+        res_by_state.insert(sid, rb)
+        obi_by_state.insert(sid, obi)
+        expected_states.push(sid)
+        for h in nest.enclosing[obi] { hdr_expected[h].push(sid) }
+    }
+    let .Switch { discr, discr_ty: .U32, cases, default_bb } = step.blocks[0].term else {
+        fail compiler.BodyGap { reason: "step_uin entry must Switch on u32 FrameHdr.state" }
+    }
+    let discr_ok = facts.defs[discr.to_u64()] is .Some((db, di))
+        && step.blocks[db].insts[di].op is .Frame { step: .Load { addr, take: false, .. } }
+        && facts.fp_offs[addr.to_u64()] == .Some(FRAME_HDR_STATE_OFF)
+    if !discr_ok {
+        fail compiler.BodyGap { reason: "step_uin entry Switch discr is not FrameHdr.state (+24)" }
+    }
+    let tag_slot = locate_resume_tag_slot(step, step_types, discr) ?? fail compiler.BodyGap {
+        reason: "step_uin entry must store FrameHdr.state into a unique local u32 resume_tag slot",
+    }
+    if !(step.blocks[default_bb.to_u64()].term is .Trap) {
+        fail compiler.BodyGap { reason: "step_uin entry Switch default must trap" }
+    }
+    insert_accounted_edge(mut acc, LabeledEdge {
+        from: 0, label: .SwitchDefault, target: .Some(default_bb),
+    })
+    insert_all_block_edges(mut acc, step, default_bb)
+    let need_s0 = (cert.is_eager || frame_plan.is_recursive_scc)
+        && orig.blocks.len() > 0 && orig_cfg.reachable[0]
+    let state0_bb: Option<u32> = .None
+    let saw_abort = false
+    let seen_entry = Set.new<u64>()
+    for c in cases {
+        if !seen_entry.insert(c.case) {
+            fail compiler.BodyGap { reason: "duplicate step_uin entry Switch case ${c.case}" }
+        }
+        if c.case == 0 && need_s0 {
+            if step.blocks[c.block.to_u64()].term is .Jump { target } && orig0 == .Some(target) {
+                state0_bb = .Some(c.block)
+                insert_accounted_edge(mut acc, LabeledEdge {
+                    from: 0, label: .SwitchCase { value: 0 }, target: .Some(c.block),
+                })
+                insert_all_block_edges(mut acc, step, c.block)
+            }
+        } else if c.case == STACKLESS_FRAME_STATE_ABORT.to_u64()
+            && cert.recoverable_unwind && cert.abort_bb == .Some(c.block)
+        {
+            saw_abort = true
+            insert_accounted_edge(mut acc, LabeledEdge {
+                from: 0, label: .SwitchCase { value: c.case }, target: .Some(c.block),
+            })
+        } else if expected_resume_target(
+            orig, nest, bmap, res_by_state, obi_by_state, .None, c.case,
+        ) == .Some(c.block) {
+            insert_accounted_edge(mut acc, LabeledEdge {
+                from: 0, label: .SwitchCase { value: c.case }, target: .Some(c.block),
+            })
+        }
+    }
+    if need_s0 && state0_bb is .None {
+        fail compiler.BodyGap { reason: "step_uin missing required state 0 entry resume case" }
+    }
+    if cert.recoverable_unwind && !saw_abort {
+        fail compiler.BodyGap { reason: "step_uin missing FRAME_STATE_ABORT entry case" }
+    }
+    for sid in expected_states {
+        if !seen_entry.contains(sid) {
+            fail compiler.BodyGap { reason: "step_uin missing resume case $sid in entry Switch" }
+        }
+    }
+    for h in nest.headers {
+        let u = bmap.get_cloned(orig.blocks[h].id) ?? fail compiler.BodyGap {
+            reason: "missing block_map entry for suspending loop header ${orig.blocks[h].id}",
+        }
+        let .Switch { discr: hd_r, discr_ty: .U32, cases: hcases, default_bb: hd } =
+            step.blocks[u.to_u64()].term
+            else { fail compiler.BodyGap { reason: "loop_hdr $u must Switch on u32 resume_tag" } }
+        let is_tag = facts.defs[hd_r.to_u64()] is .Some((db, di))
+            && step.blocks[db].insts[di].op is .LoadPlace { place, .. }
+            && place.projections.len() == 0 && place.root == tag_slot
+        if !is_tag {
+            fail compiler.BodyGap { reason: "loop_hdr $u Switch discr is not resume_tag slot" }
+        }
+        if hd == default_bb {
+            insert_accounted_edge(mut acc, LabeledEdge {
+                from: u, label: .SwitchDefault, target: .Some(hd),
+            })
+        }
+        let need_h0 = step_reach is .Some(sr) && sr.seg_reach[h][0]
+        let seen_h = Set.new<u64>()
+        let saw_h0 = false
+        for c in hcases {
+            if !seen_h.insert(c.case) {
+                fail compiler.BodyGap { reason: "duplicate loop_hdr $u Switch case ${c.case}" }
+            }
+            let ok = if c.case == 0 && need_h0 {
+                let hit = if orig.blocks[h].insts.len() > 0 {
+                    step_ops.get_cloned(h << 32) is .Some((gb, _)) && gb == c.block
+                } else if edge_by_bb.get_view(orig.blocks[h].id) is .Some(eis) {
+                    for ei in eis {
+                        if cert.edge_map[ei].gen_bb == c.block { break true }
+                    } else { false }
+                } else { false }
+                if hit { saw_h0 = true }
+                hit
+            } else if c.case != 0 {
+                expected_resume_target(
+                    orig, nest, bmap, res_by_state, obi_by_state, .Some(h), c.case,
+                ) == .Some(c.block)
+            } else { false }
+            if ok {
+                insert_accounted_edge(mut acc, LabeledEdge {
+                    from: u, label: .SwitchCase { value: c.case }, target: .Some(c.block),
+                })
+            }
+        }
+        if need_h0 && !saw_h0 {
+            fail compiler.BodyGap { reason: "loop_hdr $u missing case 0 normal-entry branch" }
+        }
+        for sid in hdr_expected[h] {
+            if !seen_h.contains(sid) {
+                fail compiler.BodyGap { reason: "loop_hdr $u missing resume case $sid" }
+            }
+        }
+    }
+    let park_owner = Map.new<u32, u32>()
+    for sc in cert.sites {
+        if sc.is_bounce { continue }
+        let obi = orig_id_to_idx.get_cloned(sc.orig_bb) ?? fail compiler.BodyGap {
+            reason: "unknown orig_bb ${sc.orig_bb} in SplitCert site ${sc.state_id}",
+        }
+        if !sc.is_tail_elided {
+            let rb = sc.step_res_bb ?? fail compiler.BodyGap {
+                reason: "missing step_res_bb for site ${sc.state_id}",
+            }
+            let ab = sc.step_after_bb ?? fail compiler.BodyGap {
+                reason: "missing step_after_bb for site ${sc.state_id}",
+            }
+            if step.blocks[rb.to_u64()].term is .Jump { target } && target == ab {
+                insert_all_block_edges(mut acc, step, rb)
+            } else {
+                fail compiler.BodyGap { reason: "step res_${sc.state_id} must jump to after_bb" }
+            }
+        }
+        let op_opt = step_ops.get_cloned((obi << 32) | sc.orig_ii.to_u64())
+        let call_reach = op_opt is .Some
+        if call_reach || sc.step_park_bb is .Some || sc.step_cont_bb is .Some {
+            let (cbb, _) = op_opt ?? fail compiler.BodyGap {
+                reason: "step site ${sc.state_id} has park/cont bb without mapped call op",
+            }
+            let pk = sc.step_park_bb ?? fail compiler.BodyGap {
+                reason: "missing step_park_bb for reachable site ${sc.state_id}",
+            }
+            let ct = sc.step_cont_bb ?? fail compiler.BodyGap {
+                reason: "missing step_cont_bb for reachable site ${sc.state_id}",
+            }
+            if step.blocks[cbb.to_u64()].term is .Branch { cond, then_bb, else_bb, .. }
+                && then_bb == pk && else_bb == ct
+                && condition_is_tls_eq(
+                    step, facts, cond, STACKLESS_TLS_CONT_STATE, STACKLESS_CONT_PARKING,
+                )
+            {
+                insert_all_block_edges(mut acc, step, cbb)
+                let kind: ParkLinkKind = if sc.is_tail_elided && !cert.is_eager { .TailForward }
+                    else { .Repark { state_id: sc.state_id, ret_off: sc.ret_off } }
+                let pbbs = verify_park_region(
+                    step, facts, pk, forbid, kind, mut acc, "step_park",
+                )?
+                for pb in pbbs { park_owner.insert(pb, sc.state_id) }
+            } else {
+                fail compiler.BodyGap { reason: "step suspend site ${sc.state_id} branch mismatch" }
+            }
+            let ab = sc.step_after_bb ?? fail compiler.BodyGap {
+                reason: "missing step_after_bb for reachable site ${sc.state_id}",
+            }
+            if step.blocks[ct.to_u64()].term is .Jump { target } && target == ab {
+                insert_all_block_edges(mut acc, step, ct)
+            } else {
+                fail compiler.BodyGap { reason: "step cont_${sc.state_id} must jump to after_bb" }
+            }
+        }
+    }
+    let abort_bbs = match cert.abort_bb {
+        .Some(ab) => {
+            if !cert.recoverable_unwind {
+                fail compiler.BodyGap { reason: "unexpected abort_bb without recoverable_unwind" }
+            }
+            account_abort_region(step, ab, forbid, mut acc)?
+        }
+        .None => []
+    }
+    verify_resume_tag_zero_on_forward_edges(
+        step, facts, tag_slot, state0_bb, cert, loop_hdrs, abort_bbs.view_of(),
+    )?
+    (abort_bbs, tag_slot, park_owner)
+}
+
+priv fn verify_edge_correspondence(
+    orig: compiler.BirFunction, orig_cfg: CfgGraph, orig_id_to_idx: Map<u32, u64>,
+    start: compiler.BirFunction, start_cfg: CfgGraph, start_facts: UnitVerifyFacts,
+    step: compiler.UnitInput, step_cfg: CfgGraph, step_facts: UnitVerifyFacts,
+    start_val: Map<u32, u32>, step_val: Map<u32, u32>,
+    start_ops: Map<u64, (u32, u32)>, step_ops: Map<u64, (u32, u32)>,
+    step_reach: Option<StepReachability>, nest: LoopNest, frame_plan: FramePlan,
+    cert: SplitCert, ret_size: u64,
+) -> (Vec<u32>, Option<u32>, Set<u32>, Option<u32>, Map<u32, u32>) fails { compiler.BodyGap } {
+    let start_bmap = Map.new<u32, u32>()
+    let step_bmap = Map.new<u32, u32>()
+    let start_forbid = Set.new<u32>()
+    let step_forbid = Set.new<u32>()
+    for be in cert.block_map {
+        match be.unit {
+            .Start => {
+                start_bmap.insert(be.orig_bb, be.gen_bb)
+                let _ = start_forbid.insert(be.gen_bb)
+            }
+            .Step => {
+                step_bmap.insert(be.orig_bb, be.gen_bb)
+                let _ = step_forbid.insert(be.gen_bb)
+            }
+        }
+    }
+    for sc in cert.sites {
+        if sc.start_cont_bb is .Some(c) { let _ = start_forbid.insert(c) }
+        if sc.step_cont_bb is .Some(c) { let _ = step_forbid.insert(c) }
+        if sc.step_res_bb is .Some(r) { let _ = step_forbid.insert(r) }
+        if sc.step_after_bb is .Some(a) { let _ = step_forbid.insert(a) }
+    }
+    let (start_edges, start_edge_n) = index_cert_edges_by_bb(cert, .Start)
+    let (step_edges, step_edge_n) = index_cert_edges_by_bb(cert, .Step)
+    let start_acc = create_edge_set(start.blocks.len())
+    let eager_park_bb: Option<u32> = .None
+    if cert.is_eager {
+        if start_edge_n != 0 {
+            fail compiler.BodyGap { reason: "EagerFrame start_uin must have 0 edge_map entries" }
+        }
+        eager_park_bb = account_eager_start_edges(
+            start, start_facts, step.function.def, frame_plan, cert, mut start_acc,
+        )?
+    } else {
+        let traps_depth = frame_plan.is_recursive_scc && frame_plan.exceeds_pinned_depth
+        let need_s = if traps_depth { Vec.filled(orig.blocks.len(), false) }
+            else { orig_cfg.reachable.clone() }
+        verify_unit_forward_edges(
+            .Start, orig, need_s.view_of(), start, start_facts, start_bmap,
+            start_val, cert, start_edges, start_edge_n, ret_size, mut start_acc,
+        )?
+        account_lazy_start_edges(
+            orig, orig_id_to_idx, start, start_facts, start_bmap,
+            start_forbid, start_ops, frame_plan, cert, mut start_acc,
+        )?
+    }
+    verify_no_unaccounted_edges(start, start_cfg, start_acc, "start_uin")?
+
+    let sf = step.function
+    let step_acc = create_edge_set(sf.blocks.len())
+    let abort_bbs: Vec<u32> = []
+    let tag_slot: Option<u32> = .None
+    let park_owner = Map.new<u32, u32>()
+    let loop_hdrs = Set.new<u32>()
+    for h in nest.headers {
+        if step_bmap.get_cloned(orig.blocks[h].id) is .Some(db) { let _ = loop_hdrs.insert(db) }
+    }
+    if cert.frame_struct_def is .None {
+        if step_edge_n != 0 {
+            fail compiler.BodyGap { reason: "NoFrame step_uin must have 0 edge_map entries" }
+        }
+        if sf.blocks.len() > 0 && sf.blocks[0].term is .Trap {
+            insert_all_block_edges(mut step_acc, sf, 0)
+        }
+    } else {
+        let need_t = Vec.filled(orig.blocks.len(), false)
+        if step_reach is .Some(sr) {
+            for bi in 0..orig.blocks.len() {
+                let last = sr.seg_reach[bi].len() - 1
+                need_t[bi] = orig_cfg.reachable[bi] && sr.seg_reach[bi][last]
+            }
+        }
+        verify_unit_forward_edges(
+            .Step, orig, need_t.view_of(), sf, step_facts, step_bmap,
+            step_val, cert, step_edges, step_edge_n, ret_size, mut step_acc,
+        )?
+        let (ab, ts, po) = account_step_split_edges(
+            orig, orig_cfg, orig_id_to_idx, sf, step.types.view_of(), step_facts,
+            step_bmap, step_forbid, step_ops, step_reach, nest, loop_hdrs,
+            frame_plan, cert, step_edges, mut step_acc,
+        )?
+        abort_bbs = ab
+        tag_slot = .Some(ts)
+        park_owner = po
+    }
+    verify_no_unaccounted_edges(sf, step_cfg, step_acc, "step_uin")?
+    (abort_bbs, eager_park_bb, loop_hdrs, tag_slot, park_owner)
+}

@@ -1,0 +1,1348 @@
+/// Regression tests for fail-closed `BirOp.Frame` ownership, borrowed inline-SSO `str` rehoming
+/// (LLVM and native), `UnitCallee.may_park` cross-unit invalidation, transitive `A -> B -> C`
+/// capture-cache eviction, and parameter-level `noalias`/`readonly` suppression.
+namespace compiler
+
+priv fn frame_find_ir_line(ir: str, prefix: str, sym: str) -> str fails { BodyGap } {
+    let needle = "$sym("
+    for line in ir.split("\n") {
+        if line.starts_with(prefix) && line.contains(needle) {
+            return line.clone()
+        }
+    }
+    fail BodyGap { reason: "missing `$prefix...$needle` line in IR" }
+}
+
+priv fn frame_emit_rejected(m: BirModule, f: BirFunction, rt: BfrRt, want: str) -> bool
+    fails { BodyGap }
+{
+    let uin = bfr_unit(m, f, bfr_host_triple(), .Off, rt)?
+    try {
+        let _ = emit_fn_unit(uin)?
+        false
+    } catch {
+        BodyGap { reason } => reason.contains(want)
+        Malformed { .. } => false
+    }
+}
+
+priv fn frame_linear_module() -> BirModule {
+    let m = bfr_module()
+    m.refs.push(tlayout(0xBF20))
+    m.refs.push(tlayout(0xBF21))
+    m.refs.push(tlayout(0xBF22))
+    // 17 = linear Lin { id: u64 }, 18 = struct WrapLin { inner: Lin }, 19 = linear ZstLin {}
+    m.types.push(.Struct { def: 7 })
+    m.types.push(.Struct { def: 8 })
+    m.types.push(.Struct { def: 9 })
+    m.structs.push(BirStructDef {
+        def: 7, fields: fields([("id", 1)]), field_ranges: [.None], linear: true,
+    })
+    m.structs.push(BirStructDef {
+        def: 8, fields: fields([("inner", 17)]), field_ranges: [.None],
+    })
+    m.structs.push(BirStructDef {
+        def: 9, fields: [], field_ranges: [], linear: true,
+    })
+    m.struct_order.push(7)
+    m.struct_order.push(8)
+    m.struct_order.push(9)
+    m
+}
+
+priv fn frame_run_cmd(prog: str, args: [str], what: str) -> str
+    needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero }
+{
+    let cmd = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) {
+        std.os.print("frame test [$what] failed:\n${out.stdout}\n${out.stderr}\n")?
+        fail std.sys.Nonzero { output: out }
+    }
+    out.stdout
+}
+
+test "frame ops reject non-u64 addr, out-of-range ownership, and load/store mismatches" {
+    let m = frame_linear_module()
+    // Non-u64 addr (u8=2, bool=3, i64=4, view u64=7) rejected on AddrAsMut, Load, and Store.
+    for bad_addr in [2u32, 3u32, 4u32, 7u32] {
+        let cases: Vec<(BirOp, u32)> = [
+            (.Frame { step: .AddrAsMut { dst: 1, addr: 0 } }, 11),
+            (.Frame { step: .Load { dst: 1, addr: 0, take: false } }, 1),
+            (.Frame { step: .Store { addr: 0, val: 1, consume: false } }, 1),
+        ]
+        for (op, r1_ty) in cases {
+            let f = bfr_fn(
+                0, [BirParam { name: "a", slot: 0, ty: bad_addr, convention: .Read }], 0,
+                [BirSlot { id: 0, name: "a", ty: bad_addr, kind: .ParamValue }],
+                [bad_addr, r1_ty, 0],
+                [bfr_blk(0, [
+                    bfr_ld(0, 0),
+                    bfr_inst(op.clone()),
+                    bfr_inst(.Const { dst: 2, value: .Unit }),
+                ], .Return { value: 2, origin: .None })],
+                [.Init],
+            )
+            assert frame_emit_rejected(m, f, .None, "requires u64 addr")?
+            let ma = m.clone()
+            ma.functions.push(BirFunctionEntry { def: 0, function: f })
+            let sa = NativeProgram { owner: "addr_a" }
+            let sx = NativeProgram { owner: "addr_x" }
+            assert (try lower_dev_arm64(ma, 0, [], move sa)) is .Err(.Layout(_))
+            assert (try lower_dev_x64(move ma, 0, [], move sx, .X86_64Linux)) is .Err(.Layout(_))
+        }
+    }
+
+    // Frame.Load requires take == !borrowed for owning buf<u8> (6), linear (17), nested (18).
+    for ty in [6u32, 17u32, 18u32] {
+        let rt: BfrRt = if ty == 6 { .Buf } else { .None }
+        for (take, borrowed) in [(false, false), (true, true)] {
+            let f = bfr_fn(
+                0, [BirParam { name: "a", slot: 0, ty: 1, convention: .Read }], 0,
+                [BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue }],
+                [1, ty, 0],
+                [bfr_blk(0, [
+                    bfr_ld(0, 0),
+                    bfr_inst(.Frame { step: .Load { dst: 1, addr: 0, take } }),
+                    bfr_inst(.Const { dst: 2, value: .Unit }),
+                ], .Return { value: 2, origin: .None })],
+                [.Init],
+            )
+            let own = bfr_plain_own(f, [.Init])
+            own.regs[1].borrowed = borrowed
+            f.counted = .Some(own)
+            assert frame_emit_rejected(m, f, rt, "take == !borrowed")?
+            let ma = m.clone()
+            ma.functions.push(BirFunctionEntry { def: 0, function: f })
+            let sa = NativeProgram { owner: "ld_a" }
+            if ty == 6 { sa.glue.insert(6, "buf_u8") }
+            let sx = sa.clone()
+            assert (try lower_dev_arm64(ma, 0, [], move sa))
+                is .Err(.Ownership(.InvalidSolution))
+            assert (try lower_dev_x64(move ma, 0, [], move sx, .X86_64Linux))
+                is .Err(.Ownership(.InvalidSolution))
+        }
+    }
+
+    // Frame.Store(consume: true) rejects borrowed and live (!dead_uses && !needs_zero) values.
+    for ty in [6u32, 17u32, 18u32] {
+        let rt: BfrRt = if ty == 6 { .Buf } else { .None }
+        for borrowed in [true, false] {
+            let f = bfr_fn(
+                0, [BirParam { name: "a", slot: 0, ty: 1, convention: .Read }], 0,
+                [BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue }],
+                [1, ty, 0],
+                [bfr_blk(0, [
+                    bfr_ld(0, 0),
+                    bfr_inst(.Frame { step: .Load { dst: 1, addr: 0, take: !borrowed } }),
+                    bfr_inst(.Frame { step: .Store { addr: 0, val: 1, consume: true } }),
+                    bfr_inst(.Const { dst: 2, value: .Unit }),
+                ], .Return { value: 2, origin: .None })],
+                [.Init],
+            )
+            let own = bfr_plain_own(f, [.Init])
+            own.regs[1].borrowed = borrowed
+            f.counted = .Some(own)
+            let want = if borrowed { "cannot consume a borrow" } else { "dead_uses or needs_zero" }
+            assert frame_emit_rejected(m, f, rt, want)?
+            let ma = m.clone()
+            ma.functions.push(BirFunctionEntry { def: 0, function: f })
+            let sa = NativeProgram { owner: "st_a" }
+            if ty == 6 { sa.glue.insert(6, "buf_u8") }
+            let sx = sa.clone()
+            assert (try lower_dev_arm64(ma, 0, [], move sa))
+                is .Err(.Ownership(.InvalidSolution))
+            assert (try lower_dev_x64(move ma, 0, [], move sx, .X86_64Linux))
+                is .Err(.Ownership(.InvalidSolution))
+        }
+    }
+
+    // Out-of-bounds ownership.regs fails closed before emitting or lowering Frame.Load/Store.
+    let f_oob = bfr_fn(
+        0, [BirParam { name: "a", slot: 0, ty: 1, convention: .Read }], 0,
+        [BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue }],
+        [1, 1, 0],
+        [bfr_blk(0, [
+            bfr_ld(0, 0),
+            bfr_inst(.Frame { step: .Load { dst: 1, addr: 0, take: false } }),
+            bfr_inst(.Frame { step: .Store { addr: 0, val: 1, consume: true } }),
+            bfr_inst(.Const { dst: 2, value: .Unit }),
+        ], .Return { value: 2, origin: .None })],
+        [.Init],
+    )
+    let short_own = bfr_plain_own(f_oob, [.Init])
+    short_own.regs.truncate(1)
+    let memo = emit_memo_at(m, .B64)
+    let abi = for_function(m, mut memo.abi, f_oob)
+    let ctx = FnCtx {
+        f: f_oob.clone(), target: .Aarch64MacOs, abi,
+        ownership: short_own.clone(), strings: static_strings(),
+    }
+    let fe = plain_frame()
+    fe.frame.regs = ["%r_0", "%r_1", "%r_2"]
+    fe.frame.homes = [.ScratchAlloca, .ScratchAlloca, .ScratchAlloca]
+    let out = ""
+    let ld_op = BirOp.Frame { step: .Load { dst: 1, addr: 0, take: false } }
+    let st_op = BirOp.Frame { step: .Store { addr: 0, val: 1, consume: true } }
+    assert (try push_runtime_op(mut out, mut fe, ctx, m, mut memo, ld_op)) is .Err(BodyGap { .. })
+    assert out == ""
+    assert (try push_runtime_op(mut out, mut fe, ctx, m, mut memo, st_op)) is .Err(BodyGap { .. })
+    assert out == ""
+    f_oob.counted = .Some(short_own)
+    let mo = m.clone()
+    mo.functions.push(BirFunctionEntry { def: 0, function: f_oob })
+    assert (try lower_dev_arm64(mo, 0, [], NativeProgram { owner: "oob_a" }))
+        is .Err(.Ownership(.InvalidSolution))
+    assert (try lower_dev_x64(move mo, 0, [], NativeProgram { owner: "oob_x" }, .X86_64Linux))
+        is .Err(.Ownership(.InvalidSolution))
+}
+
+test "frame store handles needs_zero without reg cell, native non-dead-use, and depth-zero ZST" {
+    let m = frame_linear_module()
+    // 1. LLVM: needs_zero && !uses_reg_cell (u64 scalar) marks fe.moved without touching %areg_.
+    let f_sc = bfr_fn(
+        0, [BirParam { name: "a", slot: 0, ty: 1, convention: .Read }], 0,
+        [BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue }],
+        [1, 1, 0],
+        [bfr_blk(0, [
+            bfr_ld(0, 0),
+            bfr_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 77 } }),
+            bfr_inst(.Frame { step: .Store { addr: 0, val: 1, consume: true } }),
+            bfr_inst(.Const { dst: 2, value: .Unit }),
+        ], .Return { value: 2, origin: .None })],
+        [.Init],
+    )
+    let own_sc = bfr_plain_own(f_sc, [.Init])
+    own_sc.regs[1].needs_zero = true
+    own_sc.blocks[0].insts[2].dead_uses = [1]
+    let memo = emit_memo_at(m, .B64)
+    assert !uses_reg_cell(m, mut memo.abi, 1)
+    let abi_sc = for_function(m, mut memo.abi, f_sc)
+    let ctx_sc = FnCtx {
+        f: f_sc, target: .Aarch64MacOs, abi: abi_sc,
+        ownership: own_sc, strings: static_strings(),
+    }
+    let fe = plain_frame()
+    fe.at = .Some(InstPosition { block: 0, index: 2, origin: .None })
+    fe.frame.regs = ["%r_0", "%r_1", "%r_2"]
+    fe.frame.homes = [.ScratchAlloca, .ScratchAlloca, .ScratchAlloca]
+    let out = ""
+    let st_op = BirOp.Frame { step: .Store { addr: 0, val: 1, consume: true } }
+    push_runtime_op(mut out, mut fe, ctx_sc, m, mut memo, st_op)?
+    assert fe.moved == [1u32]
+    assert !out.contains("%areg_1") && !out.contains("llvm.memset")
+
+    // 2. Cleanup-only join liveness (dead_on_entry, absent from Frame.Store dead_uses) with
+    // needs_zero: true is accepted and zeroes the register cell before the join drop runs.
+    let f_nd = bfr_fn(
+        0, [
+            BirParam { name: "a", slot: 0, ty: 1, convention: .Read },
+            BirParam { name: "c", slot: 1, ty: 3, convention: .Read },
+        ], 0,
+        [
+            BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue },
+            BirSlot { id: 1, name: "c", ty: 3, kind: .ParamValue },
+        ],
+        [1, 3, 6, 0],
+        [
+            bfr_blk(0, [
+                bfr_ld(0, 0),
+                bfr_ld(1, 1),
+                bfr_inst(.Frame { step: .Load { dst: 2, addr: 0, take: true } }),
+            ], .Branch { cond: 1, then_bb: 1, else_bb: 2, weights: .None }),
+            bfr_blk(1, [
+                bfr_inst(.Frame { step: .Store { addr: 0, val: 2, consume: true } }),
+            ], .Jump { target: 2 }),
+            bfr_blk(2, [
+                bfr_inst(.Const { dst: 3, value: .Unit }),
+            ], .Return { value: 3, origin: .None }),
+        ],
+        [.Init, .Init],
+    )
+    let own_nd = bfr_plain_own(f_nd, [.Init, .Init])
+    own_nd.regs[2].needs_zero = true
+    // Intentionally omit reg 2 from bb1.insts[0].dead_uses; bb2 drops it via dead_on_entry.
+    own_nd.blocks[2].dead_on_entry = [2]
+    f_nd.counted = .Some(own_nd)
+    let u_nd = bfr_unit(m, f_nd, bfr_host_triple(), .Off, .Buf)?
+    // fixture_callee derives memory(none) from the empty probe stub; mark buf_free_sized impure so
+    // clang -O3 keeps the live drop call on the unconsumed branch.
+    u_nd.callees[0].memory = .Impure
+    u_nd.callees[0].willreturn = false
+    let ir_nd = emit_fn_unit(u_nd)?
+    assert ir_nd.count("store { ptr, i64, i64 } zeroinitializer, ptr %areg_2") == 3
+    let mnd = m.clone()
+    mnd.functions.push(BirFunctionEntry { def: 0, function: f_nd })
+    let p_nd_a = NativeProgram { owner: "nd_a" }
+    p_nd_a.glue.insert(6, "buf_u8")
+    let p_nd_x = NativeProgram { owner: "nd_x" }
+    p_nd_x.glue.insert(6, "buf_u8")
+    let img_nd_a = lower_dev_arm64(
+        mnd, 0, [AsmSymbol { def: 0, symbol: "qfn_nd_zero" }], move p_nd_a,
+    )?
+    let img_nd_x = lower_dev_x64(
+        move mnd, 0, [AsmSymbol { def: 0, symbol: "qfn_nd_zero" }],
+        move p_nd_x, .X86_64Linux,
+    )?
+    assert img_nd_a.relocs.any(|r| r.symbol.contains("__blood_drop_buf_u8"))
+    assert img_nd_x.relocs.any(|r| r.symbol.contains("__blood_drop_buf_u8"))
+
+    // 3. Cleanup-only ContractEnd + DropValue(Consume) and loop-redefined reuse are accepted.
+    for ty in [6u32, 17u32] {
+        let rt: BfrRt = if ty == 6 { .Buf } else { .None }
+        let f_dv = bfr_fn(
+            0, [BirParam { name: "a", slot: 0, ty: 1, convention: .Read }], 0,
+            [BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue }],
+            [1, ty, 0],
+            [bfr_blk(0, [
+                bfr_ld(0, 0),
+                bfr_inst(.Frame { step: .Load { dst: 1, addr: 0, take: true } }),
+                bfr_inst(.Frame { step: .Store { addr: 0, val: 1, consume: true } }),
+                bfr_own_inst(.ContractEnd, .DropValue { src: .Consume { reg: 1 } }),
+                bfr_inst(.Const { dst: 2, value: .Unit }),
+            ], .Return { value: 2, origin: .None })],
+            [.Init],
+        )
+        let o_dv = bfr_plain_own(f_dv, [.Init])
+        o_dv.regs[1].needs_zero = true
+        f_dv.counted = .Some(o_dv)
+        let ir_dv = emit_fn_unit(bfr_unit(m, f_dv, bfr_host_triple(), .Off, rt)?)?
+        if ty == 17 {
+            assert ir_dv.count("call void @llvm.memset.p0.i64(ptr nonnull align 8 %areg_1") >= 1
+        } else {
+            assert ir_dv.count("store { ptr, i64, i64 } zeroinitializer, ptr %areg_1") >= 2
+        }
+        let mdv = m.clone()
+        mdv.functions.push(BirFunctionEntry { def: 0, function: f_dv })
+        let sda = NativeProgram { owner: "dv_a" }
+        if ty == 6 { sda.glue.insert(6, "buf_u8") }
+        let sdx = sda.clone()
+        let _ = lower_dev_arm64(mdv, 0, [], move sda)?
+        let _ = lower_dev_x64(move mdv, 0, [], move sdx, .X86_64Linux)?
+
+        let f_lp = bfr_fn(
+            0, [
+                BirParam { name: "a", slot: 0, ty: 1, convention: .Read },
+                BirParam { name: "c", slot: 1, ty: 3, convention: .Read },
+            ], 0,
+            [
+                BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue },
+                BirSlot { id: 1, name: "c", ty: 3, kind: .ParamValue },
+            ],
+            [1, 3, ty, 0],
+            [
+                bfr_blk(0, [bfr_ld(0, 0), bfr_ld(1, 1)], .Jump { target: 1 }),
+                bfr_blk(1, [
+                    bfr_inst(.Frame { step: .Load { dst: 2, addr: 0, take: true } }),
+                    bfr_inst(.Frame { step: .Store { addr: 0, val: 2, consume: true } }),
+                ], .Branch { cond: 1, then_bb: 1, else_bb: 2, weights: .None }),
+                bfr_blk(2, [
+                    bfr_inst(.Const { dst: 3, value: .Unit }),
+                ], .Return { value: 3, origin: .None }),
+            ],
+            [.Init, .Init],
+        )
+        let o_lp = bfr_plain_own(f_lp, [.Init, .Init])
+        o_lp.regs[2].needs_zero = true
+        o_lp.blocks[2].dead_on_entry = [2]
+        f_lp.counted = .Some(o_lp)
+        let _ = emit_fn_unit(bfr_unit(m, f_lp, bfr_host_triple(), .Off, rt)?)?
+        let mlp = m.clone()
+        mlp.functions.push(BirFunctionEntry { def: 0, function: f_lp })
+        let sla = NativeProgram { owner: "lp_a" }
+        if ty == 6 { sla.glue.insert(6, "buf_u8") }
+        let slx = sla.clone()
+        let _ = lower_dev_arm64(mlp, 0, [], move sla)?
+        let _ = lower_dev_x64(move mlp, 0, [], move slx, .X86_64Linux)?
+    }
+
+    // 4. Depth-zero linear ZST (ty 19) with needs_zero: true on both dead-use and non-dead-use.
+    for is_dead in [true, false] {
+        let f_z = bfr_fn(
+            0, [BirParam { name: "a", slot: 0, ty: 1, convention: .Read }], 0,
+            [BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue }],
+            [1, 19, 0],
+            [bfr_blk(0, [
+                bfr_ld(0, 0),
+                bfr_inst(.Frame { step: .Load { dst: 1, addr: 0, take: true } }),
+                bfr_inst(.Frame { step: .Store { addr: 0, val: 1, consume: true } }),
+                bfr_inst(.Const { dst: 2, value: .Unit }),
+            ], .Return { value: 2, origin: .None })],
+            [.Init],
+        )
+        let oz = bfr_plain_own(f_z, [.Init])
+        oz.regs[1].needs_zero = true
+        if is_dead { oz.blocks[0].insts[2].dead_uses = [1] }
+        f_z.counted = .Some(oz)
+        let _ = emit_fn_unit(bfr_unit(m, f_z, bfr_host_triple(), .Off, .None)?)?
+        let mz = m.clone()
+        mz.functions.push(BirFunctionEntry { def: 0, function: f_z })
+        let _ = lower_dev_arm64(mz, 0, [], NativeProgram { owner: "z_a" })?
+        let _ = lower_dev_x64(move mz, 0, [], NativeProgram { owner: "z_x" }, .X86_64Linux)?
+    }
+
+    // Live check on macOS arm64: verify the join drop observes all-zero 24 B after consume
+    // (cond=1) and the original non-zero 24 B handle when skipped (cond=0).
+    if bfr_is_macos_arm64() {
+        provide { std.os.Libc } {
+            let cc = ir_judge_cc()
+            assert cc != ""
+            let dir = std.os.temp_dir(frame_test_temp_root(), "blood-frame-nd")?
+            defer { std.os.remove_all(dir) ?? () }
+            let obj = macho64_object_bytes(img_nd_a)?
+            std.os.replace_file("$dir/nd.o", obj.view_of(), std.os.Durability.RenameOnly)?
+            shard_test_write("$dir/w.ll", """
+            declare fastcc i8 @qfn_nd_zero(i64, i1)
+            define void @call_nd(i64 %a, i32 %cond) {
+              %c = icmp ne i32 %cond, 0
+              %r = call fastcc i8 @qfn_nd_zero(i64 %a, i1 %c)
+              ret void
+            }
+            """)?
+            shard_test_write("$dir/d.c", """
+            #undef NDEBUG
+            #include <assert.h>
+            #include <stdint.h>
+            #include <string.h>
+            static int g_drops = 0;
+            static uint8_t g_seen[24];
+            static uint8_t g_backing[16] = {1, 2, 3, 4};
+            void __blood_drop_buf_u8(const uint8_t *p) {
+                g_drops++;
+                memcpy(g_seen, p, 24);
+            }
+            extern void call_nd(uint64_t, int);
+            int main(void) {
+                uint64_t orig[3] = { (uint64_t)(uintptr_t)g_backing, 4ULL, 16ULL };
+                uint8_t zeros[24] = {0};
+                uint64_t src[3];
+                memcpy(src, orig, 24);
+                memset(g_seen, 0xEE, 24);
+                g_drops = 0;
+                call_nd((uint64_t)(uintptr_t)src, 1);
+                assert(g_drops == 1);
+                assert(memcmp(g_seen, zeros, 24) == 0);
+                assert(memcmp(src, orig, 24) == 0);
+
+                memcpy(src, orig, 24);
+                memset(g_seen, 0xEE, 24);
+                g_drops = 0;
+                call_nd((uint64_t)(uintptr_t)src, 0);
+                assert(g_drops == 1);
+                assert(memcmp(g_seen, orig, 24) == 0);
+                assert(memcmp(src, zeros, 24) == 0);
+                return 0;
+            }
+            """)?
+            let _ = frame_run_cmd(cc, [
+                "-O3", "-Wno-override-module", "$dir/nd.o", "$dir/w.ll", "$dir/d.c",
+                "-o", "$dir/run",
+            ], "nd-link")?
+            let _ = frame_run_cmd("$dir/run", [], "nd-run")?
+
+            let self_sym = symbol_fn_syms(tsym(0xBF00), .Infallible)?.fn_sym.raw
+            let free_sym = symbol_fn_syms(tsym(0xBF01), .Infallible)?.fn_sym.raw
+            let copy_sym = symbol_fn_syms(tsym(0xBF02), .Infallible)?.fn_sym.raw
+            shard_test_write("$dir/u.ll", ir_nd)?
+            shard_test_write("$dir/lw.ll", """
+            declare fastcc i8 $self_sym(i64, i1)
+            declare void @c_bf(i64, i64, i64)
+            declare void @c_abort()
+            define fastcc i8 $free_sym(i64 %p, i64 %c, i64 %e) {
+              call void @c_bf(i64 %p, i64 %c, i64 %e)
+              ret i8 0
+            }
+            define fastcc i8 $copy_sym(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f) {
+              call void @c_abort()
+              unreachable
+            }
+            define void @call_nd_llvm(i64 %a, i32 %cond) {
+              %c = icmp ne i32 %cond, 0
+              %r = call fastcc i8 $self_sym(i64 %a, i1 %c)
+              ret void
+            }
+            """)?
+            shard_test_write("$dir/ld.c", """
+            #undef NDEBUG
+            #include <assert.h>
+            #include <stdint.h>
+            #include <stdlib.h>
+            #include <string.h>
+            static int g_frees = 0;
+            static uint64_t g_ptr = 0;
+            static uint8_t g_backing[16] = {1, 2, 3, 4};
+            void c_bf(uint64_t p, uint64_t c, uint64_t e) {
+                (void)e;
+                if (p && c) {
+                    g_frees++;
+                    g_ptr = p;
+                }
+            }
+            void c_abort(void) { abort(); }
+            extern void call_nd_llvm(uint64_t, int);
+            int main(void) {
+                uint64_t orig[3] = { (uint64_t)(uintptr_t)g_backing, 4ULL, 16ULL };
+                uint8_t zeros[24] = {0};
+                uint64_t src[3];
+                memcpy(src, orig, 24);
+                call_nd_llvm((uint64_t)(uintptr_t)src, 1);
+                assert(g_frees == 0 && memcmp(src, orig, 24) == 0);
+                memcpy(src, orig, 24);
+                call_nd_llvm((uint64_t)(uintptr_t)src, 0);
+                assert(g_frees == 1 && g_ptr == orig[0] && memcmp(src, zeros, 24) == 0);
+                return 0;
+            }
+            """)?
+            let _ = frame_run_cmd(cc, [
+                "-O3", "-Wno-override-module", "$dir/u.ll", "$dir/lw.ll", "$dir/ld.c",
+                "-o", "$dir/lrun",
+            ], "nd-llvm-link")?
+            let _ = frame_run_cmd("$dir/lrun", [], "nd-llvm-run")?
+        }
+    }
+}
+
+priv fn frame_assert_consume_rejected(
+    m: BirModule, f: BirFunction, ty: u32, want: str,
+) fails { BodyGap } {
+    let rt: BfrRt = if ty == 6 { .Buf } else { .None }
+    assert frame_emit_rejected(m, f, rt, want)?
+    let ma = m.clone()
+    ma.functions.push(BirFunctionEntry { def: 0, function: f.clone() })
+    let sa = NativeProgram { owner: "rej_a" }
+    if ty == 6 { sa.glue.insert(6, "buf_u8") }
+    let sx = sa.clone()
+    assert (try lower_dev_arm64(ma, 0, [], move sa)) is .Err(.Ownership(.InvalidSolution))
+    assert (try lower_dev_x64(move ma, 0, [], move sx, .X86_64Linux))
+        is .Err(.Ownership(.InvalidSolution))
+}
+
+test "frame store rejects later semantic uses of owning or linear regs even with needs_zero" {
+    let m = frame_linear_module()
+    for ty in [6u32, 17u32, 18u32] {
+        // 1. Same-block subsequent semantic read (both omitted from and present in dead_uses).
+        for mark_dead in [false, true] {
+            let f_sb = bfr_fn(
+                0, [
+                    BirParam { name: "a", slot: 0, ty: 1, convention: .Read },
+                    BirParam { name: "o", slot: 1, ty: 1, convention: .Read },
+                ], 0,
+                [
+                    BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue },
+                    BirSlot { id: 1, name: "o", ty: 1, kind: .ParamValue },
+                ],
+                [1, 1, ty, 0],
+                [bfr_blk(0, [
+                    bfr_ld(0, 0),
+                    bfr_ld(1, 1),
+                    bfr_inst(.Frame { step: .Load { dst: 2, addr: 0, take: true } }),
+                    bfr_inst(.Frame { step: .Store { addr: 0, val: 2, consume: true } }),
+                    bfr_inst(.Frame { step: .Store { addr: 1, val: 2, consume: false } }),
+                    bfr_inst(.Const { dst: 3, value: .Unit }),
+                ], .Return { value: 3, origin: .None })],
+                [.Init, .Init],
+            )
+            let o_sb = bfr_plain_own(f_sb, [.Init, .Init])
+            o_sb.regs[2].needs_zero = true
+            if mark_dead { o_sb.blocks[0].insts[3].dead_uses = [2] }
+            o_sb.blocks[0].insts[4].dead_uses = [2]
+            f_sb.counted = .Some(o_sb)
+            frame_assert_consume_rejected(m, f_sb, ty, "still-live reg")?
+        }
+
+        // 2. Cross-block subsequent semantic read.
+        let f_cb = bfr_fn(
+            0, [BirParam { name: "a", slot: 0, ty: 1, convention: .Read }], 0,
+            [BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue }],
+            [1, ty, 0],
+            [
+                bfr_blk(0, [
+                    bfr_ld(0, 0),
+                    bfr_inst(.Frame { step: .Load { dst: 1, addr: 0, take: true } }),
+                    bfr_inst(.Frame { step: .Store { addr: 0, val: 1, consume: true } }),
+                ], .Jump { target: 1 }),
+                bfr_blk(1, [
+                    bfr_inst(.Frame { step: .Store { addr: 0, val: 1, consume: false } }),
+                    bfr_inst(.Const { dst: 2, value: .Unit }),
+                ], .Return { value: 2, origin: .None }),
+            ],
+            [.Init],
+        )
+        let o_cb = bfr_plain_own(f_cb, [.Init])
+        o_cb.regs[1].needs_zero = true
+        f_cb.counted = .Some(o_cb)
+        frame_assert_consume_rejected(m, f_cb, ty, "still-live reg")?
+
+        // 3. Terminator Return reading the consumed register.
+        let f_ret = bfr_fn(
+            0, [BirParam { name: "a", slot: 0, ty: 1, convention: .Read }], ty,
+            [BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue }],
+            [1, ty],
+            [bfr_blk(0, [
+                bfr_ld(0, 0),
+                bfr_inst(.Frame { step: .Load { dst: 1, addr: 0, take: true } }),
+                bfr_inst(.Frame { step: .Store { addr: 0, val: 1, consume: true } }),
+            ], .Return { value: 1, origin: .None })],
+            [.Init],
+        )
+        let o_ret = bfr_plain_own(f_ret, [.Init])
+        o_ret.regs[1].needs_zero = true
+        f_ret.counted = .Some(o_ret)
+        frame_assert_consume_rejected(m, f_ret, ty, "still-live reg")?
+
+        // 4. Loop back-edge re-consuming a register defined before the loop (no redefinition).
+        let f_loop = bfr_fn(
+            0, [
+                BirParam { name: "a", slot: 0, ty: 1, convention: .Read },
+                BirParam { name: "c", slot: 1, ty: 3, convention: .Read },
+            ], 0,
+            [
+                BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue },
+                BirSlot { id: 1, name: "c", ty: 3, kind: .ParamValue },
+            ],
+            [1, 3, ty, 0],
+            [
+                bfr_blk(0, [
+                    bfr_ld(0, 0),
+                    bfr_ld(1, 1),
+                    bfr_inst(.Frame { step: .Load { dst: 2, addr: 0, take: true } }),
+                ], .Jump { target: 1 }),
+                bfr_blk(1, [
+                    bfr_inst(.Frame { step: .Store { addr: 0, val: 2, consume: true } }),
+                ], .Branch { cond: 1, then_bb: 1, else_bb: 2, weights: .None }),
+                bfr_blk(2, [
+                    bfr_inst(.Const { dst: 3, value: .Unit }),
+                ], .Return { value: 3, origin: .None }),
+            ],
+            [.Init, .Init],
+        )
+        let o_loop = bfr_plain_own(f_loop, [.Init, .Init])
+        o_loop.regs[2].needs_zero = true
+        f_loop.counted = .Some(o_loop)
+        frame_assert_consume_rejected(m, f_loop, ty, "still-live reg")?
+    }
+
+    // 5. Missing fe.at on an owning/linear needs_zero consuming store fails closed.
+    let f_pos = bfr_fn(
+        0, [BirParam { name: "a", slot: 0, ty: 1, convention: .Read }], 0,
+        [BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue }],
+        [1, 17, 0],
+        [bfr_blk(0, [
+            bfr_ld(0, 0),
+            bfr_inst(.Frame { step: .Load { dst: 1, addr: 0, take: true } }),
+            bfr_inst(.Frame { step: .Store { addr: 0, val: 1, consume: true } }),
+            bfr_inst(.Const { dst: 2, value: .Unit }),
+        ], .Return { value: 2, origin: .None })],
+        [.Init],
+    )
+    let o_pos = bfr_plain_own(f_pos, [.Init])
+    o_pos.regs[1].needs_zero = true
+    let memo = emit_memo_at(m, .B64)
+    let abi = for_function(m, mut memo.abi, f_pos)
+    let ctx = FnCtx {
+        f: f_pos, target: .Aarch64MacOs, abi, ownership: o_pos, strings: static_strings(),
+    }
+    let fe = plain_frame()
+    fe.frame.regs = ["%r_0", "%r_1", "%r_2"]
+    fe.frame.homes = [.ScratchAlloca, .ScratchAlloca, .ScratchAlloca]
+    let out = ""
+    let op = BirOp.Frame { step: .Store { addr: 0, val: 1, consume: true } }
+    let missing_ok = try {
+        push_runtime_op(mut out, mut fe, ctx, m, mut memo, op)?
+        false
+    } catch {
+        BodyGap { reason } => reason.contains("missing instruction ownership")
+    }
+    assert missing_ok && out == ""
+}
+
+test "borrowed Frame.Load rehomes bare and nested inline SSO str on LLVM and native" {
+    let m = bfr_module()
+    m.refs.push(tlayout(0xBF30))
+    m.refs.push(tcallee(0xBF31))
+    m.refs.push(tcallee(0xBF32))
+    // 17 = StrWrap { tag: u64, s: str } (32 B), 18 = (u64, u64, u64)
+    m.types.push(.Struct { def: 7 })
+    m.types.push(.Tuple { items: [1, 1, 1] })
+    m.structs.push(BirStructDef {
+        def: 7, fields: fields([("tag", 1), ("s", 5)]),
+        field_ranges: [.None, .None], repr: .C { nopad: false },
+    })
+    m.struct_order.push(7)
+    ir_probe_rt_args(mut m, 8, "std.rt.str_free_val", 2)
+    ir_probe_rt_args(mut m, 9, "std.rt.str_clone_val", 3)
+
+    // load_sso(fp, out): borrowed Frame.Load<str> at fp+0 and Frame.Load<StrWrap> at fp+32,
+    // writes rehomed (ptr, len, cap) of both to out+0..24 and out+24..48, then exits via Suspend.
+    let f = bfr_fn(
+        0, [
+            BirParam { name: "fp", slot: 0, ty: 1, convention: .Read },
+            BirParam { name: "out", slot: 1, ty: 1, convention: .Read },
+        ], 0,
+        [
+            BirSlot { id: 0, name: "fp", ty: 1, kind: .ParamValue },
+            BirSlot { id: 1, name: "out", ty: 1, kind: .ParamValue },
+        ],
+        [
+            1, 1, 5, 18, 1, 1, 17, 1, 1, // 0..8: fp, out, s, sp, c32, wa, w, c24, o2
+        ],
+        [bfr_blk(0, [
+            bfr_ld(0, 0),
+            bfr_ld(1, 1),
+            bfr_inst(.Frame { step: .Load { dst: 2, addr: 0, take: false } }),
+            bfr_inst(.RtStrParts { dst: 3, src: 2 }),
+            bfr_inst(.Frame { step: .Store { addr: 1, val: 3, consume: false } }),
+            bfr_inst(.Const { dst: 4, value: .Scalar { scalar: .U64, bits: 32 } }),
+            bfr_inst(.Binary { dst: 5, operand_ty: 1, op: .IntAddWrap, lhs: 0, rhs: 4 }),
+            bfr_inst(.Frame { step: .Load { dst: 6, addr: 5, take: false } }),
+            bfr_inst(.Const { dst: 7, value: .Scalar { scalar: .U64, bits: 24 } }),
+            bfr_inst(.Binary { dst: 8, operand_ty: 1, op: .IntAddWrap, lhs: 1, rhs: 7 }),
+            bfr_inst(.Frame { step: .Store { addr: 8, val: 6, consume: false } }),
+        ], .Suspend)],
+        [.Init, .Init],
+    )
+    let own = bfr_plain_own(f, [.Init, .Init])
+    own.regs[2].borrowed = true
+    own.regs[6].borrowed = true
+    f.counted = .Some(own)
+
+    let triple = bfr_host_triple()
+    let uin = bfr_unit(m, f, triple, .Off, .None)?
+    uin.self_sym.fn_sym = unit_sym("@qfn_frame_sso_rehome")?
+    let sc_cal = UnitCallee { return_type: 18, ..fixture_callee(m, 9)? }
+    uin.callees = [fixture_callee(m, 8)?, sc_cal]
+    uin.runtime = [
+        BirName { def: 8, name: "std.rt.str_free_val" },
+        BirName { def: 9, name: "std.rt.str_clone_val" },
+    ]
+    let ir = emit_fn_unit(uin.clone())?
+    assert ir.contains("_sso = icmp slt i64")
+    assert ir.contains("call void @__blood_rehome_")
+
+    // Native fails closed when rehome glue or inline_strings metadata is missing.
+    let mm = unit_input_module(uin, uin.function)
+    assert (try lower_dev_arm64(mm, 0, [], NativeProgram { owner: "miss_a" }))
+        is .Err(.Ownership(.MissingBufferGlue))
+    let mm_x_miss = mm.clone()
+    assert (try lower_dev_x64(
+        move mm_x_miss, 0, [], NativeProgram { owner: "miss_x" }, .X86_64Linux,
+    )) is .Err(.Ownership(.MissingBufferGlue))
+
+    // Native dev_arm64 and dev_x64 emit __blood_rehome_ relocs with real dev_type_glue.
+    let u_a = UnitInput { target: "aarch64-apple-darwin", ..uin.clone() }
+    let ma = unit_input_module(u_a, u_a.function)
+    let sa = NativeProgram { owner: "rh_a" }
+    let seen_a: Set<str> = Set.new()
+    let rows_a = dev_type_glue(
+        u_a, ma, mut sa.glue, mut sa.inline_strings, mut sa.thunks,
+        mut sa.disposers, mut sa.packets, mut seen_a,
+    )?
+    let str_tag = sa.glue.get_cloned(5) ?? fail BodyGap { reason: "missing str glue tag" }
+    let wrap_tag = sa.glue.get_cloned(17) ?? fail BodyGap { reason: "missing wrap glue tag" }
+    let img_a = lower_dev_arm64(
+        ma, 0, [AsmSymbol { def: 0, symbol: "qfn_frame_sso_rehome" }], move sa,
+    )?
+    assert img_a.relocs.any(|r| r.symbol.contains("__blood_rehome_$str_tag"))
+    assert img_a.relocs.any(|r| r.symbol.contains("__blood_rehome_$wrap_tag"))
+
+    let u_x = UnitInput { target: "x86_64-unknown-linux-gnu", ..uin }
+    let mx = unit_input_module(u_x, u_x.function)
+    let sx = NativeProgram { owner: "rh_x" }
+    let seen_x: Set<str> = Set.new()
+    let _ = dev_type_glue(
+        u_x, mx, mut sx.glue, mut sx.inline_strings, mut sx.thunks,
+        mut sx.disposers, mut sx.packets, mut seen_x,
+    )?
+    let img_x = lower_dev_x64(
+        move mx, 0, [AsmSymbol { def: 0, symbol: "qfn_frame_sso_rehome" }], move sx, .X86_64Linux,
+    )?
+    assert img_x.relocs.any(|r| r.symbol.contains("__blood_rehome_"))
+
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let k_bor = std.rt.STR_CAP_BORROWED
+    let sf_sym = symbol_fn_syms(tsym(0xBF31), .Infallible)?.fn_sym.raw
+    let sc_sym = symbol_fn_syms(tsym(0xBF32), .Infallible)?.fn_sym.raw
+    let shim = """
+    declare fastcc i8 @qfn_frame_sso_rehome(i64, i64)
+    declare void @abort() noreturn
+    define fastcc i8 $sf_sym(i64 %a, i64 %b) { call void @abort() unreachable }
+    define fastcc { i64, i64, i64 } $sc_sym(i64 %a, i64 %b, i64 %c) {
+      call void @abort()
+      unreachable
+    }
+    define void @call_rehome(i64 %fp, i64 %out) noinline {
+      %r = call fastcc i8 @qfn_frame_sso_rehome(i64 %fp, i64 %out)
+      ret void
+    }
+    """
+    let drv = """
+    #undef NDEBUG
+    #include <assert.h>
+    #include <stdint.h>
+    #include <stdio.h>
+    #include <string.h>
+    static inline uint64_t rd_u64(const void *p, size_t off) {
+        uint64_t v = 0;
+        memcpy(&v, (const uint8_t *)p + off, 8);
+        return v;
+    }
+    static inline void wr_u64(void *p, size_t off, uint64_t v) {
+        memcpy((uint8_t *)p + off, &v, 8);
+    }
+    __attribute__((noinline)) static void clobber_stack(void) {
+        volatile uint8_t s[65536];
+        for (size_t i = 0; i < sizeof(s); i++) s[i] = 0xAA;
+    }
+    extern void call_rehome(uint64_t, uint64_t);
+    int main(void) {
+        static const char K1[] = "sso_rehome!";
+        static const char K2[] = "nest_sso_!";
+        _Alignas(16) uint8_t frame[64];
+        _Alignas(16) uint8_t out[64];
+        memset(frame, 0, sizeof(frame));
+        memset(out, 0xCC, sizeof(out));
+        memcpy(frame, K1, 11);
+        wr_u64(frame, 16, (0x80ULL | 11ULL) << 56);
+        wr_u64(frame, 32, 77ULL);
+        memcpy(frame + 40, K2, 10);
+        wr_u64(frame, 56, (0x80ULL | 10ULL) << 56);
+        uint64_t fp = (uint64_t)(uintptr_t)frame;
+        call_rehome(fp, (uint64_t)(uintptr_t)out);
+        clobber_stack();
+        uint64_t p1 = rd_u64(out, 0);
+        uint64_t l1 = rd_u64(out, 8);
+        uint64_t c1 = rd_u64(out, 16);
+        assert(p1 == fp && l1 == 11 && c1 == ${k_bor}ULL);
+        assert(memcmp((const void *)(uintptr_t)p1, K1, 11) == 0);
+        assert(rd_u64(out, 24) == 77ULL);
+        uint64_t p2 = rd_u64(out, 32);
+        uint64_t l2 = rd_u64(out, 40);
+        uint64_t c2 = rd_u64(out, 48);
+        assert(p2 == fp + 40 && l2 == 10 && c2 == ${k_bor}ULL);
+        assert(memcmp((const void *)(uintptr_t)p2, K2, 10) == 0);
+        // Source frame stays true inline SSO (not overwritten by rehome).
+        assert(rd_u64(frame, 16) == ((0x80ULL | 11ULL) << 56));
+        assert(rd_u64(frame, 56) == ((0x80ULL | 10ULL) << 56));
+        printf("REHOME_OK\\n");
+        return 0;
+    }
+    """
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir(frame_test_temp_root(), "blood-frame-rehome")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/u.ll", ir)?
+        shard_test_write("$dir/s.ll", shim)?
+        shard_test_write("$dir/d.c", drv)?
+        let _ = frame_run_cmd(cc, [
+            "-O3", "-Wno-override-module", "$dir/u.ll", "$dir/s.ll", "$dir/d.c",
+            "-o", "$dir/run_llvm",
+        ], "rehome-llvm-link")?
+        assert frame_run_cmd("$dir/run_llvm", [], "rehome-llvm-run")?.contains("REHOME_OK")
+
+        if bfr_is_macos_arm64() {
+            let gasm = ShardAssembly {}
+            for r in rows_a { shard_add_row(mut gasm, r)? }
+            let glue_ir = shard_finish(
+                gasm, ShardConfig { target: "aarch64-apple-darwin" },
+            )?
+            glue_ir.push("\ndefine ptr @keep_rh_s() { ret ptr @__blood_rehome_$str_tag }\n")
+            glue_ir.push("define ptr @keep_rh_w() { ret ptr @__blood_rehome_$wrap_tag }\n")
+            let obj = macho64_object_bytes(img_a)?
+            std.os.replace_file("$dir/a.o", obj.view_of(), std.os.Durability.RenameOnly)?
+            shard_test_write("$dir/g.ll", glue_ir)?
+            let _ = frame_run_cmd(cc, [
+                "-O3", "-Wno-override-module", "$dir/a.o", "$dir/g.ll", "$dir/s.ll",
+                "$dir/d.c", "-o", "$dir/run_arm64",
+            ], "rehome-arm64-link")?
+            assert frame_run_cmd("$dir/run_arm64", [], "rehome-arm64-run")?.contains("REHOME_OK")
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FrameLeafExit { ReturnUnit, Suspend }
+
+priv fn frame_make_forwarder(def: u32, callee: u32) -> BirFunction {
+    bfr_fn(
+        def, [BirParam { name: "p", slot: 0, ty: 1, convention: .Inout }], 0,
+        [BirSlot { id: 0, name: "p", ty: 1, kind: .ParamInout }],
+        [0],
+        [bfr_blk(0, [
+            bfr_inst(.Call {
+                dst: 0, callee,
+                args: [.ByPlace {
+                    place: BirPlace { root: 0, projections: [] }, convention: .Inout,
+                }],
+            }),
+        ], .Return { value: 0, origin: .None })],
+        [.Init],
+    )
+}
+
+priv fn frame_make_leaf(def: u32, exit: FrameLeafExit) -> BirFunction {
+    let term: BirTerminator = match exit {
+        .Suspend => .Suspend
+        .ReturnUnit => .Return { value: 0, origin: .None }
+    }
+    bfr_fn(
+        def, [BirParam { name: "p", slot: 0, ty: 1, convention: .Inout }], 0,
+        [BirSlot { id: 0, name: "p", ty: 1, kind: .ParamInout }],
+        [0],
+        [bfr_blk(0, [bfr_inst(.Const { dst: 0, value: .Unit })], term)],
+        [.Init],
+    )
+}
+
+priv fn frame_make_alias_sig(exit: FrameLeafExit) -> BirFunction {
+    let term: BirTerminator = match exit {
+        .Suspend => .Suspend
+        .ReturnUnit => .Return { value: 0, origin: .None }
+    }
+    bfr_fn(
+        0, [
+            BirParam { name: "p", slot: 0, ty: 1, convention: .Inout },
+            BirParam { name: "v", slot: 1, ty: 7, convention: .Read },
+        ], 0,
+        [
+            BirSlot { id: 0, name: "p", ty: 1, kind: .ParamInout },
+            BirSlot { id: 1, name: "v", ty: 7, kind: .ParamValue },
+        ],
+        [0],
+        [bfr_blk(0, [bfr_inst(.Const { dst: 0, value: .Unit })], term)],
+        [.Init, .Init],
+    )
+}
+
+test "may_park evicts transitive A -> B -> C caches, stale effects, param alias, and leaves" {
+    let m = bfr_module()
+    m.refs.push(tcallee(0xBF40)) // 7 = A
+    m.refs.push(tcallee(0xBF41)) // 8 = B
+    m.refs.push(tcallee(0xBF42)) // 9 = C
+    m.refs.push(tcallee(0xBF43)) // 10 = D (unrelated clean)
+    m.types.push(.Slice { elem: 2 }) // 17 = [u8]
+
+    let f_a = frame_make_forwarder(7, 8)
+    let f_b = frame_make_forwarder(8, 9)
+    let f_c_clean = frame_make_leaf(9, .ReturnUnit)
+    let f_c_susp = frame_make_leaf(9, .Suspend)
+    let f_d = frame_make_leaf(10, .ReturnUnit)
+
+    // Case 1: A -> B -> C (all bodies); cache A, B, D as Cannot, mutate C to Suspend, evict C.
+    let mc = m.clone()
+    mc.functions = [
+        BirFunctionEntry { def: 7, function: f_a.clone() },
+        BirFunctionEntry { def: 8, function: f_b.clone() },
+        BirFunctionEntry { def: 9, function: f_c_clean },
+        BirFunctionEntry { def: 10, function: f_d.clone() },
+    ]
+    let memo = abi_memo(mc)
+    assert callee_abi(mc, mut memo, 7, f_a).escape[0] is .Cannot
+    assert callee_abi(mc, mut memo, 8, f_b).escape[0] is .Cannot
+    assert callee_abi(mc, mut memo, 10, f_d).escape[0] is .Cannot
+    let _ = memo.callee_nocapture.insert(7)
+    let _ = memo.callee_nocapture.insert(8)
+    mc.functions[2].function = f_c_susp.clone()
+    mark_callee_may_park(mut memo, 9)
+    assert memo.fn_abis.lookup(7) is .None && memo.fn_abis.lookup(8) is .None
+    assert !memo.callee_nocapture.contains(7) && !memo.callee_nocapture.contains(8)
+    assert callee_abi(mc, mut memo, 7, f_a).escape[0] is .May
+    assert callee_abi(mc, mut memo, 8, f_b).escape[0] is .May
+    assert callee_abi(mc, mut memo, 9, f_c_susp).alias_contract is .FrameAliasable
+    assert callee_abi(mc, mut memo, 10, f_d).escape[0] is .Cannot
+
+    // Case 2: A -> B -> C (C is a seeded stub with hashed fn_<32hex>); re-seed C with may_park.
+    let c_syms = symbol_fn_syms(tsym(0xBF42), .Infallible)?
+    let c_stub = UnitCallee {
+        def: 9, syms: c_syms.clone(),
+        params: [BirFnParam { ty: 1, convention: .Inout }],
+        return_type: 0, fails: .None, caller_site: false, fork_role: .Ordinary,
+        body_nocapture: true, memory: .None, willreturn: true,
+    }
+    let ms = m.clone()
+    ms.functions = [
+        BirFunctionEntry { def: 7, function: f_a.clone() },
+        BirFunctionEntry { def: 8, function: f_b.clone() },
+        BirFunctionEntry { def: 9, function: callee_stub_fn(c_stub) },
+    ]
+    let smemo = abi_memo(ms)
+    seed_callee_nocapture(ms, mut smemo, c_stub)
+    assert callee_abi(ms, mut smemo, 7, f_a).escape[0] is .Cannot
+    seed_callee_nocapture(ms, mut smemo, UnitCallee { may_park: true, ..c_stub.clone() })
+    assert smemo.fn_abis.lookup(7) is .None && !smemo.callee_nocapture.contains(9)
+    assert callee_abi(ms, mut smemo, 7, f_a).escape[0] is .May
+
+    // Case 3: Isolated caller shard with hashed may_park callee (stale memory=.None,
+    // willreturn=true, body_nocapture=true) AND sibling Sync @qfn_*_step control.
+    let sync_syms = symbol_fn_syms(tsym(0xBF43), .Infallible)?
+    sync_syms.fn_sym = unit_sym("@qfn_sync_control_step")?
+    let c_sync_step = UnitCallee {
+        def: 10, syms: sync_syms,
+        params: [BirFnParam { ty: 7, convention: .Read }],
+        return_type: 0, fails: .None, caller_site: false, fork_role: .Ordinary,
+        body_nocapture: true, memory: .None, willreturn: true, may_park: false,
+    }
+    let c_mp_stale = UnitCallee {
+        def: 9, syms: c_syms.clone(),
+        params: [
+            BirFnParam { ty: 1, convention: .Inout },
+            BirFnParam { ty: 7, convention: .Read },
+            BirFnParam { ty: 17, convention: .Read },
+            BirFnParam { ty: 16, convention: .Move },
+        ],
+        return_type: 14, fails: .None, caller_site: false, fork_role: .Ordinary,
+        body_nocapture: true, memory: .None, willreturn: true, may_park: true,
+    }
+    let f_caller = bfr_fn(
+        0, [
+            BirParam { name: "p", slot: 0, ty: 1, convention: .Inout },
+            BirParam { name: "v", slot: 1, ty: 7, convention: .Read },
+            BirParam { name: "sl", slot: 2, ty: 17, convention: .Read },
+            BirParam { name: "mv", slot: 3, ty: 16, convention: .Move },
+        ], 0,
+        [
+            BirSlot { id: 0, name: "p", ty: 1, kind: .ParamInout },
+            BirSlot { id: 1, name: "v", ty: 7, kind: .ParamValue },
+            BirSlot { id: 2, name: "sl", ty: 17, kind: .ParamValue },
+            BirSlot { id: 3, name: "mv", ty: 16, kind: .ParamSink },
+        ],
+        [7, 17, 14, 0, 0, 16],
+        [bfr_blk(0, [
+            bfr_ld(0, 1),
+            bfr_ld(1, 2),
+            bfr_ld(5, 3),
+            bfr_inst(.Call {
+                dst: 2, callee: 9,
+                args: [
+                    .ByPlace {
+                        place: BirPlace { root: 0, projections: [] }, convention: .Inout,
+                    },
+                    .ByValue { reg: 0, convention: .Read },
+                    .ByValue { reg: 1, convention: .Read },
+                    .ByValue { reg: 5, convention: .Move },
+                ],
+            }),
+            bfr_inst(.Call {
+                dst: 3, callee: 10,
+                args: [.ByValue { reg: 0, convention: .Read }],
+            }),
+            bfr_inst(.Const { dst: 4, value: .Unit }),
+        ], .Return { value: 4, origin: .None })],
+        [.Init, .Init, .Init, .Init],
+    )
+    let u_caller = bfr_unit(m, f_caller, bfr_host_triple(), .Off, .None)?
+    u_caller.callees = [c_sync_step, c_mp_stale]
+    verify_unit_input(u_caller)?
+    let caller_ir = emit_fn_unit(u_caller)?
+    let mp_decl = frame_find_ir_line(caller_ir, "declare ", c_syms.fn_sym.raw)?
+    // Disjoint sret keeps noalias; every non-sret pointer param omits noalias/readonly/nocapture.
+    let sret_end = mp_decl.find("dereferenceable(256)")?
+    assert mp_decl[0..sret_end].contains("ptr noalias nonnull sret(")
+    let mp_tail = mp_decl[sret_end..mp_decl.len()]
+    for bad in [
+        "noalias", "nocapture", "readonly", "readnone",
+        "memory(", "willreturn", "mustprogress", "nofree", "nosync",
+    ] {
+        assert !mp_tail.contains(bad)
+    }
+    let sync_decl = frame_find_ir_line(caller_ir, "declare ", "@qfn_sync_control_step")?
+    assert sync_decl.contains("noalias") && sync_decl.contains("readonly")
+    assert sync_decl.contains("nocapture")
+    assert sync_decl.contains("memory(none) willreturn mustprogress")
+
+    // Case 4: Physical stackless definition vs Sync control on Inout u64 + Read view.
+    let pmemo = abi_memo(m)
+    let sync_abi = for_function(m, mut pmemo, frame_make_alias_sig(.ReturnUnit))
+    let ps_sync = render_abi_params(sync_abi, .Definition, "")
+    assert ps_sync[0].contains("noalias") && ps_sync[0].contains("nocapture")
+    assert ps_sync[1].contains("noalias") && ps_sync[1].contains("readonly")
+    let susp_abi = for_function(m, mut pmemo, frame_make_alias_sig(.Suspend))
+    let ps_susp = render_abi_params(susp_abi, .Definition, "")
+    assert !ps_susp[0].contains("noalias") && !ps_susp[0].contains("nocapture")
+    assert !ps_susp[1].contains("noalias") && !ps_susp[1].contains("readonly")
+    assert !ps_susp[1].contains("nocapture")
+
+    // Case 5: Stackless UnitLeaf is rejected with BodyGap instead of emitted.
+    let f_host = frame_make_forwarder(0, 9)
+    let u_leaf = bfr_unit(m, f_host, bfr_host_triple(), .Off, .None)?
+    u_leaf.callees = [UnitCallee { may_park: false, ..c_stub }]
+    u_leaf.leaves = [UnitLeaf { sym: c_syms.fn_sym.raw, function: f_c_susp }]
+    let leaf_rejected = try {
+        let _ = emit_fn_unit(u_leaf)?
+        false
+    } catch {
+        BodyGap { reason } => reason.contains("unit leaf")
+        Malformed { .. } => false
+    }
+    assert leaf_rejected
+}
+
+priv fn frame_make_ptr_forwarder(def: u32, callee: u32, ret_ty: u32) -> BirFunction {
+    let f = bfr_fn(
+        def, [
+            BirParam { name: "p", slot: 0, ty: 1, convention: .Inout },
+            BirParam { name: "v", slot: 1, ty: 7, convention: .Read },
+            BirParam { name: "sl", slot: 2, ty: 17, convention: .Read },
+            BirParam { name: "mv", slot: 3, ty: 16, convention: .Move },
+        ], ret_ty,
+        [
+            BirSlot { id: 0, name: "p", ty: 1, kind: .ParamInout },
+            BirSlot { id: 1, name: "v", ty: 7, kind: .ParamBorrow },
+            BirSlot { id: 2, name: "sl", ty: 17, kind: .ParamBorrow },
+            BirSlot { id: 3, name: "mv", ty: 16, kind: .ParamSink },
+        ],
+        [7, 17, 16, ret_ty],
+        [bfr_blk(0, [
+            bfr_ld(0, 1),
+            bfr_ld(1, 2),
+            bfr_ld(2, 3),
+            bfr_inst(.Call {
+                dst: 3, callee,
+                args: [
+                    .ByPlace {
+                        place: BirPlace { root: 0, projections: [] }, convention: .Inout,
+                    },
+                    .ByValue { reg: 0, convention: .Read },
+                    .ByValue { reg: 1, convention: .Read },
+                    .ByValue { reg: 2, convention: .Move },
+                ],
+            }),
+        ], .Return { value: 3, origin: .None })],
+        [.Init, .Init, .Init, .Init],
+    )
+    let own = bfr_plain_own(f, [.Init, .Init, .Init, .Init])
+    own.slots[1].borrowed = true
+    own.slots[2].borrowed = true
+    own.regs[0].borrowed = true
+    own.regs[1].borrowed = true
+    f.counted = .Some(own)
+    f
+}
+
+test "may_park forwarding adapter without Frame or Suspend suppresses stale attrs and aliasing" {
+    let m = bfr_module()
+    m.refs.push(tcallee(0xBF50)) // 7 = C
+    m.refs.push(tcallee(0xBF51)) // 8 = B (leaf forwarder)
+    m.types.push(.Slice { elem: 2 }) // 17 = [u8]
+    let stale_decl = "memory(none) willreturn mustprogress "
+    let triple = "aarch64-apple-darwin"
+    let c_syms = symbol_fn_syms(tsym(0xBF50), .Infallible)?
+    let ptr_params: Vec<BirFnParam> = [
+        BirFnParam { ty: 1, convention: .Inout },
+        BirFnParam { ty: 7, convention: .Read },
+        BirFnParam { ty: 17, convention: .Read },
+        BirFnParam { ty: 16, convention: .Move },
+    ]
+
+    // Test both Unit return (stale decl_attrs and pointer alias promises; define-effect suppression
+    // is checked by the call-free control below) and BigPlain sret (disjoint sret keeps noalias).
+    for ret_ty in [0u32, 16u32] {
+        let f_fwd = frame_make_ptr_forwarder(0, 7, ret_ty)
+        assert !fn_has_stackless_ops(f_fwd)
+        for (unit_mp, callee_mp) in [(true, true), (false, true), (true, false)] {
+            let u = bfr_unit(m, f_fwd, triple, .Off, .None)?
+            u.decl_attrs = stale_decl.clone()
+            u.may_park = unit_mp
+            u.callees = [UnitCallee {
+                def: 7, syms: c_syms.clone(), params: ptr_params.clone(),
+                return_type: ret_ty, fails: .None, caller_site: false, fork_role: .Ordinary,
+                body_nocapture: true, memory: .None, willreturn: true, may_park: callee_mp,
+            }]
+            let self_sym = u.self_sym.fn_sym.raw.clone()
+            let md = ShardMetadata.new()
+            let gl = Set.new<str>()
+            let em = emit_fn_unit_in_shard(move u, mut md, mut gl)?
+            let .Some(fd) = bfx_find_fn_def(em.rows, self_sym) else {
+                fail BodyGap { reason: "missing forwarding adapter fn def" }
+            }
+            assert fd.decl_attrs == ""
+            frame_assert_no_stale_promises(fd.attrs)
+            let assembly = ShardAssembly {}
+            for r in em.rows { shard_add_row(mut assembly, r)? }
+            let .Some(pub_decl) = shard_fn_decl(assembly, self_sym) else {
+                fail BodyGap { reason: "missing shard_fn_decl for forwarding adapter" }
+            }
+            let shard_ir = shard_finish(assembly, ShardConfig { target: triple.clone() })?
+            let def_line = frame_find_ir_line(shard_ir, "define ", self_sym)?
+            if ret_ty == 16 {
+                let d_end = def_line.find("dereferenceable(32)")?
+                assert def_line[0..d_end].contains("ptr noalias nonnull sret(")
+                frame_assert_no_stale_promises(def_line[d_end..def_line.len()])
+                let p_end = pub_decl.find("dereferenceable(32)")?
+                assert pub_decl[0..p_end].contains("ptr noalias nonnull sret(")
+                frame_assert_no_stale_promises(pub_decl[p_end..pub_decl.len()])
+            } else {
+                frame_assert_no_stale_promises(def_line)
+                frame_assert_no_stale_promises(pub_decl)
+            }
+            if !callee_mp {
+                // Explicit UnitInput.may_park on the caller leaves a Sync callee's decl intact.
+                let c_decl = frame_find_ir_line(shard_ir, "declare ", c_syms.fn_sym.raw)?
+                assert c_decl.contains("nocapture") && c_decl.contains("readonly")
+                assert c_decl.contains("memory(none) willreturn mustprogress")
+            }
+        }
+    }
+
+    // Read-only call-free unit (earns memory(none) willreturn mustprogress when Sync): explicit
+    // UnitInput.may_park: true drops both computed define effects and stale decl_attrs, and
+    // bind.Pack round-trips UnitInput.may_park while moving unit_input_key.
+    let f_empty = bfr_fn(
+        0, [BirParam { name: "v", slot: 0, ty: 7, convention: .Read }], 0,
+        [BirSlot { id: 0, name: "v", ty: 7, kind: .ParamBorrow }],
+        [0], [bfr_blk(0, [bfr_inst(.Const { dst: 0, value: .Unit })],
+            .Return { value: 0, origin: .None })], [.Init],
+    )
+    let o_empty = bfr_plain_own(f_empty, [.Init])
+    o_empty.slots[0].borrowed = true
+    f_empty.counted = .Some(o_empty)
+    assert !fn_has_stackless_ops(f_empty)
+    let u_base = bfr_unit(m, f_empty, triple, .Off, .None)?
+    u_base.decl_attrs = stale_decl.clone()
+    let u_mp = UnitInput { may_park: true, ..u_base.clone() }
+    let packed: buf<u8> = std.buf.new()
+    bind.Pack.pack(u_mp, mut packed)
+    let bytes = packed.slice(0, packed.len())
+    let rd = bind.reader(bytes)?
+    let unpacked: UnitInput = bind.Pack.unpack(bytes, mut rd)?
+    bind.finished(bytes, rd)?
+    assert unpacked.may_park && !u_base.may_park
+    let eid = test_emitter_id(1, "-O3")?
+    let k_false = hash_hex(unit_input_key(u_base, eid), 64)
+    let k_true = hash_hex(unit_input_key(u_mp, eid), 64)
+    assert k_false != k_true && k_true == hash_hex(unit_input_key(unpacked, eid), 64)
+    let empty_sym = unpacked.self_sym.fn_sym.raw.clone()
+    let md_e = ShardMetadata.new()
+    let gl_e = Set.new<str>()
+    let em_e = emit_fn_unit_in_shard(move unpacked, mut md_e, mut gl_e)?
+    let asm_e = ShardAssembly {}
+    for r in em_e.rows { shard_add_row(mut asm_e, r)? }
+    let .Some(empty_decl) = shard_fn_decl(asm_e, empty_sym) else {
+        fail BodyGap { reason: "missing call-free may_park shard_fn_decl" }
+    }
+    let ir_e = shard_finish(asm_e, ShardConfig { target: triple.clone() })?
+    frame_assert_no_stale_promises(frame_find_ir_line(ir_e, "define ", empty_sym)?)
+    frame_assert_no_stale_promises(empty_decl)
+    // Positive control: same unit with may_park: false keeps effects, alias attrs, and exact bytes.
+    let ir_base = emit_fn_unit(u_base)?
+    let base_def = frame_find_ir_line(ir_base, "define ", empty_sym)?
+    assert base_def.contains("noalias") && base_def.contains("nocapture")
+    assert base_def.contains("readonly")
+    assert base_def.contains("memory(none) willreturn mustprogress")
+    assert emit_fn_unit(UnitInput { may_park: false, ..u_base })? == ir_base
+
+    // A UnitLeaf forwarding adapter calling a may_park callee (no Frame/Suspend) is rejected.
+    let b_syms = symbol_fn_syms(tsym(0xBF51), .Infallible)?
+    let f_leaf_fwd = frame_make_forwarder(8, 7)
+    assert !fn_has_stackless_ops(f_leaf_fwd)
+    let u_host = bfr_unit(m, frame_make_forwarder(0, 8), triple, .Off, .None)?
+    u_host.callees = [
+        UnitCallee {
+            def: 7, syms: c_syms, params: [BirFnParam { ty: 1, convention: .Inout }],
+            return_type: 0, fails: .None, caller_site: false, fork_role: .Ordinary,
+            may_park: true,
+        },
+        UnitCallee {
+            def: 8, syms: b_syms.clone(), params: [BirFnParam { ty: 1, convention: .Inout }],
+            return_type: 0, fails: .None, caller_site: false, fork_role: .Ordinary,
+        },
+    ]
+    u_host.leaves = [UnitLeaf { sym: b_syms.fn_sym.raw, function: f_leaf_fwd }]
+    let leaf_fwd_rejected = try {
+        let _ = emit_fn_unit(u_host)?
+        false
+    } catch {
+        BodyGap { reason } => reason.contains("unit leaf")
+        Malformed { .. } => false
+    }
+    assert leaf_fwd_rejected
+
+    // Marking a scalar-only callee may_park invalidates a cached caller's Standard/Cannot FnAbi.
+    let f_sc_callee = bfr_fn(
+        7, [BirParam { name: "x", slot: 0, ty: 1, convention: .Read }], 0,
+        [BirSlot { id: 0, name: "x", ty: 1, kind: .ParamValue }],
+        [0], [bfr_blk(0, [bfr_inst(.Const { dst: 0, value: .Unit })],
+            .Return { value: 0, origin: .None })], [.Init],
+    )
+    let f_sc_caller = bfr_fn(
+        8, [BirParam { name: "p", slot: 0, ty: 1, convention: .Inout }], 0,
+        [BirSlot { id: 0, name: "p", ty: 1, kind: .ParamInout }],
+        [1, 0], [bfr_blk(0, [
+            bfr_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 9 } }),
+            bfr_inst(.Call { dst: 1, callee: 7, args: [.ByValue { reg: 0, convention: .Read }] }),
+        ], .Return { value: 1, origin: .None })], [.Init],
+    )
+    let msc = m.clone()
+    msc.functions = [
+        BirFunctionEntry { def: 7, function: f_sc_callee },
+        BirFunctionEntry { def: 8, function: f_sc_caller.clone() },
+    ]
+    let sm = abi_memo(msc)
+    let before = callee_abi(msc, mut sm, 8, f_sc_caller)
+    assert before.alias_contract is .Standard && before.escape[0] is .Cannot
+    mark_callee_may_park(mut sm, 7)
+    assert sm.fn_abis.lookup(8) is .None
+    let after = callee_abi(msc, mut sm, 8, f_sc_caller)
+    assert after.alias_contract is .FrameAliasable && after.escape[0] is .May
+}
+
+/// Exact byte-for-byte Class 1 Sync baseline for definition, `shard_fn_decl`, callee declarations,
+/// and task-packet closure thunk (`ByValStr`, `ByValThinPtr`, `ByValPlain`) on
+/// `aarch64-apple-darwin`, verified against the pre-change emitter.
+priv fn frame_assert_sync_baseline(
+    ir_work: str, decl_work: str, def_work: str,
+) fails { BodyGap } {
+    let p_def = "ptr noalias nonnull nocapture align 8 dereferenceable(8) %arg_0, "
+    p_def.push("ptr noalias nonnull readonly nocapture align 8 dereferenceable(8) %arg_1, ")
+    p_def.push("ptr noalias readonly nocapture align 1 %arg_2_ptr, i64 noundef %arg_2_len, ")
+    p_def.push("ptr noalias nonnull nocapture align 8 dereferenceable(32) %arg_3")
+    let p_decl = "ptr noalias nonnull nocapture align 8 dereferenceable(8), "
+    p_decl.push("ptr noalias nonnull readonly nocapture align 8 dereferenceable(8), ")
+    p_decl.push("ptr noalias readonly nocapture align 1, i64 noundef, ")
+    p_decl.push("ptr noalias nonnull nocapture align 8 dereferenceable(32)")
+    let want_decl = "declare hidden fastcc i8 @qfn_sync_self_work($p_decl) "
+    want_decl.push("memory(none) willreturn mustprogress #0\n")
+    let want_cal = "declare hidden fastcc i8 @qfn_sync_cal_work($p_decl) "
+    want_cal.push("memory(none) willreturn mustprogress #0")
+    let want_cl = "declare hidden fastcc i8 @qfn_sync_cl_work("
+    want_cl.push("ptr noalias nonnull readonly align 8 dereferenceable(24), ")
+    want_cl.push("ptr noalias nonnull readonly align 8 dereferenceable(8), ")
+    want_cl.push("ptr noalias nonnull readonly align 8 dereferenceable(32)) #0")
+    let want_head = "define hidden fastcc i8 @qfn_sync_self_work($p_def) inlinehint #0 {"
+    assert decl_work == want_decl
+    assert def_work == want_head
+    assert frame_find_ir_line(ir_work, "declare ", "@qfn_sync_cal_work")? == want_cal
+    assert frame_find_ir_line(ir_work, "declare ", "@qfn_sync_cl_work")? == want_cl
+
+    let want_fn = "$want_head\nentry_alloca:\n  %vcell_1 = alloca ptr, align 8\n"
+    want_fn.push("  store ptr %arg_1, ptr %vcell_1, align 8\n")
+    want_fn.push("  %areg_2 = alloca %S_10cd6f88ffaeebb62e46c1bafcb4895c, align 8\n")
+    want_fn.push("  %slen_2 = icmp ule i64 %arg_2_len, 9223372036854775807\n")
+    want_fn.push("  call void @llvm.assume(i1 %slen_2)\n  br label %bb_0\nbb_0:\n")
+    want_fn.push("  %lsl0_0 = insertvalue { ptr, i64 } poison, ptr %arg_2_ptr, 0\n")
+    want_fn.push("  %r_1 = insertvalue { ptr, i64 } %lsl0_0, i64 %arg_2_len, 1\n")
+    want_fn.push("  call void @llvm.lifetime.start.p0(i64 32, ptr %areg_2)\n")
+    want_fn.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %areg_2, ")
+    want_fn.push("ptr nonnull align 8 %arg_3, i64 32, i1 false)\n")
+    want_fn.push("  %cslp_1 = extractvalue { ptr, i64 } %r_1, 0\n")
+    want_fn.push("  %csll_1 = extractvalue { ptr, i64 } %r_1, 1\n")
+    want_fn.push("  %r_3 = call fastcc i8 @qfn_sync_cal_work(")
+    want_fn.push("ptr %arg_0, ptr %arg_1, ptr %cslp_1, i64 %csll_1, ptr %areg_2)\n")
+    want_fn.push("  call void @llvm.lifetime.end.p0(i64 32, ptr %areg_2)\n  ret i8 %r_3\n}")
+    assert frame_extract_def_block(ir_work, "@qfn_sync_self_work")? == want_fn
+
+    let tsym_s = "@qfnthunk_61bf0000000000000000000000000000"
+    let pkt = "{ { ptr, i64, i64 }, ptr, [32 x i8] }"
+    let want_th = "define linkonce_odr hidden fastcc i8 $tsym_s(ptr %env) #0 {\nentry:\n"
+    want_th.push("  %cp_0 = getelementptr inbounds $pkt, ptr %env, i64 0, i32 0\n")
+    want_th.push("  %cp_1 = getelementptr inbounds $pkt, ptr %env, i64 0, i32 1\n")
+    want_th.push("  %v_1 = load ptr, ptr %cp_1, align 8\n")
+    want_th.push("  %cp_2 = getelementptr inbounds $pkt, ptr %env, i64 0, i32 2\n")
+    want_th.push("  %r = tail call fastcc i8 @qfn_sync_cl_work(")
+    want_th.push("ptr nonnull readonly align 8 %cp_0, ")
+    want_th.push("ptr nonnull readonly align 8 %v_1, ptr nonnull readonly align 8 %cp_2)\n")
+    want_th.push("  ret i8 %r\n}")
+    assert frame_extract_def_block(ir_work, tsym_s)? == want_th
+}

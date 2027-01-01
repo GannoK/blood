@@ -1,0 +1,1325 @@
+/// Stackless hard-limit ABI probes P1-P3 (plus shared helpers for `spike_abi_tests.blood`).
+/// Runs real LLVM IR emission + `clang -O3` compile/link/execute and `dev_arm64` Mach-O
+/// execution on macOS arm64 (with explicit OS/arch guards and `defer` temp-dir cleanup).
+namespace blood.emit
+
+priv fn spk_i(move op: compiler.BirOp) -> compiler.BirInst {
+    compiler.BirInst { origin: .None, op, body_start: 0, body_len: 0 }
+}
+priv fn spk_io(move op: compiler.BirOp, move own: compiler.OwnershipOp) -> compiler.BirInst {
+    compiler.BirInst { ownership: .Some(own), origin: .None, op, body_start: 0, body_len: 0 }
+}
+priv fn spk_b(
+    id: u32, move insts: Vec<compiler.BirInst>, move term: compiler.BirTerminator,
+) -> compiler.BirBlock {
+    compiler.BirBlock { id, label: "b$id", insts, term, loop_origin: .None }
+}
+priv fn spk_u(dst: u32, bits: u64) -> compiler.BirInst {
+    spk_i(.Const { dst, value: .Scalar { scalar: .U64, bits } })
+}
+priv fn spk_bin(dst: u32, op: compiler.BirBinOp, lhs: u32, rhs: u32) -> compiler.BirInst {
+    spk_i(.Binary { dst, operand_ty: 1, op, lhs, rhs })
+}
+priv fn spk_r(slot: u32) -> compiler.BirPlace {
+    compiler.BirPlace { root: slot, projections: [] }
+}
+priv fn spk_ldp(dst: u32, p: compiler.BirPlace) -> compiler.BirInst {
+    spk_io(.LoadPlace { dst, place: p.clone() }, .Copy { dst, access: .Root { at: p.clone() } })
+}
+priv fn spk_rdp(dst: u32, p: compiler.BirPlace) -> compiler.BirInst {
+    spk_io(
+        .LoadPlace { dst, place: p.clone() },
+        .Read { dst, access: .Root { at: p.clone() }, loan: 0 },
+    )
+}
+priv fn spk_ld(dst: u32, slot: u32) -> compiler.BirInst { spk_ldp(dst, spk_r(slot)) }
+priv fn spk_rd(dst: u32, slot: u32) -> compiler.BirInst { spk_rdp(dst, spk_r(slot)) }
+priv fn spk_st(slot: u32, src: u32) -> compiler.BirInst {
+    spk_i(.StorePlace { place: spk_r(slot), src })
+}
+priv fn spk_fl(dst: u32, addr: u32, take: bool) -> compiler.BirInst {
+    spk_i(.Frame { step: .Load { dst, addr, take } })
+}
+priv fn spk_fs(addr: u32, val: u32, consume: bool) -> compiler.BirInst {
+    spk_i(.Frame { step: .Store { addr, val, consume } })
+}
+priv fn spk_pm(slot: u32, ty: u32, conv: compiler.ParamConvention) -> compiler.BirParam {
+    compiler.BirParam { name: "p$slot", slot, ty, convention: conv }
+}
+priv fn spk_sl(id: u32, ty: u32, kind: compiler.BirSlotKind) -> compiler.BirSlot {
+    compiler.BirSlot { id, name: "s$id", ty, kind }
+}
+priv fn spk_df(slot: u32, sty: u32, idx: u64, fty: u32) -> compiler.BirPlace {
+    compiler.BirPlace {
+        root: slot,
+        projections: [
+            .Deref { elem_ty: sty, mutable: true },
+            .Field { field_idx: idx, field_ty: fty },
+        ],
+    }
+}
+priv fn spk_fill(p: compiler.BirPlace, src: u32, use_: compiler.BirValueUse) -> compiler.BirInst {
+    spk_io(
+        .StorePlace { place: p.clone(), src },
+        .Fill { access: .Root { at: p.clone() }, src: use_ },
+    )
+}
+priv fn spk_own(f: compiler.BirFunction, entry: Vec<compiler.SlotState>) -> compiler.FnOwnership {
+    let rc = compiler.RcFlags { borrowed: false, needs_zero: false }
+    let e = compiler.InstOwnership {
+        dead_uses: [], single_use_dead: [], unused_def: .None, changes: [],
+    }
+    let blocks: Vec<compiler.BlockOwnership> = [
+        compiler.BlockOwnership {
+            dead_on_entry: [], entry: entry.clone(), insts: Vec.filled(b.insts.len(), e.clone()),
+        } for b in f.blocks
+    ]
+    compiler.FnOwnership {
+        regs: Vec.filled(f.reg_types.len(), rc),
+        slots: Vec.filled(f.slots.len(), rc),
+        blocks,
+    }
+}
+priv fn spk_fn(
+    def: u32, move params: Vec<compiler.BirParam>, ret: u32,
+    move slots: Vec<compiler.BirSlot>, move reg_types: Vec<u32>,
+    move blocks: Vec<compiler.BirBlock>, entry: Vec<compiler.SlotState>,
+) -> compiler.BirFunction {
+    let f = compiler.BirFunction {
+        def, always_inline: false, budget: .None, overflow: .None,
+        params, return_type: ret, slots, reg_types, blocks,
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+    f.counted = .Some(spk_own(f, entry))
+    f
+}
+priv fn spk_syms(id: str) -> compiler.UnitFnSyms fails { compiler.BodyGap } {
+    compiler.UnitFnSyms {
+        fn_sym: compiler.unit_sym("@qfn_$id")?, unit_name: "fn_$id",
+        closure_thunk_sym: compiler.unit_sym("@qfnthunk_$id")?,
+        closure_dispose_sym: compiler.unit_sym("@__blood_fn_dispose_$id")?,
+        cbenc_sym: compiler.unit_sym("@__blood_cbenc_$id")?,
+        blame_sym: compiler.unit_sym("@.fn_$id")?, fail_exit_sym: .None,
+    }
+}
+priv fn spk_step_syms(base: compiler.UnitFnSyms, id: str)
+    -> compiler.UnitFnSyms fails { compiler.BodyGap }
+{
+    let s = spk_syms("${id}_step")?
+    compiler.UnitFnSyms { blame_sym: base.blame_sym.clone(), ..s }
+}
+priv fn spk_cal(
+    def: u32, syms: compiler.UnitFnSyms, params: Vec<compiler.BirFnParam>, ret: u32,
+) -> compiler.UnitCallee {
+    compiler.UnitCallee {
+        def, syms: syms.clone(), params: params.clone(), return_type: ret,
+        fails: .None, caller_site: false, fork_role: .Ordinary,
+        body_nocapture: false, memory: .Impure, willreturn: false,
+    }
+}
+priv fn spk_unit(
+    m: compiler.BirModule, f: compiler.BirFunction, self_sym: compiler.UnitFnSyms,
+    target: str, mode: compiler.RtMode, move callees: Vec<compiler.UnitCallee>,
+    move runtime: Vec<compiler.BirName>,
+) -> compiler.UnitInput fails { compiler.BodyGap } {
+    let layouts = compiler.compute_nominal_layouts(compiler.layout_env_from_module(m))
+    let structs: Vec<compiler.UnitStructDef> = [
+        compiler.UnitStructDef {
+            def: s.def, hash: layouts.get(s.def) ?? compiler.tlay(s.def.to_u64()),
+            fields: s.fields.clone(), field_ranges: s.field_ranges.clone(),
+            repr: s.repr, align: s.align, linear: s.linear,
+            interior_mut: s.interior_mut, copy: s.copy,
+        } for s in m.structs
+    ]
+    let enums: Vec<compiler.UnitEnumDef> = [
+        compiler.UnitEnumDef {
+            def: e.def, hash: .Some(layouts.get(e.def) ?? compiler.tlay(e.def.to_u64())),
+            group: e.group.clone(), variants: e.variants.clone(),
+            repr: e.repr, align: e.align, linear: e.linear, copy: e.copy,
+        } for e in m.enums
+    ]
+    let tbl = if target.starts_with("wasm32") {
+        compiler.runtime_decls_for(mode, .B32)
+    } else {
+        let lt = compiler.target_from_triple(target)
+            ?? fail compiler.BodyGap { reason: "unknown target $target" }
+        compiler.runtime_decls_for_target(mode, lt)
+    }
+    let needed = compiler.needed_unit_rt_syms(f, .Off, false, m.types, enums)
+    let rt_decls = compiler.select_unit_rt_decls(tbl, needed)?
+    compiler.UnitInput {
+        target: target.clone(), self_sym: self_sym.clone(), function: f.clone(),
+        steps: .Off, located: false, decl_attrs: "",
+        unchecked_bounds: false, recoverable_handles: false,
+        types: m.types.clone(), structs, enums, callees, runtime,
+        services: [], consts: [], rt_decls, leaves: [], rt_mode: mode,
+    }
+}
+priv fn spk_shard(
+    move units: Vec<compiler.UnitInput>, target: str,
+) -> str fails { std.Malformed, compiler.BodyGap } {
+    let md = compiler.ShardMetadata.new()
+    let glue: Set<str> = Set.new()
+    let asm = compiler.ShardAssembly {}
+    for u in move units {
+        compiler.verify_unit_input(u)?
+        let em = compiler.emit_fn_unit_in_shard(move u, mut md, mut glue)?
+        for r in em.rows { compiler.shard_add_row(mut asm, r)? }
+    }
+    compiler.shard_finish(asm, compiler.ShardConfig { target: target.clone() })?
+}
+priv fn spk_cmd(prog: str, args: Vec<str>, what: str) -> str
+    needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero }
+{
+    let cmd = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) {
+        std.os.print("spike [$what] failed:\n${out.stdout}\n${out.stderr}\n")?
+        fail std.sys.Nonzero { output: out }
+    }
+    out.stdout
+}
+priv fn spk_triple() -> str { compiler.ir_judge_host_target() }
+priv fn spk_is_posix() -> bool { std.os.target() is .Linux | .MacOs }
+priv fn spk_is_macos_arm64() -> bool {
+    std.os.target() is .MacOs && std.os.host_arch_raw() is .Some(.Aarch64)
+}
+priv fn probe_is_linux_x64() -> bool {
+    std.os.target() is .Linux && std.os.host_arch_raw() is .Some(.X86_64)
+}
+priv fn probe_env_required(name: str) -> bool {
+    provide { std.sys.SystemEnv } { std.sys.Env.var(name) } is .Some("1")
+}
+priv fn probe_temp_root() -> str {
+    let raw = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
+    if raw.len() > 0 { raw } else { "/tmp" }
+}
+priv fn spk_clang_has_target(cc: str, name: str) -> bool
+    needs { std.os.Libc } fails { std.sys.IoError }
+{
+    let cmd = std.sys.command(cc)
+    std.sys.arg(mut cmd, "--print-targets")
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) { return false }
+    out.stdout.contains("\n    $name ") || out.stdout.contains("\n  $name ")
+}
+priv fn spk_clang_asm(cc: str, triple: str, tag: str, ir: str) -> str
+    needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero }
+{
+    let dir = std.os.temp_dir(probe_temp_root(), "blood-spk-$tag")?
+    defer { std.os.remove_all(dir) ?? () }
+    compiler.shard_test_write("$dir/u.ll", ir)?
+    spk_cmd(cc, [
+        "--target=$triple", "-x", "ir", "-Wno-override-module",
+        "-O3", "-S", "$dir/u.ll", "-o", "-",
+    ], tag)?
+}
+priv fn spk_run_ir(
+    cc: str, tag: str, ir: str, shim: str, drv: str, extra: str = "",
+) -> str needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    let dir = std.os.temp_dir(probe_temp_root(), "blood-spk-$tag")?
+    defer { std.os.remove_all(dir) ?? () }
+    compiler.shard_test_write("$dir/u.ll", ir)?
+    compiler.shard_test_write("$dir/s.ll", shim)?
+    compiler.shard_test_write("$dir/d.c", drv)?
+    let args: Vec<str> = ["-O3", "-Wno-override-module", "$dir/u.ll", "$dir/s.ll"]
+    if extra != "" {
+        compiler.shard_test_write("$dir/e.ll", extra)?
+        args.push("$dir/e.ll")
+    }
+    args.push("$dir/d.c")
+    args.push("-o")
+    args.push("$dir/run")
+    let _ = spk_cmd(cc, args, "$tag-link")?
+    spk_cmd("$dir/run", [], "$tag-run")?
+}
+priv fn spk_run_objs(
+    cc: str, tag: str, objs: Vec<Vec<u8>>, shim: str, drv: str, extra: str = "",
+) -> str needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    let extras: Vec<str> = if extra != "" { [extra.clone()] } else { [] }
+    probe_run_objs_extras(cc, tag, objs, shim, drv, extras, [])?
+}
+priv fn spk_fn_ir(ir: str, sym: str) -> str {
+    let (lo, hi) = probe_find_ir_header(ir, "define ", sym)
+    let end = (try ir.find_from("\n}\n", hi)).ok()
+        ?? ((try ir.find_from("\n}", hi)).ok() ?? ir.len())
+    ir[lo..end].clone()
+}
+
+test "spk P1: FrameStruct AddrAsMut self-ref, 24B str, [u8] slice, align(32/64), no struct drop" {
+    let m = compiler.empty_module()
+    m.refs = [
+        compiler.tcallee(0x5010), compiler.tcallee(0x5011), compiler.tcallee(0x5012),
+        compiler.tcallee(0x5013), compiler.tcallee(0x5014),
+        compiler.tlayout(0x5020), compiler.tlayout(0x5021),
+    ]
+    // 0=Unit 1=u64 2=u8 3=str 4=[u8] 5=view u64 6=[u64;4] 7=Lin 8=Frame 9=mut Frame 10=(u64;3)
+    m.types = [
+        .Unit, compiler.ty_scalar(.U64), compiler.ty_scalar(.U8), .Str,
+        .Slice { elem: 2 }, .View { elem: 1 }, .Array { elem: 1, len: 4 },
+        .Struct { def: 5 }, .Struct { def: 6 }, .Mut { elem: 8 }, .Tuple { items: [1, 1, 1] },
+    ]
+    m.structs = [
+        compiler.BirStructDef {
+            def: 5, fields: compiler.fields([("id", 1)]), field_ranges: [.None], linear: true,
+        },
+        compiler.BirStructDef {
+            def: 6,
+            fields: [
+                compiler.BirField { name: "hdr", ty: 6 }, compiler.BirField { name: "s", ty: 3 },
+                compiler.BirField { name: "sl", ty: 4 }, compiler.BirField { name: "v", ty: 5 },
+                compiler.BirField { name: "x", ty: 1 },
+                compiler.BirField { name: "simd", ty: 6, align: 32 },
+                compiler.BirField { name: "lin", ty: 7 },
+                compiler.BirField { name: "a64", ty: 6, align: 64 },
+            ],
+            field_ranges: Vec.filled(8, .None),
+            repr: .C { nopad: false }, align: 64, linear: false, interior_mut: true,
+        },
+    ]
+    m.struct_order = [5, 6]
+    let memo = compiler.abi_memo(m)
+    assert !compiler.view_is_pair(m, 8) && !compiler.owns_buf(m, 9, mut memo)
+    let fl = compiler.type_layout(m, mut memo, 8) ?? return assert false
+    assert fl.align == 64 && fl.size == 256
+    let plan = compiler.plan_layout(
+        m, mut memo, [6, 3, 4, 5, 1, 6, 7, 6], [0, 0, 0, 0, 0, 32, 0, 64], 64,
+    ) ?? return assert false
+    assert plan.offsets[1] == 32 && plan.offsets[2] == 56 && plan.offsets[4] == 80
+    assert plan.offsets[5] == 96 && plan.offsets[6] == 128 && plan.offsets[7] == 192
+
+    let ps1 = spk_df(2, 8, 1, 3); let psl1 = spk_df(2, 8, 2, 4)
+    let pv1 = spk_df(2, 8, 3, 5); let px1 = spk_df(2, 8, 4, 1)
+    let psimd1 = spk_df(2, 8, 5, 6); let plin1 = spk_df(2, 8, 6, 7); let pa64 = spk_df(2, 8, 7, 6)
+    let f1 = spk_fn(
+        0, [spk_pm(0, 1, .Read), spk_pm(1, 1, .Read)], 1,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .ParamValue), spk_sl(2, 9, .Local)],
+        [1, 1, 9, 1, 5, 3, 3, 1, 4, 1, 7, 1, 1, 1],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_ld(1, 1),
+            spk_i(.Frame { step: .AddrAsMut { dst: 2, addr: 0 } }), spk_st(2, 2),
+            spk_u(3, 1), spk_i(.StorePlace { place: px1.clone(), src: 3 }),
+            spk_i(.LendPlace { dst: 4, place: px1 }),
+            spk_i(.StorePlace { place: pv1, src: 4 }),
+            spk_i(.StrConst { dst: 5, value: "hello world" }),
+            spk_fill(ps1, 5, .Inspect { reg: 5 }),
+            spk_i(.StrConst { dst: 6, value: "!" }),
+            spk_i(.StrPush { place: ps1, src: 6 }),
+            spk_u(7, 4),
+            spk_i(.RtSliceFromParts { dst: 8, elem_ty: 2, place: spk_r(2), data: 1, len: 7 }),
+            spk_i(.StorePlace { place: psl1, src: 8 }),
+            spk_u(9, 77), spk_i(.MakeStruct { dst: 10, struct_hash: 5, fields: [9] }),
+            spk_i(.StorePlace { place: plin1, src: 10 }),
+            spk_i(.AtomicAddr { dst: 11, place: psimd1 }),
+            spk_i(.AtomicAddr { dst: 12, place: pa64 }),
+            spk_u(13, 0), spk_i(.RtStoreU64 { base: 0, off: 13, val: 12 }),
+        ], .Return { value: 11, origin: .None })],
+        [.Init, .Init, .Uninit],
+    )
+    let o1 = spk_own(f1, [.Init, .Init, .Uninit])
+    o1.regs[5].borrowed = true; o1.regs[6].borrowed = true; f1.counted = .Some(o1)
+
+    let ps = spk_df(1, 8, 1, 3); let psl = spk_df(1, 8, 2, 4)
+    let pv = spk_df(1, 8, 3, 5); let px = spk_df(1, 8, 4, 1)
+    let pdv = compiler.BirPlace { root: 2, projections: [.Deref { elem_ty: 1, mutable: false }] }
+    let plid = compiler.BirPlace {
+        root: 1,
+        projections: [
+            .Deref { elem_ty: 8, mutable: true },
+            .Field { field_idx: 6, field_ty: 7 }, .Field { field_idx: 0, field_ty: 1 },
+        ],
+    }
+    let psl_i = compiler.BirPlace {
+        root: 1,
+        projections: [
+            .Deref { elem_ty: 8, mutable: true },
+            .Field { field_idx: 2, field_ty: 4 },
+            .Index { index: 25, elem_ty: 2, bounds: .Proved },
+        ],
+    }
+    let f2 = spk_fn(
+        1, [spk_pm(0, 1, .Read)], 1,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 9, .Local), spk_sl(2, 5, .Local)],
+        [
+            1, 9, 5, 1, 1, 1, 3, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 2, 1, 1, 1, 1, 1, 1, 1,
+        ],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_i(.Frame { step: .AddrAsMut { dst: 1, addr: 0 } }), spk_st(1, 1),
+            // Read *(*ps).v BEFORE writing (*ps).x = 2 to catch any noalias GVN miscompile.
+            spk_ldp(2, pv), spk_st(2, 2),
+            spk_ldp(3, pdv),
+            spk_u(4, 2), spk_i(.StorePlace { place: px, src: 4 }),
+            spk_ldp(5, pdv),
+            spk_rdp(6, ps), spk_i(.StrLen { dst: 7, src: 6 }),
+            spk_u(8, 11), spk_i(.StrByte { dst: 9, src: 6, index: 8, bounds: .Proved }),
+            spk_i(.Cast { dst: 10, src_ty: 2, dst_ty: 1, kind: .IntExtendUnsigned, src: 9 }),
+            spk_ldp(11, plid),
+            spk_u(12, 10), spk_bin(13, .IntMulWrap, 5, 12), spk_bin(14, .IntAddWrap, 3, 13),
+            spk_u(15, 100), spk_bin(16, .IntMulWrap, 7, 15), spk_bin(17, .IntAddWrap, 14, 16),
+            spk_u(18, 10000), spk_bin(19, .IntMulWrap, 10, 18), spk_bin(20, .IntAddWrap, 17, 19),
+            spk_u(21, 10000000), spk_bin(22, .IntMulWrap, 11, 21), spk_bin(23, .IntAddWrap, 20, 22),
+            // Read back stored [u8] slice field: len (4) and byte [2] (0x35 = 53).
+            spk_i(.SliceLen { dst: 24, place: psl }),
+            spk_u(25, 2), spk_ldp(26, psl_i),
+            spk_i(.Cast { dst: 27, src_ty: 2, dst_ty: 1, kind: .IntExtendUnsigned, src: 26 }),
+            spk_u(28, 1000000000), spk_bin(29, .IntMulWrap, 24, 28),
+            spk_bin(30, .IntAddWrap, 23, 29),
+            spk_u(31, 10000000000), spk_bin(32, .IntMulWrap, 27, 31),
+            spk_bin(33, .IntAddWrap, 30, 32),
+        ], .Return { value: 33, origin: .None })],
+        [.Init, .Uninit, .Uninit],
+    )
+    let o2 = spk_own(f2, [.Init, .Uninit, .Uninit]); o2.regs[6].borrowed = true
+    f2.counted = .Some(o2)
+
+    let up = compiler.BirFnParam { ty: 1, convention: .Read }
+    let rtc: Vec<compiler.UnitCallee> = [
+        spk_cal(2, spk_syms("rt_sp")?, [up, up, up, up], 3),
+        spk_cal(3, spk_syms("rt_sf")?, [up, up], 0),
+        spk_cal(4, spk_syms("rt_sc")?, [up, up, up], 10),
+    ]
+    let rtn: Vec<compiler.BirName> = [
+        compiler.BirName { def: 2, name: "std.rt.str_push_slow_place" },
+        compiler.BirName { def: 3, name: "std.rt.str_free_val" },
+        compiler.BirName { def: 4, name: "std.rt.str_clone_val" },
+    ]
+    let tr = spk_triple()
+    let u1 = spk_unit(m, f1, spk_syms("p1_s1")?, tr, .Program, rtc.clone(), rtn.clone())?
+    let u2 = spk_unit(m, f2, spk_syms("p1_s2")?, tr, .Program, rtc, rtn)?
+    let ir = spk_shard([u1.clone(), u2], tr)?
+    assert !ir.contains("__blood_drop_")
+    let s1_ir = spk_fn_ir(ir, "qfn_p1_s1")
+    let s2_ir = spk_fn_ir(ir, "qfn_p1_s2")
+    assert !s1_ir.contains("noalias") && !s1_ir.contains("@qfn_rt_sf")
+    assert !s2_ir.contains("noalias") && !s2_ir.contains("@qfn_rt_sf")
+    assert !ir.contains("separate_storage")
+
+    let dg = compiler.NativeProgram { owner: "p1g" }
+    let seen: Set<str> = Set.new()
+    let m1 = compiler.unit_input_module(u1, u1.function)
+    let _ = compiler.dev_type_glue(
+        u1, m1, mut dg.glue, mut dg.inline_strings, mut dg.thunks,
+        mut dg.disposers, mut dg.packets, mut seen,
+    )?
+    assert !dg.glue.contains(8) && !dg.glue.contains(9)
+    if !spk_is_posix() {
+        assert !probe_env_required("BLOOD_TEST_REQUIRE_POSIX_EXEC")
+        assert !probe_env_required("BLOOD_TEST_REQUIRE_DEV_ARM64")
+        return
+    }
+
+    let shim = """
+    @.fn_p1_s1 = constant [6 x i8] zeroinitializer
+    declare fastcc i64 @qfn_p1_s1(i64, i64)
+    declare fastcc i64 @qfn_p1_s2(i64)
+    declare void @c_sp(ptr, i64, i64, i64)
+    declare void @c_sf(i64, i64)
+    declare void @c_trap()
+    define fastcc { ptr, i64, i64 } @qfn_rt_sp(i64 %p, i64 %q, i64 %n, i64 %s) {
+      %o = alloca { ptr, i64, i64 }, align 8
+      call void @c_sp(ptr %o, i64 %p, i64 %q, i64 %n)
+      %v = load { ptr, i64, i64 }, ptr %o, align 8
+      ret { ptr, i64, i64 } %v
+    }
+    define fastcc i8 @qfn_rt_sf(i64 %d, i64 %c) {
+      call void @c_sf(i64 %d, i64 %c)
+      ret i8 0
+    }
+    define void @__blood_trap_bounds_check(ptr %s) cold noreturn { call void @c_trap() unreachable }
+    define i64 @call_s1(i64 %fp, i64 %sl) {
+      %r = call fastcc i64 @qfn_p1_s1(i64 %fp, i64 %sl)
+      ret i64 %r
+    }
+    define i64 @call_s2(i64 %fp) { %r = call fastcc i64 @qfn_p1_s2(i64 %fp) ret i64 %r }
+    """
+    let drv = spk_c_head()
+    drv.push("""
+    static int g_sf = 0;
+    void c_sf(uint64_t d, uint64_t c) {
+        (void)d;
+        (void)c;
+        g_sf++;
+        abort();
+    }
+    void c_trap(void) { abort(); }
+    void blood_dev_trap_bounds_check(void *s) { (void)s; abort(); }
+    void blood_dev_trap_arena_out_of_memory(void *s) { (void)s; abort(); }
+    static void parts(const uint8_t *h, const uint8_t **p, uint64_t *len) {
+        uint64_t c; memcpy(&c, h + 16, 8);
+        if ((int64_t)c < 0 && (c >> 56) >= 0x80 && (c >> 56) < 0x98) {
+            *p = h; *len = (c >> 56) & 0x3f;
+        } else { memcpy(p, h, 8); memcpy(len, h + 8, 8); }
+    }
+    void c_sp(uint8_t *out, uint64_t pl, uint64_t q, uint64_t n) {
+        const uint8_t *p = 0; uint64_t len = 0; parts((const uint8_t *)(uintptr_t)pl, &p, &len);
+        uint8_t t[24] = {0}; assert(len + n <= 23);
+        memcpy(t, p, len); memcpy(t + len, (const void *)(uintptr_t)q, n);
+        t[23] = (uint8_t)(0x80u | (len + n)); memcpy(out, t, 24);
+    }
+    void blood_dev_str_push_bytes(uint8_t *o, uint8_t *pl, const uint8_t *q, uint64_t n, uint64_t s)
+    { (void)s; c_sp(o, (uint64_t)(uintptr_t)pl, (uint64_t)(uintptr_t)q, n); }
+    extern uint64_t call_s1(uint64_t, uint64_t); extern uint64_t call_s2(uint64_t);
+    int main(void) {
+        void *raw = NULL;
+        int pm_rc = posix_memalign(&raw, 64, 256);
+        assert(pm_rc == 0 && raw != NULL);
+        memset(raw, 0xCC, 256);
+        uint8_t sldata[4] = { 0x10, 0x20, 0x35, 0x40 };
+        uint64_t fp = (uint64_t)(uintptr_t)raw;
+        uint64_t sa = call_s1(fp, (uint64_t)(uintptr_t)sldata);
+        assert((sa & 31u) == 0 && sa == fp + 96);
+        uint64_t a64 = 0; memcpy(&a64, raw, 8);
+        assert((a64 & 63u) == 0 && a64 == fp + 192);
+        uint64_t got = call_s2(fp); assert(got == 534770331221ULL);
+        const uint8_t *sp = 0; uint64_t sl = 0; parts((const uint8_t *)raw + 32, &sp, &sl);
+        assert(sl == 12 && memcmp(sp, "hello world!", 12) == 0 && g_sf == 0);
+        printf("P1_OK simd_off=%llu a64_off=%llu packed=%llu\\n",
+            (unsigned long long)(sa - fp), (unsigned long long)(a64 - fp),
+            (unsigned long long)got);
+        free(raw); return 0;
+    }
+    """)
+    let want = "P1_OK simd_off=96 a64_off=192 packed=534770331221"
+    provide { std.os.Libc } {
+        let cc = compiler.ir_judge_cc(); assert cc != ""
+        assert spk_run_ir(cc, "p1-llvm", ir, shim, drv)?.contains(want)
+        if spk_is_macos_arm64() {
+            let ma = m.clone()
+            ma.functions.push(compiler.BirFunctionEntry { def: 0, function: f1 })
+            ma.functions.push(compiler.BirFunctionEntry { def: 1, function: f2 })
+            let syms: Vec<compiler.AsmSymbol> = [
+                compiler.AsmSymbol { def: 0, symbol: "qfn_p1_s1" },
+                compiler.AsmSymbol { def: 1, symbol: "qfn_p1_s2" },
+            ]
+            let a1 = compiler.NativeProgram { owner: "p1a" }; a1.glue.insert(3, "str")
+            let a2 = a1.clone()
+            let i1 = compiler.lower_dev_arm64(ma, 0, syms, move a1)?
+            let i2 = compiler.lower_dev_arm64(ma, 1, syms, move a2)?
+            let objs: Vec<Vec<u8>> = [
+                compiler.macho64_object_bytes(i1)?,
+                compiler.macho64_object_bytes(i2)?,
+            ]
+            assert spk_run_objs(cc, "p1-arm64", objs, shim, drv)?.contains(want)
+        } else {
+            assert !probe_env_required("BLOOD_TEST_REQUIRE_DEV_ARM64")
+        }
+    }
+}
+
+test "spk P2: Frame.Load/Store consume, view/mut/fat, Vec<u8> take, linear, ZST, coerced, align32" {
+    let m = compiler.empty_module()
+    // refs: 0=st 1=ld 2=bfree 3=bcopy 4=VecU8 5=Lin 6=Box64 7=Empty 8=A32 9=OptU64 10=cf
+    m.refs = [
+        compiler.tcallee(0x5030), compiler.tcallee(0x5031),
+        compiler.tcallee(0x5032), compiler.tcallee(0x5033),
+        compiler.tlayout(0x5040), compiler.tlayout(0x5041), compiler.tlayout(0x5042),
+        compiler.tlayout(0x5043), compiler.tlayout(0x5044), compiler.tlayout(0x5045),
+        compiler.tcallee(0x5034),
+    ]
+    // 0=Unit 1=u64 2=u8 3=buf<u8> 4=VecU8 5=Lin 6=view u64 7=mut u64 8=Box64 9=mut Box64
+    // 10=(u64;3) 11=Empty 12=[u64;4] 13=A32 14=OptU64 15=str 16=view str
+    m.types = [
+        .Unit, compiler.ty_scalar(.U64), compiler.ty_scalar(.U8), .Buf { elem: 2 },
+        .Struct { def: 4 }, .Struct { def: 5 }, .View { elem: 1 }, .Mut { elem: 1 },
+        .Struct { def: 6 }, .Mut { elem: 8 }, .Tuple { items: [1, 1, 1] },
+        .Struct { def: 7 }, .Array { elem: 1, len: 4 }, .Struct { def: 8 },
+        .Enum { def: 9 }, .Str, .View { elem: 15 },
+    ]
+    m.structs = [
+        compiler.BirStructDef {
+            def: 4, fields: compiler.fields([("items", 3)]), field_ranges: [.None],
+        },
+        compiler.BirStructDef {
+            def: 5, fields: compiler.fields([("id", 1)]), field_ranges: [.None], linear: true,
+        },
+        compiler.BirStructDef {
+            def: 6, fields: compiler.fields([("x", 1), ("s", 15)]), field_ranges: [.None, .None],
+            repr: .C { nopad: false }, interior_mut: true,
+        },
+        compiler.BirStructDef { def: 7, fields: [], field_ranges: [], copy: true },
+        compiler.BirStructDef {
+            def: 8, fields: compiler.fields([("w", 12)]), field_ranges: [.None],
+            repr: .C { nopad: false }, align: 32, copy: true,
+        },
+    ]
+    m.enums = [compiler.BirEnumDef {
+        def: 9, group: [],
+        variants: [
+            compiler.BirVariantDef { name: "None", fields: [], field_ranges: [] },
+            compiler.BirVariantDef {
+                name: "Some", fields: compiler.fields([("v", 1)]), field_ranges: [.None],
+            },
+        ],
+    }]
+    m.struct_order = [4, 5, 6, 7, 8]; m.enum_order = [9]
+    let memo = compiler.abi_memo(m)
+    assert compiler.return_abi(m, mut memo, 14) is .Coerced
+    assert (compiler.type_layout(m, mut memo, 11) ?? return assert false).size == 0
+    assert (compiler.type_layout(m, mut memo, 13) ?? return assert false).align == 32
+
+    // Frame layout (128 B, 32-aligned): +0 v, +8 mv, +16 VecU8(24), +40 Lin(8),
+    // +48 OptU64(16), +64 A32(32), +96 view str(16), +112 Empty(0)/Unit(0).
+    let pbx = spk_df(3, 8, 0, 1); let pbs = spk_df(3, 8, 1, 15)
+    let fs = spk_fn(
+        0, [spk_pm(0, 1, .Read), spk_pm(1, 1, .Read), spk_pm(2, 1, .Read)], 0,
+        [
+            spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .ParamValue),
+            spk_sl(2, 1, .ParamValue), spk_sl(3, 9, .Local),
+        ],
+        [
+            1, 1, 1, 9, 6, 7, 1, 1, 1, 1, 3, 4, 1, 1, 1, 5, 1, 1,
+            1, 14, 1, 1, 1, 12, 13, 1, 1, 15, 16, 1, 1, 11, 0,
+        ],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_ld(1, 1), spk_ld(2, 2),
+            spk_i(.Frame { step: .AddrAsMut { dst: 3, addr: 1 } }), spk_st(3, 3),
+            spk_i(.LendPlace { dst: 4, place: pbx }),
+            spk_fs(0, 4, false),
+            // LendPlace only targets View; reload stored &box.x as thin Mut<u64> to store at +8.
+            spk_fl(5, 0, false),
+            spk_u(6, 8), spk_bin(7, .IntAddWrap, 0, 6), spk_fs(7, 5, false),
+            spk_u(8, 4), spk_u(9, 16),
+            spk_i(.RtBufFromParts { dst: 10, elem_ty: 2, elem_size: 1, data: 2, len: 8, cap: 9 }),
+            spk_i(.MakeStruct { dst: 11, struct_hash: 4, fields: [10] }),
+            spk_u(12, 16), spk_bin(13, .IntAddWrap, 0, 12),
+            // Last-use owning Vec<u8> stored with consume: true -> MUST NOT free before Suspend.
+            spk_fs(13, 11, true),
+            spk_u(14, 99), spk_i(.MakeStruct { dst: 15, struct_hash: 5, fields: [14] }),
+            spk_u(16, 40), spk_bin(17, .IntAddWrap, 0, 16), spk_fs(17, 15, true),
+            spk_u(18, 5), spk_i(.MakeEnum { dst: 19, enum_hash: 9, variant_idx: 1, fields: [18] }),
+            spk_u(20, 48), spk_bin(21, .IntAddWrap, 0, 20), spk_fs(21, 19, false),
+            spk_u(22, 3), spk_i(.MakeArrayRepeat { dst: 23, elem_ty: 1, len: 4, elem: 22 }),
+            spk_i(.MakeStruct { dst: 24, struct_hash: 8, fields: [23] }),
+            spk_u(25, 64), spk_bin(26, .IntAddWrap, 0, 25), spk_fs(26, 24, false),
+            spk_i(.StrConst { dst: 27, value: "hi!" }),
+            spk_fill(pbs, 27, .Inspect { reg: 27 }),
+            spk_i(.LendPlace { dst: 28, place: pbs }),
+            spk_u(29, 96), spk_bin(30, .IntAddWrap, 0, 29), spk_fs(30, 28, false),
+            spk_i(.MakeStruct { dst: 31, struct_hash: 7, fields: [] }), spk_fs(0, 31, false),
+            spk_i(.Const { dst: 32, value: .Unit }), spk_fs(0, 32, false),
+        ], .Suspend)],
+        [.Init, .Init, .Init, .Uninit],
+    )
+    let os = spk_own(fs, [.Init, .Init, .Init, .Uninit])
+    os.blocks[0].insts[14].dead_uses = [10]; os.blocks[0].insts[14].single_use_dead = [10]
+    os.blocks[0].insts[17].dead_uses = [11]
+    os.regs[11].needs_zero = true
+    os.blocks[0].insts[22].dead_uses = [15]
+    os.regs[27].borrowed = true
+    fs.counted = .Some(os)
+
+    let pdv = compiler.BirPlace { root: 1, projections: [.Deref { elem_ty: 1, mutable: false }] }
+    let pdm = compiler.BirPlace { root: 2, projections: [.Deref { elem_ty: 1, mutable: true }] }
+    let pa32_0 = compiler.BirPlace {
+        root: 4,
+        projections: [
+            .Field { field_idx: 0, field_ty: 12 },
+            .Index { index: 32, elem_ty: 1, bounds: .Proved },
+        ],
+    }
+    let pa32_3 = compiler.BirPlace {
+        root: 4,
+        projections: [
+            .Field { field_idx: 0, field_ty: 12 },
+            .Index { index: 34, elem_ty: 1, bounds: .Proved },
+        ],
+    }
+    let fl = spk_fn(
+        1, [spk_pm(0, 1, .Read)], 1,
+        [
+            spk_sl(0, 1, .ParamValue), spk_sl(1, 6, .Local),
+            spk_sl(2, 7, .Local), spk_sl(3, 4, .Local), spk_sl(4, 13, .Local),
+        ],
+        [
+            1, 6, 1, 1, 7, 1, 1, 1, 1, 4, 1, 1, 5, 1,
+            1, 1, 14, 1, 1, 1, 13, 1, 1, 16, 1, 11, 0, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1,
+        ],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_fl(1, 0, false), spk_st(1, 1),
+            spk_u(2, 8), spk_bin(3, .IntAddWrap, 0, 2), spk_fl(4, 3, false), spk_st(2, 4),
+            spk_u(5, 42), spk_i(.StorePlace { place: pdm, src: 5 }),
+            spk_ldp(6, pdv),
+            spk_u(7, 16), spk_bin(8, .IntAddWrap, 0, 7), spk_fl(9, 8, true),
+            spk_fill(spk_r(3), 9, .Consume { reg: 9 }),
+            spk_io(
+                .DropSlot { slot: 3 },
+                .Drop { access: .Root { at: spk_r(3) }, flag: .None, reuse: .None },
+            ),
+            spk_u(10, 40), spk_bin(11, .IntAddWrap, 0, 10), spk_fl(12, 11, true),
+            spk_i(.ExtractField { dst: 13, base_ty: 5, base: 12, field_idx: 0 }),
+            spk_u(14, 48), spk_bin(15, .IntAddWrap, 0, 14), spk_fl(16, 15, false),
+            spk_i(.ExtractEnumField {
+                dst: 17, enum_hash: 9, variant_idx: 1, field_idx: 0, src: 16,
+            }),
+            // Load @align(32) aggregate into r20 and observe w[0] and w[3] in the return value.
+            spk_u(18, 64), spk_bin(19, .IntAddWrap, 0, 18), spk_fl(20, 19, false), spk_st(4, 20),
+            spk_u(21, 96), spk_bin(22, .IntAddWrap, 0, 21), spk_fl(23, 22, false),
+            spk_i(.StrLen { dst: 24, src: 23 }),
+            spk_fl(25, 0, false), spk_fl(26, 0, false),
+            spk_u(27, 1000), spk_bin(28, .IntMulWrap, 6, 27),
+            spk_bin(29, .IntAddWrap, 28, 13), spk_bin(30, .IntAddWrap, 29, 17),
+            spk_bin(31, .IntAddWrap, 30, 24),
+            spk_u(32, 0), spk_ldp(33, pa32_0),
+            spk_u(34, 3), spk_ldp(35, pa32_3),
+            spk_bin(36, .IntAddWrap, 33, 35), spk_bin(37, .IntAddWrap, 31, 36),
+        ], .Return { value: 37, origin: .None })],
+        [.Init, .Uninit, .Uninit, .Uninit, .Uninit],
+    )
+    let ol = spk_own(fl, [.Init, .Uninit, .Uninit, .Uninit, .Uninit])
+    ol.blocks[0].insts[13].dead_uses = [9]; ol.blocks[0].insts[13].single_use_dead = [9]
+    ol.blocks[0].insts[13].changes = [compiler.SlotChange { slot: 3, state: .Init }]
+    ol.blocks[0].insts[14].changes = [compiler.SlotChange { slot: 3, state: .Uninit }]
+    fl.counted = .Some(ol)
+
+    // Independent consume: false check: dead borrowed Vec<u8> is NOT freed; live owned Vec<u8>
+    // is preserved across a first consume: false and freed once on a dead second consume: false.
+    let fcf = spk_fn(
+        10, [spk_pm(0, 1, .Read), spk_pm(1, 1, .Read)], 0,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .ParamValue)],
+        [1, 1, 4, 1, 1, 1, 1, 3, 4, 1, 1, 1, 1, 0],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_ld(1, 1),
+            spk_fl(2, 0, false),
+            spk_u(3, 24), spk_bin(4, .IntAddWrap, 0, 3), spk_fs(4, 2, false),
+            spk_u(5, 4), spk_u(6, 16),
+            spk_i(.RtBufFromParts { dst: 7, elem_ty: 2, elem_size: 1, data: 1, len: 5, cap: 6 }),
+            spk_i(.MakeStruct { dst: 8, struct_hash: 4, fields: [7] }),
+            spk_u(9, 48), spk_bin(10, .IntAddWrap, 0, 9), spk_fs(10, 8, false),
+            spk_u(11, 72), spk_bin(12, .IntAddWrap, 0, 11), spk_fs(12, 8, false),
+            spk_i(.Const { dst: 13, value: .Unit }),
+        ], .Return { value: 13, origin: .None })],
+        [.Init, .Init],
+    )
+    let ocf = spk_own(fcf, [.Init, .Init])
+    ocf.regs[2].borrowed = true
+    ocf.blocks[0].insts[5].dead_uses = [2]
+    ocf.blocks[0].insts[9].dead_uses = [7]; ocf.blocks[0].insts[9].single_use_dead = [7]
+    ocf.blocks[0].insts[15].dead_uses = [8]
+    fcf.counted = .Some(ocf)
+
+    let up = compiler.BirFnParam { ty: 1, convention: .Read }
+    let rtc: Vec<compiler.UnitCallee> = [
+        spk_cal(2, spk_syms("rt_bf")?, [up, up, up], 0),
+        spk_cal(3, spk_syms("rt_bc")?, [up, up, up, up, up, up], 10),
+    ]
+    let rtn: Vec<compiler.BirName> = [
+        compiler.BirName { def: 2, name: "std.rt.buf_free_sized" },
+        compiler.BirName { def: 3, name: "std.rt.buf_copy_val_aligned" },
+    ]
+    let tr = spk_triple()
+    let us = spk_unit(m, fs, spk_syms("p2_st")?, tr, .Program, rtc.clone(), rtn.clone())?
+    let ul = spk_unit(m, fl, spk_syms("p2_ld")?, tr, .Program, rtc.clone(), rtn.clone())?
+    let ucf = spk_unit(m, fcf, spk_syms("p2_cf")?, tr, .Program, rtc, rtn)?
+    let ir = spk_shard([us, ul, ucf], tr)?
+    assert !ir.contains("__blood_retain_")
+    assert !spk_fn_ir(ir, "qfn_p2_st").contains("@qfn_rt_bc")
+    assert !spk_fn_ir(ir, "qfn_p2_ld").contains("@qfn_rt_bc")
+    assert !spk_fn_ir(ir, "qfn_p2_cf").contains("@qfn_rt_bc")
+    assert ir.contains("align 32")
+    if !spk_is_posix() {
+        assert !probe_env_required("BLOOD_TEST_REQUIRE_POSIX_EXEC")
+        assert !probe_env_required("BLOOD_TEST_REQUIRE_DEV_ARM64")
+        return
+    }
+
+    let shim = """
+    declare fastcc i8 @qfn_p2_st(i64, i64, i64)
+    declare fastcc i64 @qfn_p2_ld(i64)
+    declare fastcc i8 @qfn_p2_cf(i64, i64)
+    declare void @c_bf(i64, i64, i64)
+    declare void @c_trap()
+    define fastcc i8 @qfn_rt_bf(i64 %a, i64 %c, i64 %e) {
+      call void @c_bf(i64 %a, i64 %c, i64 %e)
+      ret i8 0
+    }
+    define void @__blood_trap_bounds_check(ptr %s) cold noreturn { call void @c_trap() unreachable }
+    define void @__blood_trap_arena_out_of_memory(ptr %s) cold noreturn {
+      call void @c_trap()
+      unreachable
+    }
+    define void @call_st(i64 %f, i64 %x, i64 %d) {
+      %r = call fastcc i8 @qfn_p2_st(i64 %f, i64 %x, i64 %d)
+      ret void
+    }
+    define i64 @call_ld(i64 %f) { %r = call fastcc i64 @qfn_p2_ld(i64 %f) ret i64 %r }
+    define void @call_cf(i64 %f, i64 %d) {
+      %r = call fastcc i8 @qfn_p2_cf(i64 %f, i64 %d)
+      ret void
+    }
+    """
+    let drv = spk_c_head()
+    drv.push("""
+    static void *g_live = NULL;
+    static int g_frees = 0, g_retains = 0;
+    static size_t g_scrub_bytes = 0;
+    static const uint64_t *g_cf_check = NULL;
+    static uint64_t g_cf_want = 0;
+    void c_trap(void) { abort(); }
+    void c_bf(uint64_t a, uint64_t cap, uint64_t esz) {
+        if (!a || !cap) return;
+        assert((void *)(uintptr_t)a == g_live);
+        if (g_cf_check != NULL) {
+            // Both destination handles must already be written before releasing b_own.
+            assert(g_cf_check[6] == g_cf_want && g_cf_check[7] == 4 && g_cf_check[8] == 16);
+            assert(g_cf_check[9] == g_cf_want && g_cf_check[10] == 4 && g_cf_check[11] == 16);
+        }
+        size_t n = (size_t)(cap * esz);
+        volatile uint8_t *vp = (volatile uint8_t *)g_live;
+        for (size_t i = 0; i < n; i++) vp[i] = 0xDD;
+        assert(vp[0] == 0xDD && vp[n - 1] == 0xDD);
+        g_scrub_bytes += n;
+        free(g_live); g_live = NULL; g_frees++;
+    }
+    void __blood_drop_vec_u8(uint64_t *h) { c_bf(h[0], h[2], 1); }
+    void __blood_retain_vec_u8(uint64_t *h) { (void)h; g_retains++; abort(); }
+    void __blood_drop_buf_u8(uint64_t *h) { c_bf(h[0], h[2], 1); }
+    void __blood_retain_buf_u8(uint64_t *h) { (void)h; g_retains++; abort(); }
+    void blood_dev_trap_bounds_check(void *s) { (void)s; abort(); }
+    void blood_dev_trap_arena_out_of_memory(void *s) { (void)s; abort(); }
+    extern void call_st(uint64_t, uint64_t, uint64_t);
+    extern uint64_t call_ld(uint64_t);
+    extern void call_cf(uint64_t, uint64_t);
+    int main(void) {
+        _Alignas(32) uint64_t fr[16]; memset(fr, 0xAA, sizeof(fr));
+        _Alignas(16) uint64_t box[4] = { 7, 0, 0, 0 };
+        g_live = malloc(16); assert(g_live); memset(g_live, 0x55, 16);
+        call_st((uint64_t)(uintptr_t)fr, (uint64_t)(uintptr_t)box, (uint64_t)(uintptr_t)g_live);
+        assert(g_frees == 0 && g_retains == 0 && ((volatile uint8_t *)g_live)[0] == 0x55);
+        assert(fr[0] == (uint64_t)(uintptr_t)box && fr[1] == fr[0]);
+        assert(fr[8] == 3 && fr[9] == 3 && fr[10] == 3 && fr[11] == 3);
+        // Mutate stored A32 words so p2_ld must genuinely load and observe register 20.
+        fr[8] = 10; fr[11] = 20;
+        uint64_t got = call_ld((uint64_t)(uintptr_t)fr);
+        assert(got == 42137ULL && box[0] == 42ULL);
+        assert(fr[2] == 0 && fr[3] == 0 && fr[4] == 0);
+        assert(g_frees == 1 && g_scrub_bytes == 16 && g_retains == 0 && g_live == NULL);
+
+        // Verify consume: false on borrowed (no drop) and owned (preserved, then dropped once).
+        uint8_t *b_bor = malloc(16);
+        assert(b_bor != NULL);
+        memset(b_bor, 0x66, 16);
+        uint8_t *b_own = malloc(16);
+        assert(b_own != NULL);
+        memset(b_own, 0x77, 16);
+        uint64_t b_bor_addr = (uint64_t)(uintptr_t)b_bor;
+        uint64_t b_own_addr = (uint64_t)(uintptr_t)b_own;
+        uint64_t cf[12];
+        memset(cf, 0xCC, sizeof(cf));
+        cf[0] = b_bor_addr;
+        cf[1] = 4;
+        cf[2] = 16;
+        g_live = b_own;
+        g_cf_check = cf;
+        g_cf_want = b_own_addr;
+        call_cf((uint64_t)(uintptr_t)cf, b_own_addr);
+        g_cf_check = NULL;
+        assert(cf[3] == b_bor_addr && cf[4] == 4 && cf[5] == 16);
+        assert(cf[6] == b_own_addr && cf[7] == 4 && cf[8] == 16);
+        assert(cf[9] == b_own_addr && cf[10] == 4 && cf[11] == 16);
+        assert(g_frees == 2 && g_scrub_bytes == 32 && g_retains == 0 && g_live == NULL);
+        assert(((volatile uint8_t *)b_bor)[0] == 0x66);
+        free(b_bor);
+        printf("P2_OK got=%llu frees=%d scrub=%zu retains=%d\\n",
+            (unsigned long long)got, g_frees, g_scrub_bytes, g_retains);
+        return 0;
+    }
+    """)
+    let want = "P2_OK got=42137 frees=2 scrub=32 retains=0"
+    provide { std.os.Libc } {
+        let cc = compiler.ir_judge_cc(); assert cc != ""
+        assert spk_run_ir(cc, "p2-llvm", ir, shim, drv)?.contains(want)
+        if spk_is_macos_arm64() {
+            let ma = m.clone()
+            ma.functions.push(compiler.BirFunctionEntry { def: 0, function: fs })
+            ma.functions.push(compiler.BirFunctionEntry { def: 1, function: fl })
+            ma.functions.push(compiler.BirFunctionEntry { def: 10, function: fcf })
+            let syms: Vec<compiler.AsmSymbol> = [
+                compiler.AsmSymbol { def: 0, symbol: "qfn_p2_st" },
+                compiler.AsmSymbol { def: 1, symbol: "qfn_p2_ld" },
+                compiler.AsmSymbol { def: 10, symbol: "qfn_p2_cf" },
+            ]
+            let ps = compiler.NativeProgram { owner: "p2s" }
+            ps.glue.insert(3, "buf_u8"); ps.glue.insert(4, "vec_u8"); ps.glue.insert(15, "str")
+            let pl = ps.clone(); let pcf = ps.clone()
+            let i1 = compiler.lower_dev_arm64(ma, 0, syms, move ps)?
+            let i2 = compiler.lower_dev_arm64(ma, 1, syms, move pl)?
+            let i3 = compiler.lower_dev_arm64(ma, 10, syms, move pcf)?
+            for r in i1.relocs { assert !r.symbol.contains("retain") && !r.symbol.contains("drop") }
+            for r in i2.relocs { assert !r.symbol.contains("retain") }
+            for r in i3.relocs { assert !r.symbol.contains("retain") }
+            let objs: Vec<Vec<u8>> = [
+                compiler.macho64_object_bytes(i1)?,
+                compiler.macho64_object_bytes(i2)?,
+                compiler.macho64_object_bytes(i3)?,
+            ]
+            assert spk_run_objs(cc, "p2-arm64", objs, shim, drv)?.contains(want)
+        } else {
+            assert !probe_env_required("BLOOD_TEST_REQUIRE_DEV_ARM64")
+        }
+    }
+}
+
+test "spk P3: Suspend and Interrupt across all return shapes, real LLVM and dev_arm64 exec" {
+    let m = compiler.empty_module()
+    // 0=sr 1=ca 2=step 3=buf 4=rt_bf 5=rt_bc 6=VecU8 7=Big256 8=Empty 9=A32 10=OptU64 11=A64
+    // 12=vw 13=i6 14=zst 15=a32 16=a64 17=opt 18=fvw 19=sl 20=int
+    m.refs = [
+        compiler.tcallee(0x5050), compiler.tcallee(0x5051), compiler.tcallee(0x5052),
+        compiler.tcallee(0x5053), compiler.tcallee(0x5054), compiler.tcallee(0x5055),
+        compiler.tlayout(0x5060), compiler.tlayout(0x5061), compiler.tlayout(0x5062),
+        compiler.tlayout(0x5063), compiler.tlayout(0x5064), compiler.tlayout(0x5065),
+        compiler.tcallee(0x5056), compiler.tcallee(0x5057), compiler.tcallee(0x5058),
+        compiler.tcallee(0x5059), compiler.tcallee(0x505A), compiler.tcallee(0x505B),
+        compiler.tcallee(0x505C), compiler.tcallee(0x505D), compiler.tcallee(0x505E),
+    ]
+    // 0=Unit 1=u64 2=u8 3=buf<u8> 4=VecU8 5=[u64;29] 6=Big256 7=bool 8=view u64 9=i64
+    // 10=Empty 11=[u64;4] 12=A32 13=OptU64 14=str 15=view str 16=[u8] 17=[u64;8] 18=A64
+    m.types = [
+        .Unit, compiler.ty_scalar(.U64), compiler.ty_scalar(.U8), .Buf { elem: 2 },
+        .Struct { def: 6 }, .Array { elem: 1, len: 29 }, .Struct { def: 7 },
+        .Bool, .View { elem: 1 }, compiler.ty_scalar(.I64),
+        .Struct { def: 8 }, .Array { elem: 1, len: 4 }, .Struct { def: 9 },
+        .Enum { def: 10 }, .Str, .View { elem: 14 },
+        .Slice { elem: 2 }, .Array { elem: 1, len: 8 }, .Struct { def: 11 },
+    ]
+    m.structs = [
+        compiler.BirStructDef {
+            def: 6, fields: compiler.fields([("items", 3)]), field_ranges: [.None],
+        },
+        compiler.BirStructDef {
+            def: 7, fields: compiler.fields([("v", 4), ("pad", 5)]),
+            field_ranges: [.None, .None], repr: .C { nopad: false },
+        },
+        compiler.BirStructDef { def: 8, fields: [], field_ranges: [], copy: true },
+        compiler.BirStructDef {
+            def: 9, fields: compiler.fields([("w", 11)]), field_ranges: [.None],
+            repr: .C { nopad: false }, align: 32, copy: true,
+        },
+        compiler.BirStructDef {
+            def: 11, fields: compiler.fields([("w", 17)]), field_ranges: [.None],
+            repr: .C { nopad: false }, align: 64, copy: true,
+        },
+    ]
+    m.enums = [compiler.BirEnumDef {
+        def: 10, group: [],
+        variants: [
+            compiler.BirVariantDef { name: "None", fields: [], field_ranges: [] },
+            compiler.BirVariantDef {
+                name: "Some", fields: compiler.fields([("v", 1)]), field_ranges: [.None],
+            },
+        ],
+    }]
+    m.struct_order = [6, 7, 8, 9, 11]; m.enum_order = [10]
+    let memo = compiler.abi_memo(m)
+    assert (compiler.type_layout(m, mut memo, 6) ?? return assert false).size == 256
+    let a64l = compiler.type_layout(m, mut memo, 18) ?? return assert false
+    assert a64l.size == 64 && a64l.align == 64
+    assert compiler.return_abi(m, mut memo, 13) is .Coerced
+
+    let f_sr = spk_fn(
+        0, [spk_pm(0, 1, .Read), spk_pm(1, 1, .Read), spk_pm(2, 7, .Read)], 6,
+        [
+            spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .ParamValue),
+            spk_sl(2, 7, .ParamValue), spk_sl(3, 4, .Local),
+        ],
+        [1, 1, 7, 1, 1, 3, 4, 4, 1, 5, 6, 4],
+        [
+            spk_b(0, [
+                spk_ld(0, 0), spk_ld(1, 1), spk_ld(2, 2), spk_u(3, 4), spk_u(4, 16),
+                spk_i(.RtBufFromParts {
+                    dst: 5, elem_ty: 2, elem_size: 1, data: 1, len: 3, cap: 4,
+                }),
+                spk_i(.MakeStruct { dst: 6, struct_hash: 6, fields: [5] }),
+                spk_fill(spk_r(3), 6, .Consume { reg: 6 }),
+            ], .Branch { cond: 2, then_bb: 1, else_bb: 2, weights: .None }),
+            // Slot 3 remains SlotState.Init; Suspend MUST skip dropping it.
+            spk_b(1, [spk_rd(7, 3), spk_fs(0, 7, false)], .Suspend),
+            spk_b(2, [
+                spk_io(
+                    .TakeSlot { dst: 11, slot: 3 },
+                    .Take { dst: 11, access: .Root { at: spk_r(3) } },
+                ),
+                spk_u(8, 0),
+                spk_i(.MakeArrayRepeat { dst: 9, elem_ty: 1, len: 29, elem: 8 }),
+                spk_i(.MakeStruct { dst: 10, struct_hash: 7, fields: [11, 9] }),
+            ], .Return { value: 10, origin: .None }),
+        ],
+        [.Init, .Init, .Init, .Init],
+    )
+    let osr = spk_own(f_sr, [.Init, .Init, .Init, .Init])
+    osr.blocks[0].entry = [.Init, .Init, .Init, .Uninit]
+    osr.blocks[0].insts[6].dead_uses = [5]; osr.blocks[0].insts[6].single_use_dead = [5]
+    osr.blocks[0].insts[7].dead_uses = [6]; osr.blocks[0].insts[7].single_use_dead = [6]
+    osr.blocks[0].insts[7].changes = [compiler.SlotChange { slot: 3, state: .Init }]
+    osr.regs[7].borrowed = true
+    osr.blocks[2].insts[0].changes = [compiler.SlotChange { slot: 3, state: .Uninit }]
+    osr.blocks[2].insts[3].dead_uses = [11]; osr.blocks[2].insts[3].single_use_dead = [11]
+    f_sr.counted = .Some(osr)
+
+    let f_ca = spk_fn(
+        1, [spk_pm(0, 1, .Read), spk_pm(1, 1, .Read)], 0,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .ParamValue)],
+        [1, 1, 7, 6, 0],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_ld(1, 1), spk_i(.Const { dst: 2, value: .Bool { value: true } }),
+            spk_i(.Call { dst: 3, callee: 0, args: [
+                .ByValue { reg: 0, convention: .Read },
+                .ByValue { reg: 1, convention: .Read },
+                .ByValue { reg: 2, convention: .Read },
+            ] }),
+            spk_i(.Const { dst: 4, value: .Unit }),
+        ], .Return { value: 4, origin: .None })],
+        [.Init, .Init],
+    )
+    let oca = spk_own(f_ca, [.Init, .Init]); oca.blocks[0].insts[3].unused_def = .Some(3)
+    f_ca.counted = .Some(oca)
+
+    // step_uin-shaped () -> () populating a real live owning Vec<u8> slot, exiting via Suspend.
+    let f_step = spk_fn(
+        2, [], 0, [spk_sl(0, 4, .Local)], [1, 1, 1, 3, 4],
+        [spk_b(0, [
+            spk_i(.Call { dst: 0, callee: 3, args: [] }),
+            spk_u(1, 4), spk_u(2, 16),
+            spk_i(.RtBufFromParts { dst: 3, elem_ty: 2, elem_size: 1, data: 0, len: 1, cap: 2 }),
+            spk_i(.MakeStruct { dst: 4, struct_hash: 6, fields: [3] }),
+            spk_fill(spk_r(0), 4, .Consume { reg: 4 }),
+        ], .Suspend)],
+        [.Uninit],
+    )
+    let ost = spk_own(f_step, [.Uninit])
+    ost.blocks[0].insts[4].dead_uses = [3]; ost.blocks[0].insts[4].single_use_dead = [3]
+    ost.blocks[0].insts[5].dead_uses = [4]; ost.blocks[0].insts[5].single_use_dead = [4]
+    ost.blocks[0].insts[5].changes = [compiler.SlotChange { slot: 0, state: .Init }]
+    f_step.counted = .Some(ost)
+
+    // Interrupted owning return: MUST drop live Vec<u8> slot, mark TLS_CONT_STATE, and zero sret.
+    let f_int = spk_fn(
+        20, [spk_pm(0, 1, .Read)], 6,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 4, .Local)],
+        [1, 1, 1, 3, 4],
+        [spk_b(0, [
+            spk_ld(0, 0), spk_u(1, 4), spk_u(2, 16),
+            spk_i(.RtBufFromParts { dst: 3, elem_ty: 2, elem_size: 1, data: 0, len: 1, cap: 2 }),
+            spk_i(.MakeStruct { dst: 4, struct_hash: 6, fields: [3] }),
+            spk_fill(spk_r(1), 4, .Consume { reg: 4 }),
+        ], .Interrupt { origin: .None })],
+        [.Init, .Uninit],
+    )
+    let oint = spk_own(f_int, [.Init, .Uninit])
+    oint.blocks[0].insts[4].dead_uses = [3]; oint.blocks[0].insts[4].single_use_dead = [3]
+    oint.blocks[0].insts[5].dead_uses = [4]; oint.blocks[0].insts[5].single_use_dead = [4]
+    oint.blocks[0].insts[5].changes = [compiler.SlotChange { slot: 1, state: .Init }]
+    f_int.counted = .Some(oint)
+
+    let f_vw = spk_fn(12, [], 8, [], [], [spk_b(0, [], .Suspend)], [])
+    let f_i6 = spk_fn(13, [], 9, [], [], [spk_b(0, [], .Suspend)], [])
+    let f_zst = spk_fn(14, [], 10, [], [], [spk_b(0, [], .Suspend)], [])
+    let f_a32 = spk_fn(15, [], 12, [], [], [spk_b(0, [], .Suspend)], [])
+    let f_a64 = spk_fn(16, [], 18, [], [], [spk_b(0, [], .Suspend)], [])
+    let f_opt = spk_fn(17, [], 13, [], [], [spk_b(0, [], .Suspend)], [])
+    let f_fvw = spk_fn(18, [], 15, [], [], [spk_b(0, [], .Suspend)], [])
+    let f_sl = spk_fn(19, [], 16, [], [], [spk_b(0, [], .Suspend)], [])
+
+    let up = compiler.BirFnParam { ty: 1, convention: .Read }
+    let bp = compiler.BirFnParam { ty: 7, convention: .Read }
+    let s_sr = spk_syms("p3_sr")?
+    let s_buf = spk_syms("p3_buf")?
+    let rtc: Vec<compiler.UnitCallee> = [
+        spk_cal(4, spk_syms("rt_bf")?, [up, up, up], 0),
+        spk_cal(5, spk_syms("rt_bc")?, [up, up, up, up, up, up], 0),
+    ]
+    let rtn: Vec<compiler.BirName> = [
+        compiler.BirName { def: 4, name: "std.rt.buf_free_sized" },
+        compiler.BirName { def: 5, name: "std.rt.buf_copy_val_aligned" },
+    ]
+    let cc_l = rtc.clone(); cc_l.push(spk_cal(0, s_sr, [up, up, bp], 6))
+    let st_l = rtc.clone(); st_l.push(spk_cal(3, s_buf, [], 1))
+    let tr = spk_triple()
+    let units: Vec<compiler.UnitInput> = [
+        spk_unit(m, f_sr, s_sr, tr, .Program, rtc.clone(), rtn.clone())?,
+        spk_unit(m, f_ca, spk_syms("p3_ca")?, tr, .Program, cc_l, rtn.clone())?,
+        spk_unit(m, f_step, spk_syms("p3_step")?, tr, .Program, st_l, rtn.clone())?,
+        spk_unit(m, f_int, spk_syms("p3_int")?, tr, .Program, rtc, rtn)?,
+        spk_unit(m, f_vw, spk_syms("p3_vw")?, tr, .Program, [], [])?,
+        spk_unit(m, f_i6, spk_syms("p3_i6")?, tr, .Program, [], [])?,
+        spk_unit(m, f_zst, spk_syms("p3_zst")?, tr, .Program, [], [])?,
+        spk_unit(m, f_a32, spk_syms("p3_a32")?, tr, .Program, [], [])?,
+        spk_unit(m, f_a64, spk_syms("p3_a64")?, tr, .Program, [], [])?,
+        spk_unit(m, f_opt, spk_syms("p3_opt")?, tr, .Program, [], [])?,
+        spk_unit(m, f_fvw, spk_syms("p3_fvw")?, tr, .Program, [], [])?,
+        spk_unit(m, f_sl, spk_syms("p3_sl")?, tr, .Program, [], [])?,
+    ]
+    let ir = spk_shard(move units, tr)?
+    let step_ir = spk_fn_ir(ir, "qfn_p3_step")
+    assert step_ir.contains("ret i8 0") && !step_ir.contains("__blood_drop_")
+    assert !step_ir.contains("@qfn_rt_bf")
+    assert spk_fn_ir(ir, "qfn_p3_vw").contains("ret ptr null")
+    assert spk_fn_ir(ir, "qfn_p3_i6").contains("ret i64 0")
+    assert spk_fn_ir(ir, "qfn_p3_opt").contains("ret { i64, i64 } zeroinitializer")
+    assert spk_fn_ir(ir, "qfn_p3_fvw").contains("ret { ptr, i64 } zeroinitializer")
+    assert spk_fn_ir(ir, "qfn_p3_sl").contains("ret { ptr, i64 } zeroinitializer")
+    assert spk_fn_ir(ir, "qfn_p3_a64").contains("align 64")
+    if !spk_is_posix() {
+        assert !probe_env_required("BLOOD_TEST_REQUIRE_POSIX_EXEC")
+        assert !probe_env_required("BLOOD_TEST_REQUIRE_DEV_ARM64")
+        return
+    }
+
+    // Shared real call wrappers (zero dummy shims): every call reaches the lowered @qfn_p3_*.
+    let shim_base = """
+    declare fastcc void @qfn_p3_sr(ptr sret([256 x i8]) align 8, i64, i64, i1)
+    declare fastcc i8 @qfn_p3_ca(i64, i64)
+    declare fastcc i8 @qfn_p3_step()
+    declare fastcc void @qfn_p3_int(ptr sret([256 x i8]) align 8, i64)
+    declare fastcc ptr @qfn_p3_vw()
+    declare fastcc i64 @qfn_p3_i6()
+    declare fastcc void @qfn_p3_zst(ptr sret([0 x i8]) align 1)
+    declare fastcc void @qfn_p3_a32(ptr sret([32 x i8]) align 32)
+    declare fastcc void @qfn_p3_a64(ptr sret([64 x i8]) align 64)
+    declare fastcc { i64, i64 } @qfn_p3_opt()
+    declare fastcc { ptr, i64 } @qfn_p3_fvw()
+    declare fastcc { ptr, i64 } @qfn_p3_sl()
+    declare i64 @c_buf()
+    declare void @c_bf(i64, i64, i64)
+    declare void @c_trap()
+    define fastcc i64 @qfn_p3_buf() { %r = call i64 @c_buf() ret i64 %r }
+    define fastcc i8 @qfn_rt_bf(i64 %a, i64 %c, i64 %e) {
+      call void @c_bf(i64 %a, i64 %c, i64 %e)
+      ret i8 0
+    }
+    define void @__blood_trap_bounds_check(ptr %s) cold noreturn { call void @c_trap() unreachable }
+    define void @__blood_trap_arena_out_of_memory(ptr %s) cold noreturn {
+      call void @c_trap()
+      unreachable
+    }
+    define void @call_sr(ptr %o, i64 %f, i64 %d) {
+      call fastcc void @qfn_p3_sr(ptr sret([256 x i8]) align 8 %o, i64 %f, i64 %d, i1 true)
+      ret void
+    }
+    define void @call_ca(i64 %f, i64 %d) { %r = call fastcc i8 @qfn_p3_ca(i64 %f, i64 %d) ret void }
+    define void @call_step() { %r = call fastcc i8 @qfn_p3_step() ret void }
+    define void @call_int(ptr %o, i64 %d) {
+      call fastcc void @qfn_p3_int(ptr sret([256 x i8]) align 8 %o, i64 %d)
+      ret void
+    }
+    define ptr @call_vw() { %r = call fastcc ptr @qfn_p3_vw() ret ptr %r }
+    define i64 @call_i6() { %r = call fastcc i64 @qfn_p3_i6() ret i64 %r }
+    define void @call_zst(ptr %o) {
+      call fastcc void @qfn_p3_zst(ptr sret([0 x i8]) align 1 %o)
+      ret void
+    }
+    define void @call_a32(ptr %o) {
+      call fastcc void @qfn_p3_a32(ptr sret([32 x i8]) align 32 %o)
+      ret void
+    }
+    define void @call_a64(ptr %o) {
+      call fastcc void @qfn_p3_a64(ptr sret([64 x i8]) align 64 %o)
+      ret void
+    }
+    define void @p3_noop() noinline { ret void }
+    define ptr @addr_p3_vw() { ret ptr @qfn_p3_vw }
+    define ptr @addr_p3_i6() { ret ptr @qfn_p3_i6 }
+    define ptr @addr_p3_opt() { ret ptr @qfn_p3_opt }
+    define ptr @addr_p3_fvw() { ret ptr @qfn_p3_fvw }
+    define ptr @addr_p3_sl() { ret ptr @qfn_p3_sl }
+    define void @call_opt(ptr %out) {
+      %r = call fastcc { i64, i64 } @qfn_p3_opt()
+      %a = extractvalue { i64, i64 } %r, 0
+      %b = extractvalue { i64, i64 } %r, 1
+      store i64 %a, ptr %out, align 8
+      %p1 = getelementptr inbounds i64, ptr %out, i64 1
+      store i64 %b, ptr %p1, align 8
+      ret void
+    }
+    define void @call_fvw(ptr %out) {
+      %r = call fastcc { ptr, i64 } @qfn_p3_fvw()
+      %p = extractvalue { ptr, i64 } %r, 0
+      %a = ptrtoint ptr %p to i64
+      %b = extractvalue { ptr, i64 } %r, 1
+      store i64 %a, ptr %out, align 8
+      %p1 = getelementptr inbounds i64, ptr %out, i64 1
+      store i64 %b, ptr %p1, align 8
+      ret void
+    }
+    define void @call_sl(ptr %out) {
+      %r = call fastcc { ptr, i64 } @qfn_p3_sl()
+      %p = extractvalue { ptr, i64 } %r, 0
+      %a = ptrtoint ptr %p to i64
+      %b = extractvalue { ptr, i64 } %r, 1
+      store i64 %a, ptr %out, align 8
+      %p1 = getelementptr inbounds i64, ptr %out, i64 1
+      store i64 %b, ptr %p1, align 8
+      ret void
+    }
+    """
+    let tls_off = std.rt.TLS_CONT_STATE
+    let lshim = shim_base.clone()
+    lshim.push("""
+
+    @__blood_rt_tls = hidden thread_local global [512 x i8] zeroinitializer, align 16
+    declare ptr @llvm.threadlocal.address.p0(ptr)
+    define i64 @read_cont_state() {
+      %t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)
+      %p = getelementptr inbounds i8, ptr %t, i64 $tls_off
+      %v = load i64, ptr %p, align 8
+      ret i64 %v
+    }
+    """)
+    let ashim = shim_base
+    ashim.push("""
+
+    declare ptr @blood_dev_rt_tls_address()
+    define i64 @read_cont_state() {
+      %t = call ptr @blood_dev_rt_tls_address()
+      %p = getelementptr inbounds i8, ptr %t, i64 $tls_off
+      %v = load i64, ptr %p, align 8
+      ret i64 %v
+    }
+    """)
+    let drv = spk_c_head()
+    drv.push("""
+    static int g_frees = 0, g_step_hits = 0;
+    static uint8_t g_buf[16] = {1, 2, 3, 4};
+    static _Alignas(16) uint8_t g_tls[512];
+    void *blood_dev_rt_tls_address(void) { return g_tls; }
+    uint64_t c_buf(void) { g_step_hits++; return (uint64_t)(uintptr_t)g_buf; }
+    void c_trap(void) { abort(); }
+    void c_bf(uint64_t a, uint64_t c, uint64_t e) { (void)e; if (a && c) g_frees++; }
+    void __blood_drop_vec_u8(uint64_t *h) { c_bf(h[0], h[2], 1); }
+    void __blood_retain_vec_u8(uint64_t *h) { (void)h; abort(); }
+    void __blood_drop_buf_u8(uint64_t *h) { c_bf(h[0], h[2], 1); }
+    void __blood_retain_buf_u8(uint64_t *h) { (void)h; abort(); }
+    void __blood_drop_big(uint64_t *h) { c_bf(h[0], h[2], 1); }
+    void blood_dev_trap_bounds_check(void *s) { (void)s; abort(); }
+    void blood_dev_trap_arena_out_of_memory(void *s) { (void)s; abort(); }
+    static const uint64_t K_LANE0 = 0xDEADBEEFCAFEBABEULL;
+    static const uint64_t K_LANE1 = 0xFEEDFACE12345678ULL;
+    // Out-of-line ABI-conforming assembly (poison.s) loads K_LANE0/K_LANE1 into x0/x1 (AArch64)
+    // or rax/rdx (x86-64) before calling a 0-arg fastcc target and storing both return lanes.
+    #if defined(__aarch64__) || defined(__x86_64__)
+    extern void call_poison_lanes(void *fn, uint64_t out[2]);
+    #endif
+    extern void p3_noop(void);
+    extern void *addr_p3_vw(void), *addr_p3_i6(void), *addr_p3_opt(void);
+    extern void *addr_p3_fvw(void), *addr_p3_sl(void);
+    extern void call_sr(void *, uint64_t, uint64_t);
+    extern void call_ca(uint64_t, uint64_t);
+    extern void call_step(void);
+    extern void call_int(void *, uint64_t);
+    extern void *call_vw(void);
+    extern int64_t call_i6(void);
+    extern void call_zst(void *);
+    extern void call_a32(void *);
+    extern void call_a64(void *);
+    extern void call_opt(uint64_t *);
+    extern void call_fvw(uint64_t *);
+    extern void call_sl(uint64_t *);
+    extern uint64_t read_cont_state(void);
+    int main(void) {
+        _Alignas(16) uint8_t sret[256]; memset(sret, 0xEE, 256);
+        _Alignas(32) uint8_t a32[32]; memset(a32, 0xEE, 32);
+        _Alignas(64) uint8_t a64[64]; memset(a64, 0xEE, 64);
+        uint8_t zst_guard[16]; memset(zst_guard, 0xEE, 16);
+        uint64_t fr[4] = {0};
+        uint64_t bp = (uint64_t)(uintptr_t)g_buf;
+        call_sr(sret, (uint64_t)(uintptr_t)fr, bp);
+        for (int i = 0; i < 256; i++) assert(sret[i] == 0);
+        assert(fr[0] == bp && fr[1] == 4 && fr[2] == 16 && g_frees == 0);
+        memset(fr, 0, sizeof(fr));
+        call_ca((uint64_t)(uintptr_t)fr, bp);
+        assert(fr[0] == bp && fr[1] == 4 && fr[2] == 16 && g_frees == 0);
+        call_step();
+        assert(g_step_hits == 1 && g_frees == 0);
+        call_zst(zst_guard);
+        for (int i = 0; i < 16; i++) assert(zst_guard[i] == 0xEE);
+        call_a32(a32); for (int i = 0; i < 32; i++) assert(a32[i] == 0);
+        call_a64(a64); for (int i = 0; i < 64; i++) assert(a64[i] == 0);
+        uint64_t lanes[2] = { K_LANE0, K_LANE1 };
+    #if defined(__aarch64__) || defined(__x86_64__)
+        // Positive control: a no-op target leaves both poisoned return lanes intact.
+        call_poison_lanes((void *)p3_noop, lanes);
+        assert(lanes[0] == K_LANE0 && lanes[1] == K_LANE1);
+        call_poison_lanes(addr_p3_vw(), lanes);
+        assert(lanes[0] == 0);
+        call_poison_lanes(addr_p3_i6(), lanes);
+        assert(lanes[0] == 0);
+        call_poison_lanes(addr_p3_opt(), lanes);
+        assert(lanes[0] == 0 && lanes[1] == 0);
+        call_poison_lanes(addr_p3_fvw(), lanes);
+        assert(lanes[0] == 0 && lanes[1] == 0);
+        call_poison_lanes(addr_p3_sl(), lanes);
+        assert(lanes[0] == 0 && lanes[1] == 0);
+    #endif
+        void *vw_r = call_vw();
+        int64_t i6_r = call_i6();
+        assert(vw_r == NULL && i6_r == 0);
+        lanes[0] = K_LANE0;
+        lanes[1] = K_LANE1;
+        call_opt(lanes);
+        assert(lanes[0] == 0 && lanes[1] == 0);
+        lanes[0] = K_LANE0;
+        lanes[1] = K_LANE1;
+        call_fvw(lanes);
+        assert(lanes[0] == 0 && lanes[1] == 0);
+        lanes[0] = K_LANE0;
+        lanes[1] = K_LANE1;
+        call_sl(lanes);
+        assert(lanes[0] == 0 && lanes[1] == 0);
+        uint64_t st0 = read_cont_state();
+        assert(g_frees == 0 && st0 == 0);
+        // Contrast with Interrupt: drops live owning slot, sets TLS_CONT_STATE, zeroes sret.
+        memset(sret, 0xEE, 256);
+        call_int(sret, bp);
+        for (int i = 0; i < 256; i++) assert(sret[i] == 0);
+        uint64_t st1 = read_cont_state();
+        assert(g_frees == 1 && st1 == ${std.rt.CONT_STATE_INTERRUPTED}ULL);
+        printf("P3_OK step=%d int_frees=%d\\n", g_step_hits, g_frees);
+        return 0;
+    }
+    """)
+    let want = "P3_OK step=1 int_frees=1"
+    provide { std.os.Libc } {
+        let cc = compiler.ir_judge_cc()
+        assert cc != ""
+        probe_check_poison_asm(cc)?
+        let poison_asm = probe_poison_lanes_asm_host()
+        assert probe_run_ir_with_asm(cc, "p3-llvm", ir, lshim, drv, poison_asm)?.contains(want)
+        if spk_is_macos_arm64() {
+            let ma = m.clone()
+            let entries: Vec<(u32, str, compiler.BirFunction)> = [
+                (0, "qfn_p3_sr", f_sr), (1, "qfn_p3_ca", f_ca), (2, "qfn_p3_step", f_step),
+                (12, "qfn_p3_vw", f_vw), (13, "qfn_p3_i6", f_i6), (14, "qfn_p3_zst", f_zst),
+                (15, "qfn_p3_a32", f_a32), (16, "qfn_p3_a64", f_a64), (17, "qfn_p3_opt", f_opt),
+                (18, "qfn_p3_fvw", f_fvw), (19, "qfn_p3_sl", f_sl), (20, "qfn_p3_int", f_int),
+            ]
+            let syms: Vec<compiler.AsmSymbol> = [
+                compiler.AsmSymbol { def: 3, symbol: "qfn_p3_buf" },
+            ]
+            for (d, s, fn_) in entries {
+                ma.functions.push(compiler.BirFunctionEntry { def: d, function: fn_.clone() })
+                syms.push(compiler.AsmSymbol { def: d, symbol: s.clone() })
+            }
+            ma.functions.push(compiler.BirFunctionEntry {
+                def: 3, function: spk_fn(3, [], 1, [], [], [], []),
+            })
+            let pa = compiler.NativeProgram { owner: "p3a" }
+            pa.glue.insert(3, "buf_u8"); pa.glue.insert(4, "vec_u8"); pa.glue.insert(6, "big")
+            let objs: Vec<Vec<u8>> = []
+            for (d, _, _) in entries {
+                let img = compiler.lower_dev_arm64(ma, d, syms, pa.clone())?
+                if d == 0 || d == 2 {
+                    for r in img.relocs { assert !r.symbol.contains("drop") }
+                }
+                objs.push(compiler.macho64_object_bytes(img)?)
+            }
+            assert probe_run_objs_extras(
+                cc, "p3-arm64", objs, ashim, drv, [], [], poison_asm,
+            )?.contains(want)
+        } else {
+            assert !probe_env_required("BLOOD_TEST_REQUIRE_DEV_ARM64")
+        }
+    }
+}

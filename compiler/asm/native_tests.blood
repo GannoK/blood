@@ -136,8 +136,12 @@ test "native code: a budgeted arena links initialized owners and restores both l
     for image in [move arm, move x] {
         let calls = [r.symbol.clone() for r in image.relocs]
         let prefix = if image.target is .Aarch64 { "_" } else { "" }
-        for (count, name) in [(1u64, "steps_left_address"), (2, "heap_deadline_address"), (2, "copy_deadline_address"),
-                              (3, "arena_wm_address"), (2, "arena_alloc"), (1, "arena_link_drop"), (1, "arena_restore")] {
+        for (count, name) in [
+            (1u64, "steps_left_address"), (2, "heap_deadline_address"),
+            (2, "copy_deadline_address"), (2, "rt_tls_address"),
+            (3, "arena_wm_address"), (2, "arena_alloc"), (1, "arena_link_drop"),
+            (1, "arena_restore"),
+        ] {
             let hits = 0u64
             for callee in calls { if callee == "${prefix}blood_dev_$name" { hits += 1 } }
             assert hits == count
@@ -146,6 +150,160 @@ test "native code: a budgeted arena links initialized owners and restores both l
         let checks = 0u64
         for callee in calls { if callee.ends_with("trap_step_budget_exceeded") { checks += 1 } }
         assert checks == 6
+    }
+}
+
+test "native code: budgeted frame pins TLS_PIN_DEPTH across Return and Interrupt, Shared skips" {
+    let m = xt_base()
+    let c0 = xt_inst(BirOp.Const { dst: 0, value: BirLiteral.Bool { value: true } })
+    let b0 = xt_block(
+        0, [c0, xt_const(1, .U64, 9)],
+        BirTerminator.Branch { cond: 0, then_bb: 1, else_bb: 2, weights: .None },
+    )
+    let b1 = xt_block(1, [], BirTerminator.Return { value: 1, origin: .None })
+    let b2 = xt_block(2, [], BirTerminator.Interrupt { origin: .None })
+    let f = xt_fn(0, .None, [], 1, [], [2, 1], [b0, b1, b2])
+    f.budget = .Some(BirBudget {
+        max_heap_allocs: .None, max_buffer_copies: .None, max_steps: .Some(10),
+    })
+    let own = xt_counts(f)
+    own.blocks.push(BlockOwnership { dead_on_entry: [], entry: [], insts: [] })
+    own.blocks.push(BlockOwnership { dead_on_entry: [], entry: [], insts: [] })
+    f.counted = .Some(own)
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let sites = NativeProgram { owner: "bpin", steps: .Own(10) }
+    let arm = lower_dev_arm64(m, 0, [], sites.clone())?
+    let x = lower_dev_x64(m.clone(), 0, [], sites, .X86_64Linux)?
+    // 1 entry pin + 1 Return restore + 1 Interrupt restore + 1 interrupt_set = 4 calls.
+    for image in [move arm, move x] {
+        let prefix = if image.target is .Aarch64 { "_" } else { "" }
+        let want = "${prefix}blood_dev_rt_tls_address"
+        let hits = 0u64
+        for r in image.relocs { if r.symbol == want { hits += 1 } }
+        assert hits == 4
+    }
+
+    let ms = xt_base()
+    let fs = xt_fn(0, .None, [], 1, [], [1], [xt_res([xt_const(0, .U64, 7)], 0)])
+    fs.counted = .Some(xt_counts(fs))
+    ms.functions.push(BirFunctionEntry { def: 0, function: fs })
+    let sh = NativeProgram { owner: "bsh", steps: .Shared }
+    let arm_s = lower_dev_arm64(ms, 0, [], sh.clone())?
+    let x_s = lower_dev_x64(move ms, 0, [], sh, .X86_64Linux)?
+    for image in [move arm_s, move x_s] {
+        let prefix = if image.target is .Aarch64 { "_" } else { "" }
+        let want = "${prefix}blood_dev_rt_tls_address"
+        for r in image.relocs { assert r.symbol != want }
+    }
+
+    // Execute the lowered budgeted frame natively: verify low-32-bit increment, saturation at
+    // 0xFFFF_FFFF without carrying into bit 32, and preservation of mutated bits 32..63 on both
+    // Return and Interrupt exits.
+    let me = xt_base()
+    let eb0 = xt_block(
+        0,
+        [
+            xt_inst(.Call { dst: 0, callee: 10, args: [] }),
+            xt_const(1, .U64, 0),
+            xt_bin(2, 1, .Eq, 0, 1),
+        ],
+        BirTerminator.Branch { cond: 2, then_bb: 1, else_bb: 2, weights: .None },
+    )
+    let eb1 = xt_block(1, [xt_const(3, .U64, 42)], BirTerminator.Return { value: 3, origin: .None })
+    let eb2 = xt_block(2, [], BirTerminator.Interrupt { origin: .None })
+    let fe = xt_fn(0, .None, [], 1, [], [1, 1, 2, 1], [eb0, eb1, eb2])
+    fe.budget = .Some(BirBudget {
+        max_heap_allocs: .None, max_buffer_copies: .None, max_steps: .Some(100),
+    })
+    let eown = xt_counts(fe)
+    let no_io = InstOwnership {
+        dead_uses: [], single_use_dead: [], unused_def: .None, changes: [],
+    }
+    eown.blocks.push(BlockOwnership { dead_on_entry: [], entry: [], insts: [no_io] })
+    eown.blocks.push(BlockOwnership { dead_on_entry: [], entry: [], insts: [] })
+    fe.counted = .Some(eown)
+    let hook_fn = xt_fn(10, .None, [], 1, [], [1], [xt_res([xt_const(0, .U64, 0)], 0)])
+    me.functions.push(BirFunctionEntry { def: 0, function: fe })
+    me.functions.push(BirFunctionEntry { def: 10, function: hook_fn })
+    let esyms: Vec<AsmSymbol> = [
+        AsmSymbol { def: 0, symbol: "budget_pin_probe" },
+        AsmSymbol { def: 10, symbol: "budget_pin_hook" },
+    ]
+    let esites = NativeProgram { owner: "bpin_exec", steps: .Own(100) }
+    let mac_img = lower_dev_arm64(me, 0, esyms, esites.clone())?
+    let x64_img = lower_dev_x64(move me, 0, esyms, esites, .X86_64Linux)?
+    let mac_obj = macho64_object(mac_img) ?? return assert false
+    let x64_obj = elf64_object(x64_img)?
+    let c_src = """
+        #include <stdint.h>
+        #include <unistd.h>
+        static uint64_t g_tls[64];
+        static uint64_t g_steps = 1000;
+        static uint64_t g_seen = 0;
+        static uint64_t g_set_hi = 0;
+        static uint64_t g_irq = 0;
+        void *blood_dev_rt_tls_address(void) { return g_tls; }
+        void *blood_dev_steps_left_address(void) { return &g_steps; }
+        void blood_dev_trap_step_budget_exceeded(const void *s) {
+            (void)s;
+            _exit(99);
+        }
+        void __blood_trap_step_budget_exceeded(const void *s) {
+            (void)s;
+            _exit(99);
+        }
+        uint64_t budget_pin_hook(void) {
+            g_seen = g_tls[51];
+            g_tls[51] = (g_tls[51] & 0xffffffffULL) | g_set_hi;
+            return g_irq;
+        }
+        extern uint64_t budget_pin_probe(void);
+        int main(void) {
+            const uint64_t STEP = 1ULL << 32;
+            const uint64_t HOT = 1ULL << 63;
+            g_steps = 1000;
+            g_tls[51] = 0;
+            g_set_hi = STEP | HOT;
+            g_irq = 0;
+            if (budget_pin_probe() != 42 || g_seen != 1 || g_tls[51] != (STEP | HOT)) return 1;
+            g_steps = 1000;
+            g_tls[51] = (2 * STEP) | 5;
+            g_set_hi = STEP;
+            g_irq = 0;
+            if (budget_pin_probe() != 42 || g_seen != ((2 * STEP) | 6)) return 2;
+            if (g_tls[51] != (STEP | 5)) return 3;
+            g_steps = 1000;
+            g_tls[51] = (3 * STEP) | 0xffffffffULL;
+            g_set_hi = HOT | (3 * STEP);
+            g_irq = 0;
+            if (budget_pin_probe() != 42 || g_seen != ((3 * STEP) | 0xffffffffULL)) return 4;
+            if (g_tls[51] != (HOT | (3 * STEP) | 0xffffffffULL)) return 5;
+            g_steps = 1000;
+            g_tls[51] = STEP | 9;
+            g_set_hi = HOT | (4 * STEP);
+            g_irq = 1;
+            (void)budget_pin_probe();
+            if (g_seen != (STEP | 10) || g_tls[51] != (HOT | (4 * STEP) | 9)) return 6;
+            return 0;
+        }
+        """
+    provide { std.sys.Host, std.sys.FsSys, std.os.FdAtSys, std.os.Libc } {
+        let host = std.os.host_arch()
+        if std.os.macos() && host == Option.Some(std.os.CpuArch.Aarch64) {
+            let base = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+            let root = if base.len() != 0 { base } else { "/tmp" }
+            let dir = std.os.temp_dir(root, "blood-asm-pin") ?? return assert false
+            let ok = hptr_run_linked("/usr/bin/clang", .Aarch64MacOs, dir, c_src, mac_obj.view_of())
+            std.sys.Fs.remove_tree(dir) ?? return assert false
+            assert ok
+        } else if std.os.linux() && host == Option.Some(std.os.CpuArch.X86_64) {
+            let cc = ir_judge_cc()
+            assert cc != ""
+            let dir = std.os.temp_dir("/tmp", "blood-asm-pin") ?? return assert false
+            let ok = hptr_run_linked(cc, .X86_64Linux, dir, c_src, x64_obj.view_of())
+            std.sys.Fs.remove_tree(dir) ?? return assert false
+            assert ok
+        }
     }
 }
 

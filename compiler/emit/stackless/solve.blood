@@ -1,0 +1,849 @@
+/// Whole-program monotone `O(V + E)` worklist `MayPark` solver and capture-aware safe-by-default
+/// HOF 2-cloning planner over [[ParkScanEntry]] summaries (Tarjan SCC is in `graph_index.blood`).
+namespace blood.emit
+
+@derive(Copy, Eq, Hash)
+priv struct EdgePairKey {
+    priv caller: u64,
+    priv callee: u64,
+}
+
+/// Append-only, zero-clone signature-to-targets index.
+priv struct SigIndex {
+    priv bucket_by_sig: Map<u64, u64>,
+    priv sigs: Vec<u64>,
+    priv targets: Vec<Vec<blood.link.UnitId>>,
+    priv seen: Set<AddrTakenKey>,
+}
+
+priv fn SigIndex.new() -> SigIndex {
+    SigIndex { bucket_by_sig: Map.new(), sigs: [], targets: [], seen: Set.new() }
+}
+
+priv fn SigIndex.insert(mut si: SigIndex, sig: u64, id: blood.link.UnitId) {
+    if !si.seen.insert(AddrTakenKey { sig_hash: sig, id }) { return }
+    match si.bucket_by_sig.get_cloned(sig) {
+        .Some(bi) => si.targets[bi].push(id)
+        .None => {
+            let bi = si.sigs.len()
+            si.bucket_by_sig.insert(sig, bi)
+            si.sigs.push(sig)
+            si.targets.push([id])
+        }
+    }
+}
+
+@inline
+priv fn SigIndex.bucket(si: SigIndex, sig: u64) -> Option<u64> {
+    if sig == UNKNOWN_FN_SIG_HASH { .None } else { si.bucket_by_sig.get_cloned(sig) }
+}
+
+/// Pre-summarized direct call edge from `caller` to a non-`Res`-twin HOF `callee`.
+priv struct HofEdge {
+    priv always_parks: bool,
+    priv uses_param: bool,
+    priv target_deps: Vec<u64>,
+    priv sig_deps: Vec<u64>,
+}
+
+/// Reverse-dependency adjacency lists driving the `O(V + E)` monotone worklist.
+priv struct MayParkDeps {
+    priv rev_plain_callers: Vec<Vec<u64>>,
+    priv rev_hof_callers: Vec<Vec<u64>>,
+    priv rev_indirect_target: Vec<Vec<u64>>,
+    priv rev_hof_arg_target: Vec<Vec<(u64, u64)>>,
+    priv rev_param_arg_target: Vec<Vec<u64>>,
+    priv rev_cap_target: Vec<Vec<u64>>,
+    priv sigs_of_target: Vec<Vec<u64>>,
+    priv is_unknown_sig_target: Vec<bool>,
+    priv fwd_hof_param_callees: Vec<Vec<u64>>,
+    priv fwd_param_callees: Vec<Vec<u64>>,
+    priv fwd_cap_param_closures: Vec<Vec<u64>>,
+    priv rev_indirect_sig: Vec<Vec<u64>>,
+    priv rev_hof_arg_sig: Vec<Vec<(u64, u64)>>,
+    priv rev_param_arg_sig: Vec<Vec<u64>>,
+    priv rev_cap_sig: Vec<Vec<u64>>,
+}
+
+priv fn MayParkDeps.new(n: u64, num_sigs: u64) -> MayParkDeps {
+    MayParkDeps {
+        rev_plain_callers: Vec.filled(n, []),
+        rev_hof_callers: Vec.filled(n, []),
+        rev_indirect_target: Vec.filled(n, []),
+        rev_hof_arg_target: Vec.filled(n, []),
+        rev_param_arg_target: Vec.filled(n, []),
+        rev_cap_target: Vec.filled(n, []),
+        sigs_of_target: Vec.filled(n, []),
+        is_unknown_sig_target: Vec.filled(n, false),
+        fwd_hof_param_callees: Vec.filled(n, []),
+        fwd_param_callees: Vec.filled(n, []),
+        fwd_cap_param_closures: Vec.filled(n, []),
+        rev_indirect_sig: Vec.filled(num_sigs, []),
+        rev_hof_arg_sig: Vec.filled(num_sigs, []),
+        rev_param_arg_sig: Vec.filled(num_sigs, []),
+        rev_cap_sig: Vec.filled(num_sigs, []),
+    }
+}
+
+/// Per-unit solver state and monotone event queues for [[solve_may_park]].
+priv struct MayParkState {
+    priv idx_by_id: Map<blood.link.UnitId, u64>,
+    priv is_sched_root: Vec<bool>,
+    priv is_hof: Vec<bool>,
+    priv is_addr_taken: Vec<bool>,
+    priv is_sink_only: Vec<bool>,
+    priv is_res_twin: Vec<bool>,
+    priv is_sync_twin: Vec<bool>,
+    priv sync_parks: Vec<bool>,
+    priv res_active: Vec<bool>,
+    priv base_parked: Vec<bool>,
+    priv param_tainted: Vec<bool>,
+    priv sig_parked: Vec<bool>,
+    priv any_unknown_sig_parks: bool,
+    priv sig_index: SigIndex,
+    priv unknown_sig_targets: Vec<blood.link.UnitId>,
+    priv zero_target_sigs: Vec<u64>,
+    priv addr_taken_ids: Set<blood.link.UnitId>,
+    priv ffi_cb_ids: Vec<blood.link.UnitId>,
+    priv hof_edge_idx: Map<EdgePairKey, u64>,
+    priv hof_edges: Vec<HofEdge>,
+    priv q_sync: Vec<u64>,
+    priv q_base: Vec<u64>,
+    priv q_res: Vec<u64>,
+    priv q_param: Vec<u64>,
+    priv q_sig: Vec<u64>,
+}
+
+priv fn MayParkState.mark_base_park(mut st: MayParkState, u: u64) {
+    if st.base_parked[u] { return }
+    st.base_parked[u] = true
+    st.q_base.push(u)
+}
+
+priv fn MayParkState.mark_sync_park(mut st: MayParkState, u: u64) {
+    if st.is_sched_root[u] || st.sync_parks[u] { return }
+    st.sync_parks[u] = true
+    st.q_sync.push(u)
+    st.mark_base_park(u)
+}
+
+priv fn MayParkState.mark_param_taint(mut st: MayParkState, u: u64) {
+    if st.param_tainted[u] { return }
+    st.param_tainted[u] = true
+    st.q_param.push(u)
+}
+
+priv fn MayParkState.mark_res_active(mut st: MayParkState, u: u64) {
+    if st.is_sched_root[u] || st.res_active[u] { return }
+    st.res_active[u] = true
+    st.q_res.push(u)
+    st.mark_param_taint(u)
+    if st.is_res_twin[u] || st.is_sync_twin[u]
+        || (st.is_hof[u] && (st.is_addr_taken[u] || st.is_sink_only[u]))
+    {
+        st.mark_base_park(u)
+    }
+}
+
+priv fn MayParkState.mark_sig_park(mut st: MayParkState, sb: u64) {
+    if st.sig_parked[sb] { return }
+    st.sig_parked[sb] = true
+    st.q_sig.push(sb)
+}
+
+priv fn MayParkState.trigger_unknown_sig_parks(mut st: MayParkState) {
+    if st.any_unknown_sig_parks { return }
+    st.any_unknown_sig_parks = true
+    let ns = st.sig_parked.len()
+    for sb in 0..ns { st.mark_sig_park(sb) }
+}
+
+priv fn MayParkState.base_parks_id(st: MayParkState, id: blood.link.UnitId) -> bool {
+    match st.idx_by_id.get_cloned(id) {
+        .Some(i) => st.base_parked[i]
+        .None => true
+    }
+}
+
+priv fn MayParkState.sig_parks(st: MayParkState, sig: u64) -> bool {
+    if sig == UNKNOWN_FN_SIG_HASH || st.any_unknown_sig_parks { return true }
+    match st.sig_index.bucket(sig) {
+        .Some(sb) => st.sig_parked[sb]
+        .None => true
+    }
+}
+
+priv fn solver_arg_may_park(st: MayParkState, arg: ClosureArg, caller_is_res: bool) -> bool {
+    match arg {
+        .Param => caller_is_res
+        .Target { id } => st.base_parks_id(id)
+        .AnySig { sig_hash } => st.sig_parks(sig_hash)
+        .Unknown => true
+    }
+}
+
+priv fn solver_hof_edge_may_park(
+    st: MayParkState, caller: u64, callee: u64, caller_is_res: bool,
+) -> bool {
+    let .Some(eid) = st.hof_edge_idx.get_cloned(EdgePairKey { caller, callee }) else {
+        return true
+    }
+    let e = st.hof_edges[eid]
+    if e.always_parks || (caller_is_res && e.uses_param) { return true }
+    for ti in e.target_deps {
+        if st.base_parked[ti] { return true }
+    }
+    for sb in e.sig_deps {
+        if st.any_unknown_sig_parks || st.sig_parked[sb] { return true }
+    }
+    false
+}
+
+priv fn build_solver_graph(
+    entries: [ParkScanEntry],
+    live_rows: [u64],
+    input: MayParkInput,
+    queueing_sinks: Map<blood.link.UnitId, u32>,
+) -> (MayParkState, MayParkDeps) {
+    let n = live_rows.len()
+    let idx_by_id = Map.with_capacity<blood.link.UnitId, u64>(n)
+    for i in 0..n { idx_by_id.insert(entries[live_rows[i]].id, i) }
+
+    let res_twin_set = Set.with_capacity<blood.link.UnitId>(input.existing_res_twins.len())
+    for tid in input.existing_res_twins.values_view() { let _ = res_twin_set.insert(tid) }
+    let sync_twin_set = Set.with_capacity<blood.link.UnitId>(input.existing_sync_twins.len())
+    for tid in input.existing_sync_twins.values_view() { let _ = sync_twin_set.insert(tid) }
+
+    let (sink_fwd, non_sink_fwd) =
+        classify_sink_forwarded_targets(entries, live_rows, queueing_sinks)
+
+    let addr_taken_ids = Set.new<blood.link.UnitId>()
+    let sink_only_ids = Set.new<blood.link.UnitId>()
+    let unmodeled_ids = Set.new<blood.link.UnitId>()
+    let ffi_seen = Set.new<blood.link.UnitId>()
+    let ffi_cb_ids: Vec<blood.link.UnitId> = []
+    let sig_index = SigIndex.new()
+    let unk_seen = Set.new<blood.link.UnitId>()
+    let unknown_sig_targets: Vec<blood.link.UnitId> = []
+
+    for i in 0..n {
+        let row = entries[live_rows[i]]
+        if row.scan.is_export || row.scan.is_c_fn || input.export_roots.contains(row.id) {
+            let _ = addr_taken_ids.insert(row.id)
+            let _ = unmodeled_ids.insert(row.id)
+        }
+        for tid in row.aux.unmodeled_addr_taken { let _ = unmodeled_ids.insert(tid) }
+        for (sig, tid, is_confined) in row.scan.addr_taken_targets {
+            if !row.aux.capture_sites_complete { let _ = unmodeled_ids.insert(tid) }
+            if is_confined && sink_fwd.contains(tid) && !non_sink_fwd.contains(tid) {
+                // Keep queueing-sink-only workers out of the user signature index, while still
+                // tracking them so their captured callbacks are classified conservatively.
+                let _ = sink_only_ids.insert(tid)
+                continue
+            }
+            let _ = addr_taken_ids.insert(tid)
+            if sig == UNKNOWN_FN_SIG_HASH {
+                if unk_seen.insert(tid) { unknown_sig_targets.push(tid) }
+            } else {
+                sig_index.insert(sig, tid)
+            }
+        }
+        for tid in row.scan.ffi_cb_targets {
+            if ffi_seen.insert(tid) { ffi_cb_ids.push(tid) }
+            let _ = addr_taken_ids.insert(tid)
+            let _ = unmodeled_ids.insert(tid)
+        }
+    }
+    ffi_cb_ids.sort_by(|a: blood.link.UnitId, b: blood.link.UnitId| -> Ordering {
+        emit_unit_id_cmp(a, b)
+    })
+
+    let is_sched_root: Vec<bool> = Vec.with_capacity(n)
+    let is_hof: Vec<bool> = Vec.with_capacity(n)
+    let is_addr_taken: Vec<bool> = Vec.with_capacity(n)
+    let is_sink_only: Vec<bool> = Vec.with_capacity(n)
+    let is_res_twin: Vec<bool> = Vec.with_capacity(n)
+    let is_sync_twin: Vec<bool> = Vec.with_capacity(n)
+    let hof_params: Vec<Vec<u32>> = Vec.with_capacity(n)
+    let param_checks: Vec<Vec<u32>> = Vec.with_capacity(n)
+    let cap_ok: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let row = entries[live_rows[i]]
+        let hof = scan_is_effective_hof(row.scan, queueing_sinks)
+        let rt = res_twin_set.contains(row.id)
+        let stw = sync_twin_set.contains(row.id)
+        let at = addr_taken_ids.contains(row.id)
+        let so = !at && sink_only_ids.contains(row.id)
+        is_sched_root.push(row.scan.is_sched_root)
+        is_hof.push(hof)
+        is_addr_taken.push(at)
+        is_sink_only.push(so)
+        is_res_twin.push(rt)
+        is_sync_twin.push(stw)
+        hof_params.push(if hof { collect_hof_param_indices(row.scan, queueing_sinks) } else { [] })
+        param_checks.push(collect_forwarded_or_captured_params(row))
+        cap_ok.push(hof && !rt && !stw && (at || so) && !unmodeled_ids.contains(row.id))
+    }
+
+    // Verify every `MakeFn`/`MakeStackFn` site for capture-only HOF candidates.
+    let cap_site_count: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        for site in entries[live_rows[i]].aux.capture_sites {
+            let .Some(ti) = idx_by_id.get_cloned(site.target) else { continue }
+            if !cap_ok[ti] { continue }
+            cap_site_count[ti] += 1
+            let formal_count = entries[live_rows[ti]].scan.param_escape.len()
+            if !capture_site_covers_hof(site, formal_count, hof_params[ti].view_of()) {
+                cap_ok[ti] = false
+            }
+        }
+    }
+    for i in 0..n {
+        if cap_ok[i] && cap_site_count[i] == 0 { cap_ok[i] = false }
+    }
+
+    let num_sigs = sig_index.sigs.len()
+    let deps = MayParkDeps.new(n, num_sigs)
+    let st = MayParkState {
+        idx_by_id, is_sched_root, is_hof, is_addr_taken, is_sink_only, is_res_twin, is_sync_twin,
+        sync_parks: Vec.filled(n, false), res_active: Vec.filled(n, false),
+        base_parked: Vec.filled(n, false), param_tainted: Vec.filled(n, false),
+        sig_parked: Vec.filled(num_sigs, false), any_unknown_sig_parks: false,
+        sig_index, unknown_sig_targets, zero_target_sigs: [],
+        addr_taken_ids, ffi_cb_ids, hof_edge_idx: Map.new(), hof_edges: [],
+        q_sync: [], q_base: [], q_res: [], q_param: [], q_sig: [],
+    }
+
+    populate_solver_edges(
+        entries, live_rows, queueing_sinks, hof_params.view_of(), param_checks.view_of(),
+        cap_ok.view_of(), mut st, mut deps,
+    )
+    (st, deps)
+}
+
+priv fn populate_solver_edges(
+    entries: [ParkScanEntry],
+    live_rows: [u64],
+    queueing_sinks: Map<blood.link.UnitId, u32>,
+    hof_params: [Vec<u32>],
+    param_checks: [Vec<u32>],
+    cap_ok: [bool],
+    mut st: MayParkState,
+    mut deps: MayParkDeps,
+) {
+    let n = live_rows.len()
+    let direct_caller_count: Vec<u64> = Vec.filled(n, 0u64)
+    let grp_idx = Map.new<u64, u64>()
+    let grp_lists: Vec<Vec<(u32, ClosureArg)>> = []
+    let covered = Set.new<u32>()
+    let empty_fwds: Vec<(u32, ClosureArg)> = []
+
+    for i in 0..n {
+        let row = entries[live_rows[i]]
+        grp_idx.clear()
+        grp_lists.clear()
+        for fwd in row.scan.cb_forwards {
+            let .Some(ci) = st.idx_by_id.get_cloned(fwd.callee) else { continue }
+            match grp_idx.get_cloned(ci) {
+                .Some(gi) => grp_lists[gi].push((fwd.callee_param, fwd.arg))
+                .None => {
+                    let gi = grp_lists.len()
+                    grp_idx.insert(ci, gi)
+                    grp_lists.push([(fwd.callee_param, fwd.arg)])
+                }
+            }
+        }
+        for cid in row.scan.direct_callees {
+            let .Some(ci) = st.idx_by_id.get_cloned(cid) else {
+                st.mark_sync_park(i)
+                continue
+            }
+            direct_caller_count[ci] += 1
+            let fwds = match grp_idx.get_cloned(ci) {
+                .Some(gi) => grp_lists[gi].view_of()
+                .None => empty_fwds.view_of()
+            }
+            if param_checks[ci].len() > 0 {
+                covered.clear()
+                for (p, arg) in fwds {
+                    let _ = covered.insert(p)
+                    match arg {
+                        .Unknown => st.mark_param_taint(ci)
+                        .Param => deps.fwd_param_callees[i].push(ci)
+                        .Target { id } => match st.idx_by_id.get_cloned(id) {
+                            .Some(ti) => deps.rev_param_arg_target[ti].push(ci)
+                            .None => st.mark_param_taint(ci)
+                        }
+                        .AnySig { sig_hash } => match st.sig_index.bucket(sig_hash) {
+                            .Some(sb) => deps.rev_param_arg_sig[sb].push(ci)
+                            .None => st.mark_param_taint(ci)
+                        }
+                    }
+                }
+                for p in param_checks[ci] {
+                    if !covered.contains(p) {
+                        st.mark_param_taint(ci)
+                        break
+                    }
+                }
+            }
+            if st.is_hof[ci] && !st.is_res_twin[ci] {
+                deps.rev_hof_callers[ci].push(i)
+                // Sink-only HOFs never receive a `$$sync` twin in `plan_case_a_sync_twins`, so any
+                // direct caller must turn `sync_parks` if the sink-only base turns `MayParkResCb`.
+                if st.is_sink_only[ci] { deps.rev_plain_callers[ci].push(i) }
+                covered.clear()
+                let saw_any = false
+                let always_parks = false
+                let uses_param = false
+                let target_deps: Vec<u64> = []
+                let sig_deps: Vec<u64> = []
+                for (p, arg) in fwds {
+                    if is_queueing_sink_param(queueing_sinks, cid, p) { continue }
+                    saw_any = true
+                    let _ = covered.insert(p)
+                    match arg {
+                        .Unknown => { always_parks = true }
+                        .Param => { uses_param = true }
+                        .Target { id } => match st.idx_by_id.get_cloned(id) {
+                            .Some(ti) => target_deps.push(ti)
+                            .None => { always_parks = true }
+                        }
+                        .AnySig { sig_hash } => match st.sig_index.bucket(sig_hash) {
+                            .Some(sb) => sig_deps.push(sb)
+                            .None => { always_parks = true }
+                        }
+                    }
+                }
+                // `scan_unit_park_cached` already emits `.Unknown` whenever a parameter is covered
+                // at some, but not all, call sites to `cid`; this check catches parameters omitted
+                // at every call site.
+                if !saw_any { always_parks = true }
+                if !always_parks {
+                    for p in hof_params[ci] {
+                        if !covered.contains(p) {
+                            always_parks = true
+                            break
+                        }
+                    }
+                }
+                if always_parks {
+                    st.mark_res_active(ci)
+                    st.mark_sync_park(i)
+                } else {
+                    if uses_param { deps.fwd_hof_param_callees[i].push(ci) }
+                    for ti in target_deps { deps.rev_hof_arg_target[ti].push((i, ci)) }
+                    for sb in sig_deps { deps.rev_hof_arg_sig[sb].push((i, ci)) }
+                }
+                let eid = st.hof_edges.len()
+                st.hof_edge_idx.insert(EdgePairKey { caller: i, callee: ci }, eid)
+                st.hof_edges.push(HofEdge { always_parks, uses_param, target_deps, sig_deps })
+            } else {
+                deps.rev_plain_callers[ci].push(i)
+            }
+        }
+        if !st.is_sched_root[i] {
+            for site in row.scan.indirect_sites {
+                match site.callee_flow {
+                    .Param => ()
+                    .Unknown => st.mark_sync_park(i)
+                    .Target { id } => match st.idx_by_id.get_cloned(id) {
+                        .Some(ti) => deps.rev_indirect_target[ti].push(i)
+                        .None => st.mark_sync_park(i)
+                    }
+                    .AnySig { sig_hash } => match st.sig_index.bucket(sig_hash) {
+                        .Some(sb) => deps.rev_indirect_sig[sb].push(i)
+                        .None => {
+                            st.mark_sync_park(i)
+                            if sig_hash != UNKNOWN_FN_SIG_HASH {
+                                st.zero_target_sigs.push(sig_hash)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for site in row.aux.capture_sites {
+            let .Some(ti) = st.idx_by_id.get_cloned(site.target) else { continue }
+            if !cap_ok[ti] { continue }
+            let hp = hof_params[ti].view_of()
+            for (p, arg) in site.bindings {
+                if !sorted_u32_contains(hp, p) { continue }
+                match arg {
+                    .Unknown => st.mark_res_active(ti)
+                    .Param => deps.fwd_cap_param_closures[i].push(ti)
+                    .Target { id } => match st.idx_by_id.get_cloned(id) {
+                        .Some(ci) => deps.rev_cap_target[ci].push(ti)
+                        .None => st.mark_res_active(ti)
+                    }
+                    .AnySig { sig_hash } => match st.sig_index.bucket(sig_hash) {
+                        .Some(sb) => deps.rev_cap_sig[sb].push(ti)
+                        .None => st.mark_res_active(ti)
+                    }
+                }
+            }
+        }
+    }
+
+    let num_sigs = st.sig_index.sigs.len()
+    for sb in 0..num_sigs {
+        let missing = false
+        for tid in st.sig_index.targets[sb] {
+            match st.idx_by_id.get_cloned(tid) {
+                .Some(ti) => deps.sigs_of_target[ti].push(sb)
+                .None => { missing = true }
+            }
+        }
+        if missing { st.mark_sig_park(sb) }
+    }
+    let unk_missing = false
+    for tid in st.unknown_sig_targets {
+        match st.idx_by_id.get_cloned(tid) {
+            .Some(ti) => { deps.is_unknown_sig_target[ti] = true }
+            .None => { unk_missing = true }
+        }
+    }
+    if unk_missing { st.trigger_unknown_sig_parks() }
+
+    for i in 0..n {
+        let scan = entries[live_rows[i]].scan
+        if scan.is_leaf || scan.has_unknown_indirect { st.mark_sync_park(i) }
+        if st.is_res_twin[i] {
+            st.mark_res_active(i)
+            st.mark_base_park(i)
+        } else if st.is_hof[i] && (st.is_addr_taken[i] || st.is_sink_only[i]) && !cap_ok[i] {
+            st.mark_res_active(i)
+        }
+        if st.is_addr_taken[i] || st.is_sink_only[i] || st.is_res_twin[i]
+            || (param_checks[i].len() > 0 && direct_caller_count[i] == 0)
+        {
+            st.mark_param_taint(i)
+        }
+    }
+}
+
+/// Drains all monotone event queues; each unit/signature bit flips `false -> true` at most once.
+priv fn MayParkState.run_fixpoint(mut st: MayParkState, deps: MayParkDeps) {
+    let hs: u64 = 0
+    let hb: u64 = 0
+    let hr: u64 = 0
+    let hp: u64 = 0
+    let hsig: u64 = 0
+    while hs < st.q_sync.len() || hb < st.q_base.len() || hr < st.q_res.len()
+        || hp < st.q_param.len() || hsig < st.q_sig.len()
+    {
+        while hs < st.q_sync.len() {
+            let u = st.q_sync[hs]
+            hs += 1
+            for caller in deps.rev_hof_callers[u] { st.mark_sync_park(caller) }
+        }
+        while hb < st.q_base.len() {
+            let u = st.q_base[hb]
+            hb += 1
+            for caller in deps.rev_plain_callers[u] { st.mark_sync_park(caller) }
+            for caller in deps.rev_indirect_target[u] { st.mark_sync_park(caller) }
+            for (caller, callee) in deps.rev_hof_arg_target[u] {
+                st.mark_res_active(callee)
+                st.mark_sync_park(caller)
+            }
+            for callee in deps.rev_param_arg_target[u] { st.mark_param_taint(callee) }
+            for closure in deps.rev_cap_target[u] { st.mark_res_active(closure) }
+            for sb in deps.sigs_of_target[u] { st.mark_sig_park(sb) }
+            if deps.is_unknown_sig_target[u] { st.trigger_unknown_sig_parks() }
+        }
+        while hr < st.q_res.len() {
+            let u = st.q_res[hr]
+            hr += 1
+            for callee in deps.fwd_hof_param_callees[u] { st.mark_res_active(callee) }
+        }
+        while hp < st.q_param.len() {
+            let u = st.q_param[hp]
+            hp += 1
+            for callee in deps.fwd_param_callees[u] { st.mark_param_taint(callee) }
+            for closure in deps.fwd_cap_param_closures[u] { st.mark_res_active(closure) }
+        }
+        while hsig < st.q_sig.len() {
+            let sb = st.q_sig[hsig]
+            hsig += 1
+            for caller in deps.rev_indirect_sig[sb] { st.mark_sync_park(caller) }
+            for (caller, callee) in deps.rev_hof_arg_sig[sb] {
+                st.mark_res_active(callee)
+                st.mark_sync_park(caller)
+            }
+            for callee in deps.rev_param_arg_sig[sb] { st.mark_param_taint(callee) }
+            for closure in deps.rev_cap_sig[sb] { st.mark_res_active(closure) }
+        }
+    }
+}
+
+/// Worklist planner for Case A `TwinKind.Sync` twins (each unit is processed at most twice: once
+/// initially, and once if it acquires a `$$sync` twin of its own).
+priv fn plan_case_a_sync_twins(
+    st: MayParkState,
+    entries: [ParkScanEntry],
+    live_rows: [u64],
+    mut plan: StacklessPlan,
+) {
+    let n = live_rows.len()
+    let has_sync_twin: Vec<bool> = Vec.filled(n, false)
+    let any_cand = false
+    for i in 0..n {
+        let id = entries[live_rows[i]].id
+        if plan.sync_twin_by_base.contains(id) {
+            has_sync_twin[i] = true
+        } else if st.is_hof[i] && st.is_addr_taken[i] && st.res_active[i]
+            && !st.sync_parks[i] && !st.is_res_twin[i] && !st.is_sync_twin[i]
+        {
+            any_cand = true
+        }
+    }
+    if !any_cand { return }
+    let queue: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { queue.push(i) }
+    let minted: Vec<(blood.link.UnitId, blood.link.UnitId)> = []
+    let head: u64 = 0
+    while head < queue.len() {
+        let i = queue[head]
+        head += 1
+        let is_case_a_res = st.is_hof[i] && (st.is_addr_taken[i] || st.is_sink_only[i])
+            && st.res_active[i]
+        let has_sync_body = !st.is_res_twin[i] && (!is_case_a_res || has_sync_twin[i])
+        let caller_is_res = !has_sync_body
+        let scan = entries[live_rows[i]].scan
+        for cid in scan.direct_callees {
+            let .Some(ci) = st.idx_by_id.get_cloned(cid) else { continue }
+            if has_sync_twin[ci] || !st.is_hof[ci] || !st.is_addr_taken[ci]
+                || !st.res_active[ci] || st.sync_parks[ci]
+                || st.is_res_twin[ci] || st.is_sync_twin[ci]
+            {
+                continue
+            }
+            if !solver_hof_edge_may_park(st, i, ci, caller_is_res) {
+                has_sync_twin[ci] = true
+                let sid = planned_hof_twin_unit_id(cid, .Sync)
+                minted.push((cid, sid))
+                queue.push(ci)
+            }
+        }
+    }
+    minted.sort_by(|a, b| -> Ordering { emit_unit_id_cmp(a.0, b.0) })
+    for (cid, sid) in minted {
+        plan.sync_twin_by_base.insert(cid, sid)
+        if plan.param_escape_by_id.get_cloned(cid) is .Some(pe) {
+            plan.param_escape_by_id.insert(sid, move pe)
+        }
+        if plan.param_addr_escape_by_id.get_cloned(cid) is .Some(ae) {
+            plan.param_addr_escape_by_id.insert(sid, move ae)
+        }
+    }
+}
+
+priv fn collect_sorted_may_park_sigs(
+    st: MayParkState, entries: [ParkScanEntry], live_rows: [u64],
+) -> Set<u64> {
+    let raw: Vec<u64> = []
+    for sb in 0..st.sig_index.sigs.len() {
+        if st.sig_parked[sb] { raw.push(st.sig_index.sigs[sb]) }
+    }
+    for s in st.zero_target_sigs { raw.push(s) }
+    if st.any_unknown_sig_parks {
+        for i in 0..live_rows.len() {
+            for site in entries[live_rows[i]].scan.indirect_sites {
+                if site.sig_hash != UNKNOWN_FN_SIG_HASH { raw.push(site.sig_hash) }
+            }
+        }
+    }
+    raw.sort_by(|a: u64, b: u64| -> Ordering { a.cmp(b) })
+    let out = Set.with_capacity<u64>(raw.len())
+    for s in raw { let _ = out.insert(s) }
+    out
+}
+
+/// Solves the whole-program `MayPark` fixpoint, `ParamEscape` SCC closure, safe-by-default HOF
+/// 2-cloning plan, and recursive-`MayPark` SCCs from per-unit [[ParkScanEntry]] summaries.
+///
+/// Output sets, maps, and digests are populated in canonical sorted order, independent of input
+/// `entries` ordering. When `std.rt.task_suspend_now` is absent among live entries (and
+/// `input.stackless_rt` is `.None`), returns immediately with `cap_mask = 0` and empty sets.
+priv fn solve_may_park(
+    entries: [ParkScanEntry],
+    input: MayParkInput,
+) -> StacklessPlan fails { EmitFault } {
+    let live_rows = collect_sorted_live_rows(entries, input.dead_units)
+    let n = live_rows.len()
+    let leaf_sym = compiler.SUSPEND_LEAF_SYMS[0]
+    let has_leaf = input.stackless_rt is .Some
+    let cap_fn_id: Option<blood.link.UnitId> = .None
+    for i in 0..n {
+        let row = entries[live_rows[i]]
+        if row.scan.is_cap_fn && cap_fn_id is .None { cap_fn_id = .Some(row.id) }
+        if row.scan.is_leaf { has_leaf = true }
+        if !has_leaf {
+            for cid in row.scan.direct_callees {
+                if unit_id_matches_sym(cid, leaf_sym) {
+                    has_leaf = true
+                    break
+                }
+            }
+        }
+    }
+    if !has_leaf {
+        return StacklessPlan {
+            target: input.target.clone(), ptr_width: input.ptr_width,
+            recoverable_unwind: input.recoverable_unwind, cap_mask: 0u32,
+            cap_fn_id, stackless_rt: .None,
+            thread_pinned_layouts: input.thread_pinned_layouts.clone(),
+        }
+    }
+
+    let lview = live_rows.view_of()
+    let queueing_sinks = compute_queueing_sink_params(entries, lview, input.sink_params)
+    let (param_escape_by_id, param_addr_escape_by_id) = solve_param_escape_sorted(entries, lview)
+    let (st, deps) = build_solver_graph(entries, lview, input, queueing_sinks)
+    st.run_fixpoint(deps)
+
+    let ffi_set = Set.with_capacity<blood.link.UnitId>(st.ffi_cb_ids.len())
+    for id in st.ffi_cb_ids { let _ = ffi_set.insert(id) }
+    let plan = StacklessPlan {
+        target: input.target.clone(), ptr_width: input.ptr_width,
+        recoverable_unwind: input.recoverable_unwind, cap_mask: input.cap_mask,
+        cap_fn_id, stackless_rt: input.stackless_rt.clone(),
+        may_park_fn_sigs: collect_sorted_may_park_sigs(st, entries, lview),
+        ffi_cb_ids: ffi_set, param_escape_by_id, param_addr_escape_by_id,
+        thread_pinned_layouts: input.thread_pinned_layouts.clone(),
+    }
+
+    // Preserve already-minted twins in canonical base `UnitId` order for idempotence.
+    let res_base_by_twin = Map.new<blood.link.UnitId, u64>()
+    let mp_list: Vec<blood.link.UnitId> = []
+    let rc_list: Vec<blood.link.UnitId> = []
+    let at_hof_list: Vec<blood.link.UnitId> = []
+    for base in sorted_map_unit_keys(input.existing_res_twins) {
+        let tid = input.existing_res_twins.get_cloned(base) ?? continue
+        plan.res_twin_by_base.insert(base, tid)
+        mp_list.push(tid)
+        rc_list.push(tid)
+        if st.idx_by_id.get_cloned(base) is .Some(bi) { res_base_by_twin.insert(tid, bi) }
+    }
+    for base in sorted_map_unit_keys(input.existing_sync_twins) {
+        let tid = input.existing_sync_twins.get_cloned(base) ?? continue
+        plan.sync_twin_by_base.insert(base, tid)
+    }
+
+    // Classify every live unit and plan Case B `TwinKind.Res` twins.
+    for i in 0..n {
+        let id = entries[live_rows[i]].id
+        if st.is_res_twin[i] {
+            mp_list.push(id)
+            rc_list.push(id)
+        } else if st.is_sync_twin[i] {
+            if st.res_active[i] {
+                mp_list.push(id)
+                rc_list.push(id)
+            } else if st.sync_parks[i] {
+                mp_list.push(id)
+            }
+        } else if st.is_hof[i] && (st.is_addr_taken[i] || st.is_sink_only[i]) {
+            // Case A (including sink-only workers with parking/unknown captures): base is
+            // `MayParkResCb` whenever `res_active`. Capture-only HOFs whose every capture site
+            // binds proven-`Sync` callables stay `Sync`-cb (and do not poison `may_park_fn_sigs`).
+            if st.res_active[i] {
+                at_hof_list.push(id)
+                mp_list.push(id)
+                rc_list.push(id)
+            } else if st.sync_parks[i] {
+                mp_list.push(id)
+            }
+        } else if st.is_hof[i] {
+            // Case B: non-address-taken HOF base stays `Sync`-cb; mint `Res` twin on demand.
+            if st.sync_parks[i] { mp_list.push(id) }
+            if st.res_active[i] {
+                let rid = plan.res_twin_by_base.get_cloned(id)
+                    ?? planned_hof_twin_unit_id(id, .Res)
+                plan.res_twin_by_base.insert(id, rid)
+                mp_list.push(rid)
+                rc_list.push(rid)
+                res_base_by_twin.insert(rid, i)
+                if plan.param_escape_by_id.get_cloned(id) is .Some(pe) {
+                    plan.param_escape_by_id.insert(rid, move pe)
+                }
+                if plan.param_addr_escape_by_id.get_cloned(id) is .Some(ae) {
+                    plan.param_addr_escape_by_id.insert(rid, move ae)
+                }
+            }
+        } else if st.sync_parks[i] {
+            mp_list.push(id)
+        }
+    }
+    plan.may_park_ids = unit_id_set_from_sorted(move mp_list)
+    plan.res_cb_ids = unit_id_set_from_sorted(move rc_list)
+    plan.addr_taken_hof_ids = unit_id_set_from_sorted(move at_hof_list)
+
+    // Record `MayPark` units proven never to be address-taken, captured, sink-only, or fork
+    // workers, so Phase 2 does not conservatively classify every `-> ()` function with params as
+    // a task-packet closure entry (fail-closed: absent units keep the default check).
+    let pkt_excl = Set.new<blood.link.UnitId>()
+    for i in 0..n {
+        let row = entries[live_rows[i]]
+        for tid in row.aux.unmodeled_addr_taken { let _ = pkt_excl.insert(tid) }
+        for site in row.aux.capture_sites { let _ = pkt_excl.insert(site.target) }
+    }
+    let direct_only_list: Vec<blood.link.UnitId> = []
+    for i in 0..n {
+        let row = entries[live_rows[i]]
+        let id = row.id
+        if plan.may_park_ids.contains(id)
+            && !st.is_addr_taken[i] && !st.is_sink_only[i]
+            && !st.is_res_twin[i] && !st.is_sync_twin[i]
+            && !row.aux.is_fork_worker && !row.aux.is_implicit_rt_callee
+            && !row.scan.is_export && !row.scan.is_c_fn
+            && !pkt_excl.contains(id)
+        {
+            direct_only_list.push(id)
+        }
+    }
+    plan.direct_only_may_park_ids = unit_id_set_from_sorted(move direct_only_list)
+
+    plan_case_a_sync_twins(st, entries, lview, mut plan)
+    plan.res_twin_by_base = canonicalize_unit_id_map(plan.res_twin_by_base)
+    plan.sync_twin_by_base = canonicalize_unit_id_map(plan.sync_twin_by_base)
+    plan.recursive_may_park_ids =
+        compute_recursive_may_park(st, entries, lview, plan, res_base_by_twin)
+
+    for i in 0..n {
+        let row = entries[live_rows[i]]
+        if row.scan.is_signal_safe
+            && (plan.may_park_ids.contains(row.id) || plan.res_twin_by_base.contains(row.id))
+        {
+            plan.signal_safe_violations.push(row.id)
+        }
+    }
+
+    // Populate summary-level `unit_plans` and `plan_digest_by_id` in canonical `UnitId` order.
+    let plan_items: Vec<(blood.link.UnitId, u64, bool, bool)> = Vec.with_capacity(n)
+    for i in 0..n {
+        plan_items.push((entries[live_rows[i]].id, i, st.is_res_twin[i], st.is_sync_twin[i]))
+    }
+    for base in sorted_map_unit_keys(plan.res_twin_by_base) {
+        let rid = plan.res_twin_by_base.get_cloned(base) ?? continue
+        if !st.idx_by_id.contains(rid) && st.idx_by_id.get_cloned(base) is .Some(bi) {
+            plan_items.push((rid, bi, true, false))
+        }
+    }
+    for base in sorted_map_unit_keys(plan.sync_twin_by_base) {
+        let sid = plan.sync_twin_by_base.get_cloned(base) ?? continue
+        if !st.idx_by_id.contains(sid) && st.idx_by_id.get_cloned(base) is .Some(bi) {
+            plan_items.push((sid, bi, false, true))
+        }
+    }
+    plan_items.sort_by(|a, b| -> Ordering { emit_unit_id_cmp(a.0, b.0) })
+    let seen_up = Set.with_capacity<blood.link.UnitId>(plan_items.len())
+    for (uid, bi, is_rt, is_st) in plan_items {
+        if !seen_up.insert(uid) { continue }
+        let up = build_summary_unit_plan(uid, entries[live_rows[bi]].scan, plan, st, is_rt, is_st)
+        plan.unit_plans.insert(uid, move up)
+    }
+    prune_dead_plan_members(mut plan, input.dead_units)
+    populate_plan_digests(mut plan)?
+    plan
+}

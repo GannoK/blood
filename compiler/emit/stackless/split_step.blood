@@ -1,0 +1,961 @@
+/// Strictly reducible `step_uin` driver: single-entry loop-header `resume_tag` dispatch,
+/// slot-home allocation, segment lowering, and suspend-call splitting with exact `FnOwnership`.
+namespace blood.emit
+
+priv fn lower_step_ordinary_inst(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, fn_index: Map<u32, u64>,
+    orig: compiler.BirFunction, live: SuspendLiveness, plan: FramePlan,
+    cap_plan: ExtraCapPlan, ss: StepState,
+    orig_bb: u32, ii: u32, inst: compiler.BirInst, orig_io: compiler.InstOwnership,
+    orig_states: [compiler.SlotState], sf_at: Map<u64, u64>, bi: u64,
+    mut scratch: RegMapScratch, mut cert: SplitCert,
+) fails { compiler.BodyGap } {
+    let deferred_rc: Vec<u32> = []
+    populate_step_reg_map(
+        mut b, tbl, m, memo, orig, plan, ss, bi, ii.to_u64(), inst, orig_io,
+        mut scratch, mut deferred_rc, mut cert,
+    )?
+    let id_map = scratch.id_map
+    let reg_map = scratch.id_map.regs.view_of()
+    let mapped_io = remap_step_inst_ownership(orig_io, reg_map, ss.homes.view_of())
+    for dr in deferred_rc {
+        let mr = reg_map[dr.to_u64()]
+        remove_reg_from_vec(mut mapped_io.dead_uses, mr)
+        remove_reg_from_vec(mut mapped_io.single_use_dead, mr)
+    }
+    let ikey = (bi << 32) | ii.to_u64()
+    let mapped_own_raw: Option<compiler.OwnershipOp> = match inst.ownership {
+        .Some(row) => .Some(compiler.BirIds.map_ids(row, id_map))
+        .None => .None
+    }
+    let mapped_own = rewrite_ownership_home(
+        mapped_own_raw, ss.homes.view_of(), ss.ps_slot, tbl.frame_ty,
+    )
+    let gbb = b.cur_bb
+    let gii: u32 = match inst.op {
+        .StorePlace { place, src }
+            if place.root.to_u64() < ss.homes.len()
+                && ss.homes[place.root.to_u64()] is .Frame =>
+        {
+            let .Frame { field_idx, .. } = ss.homes[place.root.to_u64()] else {
+                fail compiler.BodyGap { reason: "expected Frame slot home" }
+            }
+            let mplace = compiler.BirIds.map_ids(place, id_map)
+            let ost: compiler.SlotState = if place.root.to_u64() < orig_states.len() {
+                orig_states[place.root.to_u64()]
+            } else { .Uninit }
+            lower_frame_slot_store(
+                mut b, tbl, m, mut memo, plan, ss, mplace, src, reg_map[src.to_u64()],
+                mapped_own, move mapped_io, ost, field_idx, inst.origin, mut cert,
+            )
+        }
+        .TakeSlot { dst, slot } => match ss.homes[slot.to_u64()] {
+            .Frame { field_idx, offset, .. } => {
+                let fld = plan.fields[field_idx.to_u64()]
+                let gdst = reg_map[dst.to_u64()]
+                let bor = b.reg_flags[gdst.to_u64()].borrowed
+                let raw_ol = compiler.owns_buf_or_linear(m, b.reg_types[gdst.to_u64()], mut memo)
+                let take = raw_ol && !bor
+                if take { builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, false) }
+                let addr = builder_addr_offset(mut b, tbl, ss.fp, offset)
+                builder_push_full(
+                    mut b,
+                    compiler.BirInst {
+                        origin: inst.origin,
+                        op: .Frame { step: .Load { dst: gdst, addr, take } },
+                        body_start: 0, body_len: 0,
+                    },
+                    move mapped_io,
+                )
+            }
+            .Local { slot: ls } => builder_push_full(
+                mut b,
+                compiler.BirInst {
+                    ownership: mapped_own, origin: inst.origin,
+                    op: .TakeSlot { dst: reg_map[dst.to_u64()], slot: ls },
+                    body_start: 0, body_len: 0,
+                },
+                move mapped_io,
+            )
+            .RefPtr | .RefBox => fail compiler.BodyGap {
+                reason: "unexpected TakeSlot on borrowed/inout parameter slot $slot",
+            }
+        }
+        .DropSlot { slot } => match ss.homes[slot.to_u64()] {
+            .Frame { field_idx, offset, ty, .. } => {
+                let fld = plan.fields[field_idx.to_u64()]
+                let is_partial = drop_is_partial(inst.ownership)
+                if is_partial {
+                    for ch in orig_io.changes {
+                        if ch.slot == slot && ch.state is .Uninit {
+                            builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, false)
+                        }
+                    }
+                    let ds = builder_drop_scratch(mut b, ty)
+                    builder_push_full(
+                        mut b,
+                        compiler.BirInst {
+                            ownership: mapped_own, origin: inst.origin,
+                            op: .DropSlot { slot: ds }, body_start: 0, body_len: 0,
+                        },
+                        move mapped_io,
+                    )
+                } else {
+                    builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, false)
+                    let uninit = slot.to_u64() < orig_states.len()
+                        && orig_states[slot.to_u64()] is .Uninit
+                    if !fld.borrowed && fld.owns_buf && !uninit {
+                        builder_drop_frame_field(mut b, tbl, ss.fp, offset, ty)
+                    } else {
+                        let ds = builder_drop_scratch(mut b, tbl.unit_ty)
+                        builder_drop_slot(mut b, ds)
+                    }
+                }
+            }
+            .Local { slot: ls } => builder_push_full(
+                mut b,
+                compiler.BirInst {
+                    ownership: mapped_own, origin: inst.origin,
+                    op: .DropSlot { slot: ls }, body_start: 0, body_len: 0,
+                },
+                move mapped_io,
+            )
+            .RefPtr | .RefBox => {
+                let ds = builder_drop_scratch(mut b, tbl.unit_ty)
+                builder_drop_slot(mut b, ds)
+            }
+        }
+        .TakeRec { dst, owner, enum_hash, variant_idx, field_idx } =>
+            match ss.homes[owner.to_u64()] {
+            .Frame { field_idx: fi, offset, ty, .. } => {
+                let fld = plan.fields[fi.to_u64()]
+                builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, false)
+                let addr = builder_addr_offset(mut b, tbl, ss.fp, offset)
+                let tmp = builder_frame_load(mut b, ty, addr, true, false)
+                let ds = builder_drop_scratch(mut b, ty)
+                builder_fill_slot(mut b, ds, tmp, true)
+                let tio = mapped_io
+                tio.changes.push(compiler.SlotChange { slot: ds, state: .Uninit })
+                builder_push_full(
+                    mut b,
+                    compiler.BirInst {
+                        ownership: mapped_own, origin: inst.origin,
+                        op: .TakeRec {
+                            dst: reg_map[dst.to_u64()], owner: ds,
+                            enum_hash, variant_idx, field_idx,
+                        },
+                        body_start: 0, body_len: 0,
+                    },
+                    move tio,
+                )
+            }
+            .Local { slot: ls } => builder_push_full(
+                mut b,
+                compiler.BirInst {
+                    ownership: mapped_own, origin: inst.origin,
+                    op: .TakeRec {
+                        dst: reg_map[dst.to_u64()], owner: ls, enum_hash, variant_idx, field_idx,
+                    },
+                    body_start: 0, body_len: 0,
+                },
+                move mapped_io,
+            )
+            .RefPtr | .RefBox => fail compiler.BodyGap {
+                reason: "unexpected TakeRec on borrowed/inout parameter slot $owner",
+            }
+        }
+        .MakeStackFn { dst, code, captures: orig_caps } if sf_at.contains(ikey) => {
+            reject_live_linear_captures(m, mut memo, orig, orig_caps.view_of(), orig_io)?
+            clear_moved_by_place_masks(mut b, tbl, plan, ss, orig_caps.view_of())
+            let sfi = sf_at.get_cloned(ikey) ?? 0u64
+            let mop = rewrite_op_places(
+                compiler.BirIds.map_ids(inst.op, id_map), ss.homes.view_of(),
+                ss.ps_slot, tbl.frame_ty,
+            )
+            let .MakeStackFn { captures, .. } = mop else {
+                fail compiler.BodyGap { reason: "expected MakeStackFn" }
+            }
+            let sf = live.stack_fns[sfi]
+            let in_loop = bi < cap_plan.in_any_loop.len() && cap_plan.in_any_loop[bi]
+            let ov_slot = cap_plan.sync_sf_scope.get_cloned(ikey)
+            let (mk_ii, raw_cl, fin_cl) = rewrite_stack_captures(
+                mut b, mut tbl, env, m, mut memo, fn_index, plan, sfi.to_u32(), sf, in_loop,
+                ov_slot, ss.fp, orig.reg_types[dst.to_u64()], code,
+                orig, orig_caps.view_of(), captures.view_of(), move mapped_io,
+            )?
+            clear_moved_maybe_by_place_bytes(mut b, tbl, plan, ss, orig_caps.view_of())?
+            cert.val_map.push(SplitValEntry {
+                orig_reg: dst, target: .Reg { unit: .Step, reg: raw_cl },
+            })
+            if fin_cl != raw_cl {
+                cert.val_map.push(SplitValEntry {
+                    orig_reg: dst, target: .Reg { unit: .Step, reg: fin_cl },
+                })
+            }
+            let gdst = reg_map[dst.to_u64()]
+            let _ = builder_push_owned(
+                mut b, .Copy { dst: gdst, src: fin_cl },
+                .CopyReg { dst: gdst, src: .Inspect { reg: fin_cl } }, empty_inst_ownership(),
+            )
+            mk_ii
+        }
+        .MakeStackFn { dst, code, captures: orig_caps }
+            if cap_plan.sync_sf_scope.contains(ikey) =>
+        {
+            reject_live_linear_captures(m, mut memo, orig, orig_caps.view_of(), orig_io)?
+            clear_moved_by_place_masks(mut b, tbl, plan, ss, orig_caps.view_of())
+            let sc_slot = cap_plan.sync_sf_scope.get_cloned(ikey) ?? SYNTHETIC_FALLBACK_SCOPE_SLOT
+            let mop = rewrite_op_places(
+                compiler.BirIds.map_ids(inst.op, id_map), ss.homes.view_of(),
+                ss.ps_slot, tbl.frame_ty,
+            )
+            let .MakeStackFn { captures, .. } = mop else {
+                fail compiler.BodyGap { reason: "expected MakeStackFn" }
+            }
+            let mk_ii = rewrite_sync_owning_stack_fn(
+                mut b, mut tbl, env, m, mut memo, plan, ss.fp, sc_slot, reg_map[dst.to_u64()],
+                code, orig, orig_caps.view_of(), captures.view_of(), move mapped_io, inst.origin,
+            )?
+            clear_moved_maybe_by_place_bytes(mut b, tbl, plan, ss, orig_caps.view_of())?
+            mk_ii
+        }
+        .RtCellAddr { dst, ty, cell: .Tls } if ty == tbl.u64_ty => {
+            let gdst = reg_map[dst.to_u64()]
+            let ci = build_cached_tls_copy_inst(tbl, b.tls_base, gdst, ty, inst.origin)
+                ?? fail compiler.BodyGap { reason: "unexpected TLS cell type" }
+            builder_push_full(mut b, move ci, move mapped_io)
+        }
+        _ => {
+            if inst.op is .BufDropFrom { place, .. } && place.projections.len() == 0
+                && ss.homes[place.root.to_u64()] is .Frame { field_idx, .. }
+            {
+                let fld = plan.fields[field_idx.to_u64()]
+                builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, false)
+            }
+            if inst.op is .LoadPlace { place, .. } && inst.ownership is .Some(.Take)
+                && ss.homes[place.root.to_u64()] is .Frame { field_idx, .. }
+            {
+                let becomes_uninit = place.projections.len() == 0 || for ch in orig_io.changes {
+                    if ch.slot == place.root && ch.state is .Uninit { break true }
+                } else { false }
+                if becomes_uninit {
+                    let fld = plan.fields[field_idx.to_u64()]
+                    builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, false)
+                }
+            }
+            match inst.op {
+                .Call { args, .. } | .CallFn { args, .. } | .CCall { args, .. }
+                | .MakeStackFn { captures: args, .. } =>
+                    clear_moved_by_place_masks(mut b, tbl, plan, ss, args.view_of())
+                _ => ()
+            }
+            let mop0 = rewrite_op_places(
+                compiler.BirIds.map_ids(inst.op, id_map), ss.homes.view_of(),
+                ss.ps_slot, tbl.frame_ty,
+            )
+            let mop = rewrite_sync_call_reg_cells(
+                mut b, mut tbl, m, mut memo, fn_index, orig, plan, ss, inst.op, move mop0,
+            )?
+            let pushed = builder_push_full(
+                mut b,
+                compiler.BirInst {
+                    ownership: mapped_own, origin: inst.origin, op: mop,
+                    body_start: inst.body_start, body_len: inst.body_len,
+                },
+                move mapped_io,
+            )
+            match inst.op {
+                .Call { args, .. } | .CallFn { args, .. } | .CCall { args, .. }
+                | .MakeStackFn { captures: args, .. } =>
+                    clear_moved_maybe_by_place_bytes(mut b, tbl, plan, ss, args.view_of())?
+                .SwapPlaces { a, b: pb } => reconcile_swap_places_init_mask(
+                    mut b, tbl, plan, ss, a, pb, orig_states, orig_io,
+                )
+                _ => ()
+            }
+            pushed
+        }
+    }
+    cert.op_map.push(SplitOpEntry {
+        orig_bb, orig_ii: ii, unit: .Step, gen_bb: gbb, gen_ii: gii,
+    })
+    let (d0, d1) = compiler.op_defs(inst.op)
+    if d0 is .Some(d) {
+        store_def_to_bridge(
+            mut b, tbl, plan, ss, d, reg_map[d.to_u64()], orig_io.unused_def == .Some(d),
+        )
+    }
+    if d1 is .Some(d) {
+        store_def_to_bridge(
+            mut b, tbl, plan, ss, d, reg_map[d.to_u64()], orig_io.unused_def == .Some(d),
+        )
+    }
+    if compiler.own_def_reg(inst.ownership) is .Some(d) && d0 != .Some(d) && d1 != .Some(d) {
+        store_def_to_bridge(
+            mut b, tbl, plan, ss, d, reg_map[d.to_u64()], orig_io.unused_def == .Some(d),
+        )
+    }
+    if deferred_rc.len() > 0 {
+        release_deferred_reg_cells(mut b, tbl, orig, plan, ss, deferred_rc.view_of())
+    }
+}
+
+priv fn lower_step_terminator(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, orig: compiler.BirFunction,
+    plan: FramePlan, ss: StepState, orig_states: [compiler.SlotState],
+    orig_bb: u32, term: compiler.BirTerminator, mut cert: SplitCert,
+) fails { compiler.BodyGap } {
+    let gbb = b.cur_bb
+    match term {
+        .Jump { target } => {
+            let gt = resolve_step_block_target(ss, ss.id_to_idx.get_cloned(target) ?? 0)
+            builder_set_term(mut b, .Jump { target: gt })
+            record_edge(mut cert, .Step, orig_bb, .Some(target), .Goto, gbb, .Some(gt), [])
+        }
+        .Branch { cond, then_bb, else_bb, weights } => {
+            let gc = materialize_read_reg(mut b, tbl, orig, plan, ss, cond, false, mut cert)?
+            let gt = resolve_step_block_target(ss, ss.id_to_idx.get_cloned(then_bb) ?? 0)
+            let ge = resolve_step_block_target(ss, ss.id_to_idx.get_cloned(else_bb) ?? 0)
+            builder_set_term(mut b, .Branch { cond: gc, then_bb: gt, else_bb: ge, weights })
+            record_edge(mut cert, .Step, orig_bb, .Some(then_bb),
+                .Branch { taken: true }, gbb, .Some(gt), [])
+            record_edge(mut cert, .Step, orig_bb, .Some(else_bb),
+                .Branch { taken: false }, gbb, .Some(ge), [])
+        }
+        .Switch { discr, discr_ty, cases, default_bb } => {
+            let gd_r = materialize_read_reg(mut b, tbl, orig, plan, ss, discr, false, mut cert)?
+            let gcases: Vec<compiler.BirSwitchCase> = Vec.with_capacity(cases.len())
+            for c in cases {
+                let gt = resolve_step_block_target(ss, ss.id_to_idx.get_cloned(c.block) ?? 0)
+                gcases.push(compiler.BirSwitchCase { case: c.case, block: gt })
+                record_edge(mut cert, .Step, orig_bb, .Some(c.block),
+                    .SwitchCase { value: c.case }, gbb, .Some(gt), [])
+            }
+            let gd = resolve_step_block_target(ss, ss.id_to_idx.get_cloned(default_bb) ?? 0)
+            builder_set_term(mut b, .Switch {
+                discr: gd_r, discr_ty, cases: gcases, default_bb: gd,
+            })
+            record_edge(mut cert, .Step, orig_bb, .Some(default_bb),
+                .SwitchDefault, gbb, .Some(gd), [])
+        }
+        .Return { value, .. } => lower_step_return_or_irq(
+            mut b, mut tbl, env, m, mut memo, orig, plan, ss,
+            orig_states, orig_bb, .Some(value), mut cert,
+        )?
+        .Interrupt => lower_step_return_or_irq(
+            mut b, mut tbl, env, m, mut memo, orig, plan, ss,
+            orig_states, orig_bb, .None, mut cert,
+        )?
+        .Trap { kind, origin } => {
+            builder_set_term(mut b, .Trap { kind, origin })
+            record_edge(mut cert, .Step, orig_bb, .None, .Trap, gbb, .None, [])
+        }
+        .Suspend => builder_set_term(mut b, .Suspend)
+    }
+}
+
+priv fn allocate_step_homes(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, m: compiler.BirModule,
+    orig: compiler.BirFunction, orig_own: compiler.FnOwnership, plan: FramePlan,
+) -> Vec<StepSlotHome> fails { compiler.BodyGap } {
+    let homes: Vec<StepSlotHome> = Vec.with_capacity(orig.slots.len())
+    for s in 0..orig.slots.len() {
+        let sl = orig.slots[s]
+        let home: StepSlotHome = match plan.slot_field(s.to_u32()) {
+            .Some(fi) => {
+                let fld = plan.fields[fi.to_u64()]
+                match fld.carrier {
+                    .U64Addr | .ThinPtr => {
+                        let is_thin_b32 = fld.carrier is .ThinPtr && tbl.ptr_width is .B32
+                        if sl.ty.to_u64() < m.types.len() && compiler.view_is_pair(m, sl.ty) {
+                            let (_, box_ty, mut_box_ty) = ensure_ref_box_struct(mut tbl, sl.ty, 8)
+                            let rs = builder_new_slot(mut b, "refbox_s$s", mut_box_ty)
+                            .RefBox {
+                                ref_slot: rs, box_ty, elem_ty: sl.ty,
+                                field_idx: fi, offset: fld.offset, is_thin_b32,
+                            }
+                        } else {
+                            let mutable = sl.kind is .ParamInout
+                            let rty = tables_intern_type(
+                                mut tbl,
+                                if mutable { .Mut { elem: sl.ty } } else { .View { elem: sl.ty } },
+                            )
+                            let rs = builder_new_slot(mut b, "ref_s$s", rty, !mutable, false)
+                            .RefPtr {
+                                ref_slot: rs, elem_ty: sl.ty, mutable,
+                                field_idx: fi, offset: fld.offset, is_thin_b32,
+                            }
+                        }
+                    }
+                    .Typed { ty } if !fld.is_shared => .Frame {
+                        field_idx: fi, struct_field_idx: fld.struct_field_idx,
+                        offset: fld.offset, ty,
+                    }
+                    _ => {
+                        if fld.pinned {
+                            fail compiler.BodyGap {
+                                reason: "pinned slot $s cannot use RawBytes/shared step-local home",
+                            }
+                        }
+                        if plan.recoverable_unwind && !fld.borrowed
+                            && (fld.owns_buf || fld.linear) && fld.size > 0
+                        {
+                            fail compiler.BodyGap {
+                                reason: "recoverable_unwind rejects raw-carrier owning slot $s",
+                            }
+                        }
+                        let nz = !fld.borrowed && fld.owns_buf && fld.maybe_init
+                        let ls = builder_new_slot(mut b, "sp_s$s", sl.ty, fld.borrowed, nz)
+                        .Local { slot: ls }
+                    }
+                }
+            }
+            .None => {
+                let fl = orig_own.slots[s]
+                let ls = builder_new_slot(mut b, "loc_s$s", sl.ty, fl.borrowed, fl.needs_zero)
+                b.slots[ls.to_u64()].ownership = sl.ownership
+                b.slots[ls.to_u64()].guarded = sl.guarded
+                .Local { slot: ls }
+            }
+        }
+        homes.push(home)
+    }
+    homes
+}
+
+priv fn build_step_function(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, fn_index: Map<u32, u64>,
+    mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    orig: compiler.BirFunction, live: SuspendLiveness, plan: FramePlan,
+    cap_plan: ExtraCapPlan, site_states: [Vec<compiler.SlotState>],
+    use_eager: bool, mut cert: SplitCert,
+) -> compiler.BirFunction fails { compiler.BodyGap } {
+    let orig_own = orig.counted.clone() ?? fail compiler.BodyGap {
+        reason: "build_step_function requires solved FnOwnership",
+    }
+    let cfg = build_cfg_graph(orig, .Some(live.reachable_blocks.clone()))
+    let dom = compute_dominators(cfg)
+    let nb = orig.blocks.len()
+    let has_res = Vec.filled(nb, false)
+    for si in 0..live.sites.len() {
+        let st = live.sites[si]
+        if !st.is_pinned() && !plan.sites[si].tail_elide_eligible {
+            has_res[st.bb_idx.to_u64()] = true
+        }
+    }
+    let nest = compute_loop_nest(cfg, dom, has_res.view_of())?
+    let has_state_zero = use_eager || plan.is_recursive_scc
+    let reach = compute_step_reachability(cfg, live, plan, has_state_zero)
+    let b = builder_new()
+    let ps_slot = builder_new_slot(mut b, "frame_ptr", tbl.mut_frame_ty, false, false)
+    cert.frame_ptr_slot = .Some(ps_slot)
+    let resume_tag_slot = builder_new_slot(mut b, "resume_tag", tbl.u32_ty)
+    let homes = allocate_step_homes(mut b, mut tbl, m, orig, orig_own, plan)?
+    if tbl.ptr_width is .B32 {
+        for fld in plan.fields {
+            if fld.pinned && fld.kind is .RegCell { reg } && fld.carrier is .RawBytes
+                && typed_or_raw_carrier(m, memo, orig.reg_types[reg.to_u64()]) is .RawBytes
+            {
+                fail compiler.BodyGap {
+                    reason: "pinned B32 RegCell r$reg cannot use RawBytes frame carrier",
+                }
+            }
+        }
+    }
+    let nr = orig.reg_types.len()
+    let reg_owning = Vec.filled(nr, false)
+    let reg_owns_buf = Vec.filled(nr, false)
+    let reg_borrowed = Vec.filled(nr, false)
+    let reg_zst = Vec.filled(nr, false)
+    for r in 0..nr {
+        let ty = orig.reg_types[r]
+        let bor = orig_own.regs[r].borrowed
+        reg_borrowed[r] = bor
+        reg_owns_buf[r] = !bor && compiler.owns_buf_or_unknown(m, ty, mut memo)
+        reg_owning[r] = !bor && compiler.owns_buf_or_linear(m, ty, mut memo)
+        reg_zst[r] = compiler.type_size_align(m, mut memo, ty).size == 0
+    }
+    let need_bridge = Vec.filled(nr, false)
+    let need_remat = Vec.filled(nr, false)
+    for si in 0..live.sites.len() {
+        let st = live.sites[si]
+        if st.is_pinned() || plan.sites[si].tail_elide_eligible { continue }
+        for r in st.live_regs { need_bridge[r.to_u64()] = true }
+        for tr in st.remat_tls_regs { need_remat[tr.reg.to_u64()] = true }
+        if !st.ret_discarded { need_bridge[st.dst.to_u64()] = true }
+    }
+    let bridge_slot: Vec<Option<u32>> = Vec.filled(nr, .None)
+    for r in 0..nr {
+        // RegCell registers (address-pinned or unpinned recoverable-unwind owners) live permanently
+        // in their FrameStruct slot with no OS-stack bridge.
+        if need_bridge[r] && !need_remat[r] && lookup_reg_cell_field(plan, r.to_u32()) is .None {
+            if plan.recoverable_unwind && reg_owning[r] && !reg_zst[r] {
+                fail compiler.BodyGap {
+                    reason: "recoverable_unwind cannot bridge owning register $r on OS stack",
+                }
+            }
+            let bs = builder_new_slot(
+                mut b, "br_r$r", orig.reg_types[r], reg_borrowed[r], reg_owning[r],
+            )
+            bridge_slot[r] = .Some(bs)
+        }
+    }
+    let entry_bb = builder_new_block(mut b, "step_entry")
+    let trap_bb = builder_new_block(mut b, "step_trap")
+    builder_switch_block(mut b, trap_bb)
+    builder_set_term(mut b, .Trap { kind: .AssertionFailed, origin: .None })
+
+    // Pre-allocate direct_reg strictly for defs in reachable step_uin segments.
+    let direct_reg: Vec<Option<u32>> = Vec.filled(nr, .None)
+    let site_at = Map.new<u64, u64>()
+    for si in 0..live.sites.len() {
+        let st = live.sites[si]
+        site_at.insert((st.bb_idx.to_u64() << 32) | st.inst_idx.to_u64(), si)
+    }
+    let sf_at = Map.new<u64, u64>()
+    for sfi in 0..live.stack_fns.len() {
+        let sf = live.stack_fns[sfi]
+        sf_at.insert((sf.bb_idx.to_u64() << 32) | sf.inst_idx.to_u64(), sfi)
+    }
+    for bi in 0..nb {
+        if !cfg.reachable[bi] { continue }
+        let seg: u64 = 0
+        for ii in 0..orig.blocks[bi].insts.len() {
+            let inst = orig.blocks[bi].insts[ii]
+            if reach.seg_reach[bi][seg] {
+                let (d0, d1) = compiler.op_defs(inst.op)
+                for dopt in [d0, d1, compiler.own_def_reg(inst.ownership)] {
+                    if dopt is .Some(d) && direct_reg[d.to_u64()] is .None {
+                        let gr = builder_new_reg(
+                            mut b, orig.reg_types[d.to_u64()], reg_borrowed[d.to_u64()],
+                        )
+                        b.reg_flags[gr.to_u64()].needs_zero = orig_own.regs[d.to_u64()].needs_zero
+                        direct_reg[d.to_u64()] = .Some(gr)
+                        cert.val_map.push(SplitValEntry {
+                            orig_reg: d, target: .Reg { unit: .Step, reg: gr },
+                        })
+                    }
+                }
+            }
+            if site_at.get_cloned((bi << 32) | ii) is .Some(si) && !live.sites[si].is_pinned() {
+                seg += 1
+            }
+        }
+    }
+    let id_to_idx = Map.with_capacity<u32, u64>(nb)
+    let head_bb: Vec<Option<u32>> = Vec.filled(nb, .None)
+    let dispatch_bb: Vec<Option<u32>> = Vec.filled(nb, .None)
+    for bi in 0..nb {
+        id_to_idx.insert(orig.blocks[bi].id, bi)
+        if reach.seg_reach[bi][0] {
+            head_bb[bi] = .Some(builder_new_block(mut b, "t_b${orig.blocks[bi].id}"))
+        }
+        if nest.is_header[bi] {
+            dispatch_bb[bi] = .Some(builder_new_block(mut b, "loop_hdr_${orig.blocks[bi].id}"))
+        }
+        let map_bb: Option<u32> =
+            if dispatch_bb[bi] is .Some(db) { .Some(db) } else { head_bb[bi] }
+        if map_bb is .Some(gb) {
+            cert.block_map.push(SplitBlockEntry {
+                orig_bb: orig.blocks[bi].id, unit: .Step, gen_bb: gb,
+            })
+        }
+    }
+    let res_bb: Vec<Option<u32>> = Vec.filled(live.sites.len(), .None)
+    let after_bb: Vec<Option<u32>> = Vec.filled(live.sites.len(), .None)
+    for bi in 0..nb {
+        for j in 0..reach.block_sites[bi].len() {
+            let si = reach.block_sites[bi][j]
+            let sid = live.sites[si].state_id
+            if !plan.sites[si].tail_elide_eligible {
+                res_bb[si] = .Some(builder_new_block(mut b, "t_res_$sid"))
+            }
+            if reach.seg_reach[bi][j + 1] {
+                after_bb[si] = .Some(builder_new_block(mut b, "t_after_$sid"))
+            }
+        }
+    }
+    // Emit entry block: load RtTls ONCE per step_uin activation (never carried across Suspend).
+    builder_switch_block(mut b, entry_bb)
+    let tls = builder_new_reg(mut b, tbl.u64_ty)
+    let _ = builder_push_op(mut b, .RtCellAddr { dst: tls, ty: tbl.u64_ty, cell: .Tls })
+    b.tls_base = tls
+    let fp = builder_tls_load(mut b, tbl, STACKLESS_TLS_CONT_FRAME)
+    let ps_reg = builder_new_reg(mut b, tbl.mut_frame_ty)
+    let _ = builder_push_op(mut b, .Frame { step: .AddrAsMut { dst: ps_reg, addr: fp } })
+    builder_fill_slot(mut b, ps_slot, ps_reg, false)
+    let remat_reg: Vec<Option<u32>> = Vec.filled(nr, .None)
+    for r in 0..nr {
+        if need_remat[r] && live.tls_remat[r] is .BasePlusOffset { offset, .. } {
+            let off_r = builder_const_u64(mut b, tbl, offset)
+            let rr = builder_binary(mut b, tbl.u64_ty, tbl.u64_ty, .IntAddWrap, tls, off_r)
+            remat_reg[r] = .Some(rr)
+            cert.val_map.push(SplitValEntry {
+                orig_reg: r.to_u32(), target: .RematTls { unit: .Step, bb: entry_bb, reg: rr },
+            })
+        }
+    }
+    let state_u32 = builder_load_frame_state(mut b, tbl, fp)
+    builder_fill_slot(mut b, resume_tag_slot, state_u32, false)
+    let depth_weight: Option<u64> =
+        if plan.is_recursive_scc { .Some(plan.depth_weight) } else { .None }
+    let ss = StepState {
+        fp, ps_slot, resume_tag_slot, trap_bb, homes, bridge_slot,
+        reg_owning, reg_owns_buf, reg_borrowed, reg_zst, direct_reg, remat_reg,
+        head_bb, dispatch_bb, res_bb, after_bb, id_to_idx, use_eager, depth_weight,
+    }
+    let entry_cases: Vec<compiler.BirSwitchCase> = []
+    if has_state_zero && nb > 0 && cfg.reachable[0] {
+        let s0 = builder_new_block(mut b, "state0_entry")
+        builder_switch_block(mut b, s0)
+        let z0 = builder_const_u32(mut b, tbl, 0)
+        builder_fill_slot(mut b, resume_tag_slot, z0, false)
+        // step_uin owns the recursive-SCC depth charge for both eager-called and bounced state 0
+        // (and every res_k); eager start_uin checks without charging so weight is never doubled.
+        if depth_weight is .Some(w) { builder_adjust_call_depth(mut b, tbl, w, true) }
+        for info in live.params {
+            let home = ss.homes[info.slot.to_u64()]
+            match home {
+                .RefPtr | .RefBox => reload_ref_slot(mut b, tbl, home, fp)
+                .Local { slot } => if plan.slot_field(info.slot) is .Some(fi) {
+                    let fld = plan.fields[fi.to_u64()]
+                    if fld.size > 0 {
+                        let addr = builder_addr_offset(mut b, tbl, fp, fld.offset)
+                        let take = !fld.borrowed && (fld.owns_buf || fld.linear)
+                        if take {
+                            builder_update_init_mask(mut b, tbl, plan, fp, fld.init_bit, false)
+                        }
+                        let val = builder_frame_load(mut b, info.ty, addr, take, fld.borrowed)
+                        builder_fill_slot(mut b, slot, val, take)
+                    }
+                }
+                .Frame => ()
+            }
+        }
+        builder_set_term(mut b, .Jump { target: resolve_step_block_target(ss, 0) })
+        entry_cases.push(compiler.BirSwitchCase { case: 0, block: s0 })
+    }
+    for si in 0..live.sites.len() {
+        let .Some(rb) = ss.res_bb[si] else { continue }
+        let st = live.sites[si]
+        let enc = nest.enclosing[st.bb_idx.to_u64()]
+        let tgt = if enc.len() > 0 { ss.dispatch_bb[enc[0]] ?? rb } else { rb }
+        entry_cases.push(compiler.BirSwitchCase { case: st.state_id.to_u64(), block: tgt })
+    }
+    if plan.recoverable_unwind {
+        let ab = lower_abort_arm(mut b, mut tbl, env, m, mut memo, orig, live, plan, fp)?
+        cert.abort_bb = .Some(ab)
+        entry_cases.push(compiler.BirSwitchCase {
+            case: STACKLESS_FRAME_STATE_ABORT.to_u64(), block: ab,
+        })
+    }
+    builder_switch_block(mut b, entry_bb)
+    builder_set_term(mut b, .Switch {
+        discr: state_u32, discr_ty: .U32, cases: entry_cases, default_bb: trap_bb,
+    })
+    // Pre-bucket loop-header resume cases in O(sum |enclosing[site]|) (strictly reducible CFG).
+    let hdr_cases: Vec<Vec<compiler.BirSwitchCase>> = Vec.filled(nb, [])
+    for si in 0..live.sites.len() {
+        let .Some(rb) = ss.res_bb[si] else { continue }
+        let st = live.sites[si]
+        let enc = nest.enclosing[st.bb_idx.to_u64()]
+        for j in 0..enc.len() {
+            let tgt = if j + 1 < enc.len() { ss.dispatch_bb[enc[j + 1]] ?? rb } else { rb }
+            hdr_cases[enc[j]].push(compiler.BirSwitchCase {
+                case: st.state_id.to_u64(), block: tgt,
+            })
+        }
+    }
+    for h in nest.headers {
+        let .Some(db) = ss.dispatch_bb[h] else { continue }
+        builder_switch_block(mut b, db)
+        let tag = builder_load_slot(mut b, resume_tag_slot, tbl.u32_ty, false)
+        let cases: Vec<compiler.BirSwitchCase> = Vec.with_capacity(hdr_cases[h].len() + 1)
+        if ss.head_bb[h] is .Some(hb) {
+            cases.push(compiler.BirSwitchCase { case: 0, block: hb })
+        }
+        for c in hdr_cases[h] { cases.push(c) }
+        builder_set_term(mut b, .Switch {
+            discr: tag, discr_ty: .U32, cases, default_bb: trap_bb,
+        })
+    }
+    let defer_owning = Vec.filled(live.sites.len(), false)
+    for si in 0..live.sites.len() {
+        let st = live.sites[si]
+        let sp = plan.sites[si]
+        if plan.recoverable_unwind && !st.is_pinned() && !sp.tail_elide_eligible {
+            defer_owning[si] = suspend_site_has_after_cleanup(
+                m, mut memo, orig, live, cap_plan, st, sp,
+            )
+        }
+    }
+    // Emit resume blocks and reachable original segments.
+    for si in 0..live.sites.len() {
+        if ss.res_bb[si] is .Some(rb) && ss.after_bb[si] is .Some(ab) {
+            lower_step_resume_block(
+                mut b, tbl, m, mut memo, orig, plan, ss, live.sites[si], plan.sites[si],
+                defer_owning[si], site_states[si].view_of(), rb, ab,
+            )
+        }
+    }
+    lower_step_segments(
+        mut b, mut tbl, env, m, mut memo, fn_index, orig, orig_own, live, plan, cap_plan,
+        site_states, defer_owning.view_of(), ss, cfg, reach, site_at, sf_at, mut cert,
+    )?
+    let wired = rewrite_wired_homes(orig.wired.view_of(), ss.homes.view_of(), ps_slot, tbl.frame_ty)
+    let loop_dispatch_bbs: Vec<u32> = []
+    for dopt in ss.dispatch_bb { if dopt is .Some(db) { loop_dispatch_bbs.push(db) } }
+    let own = builder_finalize_ownership_with_dispatch(mut b, [], loop_dispatch_bbs.view_of())
+    let step_fork_role: compiler.ForkRole = match orig.fork_role {
+        .Worker { payload_ty } => .Worker { payload_ty }
+        _ => .Ordinary
+    }
+    compiler.BirFunction {
+        counted: .Some(own), def: tbl.step_def, always_inline: false, inline_hint: false,
+        cold: false, inline_never: true, budget: .None, overflow: orig.overflow,
+        params: [], return_type: tbl.unit_ty,
+        slots: b.slots, reg_types: b.reg_types, blocks: b.blocks,
+        uses_arena: orig.uses_arena, fails: .None, wired,
+        needs: orig.needs.clone(), call_caps: [], call_muts: orig.call_muts.clone(),
+        target_mask: orig.target_mask, signal_safe: false,
+        target_features: orig.target_features, fork_role: step_fork_role,
+    }
+}
+
+priv fn rewrite_wired_homes(
+    wired: [compiler.BirWiredEntry], homes: [StepSlotHome], ps: u32, fty: u32,
+) -> Vec<compiler.BirWiredEntry> {
+    let out: Vec<compiler.BirWiredEntry> = Vec.with_capacity(wired.len())
+    for we in wired {
+        let levels: Vec<compiler.BirWiredLevel> = Vec.with_capacity(we.wired.levels.len())
+        for lv in we.wired.levels {
+            let states: Vec<compiler.BirWiredStateEntry> = [
+                compiler.BirWiredStateEntry {
+                    key: se.key,
+                    state: compiler.BirWiredState {
+                        place: rewrite_place_home(se.state.place, homes, ps, fty),
+                        ..se.state.clone()
+                    },
+                } for se in lv.states
+            ]
+            levels.push(compiler.BirWiredLevel { slots: lv.slots.clone(), states })
+        }
+        out.push(compiler.BirWiredEntry {
+            key: we.key, wired: compiler.BirWired { callee: we.wired.callee, levels },
+        })
+    }
+    out
+}
+
+priv fn lower_step_segments(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, fn_index: Map<u32, u64>,
+    orig: compiler.BirFunction, orig_own: compiler.FnOwnership,
+    live: SuspendLiveness, plan: FramePlan, cap_plan: ExtraCapPlan,
+    site_states: [Vec<compiler.SlotState>], defer_owning: [bool],
+    ss: StepState, cfg: CfgGraph, reach: StepReachability,
+    site_at: Map<u64, u64>, sf_at: Map<u64, u64>, mut cert: SplitCert,
+) fails { compiler.BodyGap } {
+    let scratch = create_reg_map_scratch(orig.reg_types.len())
+    let cert_idx = build_cert_site_index(cert)
+    for bi in 0..orig.blocks.len() {
+        if !cfg.reachable[bi] { continue }
+        let blk = orig.blocks[bi]
+        let cur_states = orig_own.blocks[bi].entry.clone()
+        let seg: u64 = 0
+        if reach.seg_reach[bi][0] && ss.head_bb[bi] is .Some(hb) {
+            builder_switch_block(mut b, hb)
+            for dr in orig_own.blocks[bi].dead_on_entry {
+                let du = dr.to_u64()
+                if lookup_reg_cell_field(plan, dr) is .Some && ss.reg_owning[du] {
+                    release_deferred_reg_cells(mut b, tbl, orig, plan, ss, [dr])
+                } else if ss.bridge_slot[du] is .Some(bs) && ss.reg_owning[du] {
+                    let _ = builder_drop_slot(mut b, bs)
+                } else if ss.direct_reg[du] is .Some(gr) {
+                    b.block_dead_entry[hb.to_u64()].push(gr)
+                }
+            }
+        }
+        for ii in 0..blk.insts.len() {
+            let inst = blk.insts[ii]
+            let oio = orig_own.blocks[bi].insts[ii]
+            let site_opt = site_at.get_cloned((bi << 32) | ii)
+            let is_susp = site_opt is .Some(si) && !live.sites[si].is_pinned()
+            if reach.seg_reach[bi][seg] {
+                if is_susp && site_opt is .Some(si) {
+                    lower_step_suspend_call(
+                        mut b, mut tbl, env, m, mut memo, orig, live, plan, ss,
+                        blk.id, ii.to_u32(), si, defer_owning[si], site_states[si].view_of(),
+                        inst, oio, cert_idx, mut scratch, mut cert,
+                    )?
+                } else {
+                    let pin = site_opt is .Some(si) && needs_dynamic_pin_bracket(live.sites[si])
+                    if pin {
+                        let pe = tables_ensure_rt_callee(mut tbl, env, .PinEnter)?
+                        let _ = builder_call_simple(mut b, pe, tbl.unit_ty, [])
+                    }
+                    lower_step_ordinary_inst(
+                        mut b, mut tbl, env, m, mut memo, fn_index, orig, live, plan, cap_plan, ss,
+                        blk.id, ii.to_u32(), inst, oio, cur_states.view_of(),
+                        sf_at, bi, mut scratch, mut cert,
+                    )?
+                    if pin {
+                        let pl = tables_ensure_rt_callee(mut tbl, env, .PinLeave)?
+                        let _ = builder_call_simple(mut b, pl, tbl.unit_ty, [])
+                    }
+                    lower_single_use_cap_drains(
+                        mut b, mut tbl, env, plan, cap_plan, bi, ii, ss.fp,
+                    )?
+                    lower_scope_exit_cap_drains(
+                        mut b, mut tbl, env, live, plan, ss.fp, blk.id, ii.to_u32(),
+                    )?
+                }
+            }
+            for ch in oio.changes {
+                if ch.slot.to_u64() < cur_states.len() { cur_states[ch.slot.to_u64()] = ch.state }
+            }
+            if is_susp && site_opt is .Some(si) {
+                seg += 1
+                if reach.seg_reach[bi][seg] && ss.after_bb[si] is .Some(ab) {
+                    let st = live.sites[si]
+                    let sp = plan.sites[si]
+                    builder_switch_block(mut b, ab)
+                    if defer_owning[si] && sp.ret_drop_after_call && sp.ret_off is .Some(roff)
+                        && st.ret_owns_or_linear && !compiler.reg_is_borrowed(orig, st.dst)
+                    {
+                        builder_update_init_mask(
+                            mut b, tbl, plan, ss.fp, plan.ret_area_init_bit, false,
+                        )
+                        let _ = builder_drop_frame_field(mut b, tbl, ss.fp, roff, st.ret_ty)
+                    }
+                    lower_staged_after_call_drops(mut b, tbl, plan, si.to_u32(), st, ss.fp)
+                    lower_single_use_cap_drains(
+                        mut b, mut tbl, env, plan, cap_plan, bi, ii, ss.fp,
+                    )?
+                    lower_scope_exit_cap_drains(
+                        mut b, mut tbl, env, live, plan, ss.fp, blk.id, ii.to_u32(),
+                    )?
+                    if defer_owning[si] {
+                        restore_owning_live_after_cleanup(
+                            mut b, tbl, orig, plan, ss, st, sp, site_states[si].view_of(),
+                        )
+                    }
+                    if cert_idx.get_cloned(st.state_id) is .Some(ci) {
+                        cert.sites[ci].step_res_bb = ss.res_bb[si]
+                        cert.sites[ci].step_after_bb = .Some(ab)
+                    }
+                }
+            }
+        }
+        if reach.seg_reach[bi][seg] {
+            lower_step_terminator(
+                mut b, mut tbl, env, m, mut memo, orig, plan, ss,
+                cur_states.view_of(), blk.id, blk.term, mut cert,
+            )?
+        }
+    }
+}
+
+priv fn lower_step_suspend_call(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, orig: compiler.BirFunction,
+    live: SuspendLiveness, plan: FramePlan, ss: StepState,
+    orig_bb: u32, ii: u32, si: u64, defer_owning: bool, site_states: [compiler.SlotState],
+    inst: compiler.BirInst, orig_io: compiler.InstOwnership, cert_idx: Map<u32, u64>,
+    mut scratch: RegMapScratch, mut cert: SplitCert,
+) fails { compiler.BodyGap } {
+    let st = live.sites[si]
+    let sp = plan.sites[si]
+    let deferred_rc: Vec<u32> = []
+    populate_step_reg_map(
+        mut b, tbl, m, memo, orig, plan, ss, st.bb_idx.to_u64(), ii.to_u64(), inst, orig_io,
+        mut scratch, mut deferred_rc, mut cert,
+    )?
+    let id_map = scratch.id_map
+    let reg_map = scratch.id_map.regs.view_of()
+    let mio = remap_step_inst_ownership(orig_io, reg_map, ss.homes.view_of())
+    if sp.ret_drop_after_call { mio.unused_def = .None }
+    let orig_args: [compiler.BirCallArg] = match inst.op {
+        .Call { args, .. } | .CallFn { args, .. } => args.view_of()
+        _ => []
+    }
+    let mop = rewrite_op_places(
+        compiler.BirIds.map_ids(inst.op, id_map), ss.homes.view_of(), ss.ps_slot, tbl.frame_ty,
+    )
+    let (gdst, callee_def, callee_reg, args) = match mop {
+        .Call { dst, callee, args } => (dst, Option.Some(callee), Option<u32>.None, args)
+        .CallFn { dst, callee, args } => (dst, Option<u32>.None, Option.Some(callee), args)
+        _ => fail compiler.BodyGap { reason: "expected Call or CallFn at suspend site" }
+    }
+    let prev_cr = callee_reg
+    stage_call_site_args(
+        mut b, mut tbl, m, mut memo, plan, si.to_u32(), st, ss.ps_slot, ss.fp,
+        reg_map, mut callee_reg, mut args, mut mio,
+    )?
+    for dr in deferred_rc {
+        let mr = reg_map[dr.to_u64()]
+        remove_reg_from_vec(mut mio.dead_uses, mr)
+        remove_reg_from_vec(mut mio.single_use_dead, mr)
+    }
+    if inst.op is .CallFn { callee: orig_cr, .. } && callee_reg is .Some(ncr)
+        && prev_cr != .Some(ncr)
+    {
+        cert.val_map.push(SplitValEntry {
+            orig_reg: orig_cr, target: .Reg { unit: .Step, reg: ncr },
+        })
+    }
+    clear_moved_by_place_masks(mut b, tbl, plan, ss, orig_args)
+    let final_op: compiler.BirOp = match (callee_def, callee_reg) {
+        (.Some(cd), _) => .Call { dst: gdst, callee: cd, args }
+        (_, .Some(cr)) => .CallFn { dst: gdst, callee: cr, args }
+        _ => fail compiler.BodyGap { reason: "missing callee at suspend site" }
+    }
+    let gbb = b.cur_bb
+    let gii = builder_push_full(
+        mut b,
+        compiler.BirInst {
+            origin: inst.origin, op: final_op,
+            body_start: inst.body_start, body_len: inst.body_len,
+        },
+        move mio,
+    )
+    cert.op_map.push(SplitOpEntry { orig_bb, orig_ii: ii, unit: .Step, gen_bb: gbb, gen_ii: gii })
+    let park_bb = builder_new_block(mut b, "t_park_${st.state_id}")
+    let cont_bb = builder_new_block(mut b, "t_cont_${st.state_id}")
+    let after = ss.after_bb[si] ?? ss.trap_bb
+    builder_park_branch(mut b, tbl, park_bb, cont_bb)
+    builder_switch_block(mut b, park_bb)
+    if !(sp.tail_elide_eligible && !ss.use_eager) {
+        clear_moved_maybe_by_place_bytes(mut b, tbl, plan, ss, orig_args)?
+    }
+    lower_step_park_block(mut b, mut tbl, env, orig, plan, ss, st, sp, site_states)?
+    builder_switch_block(mut b, cont_bb)
+    clear_moved_maybe_by_place_bytes(mut b, tbl, plan, ss, orig_args)?
+    let ret_bor = compiler.reg_is_borrowed(orig, st.dst)
+    let ret_take = st.ret_owns_or_linear && !ret_bor
+    if defer_owning {
+        if sp.ret_off is .Some(roff) && ret_take {
+            // Record active state_id so abort_one_frame knows RetArea's type if after_k traps.
+            builder_store_frame_state(mut b, tbl, ss.fp, st.state_id)
+            let raddr = builder_addr_offset(mut b, tbl, ss.fp, roff)
+            let _ = builder_frame_store(mut b, raddr, gdst, true)
+            builder_update_init_mask(mut b, tbl, plan, ss.fp, plan.ret_area_init_bit, true)
+        } else if !sp.ret_drop_after_call && !st.ret_discarded {
+            store_def_to_bridge(mut b, tbl, plan, ss, st.dst, gdst, false)
+        }
+        spill_owning_live_for_cleanup(mut b, tbl, orig, plan, ss, st, site_states)
+    } else if sp.ret_drop_after_call {
+        if compiler.owns_buf_or_unknown(m, st.ret_ty, mut memo) && !ret_bor {
+            let _ = builder_drop_reg(mut b, gdst, st.ret_ty)
+        }
+    } else if !st.ret_discarded {
+        store_def_to_bridge(mut b, tbl, plan, ss, st.dst, gdst, false)
+    }
+    builder_set_term(mut b, .Jump { target: after })
+    if cert_idx.get_cloned(st.state_id) is .Some(ci) {
+        cert.sites[ci].step_park_bb = .Some(park_bb)
+        cert.sites[ci].step_cont_bb = .Some(cont_bb)
+    }
+}

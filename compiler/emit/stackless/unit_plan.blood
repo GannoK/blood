@@ -1,0 +1,898 @@
+/// Canonical ordering helpers, queueing-sink resolution, bundle reachability, step-cone lookup,
+/// per-site HOF classification, and exact [[UnitLoweringPlan]] construction for stackless
+/// preparation.
+namespace blood.emit
+
+priv fn sorted_unit_ids(ids: Set<blood.link.UnitId>) -> Vec<blood.link.UnitId> {
+    let out: Vec<blood.link.UnitId> = Vec.with_capacity(ids.len())
+    for id in ids.items_view() { out.push(id) }
+    out.sort_by(|a: blood.link.UnitId, b: blood.link.UnitId| -> Ordering {
+        emit_unit_id_cmp(a, b)
+    })
+    out
+}
+
+priv fn sorted_map_unit_keys<V>(m: Map<blood.link.UnitId, V>) -> Vec<blood.link.UnitId> {
+    let out: Vec<blood.link.UnitId> = Vec.with_capacity(m.len())
+    for id in m.keys_view() { out.push(id) }
+    out.sort_by(|a: blood.link.UnitId, b: blood.link.UnitId| -> Ordering {
+        emit_unit_id_cmp(a, b)
+    })
+    out
+}
+
+priv fn unit_id_set_from_sorted(move list: Vec<blood.link.UnitId>) -> Set<blood.link.UnitId> {
+    list.sort_by(|a: blood.link.UnitId, b: blood.link.UnitId| -> Ordering {
+        emit_unit_id_cmp(a, b)
+    })
+    let out = Set.with_capacity<blood.link.UnitId>(list.len())
+    for id in list { let _ = out.insert(id) }
+    out
+}
+
+priv fn canonicalize_unit_id_map(
+    m: Map<blood.link.UnitId, blood.link.UnitId>,
+) -> Map<blood.link.UnitId, blood.link.UnitId> {
+    let keys = sorted_map_unit_keys(m)
+    let out = Map.with_capacity<blood.link.UnitId, blood.link.UnitId>(keys.len())
+    for k in keys {
+        if m.get_cloned(k) is .Some(v) { out.insert(k, v) }
+    }
+    out
+}
+
+/// Removes target-dead units from the 6 authoritative membership sets before
+/// [[StacklessPlan.validate]] checks that every active member has a `unit_plans` row.
+priv fn prune_dead_plan_members(
+    mut plan: StacklessPlan,
+    dead_units: Set<blood.link.UnitId>,
+) {
+    if dead_units.len() == 0 { return }
+    for id in dead_units.items_view() {
+        let _ = plan.may_park_ids.remove(id)
+        let _ = plan.res_cb_ids.remove(id)
+        let _ = plan.recursive_may_park_ids.remove(id)
+        let _ = plan.addr_taken_hof_ids.remove(id)
+        let _ = plan.direct_only_may_park_ids.remove(id)
+        let _ = plan.ffi_cb_ids.remove(id)
+    }
+}
+
+priv fn populate_plan_digests(mut plan: StacklessPlan) fails { EmitFault } {
+    let keys = sorted_map_unit_keys(plan.unit_plans)
+    let pairs: Vec<(blood.link.UnitId, blood.Hash)> = []
+    for uid in keys {
+        if unit_lowering_plan_digest(uid, plan)? is .Some(d) {
+            pairs.push((uid, d))
+        }
+    }
+    plan.plan_digest_by_id = Map.with_capacity(pairs.len())
+    for (uid, d) in pairs { plan.plan_digest_by_id.insert(uid, d) }
+}
+
+/// Fast zero-decode, zero-hash check of whether `std.rt.task_suspend_now` appears in `prog`.
+priv fn bundle_has_suspend_leaf(prog: blood.query.ClosedBundle) -> bool {
+    let leaf_id = blood.link.unit_id_symbol(compiler.SUSPEND_LEAF_SYMS[0])
+    if prog.unit_by_id.contains(leaf_id) { return true }
+    if prog.rt_by_name.get_cloned_str("std.rt.task_suspend_now") is .Some(id)
+        && prog.unit_by_id.contains(id)
+    {
+        return true
+    }
+    for cu in prog.units {
+        if cu.unit.symbol is .Some(.Public { qualified, inst: .None })
+            && qualified == "std.rt.task_suspend_now"
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Cheap zero-decode check of whether `std.rt.task_suspend_now` is referenced by any other unit's
+/// `refs` table or is itself a bundle entry. Avoids decoding a whole bundle when the leaf is
+/// present only as an unreferenced `rt_by_name` row.
+priv fn bundle_leaf_may_be_referenced(prog: blood.query.ClosedBundle) -> bool {
+    let leaf_id = blood.link.unit_id_symbol(compiler.SUSPEND_LEAF_SYMS[0])
+    let leaf_hashes = Set.new<blood.Hash>()
+    let leaf_rows = Set.new<u64>()
+    for i in 0..prog.units.len() {
+        let cu = prog.units[i]
+        let is_leaf = cu.id == leaf_id
+            || (cu.unit.symbol is .Some(.Public { qualified, inst: .None })
+                && qualified == "std.rt.task_suspend_now")
+        if is_leaf {
+            let _ = leaf_hashes.insert(cu.content)
+            let _ = leaf_rows.insert(i)
+        }
+    }
+    if leaf_rows.len() == 0 { return false }
+    match prog.entry {
+        .Main { entry_unit, .. } => if leaf_rows.contains(entry_unit) { return true }
+        .Exports { exports } => for e in exports {
+            if prog.unit_by_id.get_cloned(e.unit_id) is .Some(r) && leaf_rows.contains(r) {
+                return true
+            }
+        }
+        .Tests => ()
+    }
+    for i in 0..prog.units.len() {
+        if leaf_rows.contains(i) { continue }
+        for r in prog.units[i].unit.refs {
+            if r is .Some(h) && leaf_hashes.contains(h) { return true }
+        }
+    }
+    false
+}
+
+/// Filters `entries` to unique, non-dead rows sorted canonically by `UnitId`.
+priv fn collect_sorted_live_rows(
+    entries: [ParkScanEntry],
+    dead_units: Set<blood.link.UnitId>,
+) -> Vec<u64> {
+    let seen = Set.with_capacity<blood.link.UnitId>(entries.len())
+    let rows: Vec<u64> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let id = entries[i].id
+        if dead_units.contains(id) { continue }
+        if seen.insert(id) { rows.push(i) }
+    }
+    rows.sort_by(|a: u64, b: u64| -> Ordering {
+        emit_unit_id_cmp(entries[a].id, entries[b].id)
+    })
+    rows
+}
+
+/// Computes the least fixed point of **queueing** (non-synchronous) `ForkRole.Sink` / `JobOnce`
+/// units and their job parameter indices. A sink qualifies only when it does not execute its own
+/// job param via an unpinned `CallFn`, has no unknown indirect call, does not capture its own job
+/// param into a closure, and forwards its own job param solely to other proven queueing sinks.
+/// Inline sinks (such as `std.tasks.fiber_spawn` and `det_fork_id` calling it) are excluded so
+/// they remain ordinary synchronous HOFs.
+priv fn compute_queueing_sink_params(
+    entries: [ParkScanEntry],
+    live_rows: [u64],
+    sink_params: Map<blood.link.UnitId, u32>,
+) -> Map<blood.link.UnitId, u32> {
+    let cands: Vec<(u64, u32)> = []
+    for i in 0..live_rows.len() {
+        let row = entries[live_rows[i]]
+        if !row.scan.is_fork_sink || row.scan.has_unknown_indirect { continue }
+        let jp_opt: Option<u32> = match sink_params.get_cloned(row.id) {
+            .Some(jp) => .Some(jp)
+            .None => row.aux.fork_job_param
+        }
+        let .Some(jp) = jp_opt else { continue }
+        if row.scan.calls_cb_param(jp) { continue }
+        if !row.aux.capture_sites_complete && row.scan.addr_taken_targets.len() > 0 { continue }
+        let captures_job = for site in row.aux.capture_sites {
+            let hit = for (_, arg) in site.bindings {
+                if arg is .Param { idx } && idx == jp { break true }
+            } else { false }
+            if hit { break true }
+        } else { false }
+        if captures_job { continue }
+        cands.push((i, jp))
+    }
+    let out = Map.new<blood.link.UnitId, u32>()
+    if cands.len() == 0 { return out }
+    let nc = cands.len()
+    let cand_by_id = Map.with_capacity<blood.link.UnitId, u64>(nc)
+    for ci in 0..nc {
+        cand_by_id.insert(entries[live_rows[cands[ci].0]].id, ci)
+    }
+    let remaining: Vec<u64> = Vec.filled(nc, 0u64)
+    let waiters: Vec<Vec<u64>> = Vec.with_capacity(nc)
+    for _ in 0..nc { waiters.push([]) }
+    let seen_dep: Vec<u64> = Vec.filled(nc, std.u64.MAX)
+    let queue: Vec<u64> = []
+    for ci in 0..nc {
+        let (li, jp) = cands[ci]
+        let row = entries[live_rows[li]]
+        let blocked = for fwd in row.scan.cb_forwards {
+            if !(fwd.arg is .Param { idx } && idx == jp) { continue }
+            if cand_by_id.get_cloned(fwd.callee) is .Some(di) && cands[di].1 == fwd.callee_param {
+                if seen_dep[di] != ci {
+                    seen_dep[di] = ci
+                    remaining[ci] += 1
+                    waiters[di].push(ci)
+                }
+            } else {
+                break true
+            }
+        } else { false }
+        if blocked {
+            remaining[ci] = std.u64.MAX
+        } else if remaining[ci] == 0 {
+            queue.push(ci)
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let di = queue[head]
+        head += 1
+        let (li, jp) = cands[di]
+        out.insert(entries[live_rows[li]].id, jp)
+        for ci in waiters[di] {
+            if remaining[ci] == std.u64.MAX { continue }
+            remaining[ci] -= 1
+            if remaining[ci] == 0 { queue.push(ci) }
+        }
+    }
+    out
+}
+
+@inline
+priv fn is_queueing_sink_param(
+    queueing_sinks: Map<blood.link.UnitId, u32>,
+    callee: blood.link.UnitId,
+    param: u32,
+) -> bool {
+    queueing_sinks.get_cloned(callee) is .Some(jp) && jp == param
+}
+
+/// Returns `true` iff `scan` is an effective synchronous HOF (invokes a callback parameter or
+/// forwards one to a non-queueing-sink parameter).
+priv fn scan_is_effective_hof(
+    scan: ParkScan,
+    queueing_sinks: Map<blood.link.UnitId, u32>,
+) -> bool {
+    if scan.is_leaf || scan.is_sched_root { return false }
+    if scan.has_called_cb_params() { return true }
+    for fwd in scan.cb_forwards {
+        if fwd.arg is .Param
+            && !is_queueing_sink_param(queueing_sinks, fwd.callee, fwd.callee_param)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes `(sink_forwarded, non_sink_forwarded)` target sets from live `ParkScanEntry` rows so
+/// `solve_may_park` and `emit_prepare_stackless_bundle` classify `is_sink_only` identically.
+priv fn classify_sink_forwarded_targets(
+    entries: [ParkScanEntry],
+    live_rows: [u64],
+    queueing_sinks: Map<blood.link.UnitId, u32>,
+) -> (Set<blood.link.UnitId>, Set<blood.link.UnitId>) {
+    let sink_fwd = Set.new<blood.link.UnitId>()
+    let non_sink_fwd = Set.new<blood.link.UnitId>()
+    for i in 0..live_rows.len() {
+        let row = entries[live_rows[i]]
+        for fwd in row.scan.cb_forwards {
+            if fwd.arg is .Target { id } {
+                if is_queueing_sink_param(queueing_sinks, fwd.callee, fwd.callee_param) {
+                    let _ = sink_fwd.insert(id)
+                } else {
+                    let _ = non_sink_fwd.insert(id)
+                }
+            }
+        }
+        for site in row.aux.capture_sites {
+            for (_, arg) in site.bindings {
+                if arg is .Target { id } { let _ = non_sink_fwd.insert(id) }
+            }
+        }
+    }
+    (sink_fwd, non_sink_fwd)
+}
+
+/// Evaluates whether `arg` may park under a solved `plan` (used by per-site call rewriting).
+priv fn closure_arg_may_park_in_plan(
+    arg: ClosureArg,
+    caller_is_res: bool,
+    plan: StacklessPlan,
+    known_ids: Set<blood.link.UnitId>,
+    known_sigs: Set<u64>,
+    any_unknown_sig_parks: bool,
+) -> bool {
+    match arg {
+        .Param => caller_is_res
+        .Target { id } => !known_ids.contains(id) || plan.may_park_ids.contains(id)
+        .AnySig { sig_hash } => sig_hash == UNKNOWN_FN_SIG_HASH
+            || any_unknown_sig_parks
+            || plan.may_park_fn_sigs.contains(sig_hash)
+            || !known_sigs.contains(sig_hash)
+        .Unknown => true
+    }
+}
+
+/// Computes `(known_sigs, any_unknown_sig_parks)` from live `ParkScanEntry` rows and `plan`.
+priv fn collect_known_sig_facts(
+    entries: [ParkScanEntry],
+    live_rows: [u64],
+    queueing_sinks: Map<blood.link.UnitId, u32>,
+    plan: StacklessPlan,
+    known_ids: Set<blood.link.UnitId>,
+) -> (Set<u64>, bool) {
+    let (sink_fwd, non_sink_fwd) =
+        classify_sink_forwarded_targets(entries, live_rows, queueing_sinks)
+    let known_sigs = Set.new<u64>()
+    let any_unknown = false
+    for i in 0..live_rows.len() {
+        for (sig, tid, is_confined) in entries[live_rows[i]].scan.addr_taken_targets {
+            if is_confined && sink_fwd.contains(tid) && !non_sink_fwd.contains(tid) { continue }
+            if sig == UNKNOWN_FN_SIG_HASH {
+                if !known_ids.contains(tid) || plan.may_park_ids.contains(tid) {
+                    any_unknown = true
+                }
+            } else {
+                let _ = known_sigs.insert(sig)
+            }
+        }
+    }
+    (known_sigs, any_unknown)
+}
+
+/// Checks whether a single `BirOp.Call` site to HOF `cid` may pass a parking, `View`-wrapped, or
+/// unaccounted-for callback argument.
+priv fn site_hof_call_may_park(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], refs: [Option<blood.link.DefRef>],
+    cf: CallbackFlow, mut memo: TypeSigMemo, args: [compiler.BirCallArg],
+    cid: blood.link.UnitId, caller_is_res: bool, plan: StacklessPlan,
+    scan_by_id: Map<blood.link.UnitId, ParkScan>,
+    queueing_sinks: Map<blood.link.UnitId, u32>, known_ids: Set<blood.link.UnitId>,
+    known_sigs: Set<u64>, any_unknown_sig_parks: bool,
+) -> bool {
+    let saw_any = false
+    for ai in 0..args.len() {
+        if is_queueing_sink_param(queueing_sinks, cid, ai.to_u32()) { continue }
+        let .Some(aty) = call_arg_type(f, args[ai]) else { return true }
+        match classify_callable_actual(types, aty) {
+            .NotCallable => continue
+            .WrappedOrInvalid => return true
+            .Direct => ()
+        }
+        saw_any = true
+        let flow = callback_flow_arg(cf, f, types, refs, args[ai], mut memo)
+        if closure_arg_may_park_in_plan(
+            flow, caller_is_res, plan, known_ids, known_sigs, any_unknown_sig_parks,
+        ) {
+            return true
+        }
+    }
+    if !saw_any { return true }
+    let .Some(cscan) = scan_by_id.get_view(cid) else { return true }
+    for wi in 0..cscan.called_cb_params.len() {
+        let word = cscan.called_cb_params[wi]
+        if word == 0 { continue }
+        for bit in 0..64 {
+            if (word & (1u64 << bit)) == 0 { continue }
+            let pi = wi * 64 + bit
+            if pi >= args.len() { return true }
+            let .Some(aty) = call_arg_type(f, args[pi]) else { return true }
+            if !(classify_callable_actual(types, aty) is .Direct) { return true }
+        }
+    }
+    for fwd in cscan.cb_forwards {
+        if fwd.arg is .Param { idx }
+            && !is_queueing_sink_param(queueing_sinks, fwd.callee, fwd.callee_param)
+        {
+            let pi = idx.to_u64()
+            if pi >= args.len() { return true }
+            let .Some(aty) = call_arg_type(f, args[pi]) else { return true }
+            if !(classify_callable_actual(types, aty) is .Direct) { return true }
+        }
+    }
+    false
+}
+
+/// Computes target-dead unit IDs unreachable from `prog`'s bundle roots over target-live scans.
+/// Returns an empty set (conservative: all live) if `emit_bundle_base_roots` reports an invalid
+/// root index.
+priv fn compute_target_unreachable_units(
+    prog: blood.query.ClosedBundle,
+    entries: [ParkScanEntry],
+) -> Set<blood.link.UnitId> {
+    let n = prog.units.len()
+    let dead = Set.new<blood.link.UnitId>()
+    if n == 0 || entries.len() != n { return dead }
+    let root_rows: Vec<u64> = []
+    let root_ids: Vec<blood.link.UnitId> = []
+    if !emit_bundle_base_roots(prog, mut root_rows, mut root_ids) { return dead }
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let queue: Vec<u64> = []
+    // Do not seed `task_suspend_now` purely from `runtime`/`rt_by_name` so a target-pruned
+    // bundle whose live code never calls the leaf still exits with 0% stackless tax.
+    let entry_is_leaf = match prog.entry {
+        .Main { entry_unit, .. } => entry_unit < n && entries[entry_unit].scan.is_leaf
+        .Exports { exports } => for e in exports {
+            if prog.unit_by_id.get_cloned(e.unit_id) is .Some(r)
+                && r < n && entries[r].scan.is_leaf { break true }
+        } else { false }
+        .Tests => false
+    }
+    for r in root_rows {
+        if r < n && !seen[r] && (!entries[r].scan.is_leaf || entry_is_leaf) {
+            seen[r] = true
+            queue.push(r)
+        }
+    }
+    for id in root_ids {
+        if prog.unit_by_id.get_cloned(id) is .Some(r) && r < n && !seen[r]
+            && (!entries[r].scan.is_leaf || entry_is_leaf)
+        {
+            seen[r] = true
+            queue.push(r)
+        }
+    }
+    for i in 0..n {
+        if !seen[i] && (entries[i].scan.is_export || entries[i].scan.is_c_fn) {
+            seen[i] = true
+            queue.push(i)
+        }
+    }
+    let head: u64 = 0
+    let seeded_stackless_rt = false
+    while head < queue.len() {
+        let ui = queue[head]
+        head += 1
+        let scan = entries[ui].scan
+        // Keep conditionally rooted `StacklessRtSyms` helpers live once the suspend leaf is
+        // genuinely reached (even when `close.blood` keeps them out of `prog.rt_by_name`).
+        if scan.is_leaf && !seeded_stackless_rt {
+            seeded_stackless_rt = true
+            if resolve_stackless_rt_syms(prog) is .Some(rt) {
+                for hid in stackless_rt_helper_ids(rt) {
+                    if prog.unit_by_id.get_cloned(hid) is .Some(hi) && hi < n && !seen[hi] {
+                        seen[hi] = true
+                        queue.push(hi)
+                    }
+                }
+            }
+        }
+        for cid in scan.direct_callees {
+            if prog.unit_by_id.get_cloned(cid) is .Some(ci) && ci < n && !seen[ci] {
+                seen[ci] = true
+                queue.push(ci)
+            }
+        }
+        for (_, tid, _) in scan.addr_taken_targets {
+            if prog.unit_by_id.get_cloned(tid) is .Some(ti) && ti < n && !seen[ti] {
+                seen[ti] = true
+                queue.push(ti)
+            }
+        }
+        for tid in scan.ffi_cb_targets {
+            if prog.unit_by_id.get_cloned(tid) is .Some(ti) && ti < n && !seen[ti] {
+                seen[ti] = true
+                queue.push(ti)
+            }
+        }
+    }
+    for i in 0..n {
+        if !seen[i] { let _ = dead.insert(prog.units[i].id) }
+    }
+    dead
+}
+
+/// Computes the set of transitively step-counted live units (`StepCount != Off`) only when at
+/// least one live unit declares `@budget`; returns an empty set with zero decodes otherwise.
+priv fn compute_bundle_step_cone(
+    prog: blood.query.ClosedBundle,
+    dead_units: Set<blood.link.UnitId>,
+    scan_by_id: Map<blood.link.UnitId, ParkScan>,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    const_u8: Map<blood.link.UnitId, u8>,
+    cached_step_cone: Option<Set<blood.link.UnitId>>,
+    has_new_twins: bool,
+) -> Set<blood.link.UnitId> fails { EmitFault } {
+    if !has_new_twins && cached_step_cone is .Some(sc) { return sc.clone() }
+    let any_budget = for cu in prog.units {
+        if !dead_units.contains(cu.id)
+            && scan_by_id.get_view(cu.id) is .Some(s) && s.has_budget
+        {
+            break true
+        }
+    } else { false }
+    if !any_budget { return Set.new() }
+    let uncounted_bases = emit_uncounted_own_bases(prog)
+    let edges = Map.with_capacity<blood.link.UnitId, blood.link.UnitEdges>(prog.units.len())
+    for cu in prog.units {
+        if dead_units.contains(cu.id) { continue }
+        let dec = emit_decode_unit_with(cu, prog, const_by_hash, const_u8)?
+        let ue = emit_unit_edges(cu.id, dec.function, dec.refs)?
+        emit_stamp_uncounted_body(mut ue, cu, uncounted_bases)
+        edges.insert(cu.id, move ue)
+    }
+    let (counted, _) = blood.link.step_cone_with_reach(edges)
+    counted
+}
+
+/// Returns `true` when an untouched unit is guaranteed to have a `.None` plan digest (every site
+/// is an unchanged `Sync` site and no header flag is set), so we can skip re-decoding it.
+priv fn unit_is_untouched_pure_sync(
+    id: blood.link.UnitId,
+    scan: ParkScan,
+    aux: ParkScanAux,
+    plan: StacklessPlan,
+    twin_ids: Set<blood.link.UnitId>,
+    known_ids: Set<blood.link.UnitId>,
+    known_sigs: Set<u64>,
+    any_unknown_sig_parks: bool,
+) -> bool {
+    if plan.mode_of(id).may_park() || twin_ids.contains(id) { return false }
+    if (scan.is_cap_fn && plan.cap_mask != 0) || scan.is_sched_root { return false }
+    if plan.addr_taken_hof_ids.contains(id) || plan.recursive_may_park_ids.contains(id)
+        || plan.ffi_cb_ids.contains(id) || aux.has_pinned_ccall
+        || (aux.has_pinned_indirect && plan.cap_mask != 0)
+    {
+        return false
+    }
+    for cid in scan.direct_callees {
+        if !known_ids.contains(cid) || plan.may_park_ids.contains(cid) || twin_ids.contains(cid) {
+            return false
+        }
+    }
+    for (_, tid, _) in scan.addr_taken_targets {
+        if !known_ids.contains(tid) || plan.may_park_ids.contains(tid) { return false }
+    }
+    for s in scan.indirect_sites {
+        if closure_arg_may_park_in_plan(
+            s.callee_flow, false, plan, known_ids, known_sigs, any_unknown_sig_parks,
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+
+/// Canonical escape-summary digest covering every direct and wired target of a `Call` site.
+/// Single-target calls route through [[StacklessPlan.effective_param_escape_digest]] so a missing
+/// row yields `.Some(unknown_param_escape_digest())`; multi-target wired calls sort and
+/// deduplicate resolved `UnitId`s and record unresolved refs so missing summaries stay distinct
+/// across cache hits. One unresolved target returns `.None`, while two or more unresolved
+/// targets return `.Some` over `(true, 0)` (deterministic per BIR).
+priv fn call_param_escape_digest(
+    refs: [Option<blood.link.DefRef>],
+    wired_buf: [u32],
+    plan: StacklessPlan,
+) -> Option<blood.Hash> {
+    if wired_buf.len() == 1 {
+        let .Some(cid) = resolve_ref_unit_id(refs, wired_buf[0]) else { return .None }
+        return .Some(plan.effective_param_escape_digest(cid))
+    }
+    let ids: Vec<blood.link.UnitId> = Vec.with_capacity(wired_buf.len())
+    let has_unresolved = false
+    for tref in wired_buf {
+        match resolve_ref_unit_id(refs, tref) {
+            .Some(cid) => ids.push(cid)
+            .None => { has_unresolved = true }
+        }
+    }
+    // cache-key: order-independent: canonical sorted deduplicated wired target UnitIds
+    ids.sort_by(|a: blood.link.UnitId, b: blood.link.UnitId| -> Ordering {
+        emit_unit_id_cmp(a, b)
+    })
+    let unique: Vec<blood.link.UnitId> = Vec.with_capacity(ids.len())
+    for cid in ids {
+        if unique.len() == 0 || unique[unique.len() - 1] != cid {
+            unique.push(cid)
+        }
+    }
+    if !has_unresolved && unique.len() == 1 {
+        return .Some(plan.effective_param_escape_digest(unique[0]))
+    }
+    let out: Vec<u8> = Vec.with_capacity(16 + unique.len() * 68)
+    bind.Pack.pack(has_unresolved, mut out.items)
+    bind.Pack.pack(unique.len(), mut out.items)
+    for cid in unique {
+        bind.Pack.pack(cid, mut out.items)
+        let dig = plan.effective_param_escape_digest(cid)
+        bind.Pack.pack(dig, mut out.items)
+    }
+    .Some(blood.digest(STACKLESS_WIRED_ESCAPE_DOMAIN, out.view_of()))
+}
+
+/// Builds the exact per-site [[UnitLoweringPlan]] from a unit's final unsplit target-live BIR.
+priv fn build_exact_unit_plan(
+    cu: blood.query.FinalUnit, f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>,
+    refs: [Option<blood.link.DefRef>], target: Option<compiler.LlvmTarget>, plan: StacklessPlan,
+    twin_ids: Set<blood.link.UnitId>, known_ids: Set<blood.link.UnitId>, known_sigs: Set<u64>,
+    any_unknown_sig_parks: bool, is_res_twin: bool, is_sync_twin: bool,
+) -> UnitLoweringPlan {
+    let id = cu.id
+    let mode = plan.mode_of(id)
+    let is_mp = mode.may_park()
+    let is_res = mode is .MayParkResCb
+    let rt = classify_rt_symbol(cu.unit.symbol)
+    let is_leaf = rt.is_leaf
+    let is_cap_fn = rt.is_cap_fn
+    let is_sched_root = rt.is_sched_root
+    let is_carrier = rt.is_carrier_entry
+    let is_pinned_hook = rt.is_pinned_hook
+    let is_export = f.export_name is .Some
+    let is_at_hof = plan.addr_taken_hof_ids.contains(id)
+    let live: Option<Vec<bool>> = match target {
+        .Some(on) => compiler.target_live_blocks(f, types, on)
+        .None => .None
+    }
+    let tview = types.view_of()
+    let wired = build_wired_index(f)
+    let memo = type_sig_memo_new()
+    let cf = compute_callback_flow(f, tview, refs, live, mut memo)
+    let pin_entries = compute_pin_brackets(f, tview, refs, live, wired)
+    let sites: Vec<PlanSite> = []
+    let wired_buf: Vec<u32> = []
+
+    for bi in 0..f.blocks.len() {
+        if !is_block_target_live(live, bi) { continue }
+        let blk = f.blocks[bi]
+        let pin_d: u8 = if pin_entries.len() > 0 && pin_entries[bi] < 255u8 {
+            pin_entries[bi]
+        } else { 0u8 }
+        for ii in 0..blk.insts.len() {
+            let op = blk.insts[ii].op
+            let ii32 = ii.to_u32()
+            match op {
+                .Call { callee, .. } => {
+                    let cid_opt = resolve_ref_unit_id(refs, callee)
+                    collect_wired_targets(wired, callee, mut wired_buf)
+                    let callee_mp = for tref in wired_buf {
+                        match resolve_ref_unit_id(refs, tref) {
+                            .Some(cid) =>
+                                if !known_ids.contains(cid) || plan.may_park_ids.contains(cid)
+                                    || (tref != callee && plan.res_twin_by_base.contains(cid))
+                                {
+                                    break true
+                                }
+                            .None => break true
+                        }
+                    } else { wired_buf.len() == 0 }
+                    let rewritten: Option<blood.link.UnitId> = match cid_opt {
+                        .Some(cid) if twin_ids.contains(cid) => .Some(cid)
+                        _ => .None
+                    }
+                    let esc_dig = call_param_escape_digest(refs, wired_buf.view_of(), plan)
+                    let site_kind: PlanSiteKind = if is_sched_root && callee_mp { .Pinned }
+                        else if callee_mp { .Suspend } else { .Sync }
+                    let pin_reason: SitePinReason = if is_sched_root && callee_mp {
+                        .SchedRoot
+                    } else { .None }
+                    sites.push(PlanSite {
+                        bb_id: blk.id, inst_idx: ii32, site_kind, rewritten_callee_id: rewritten,
+                        callee_param_escape_digest: esc_dig,
+                        callee_abi_override_bits: if callee_mp {
+                            MAY_PARK_ABI_OVERRIDE_BITS
+                        } else { 0u32 },
+                        pin_reason,
+                    })
+                }
+                .CallFn { callee, .. } => {
+                    let flow = callback_flow_reg(cf, f, tview, refs, callee, mut memo)
+                    let sig_hash = memo_reg_sig_hash(mut memo, f, tview, refs, callee)
+                        ?? UNKNOWN_FN_SIG_HASH
+                    let bracket_pinned = is_pinned_hook || pin_d > 0u8
+                    let imp = !is_sched_root && !bracket_pinned
+                        && closure_arg_may_park_in_plan(
+                            flow, is_res, plan, known_ids, known_sigs, any_unknown_sig_parks,
+                        )
+                    // A pinned or scheduler-root `CallFn` does not propagate `MayPark`, so a
+                    // parameter-passed callback is absent from `res_cb_ids`; pass `caller_is_res =
+                    // true` when checking whether the site's ABI contract may face a `MayPark`
+                    // target.
+                    let pinned_abi_mp = plan.cap_mask != 0 && (is_sched_root || bracket_pinned)
+                        && closure_arg_may_park_in_plan(
+                            flow, true, plan, known_ids, known_sigs, any_unknown_sig_parks,
+                        )
+                    let site_kind: PlanSiteKind = if is_sched_root { .Pinned }
+                        else if imp { .Suspend } else { .Sync }
+                    sites.push(PlanSite {
+                        bb_id: blk.id, inst_idx: ii32, site_kind, indirect_sig_hash: sig_hash,
+                        indirect_may_park: imp,
+                        callee_abi_override_bits: if imp || pinned_abi_mp {
+                            ABI_OVERRIDE_INDIRECT_FRAME_ALIAS
+                        } else { 0u32 },
+                        pin_reason: if is_sched_root { .SchedRoot } else { .None },
+                    })
+                }
+                .MakeFn { dst, code, .. } | .MakeStackFn { dst, code, .. } => {
+                    let sig_hash = memo_reg_sig_hash(mut memo, f, tview, refs, dst)
+                        ?? UNKNOWN_FN_SIG_HASH
+                    let target_mp = match resolve_ref_unit_id(refs, code) {
+                        .Some(tid) => !known_ids.contains(tid) || plan.may_park_ids.contains(tid)
+                        .None => true
+                    }
+                    sites.push(PlanSite {
+                        bb_id: blk.id, inst_idx: ii32, site_kind: .Sync,
+                        indirect_sig_hash: sig_hash,
+                        callee_abi_override_bits: if target_mp {
+                            MAY_PARK_ABI_OVERRIDE_BITS
+                        } else { 0u32 },
+                    })
+                }
+                .CCall { sig, args, .. } => {
+                    // Pin on the foreign boundary itself (indirect dispatch, any callback, or any
+                    // callable argument), even when resolved callbacks currently classify `Sync`
+                    // or are absent from the live plan.
+                    let needs_pin = ccall_needs_dynamic_pin(f, tview, sig, args.view_of())
+                    sites.push(PlanSite {
+                        bb_id: blk.id, inst_idx: ii32,
+                        site_kind: if needs_pin { .Pinned } else { .Sync },
+                        pin_reason: if needs_pin { .CCall } else { .None },
+                    })
+                }
+                _ => ()
+            }
+            if pin_entries.len() > 0 {
+                pin_d = step_pin_depth(pin_d, f, tview, op, refs, wired)
+            }
+        }
+    }
+
+    let pinned_layouts: Vec<blood.link.LayoutId> = []
+    if plan.thread_pinned_layouts.len() > 0 {
+        for t in tview {
+            if t is .Struct { def } | .Enum { def } {
+                let du = def.to_u64()
+                if du < refs.len() && refs[du] is .Some(.Layout { id: lid })
+                    && plan.thread_pinned_layouts.contains(lid)
+                {
+                    pinned_layouts.push(lid)
+                }
+            }
+        }
+    }
+
+    let res_twin_sym: Option<str> = if is_res_twin {
+        .Some(stackless_unit_name(id))
+    } else { .None }
+    let sync_twin_sym: Option<str> = if is_sync_twin {
+        .Some(stackless_unit_name(id))
+    } else if is_at_hof && plan.sync_twin_by_base.get_cloned(id) is .Some(sid) {
+        .Some(stackless_unit_name(sid))
+    } else { .None }
+
+    UnitLoweringPlan {
+        self_mode: mode, is_cap_fn, is_addr_taken_hof: is_at_hof,
+        is_recursive_scc: plan.recursive_may_park_ids.contains(id),
+        is_ffi_cb: plan.ffi_cb_ids.contains(id),
+        is_export_pinned: is_mp && is_export && !is_carrier && !f.signal_safe,
+        is_budget_pinned: is_mp && f.budget is .Some, is_sched_root,
+        inlined_wrapper_digests: if is_mp { collect_inlined_wrapper_digests(f) } else { [] },
+        step_sym: if is_mp && !is_leaf { .Some(stackless_step_unit_name(id)) } else { .None },
+        res_twin_sym, sync_twin_sym,
+        own_abi_override_bits: if is_mp { MAY_PARK_ABI_OVERRIDE_BITS } else { 0u32 },
+        sites, thread_pinned_layouts: pinned_layouts,
+    }
+}
+
+/// Binary search on a sorted `u32` slice.
+priv fn sorted_u32_contains(xs: [u32], want: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if xs[mid] == want { return true }
+        if xs[mid] < want { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+/// Collects sorted, unique callback parameter indices invoked or forwarded (non-queueing-sink).
+priv fn collect_hof_param_indices(
+    scan: ParkScan, queueing_sinks: Map<blood.link.UnitId, u32>,
+) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen = Set.new<u32>()
+    for wi in 0..scan.called_cb_params.len() {
+        let word = scan.called_cb_params[wi]
+        if word == 0 { continue }
+        for bit in 0..64 {
+            if (word & (1u64 << bit)) != 0 {
+                let p = (wi * 64 + bit).to_u32()
+                if seen.insert(p) { out.push(p) }
+            }
+        }
+    }
+    for fwd in scan.cb_forwards {
+        if fwd.arg is .Param { idx }
+            && !is_queueing_sink_param(queueing_sinks, fwd.callee, fwd.callee_param)
+            && seen.insert(idx)
+        {
+            out.push(idx)
+        }
+    }
+    out.sort_by(|a: u32, b: u32| -> Ordering { a.cmp(b) })
+    out
+}
+
+/// Collects sorted, unique parameter indices forwarded to callees or captured into closures.
+priv fn collect_forwarded_or_captured_params(row: ParkScanEntry) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen = Set.new<u32>()
+    for fwd in row.scan.cb_forwards {
+        if fwd.arg is .Param { idx } && seen.insert(idx) { out.push(idx) }
+    }
+    for site in row.aux.capture_sites {
+        for (_, arg) in site.bindings {
+            if arg is .Param { idx } && seen.insert(idx) { out.push(idx) }
+        }
+    }
+    out.sort_by(|a: u32, b: u32| -> Ordering { a.cmp(b) })
+    out
+}
+
+/// Checks whether a single `ClosureCaptureSite` binds every `hof_param` of `ti` strictly as a
+/// trailing capture formal (`user_arity <= p < user_arity + capture_count == formal_count`).
+priv fn capture_site_covers_hof(
+    site: ClosureCaptureSite, formal_count: u64, hof_params: [u32],
+) -> bool {
+    let ua = site.user_arity.to_u64()
+    let total = ua + site.capture_count.to_u64()
+    if total != formal_count { return false }
+    if site.bindings.len() <= 8 {
+        for p in hof_params {
+            let pu = p.to_u64()
+            if pu < ua || pu >= total { return false }
+            let hit = for (bp, _) in site.bindings {
+                if bp == p { break true }
+            } else { false }
+            if !hit { return false }
+        }
+        return true
+    }
+    let bound = Set.with_capacity<u32>(site.bindings.len())
+    for (bp, _) in site.bindings { let _ = bound.insert(bp) }
+    for p in hof_params {
+        let pu = p.to_u64()
+        if pu < ua || pu >= total || !bound.contains(p) { return false }
+    }
+    true
+}
+
+priv fn build_summary_unit_plan(
+    id: blood.link.UnitId, scan: ParkScan, plan: StacklessPlan,
+    st: MayParkState, is_res_twin: bool, is_sync_twin: bool,
+) -> UnitLoweringPlan {
+    let mode = plan.mode_of(id)
+    let is_mp = mode.may_park()
+    let is_res = mode is .MayParkResCb
+    let is_at_hof = plan.addr_taken_hof_ids.contains(id)
+    let sites: Vec<PlanSite> = Vec.with_capacity(scan.indirect_sites.len())
+    for s in scan.indirect_sites {
+        let imp = !scan.is_sched_root && solver_arg_may_park(st, s.callee_flow, is_res)
+        sites.push(PlanSite {
+            bb_id: s.bb, inst_idx: s.ii,
+            site_kind: if scan.is_sched_root { .Pinned }
+                else if imp { .Suspend } else { .Sync },
+            indirect_sig_hash: s.sig_hash, indirect_may_park: imp,
+            pin_reason: if scan.is_sched_root { .SchedRoot } else { .None },
+        })
+    }
+    if !is_mp {
+        let ord: u32 = 0
+        for cid in scan.direct_callees {
+            if plan.sync_twin_by_base.get_cloned(cid) is .Some(sid) {
+                sites.push(PlanSite {
+                    bb_id: std.u32.MAX, inst_idx: ord, site_kind: .Sync,
+                    rewritten_callee_id: .Some(sid),
+                    callee_param_escape_digest: .Some(plan.effective_param_escape_digest(sid)),
+                })
+                ord += 1
+            }
+        }
+    }
+    let res_twin_sym: Option<str> = if is_res_twin {
+        .Some(stackless_unit_name(id))
+    } else { .None }
+    let sync_twin_sym: Option<str> = if is_sync_twin {
+        .Some(stackless_unit_name(id))
+    } else if is_at_hof && plan.sync_twin_by_base.get_cloned(id) is .Some(sid) {
+        .Some(stackless_unit_name(sid))
+    } else { .None }
+    UnitLoweringPlan {
+        self_mode: mode, is_cap_fn: scan.is_cap_fn, is_addr_taken_hof: is_at_hof,
+        is_recursive_scc: plan.recursive_may_park_ids.contains(id),
+        is_ffi_cb: plan.ffi_cb_ids.contains(id),
+        is_export_pinned: is_mp && (scan.is_export || scan.is_c_fn)
+            && !scan.is_carrier_entry && !scan.is_signal_safe,
+        is_budget_pinned: is_mp && scan.has_budget, is_sched_root: scan.is_sched_root,
+        step_sym: if is_mp && !scan.is_leaf { .Some(stackless_step_unit_name(id)) } else { .None },
+        res_twin_sym, sync_twin_sym,
+        own_abi_override_bits: if is_mp { MAY_PARK_ABI_OVERRIDE_BITS } else { 0u32 },
+        sites,
+    }
+}
