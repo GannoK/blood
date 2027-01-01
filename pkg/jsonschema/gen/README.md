@@ -50,7 +50,7 @@ Pure-Blood, zero-`unsafe` deterministic JSON Schema to Blood type generator
   `load_named_map`, `parse_schema_at`), `ParamShape`, `Planner` (`new`,
   `claim_type`, `plan_expr`, `array_item`, `unwrap_nullable_ref`,
   `format_expr`, `render_file`), `FileHeader`, `PlannedType`, `Presence`,
-  `Nullability`, `SchemaId`.
+  `Nullability`, `SchemaId`, `PointerId`.
 - **Shared naming helpers:** `NameScope` (`new`, `claim`, `claim_field`),
   `is_keyword`, `is_valid_namespace`, `to_upper_camel`, `to_snake_case`,
   `push_blood_string`, `push_doc_line`.

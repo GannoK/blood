@@ -90,6 +90,36 @@ priv fn has_control_byte(s: str) -> bool {
     false
 }
 
+priv fn local_path_error(err: std.path.LocalPathError, what: str) -> OpError {
+    let detail = match err {
+        .Empty => "must not be empty",
+        .EmbeddedNul => "contains a NUL byte",
+        .NtNamespace => "must not use a Windows NT namespace path",
+        .IncompletePrefix => "has an incomplete Windows path prefix",
+        .DriveRelative => "must not be a drive-relative path",
+        .DeviceNamespace => "must not use a Windows device namespace path",
+        .UncPath => "must not be a UNC path",
+        .AmbiguousRoot => "has an ambiguous leading Windows path separator",
+        .AlternateDataStream => "must not contain ':' (alternate data stream)",
+        .TrailingDotOrSpace => "must not have a component ending in '.' or space",
+        .ReservedDeviceName => "must not use a reserved Windows device name",
+    }
+    .Message { message: "bopenapi: ${what} ${detail}" }
+}
+
+priv fn validate_path_arg(
+    path: str,
+    what: str,
+    flavor: std.path.PathFlavor = std.path.host_flavor(),
+) fails { OpError } {
+    std.path.check_local_path(path, flavor) catch {
+        err => fail local_path_error(err, what),
+    }
+    if has_control_byte(path) {
+        fail .Message { message: "bopenapi: ${what} contains a control byte" }
+    }
+}
+
 priv fn decode_path_arg(p: std.path.OsPath, what: str) -> str fails { OpError } {
     if p.is_empty() {
         fail .Message { message: "bopenapi: ${what} must not be empty" }
@@ -102,9 +132,7 @@ priv fn decode_path_arg(p: std.path.OsPath, what: str) -> str fails { OpError } 
             message: "bopenapi: ${what} '${p.display_safe()}' is not valid UTF-8",
         },
     }
-    if has_control_byte(s) {
-        fail .Message { message: "bopenapi: ${what} contains a control byte" }
-    }
+    validate_path_arg(s, what)?
     s
 }
 
@@ -155,201 +183,48 @@ priv fn to_config(parsed: Cli) -> Config fails { OpError } {
     }
 }
 
-/// Strips trailing path separators (preserving a root such as `/` or `C:\`) so
-/// `lstat` inspects a symlink itself rather than following `link/`.
-priv fn strip_trailing_seps(flavor: std.path.PathFlavor, path: str) -> str {
-    let trimmed = std.path.trim_dir_in(flavor, path)
-    if trimmed.len() == 0 { path.clone() } else { trimmed }
+priv fn path_check_error(err: std.sys.PathCheckError, what: str, path: str) -> OpError {
+    match err {
+        .Symlink { component } => .Message {
+            message: "bopenapi: refusing symlink ${what} '${component}'",
+        },
+        .NotDir { component } => .Message {
+            message: "bopenapi: ${what} '${path}' traverses non-directory '${component}'",
+        },
+        .ParentAfterMissing => .Message {
+            message: "bopenapi: ${what} '${path}' contains '..' after missing component",
+        },
+        .LocalPath(e) => local_path_error(e, what),
+    }
 }
 
-priv fn lstat_optional(
+priv fn stat_nofollow_checked(
     flavor: std.path.PathFlavor,
     path: str,
+    what: str,
 ) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { OpError } {
-    let clean = strip_trailing_seps(flavor, path)
     try {
-        .Some(std.sys.Fs.lstat(clean)?)
+        std.sys.Fs.stat_nofollow(path, flavor)?
     } catch {
-        e => if e.kind is .NotFound {
-            .None
-        } else {
-            fail .Message { message: "bopenapi: cannot stat '${path}': ${e}" }
+        std.sys.IoError { kind, path: failed_path } => {
+            let shown = if failed_path.len() > 0 { failed_path } else { path }
+            fail .Message { message: "bopenapi: cannot stat '${shown}': ${kind}" }
         },
+        e => fail path_check_error(e, what, path),
     }
 }
 
-priv struct PathStep {
-    priv prefix: str
-    priv is_parent: bool
-}
-
-priv fn path_steps_in(
-    flavor: std.path.PathFlavor,
-    path: str,
-    what: str,
-) -> (str, Vec<PathStep>) fails { OpError } {
-    match flavor {
-        .Posix => {
-            let root: str = if path.starts_with("/") { "/" } else { "" }
-            let prefix = root.clone()
-            let steps: Vec<PathStep> = []
-            let n = path.len()
-            let i: u64 = 0
-            while i < n {
-                while i < n && path.byte(i) == '/' { i += 1 }
-                let start = i
-                while i < n && path.byte(i) != '/' { i += 1 }
-                if i > start {
-                    let seg = path[start..i]
-                    let is_parent = seg == ".."
-                    if prefix.len() > 0 && prefix != "/" { prefix.push("/") }
-                    prefix.push(seg)
-                    steps.push(PathStep { prefix: prefix.clone(), is_parent })
-                }
-            }
-            (root, steps)
-        },
-        .Windows => {
-            let wp = std.path.parse_win_prefix(path)
-            let .Some(ends) = std.path.win_mkdir_ends(path) else {
-                fail .Message { message: "bopenapi: ${what} '${path}' has an invalid path prefix" }
-            }
-            let verbatim = std.path.win_kind_seps_literal(wp.kind)
-            let root: str = if wp.root_end > 0 { path[0..wp.root_end].clone() } else { "" }
-            let prefix = root.clone()
-            let steps: Vec<PathStep> = Vec.with_capacity<PathStep>(ends.len())
-            let prev = wp.root_end
-            for i in 0..ends.len() {
-                let step_end = ends[i]
-                if verbatim {
-                    steps.push(PathStep { prefix: path[0..step_end].clone(), is_parent: false })
-                } else {
-                    let start = prev
-                    while start < step_end && std.path.is_sep_in(.Windows, path.byte(start)) {
-                        start += 1
-                    }
-                    let is_parent = step_end - start == 2
-                        && path.byte(start) == '.'
-                        && path.byte(start + 1) == '.'
-                    if prefix.len() > 0
-                        && !std.path.is_sep_in(.Windows, prefix.byte(prefix.len() - 1))
-                    {
-                        let sep = if start > 0 && path.byte(start - 1) == '/' { "/" } else { "\\" }
-                        prefix.push(sep)
-                    }
-                    prefix.push(path[start..step_end])
-                    steps.push(PathStep { prefix: prefix.clone(), is_parent })
-                }
-                prev = step_end
-            }
-            (root, steps)
-        },
-    }
-}
-
-@derive(Copy, Eq)
-priv enum CompKind {
-    Any,
-    Dir,
-}
-
-priv fn check_component_stat(
-    st: std.sys.Stat,
-    what: str,
-    path: str,
-    comp: str,
-    expect: CompKind,
-) fails { OpError } {
-    if st.kind is .Symlink {
-        fail .Message { message: "bopenapi: refusing symlink ${what} '${comp}'" }
-    }
-    if (expect is .Dir) && !(st.kind is .Dir) {
-        fail .Message { message: "bopenapi: ${what} '${path}' traverses non-directory '${comp}'" }
-    }
-}
-
-/// Walks `path` top-down with `lstat`, rejecting symlink components,
-/// non-directory ancestors, and `..` after a missing component (preventing
-/// `missing/../linkdir` bypasses).
-priv fn refuse_symlink_chain(
-    flavor: std.path.PathFlavor,
-    path: str,
-    what: str,
-) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { OpError } {
-    let clean = strip_trailing_seps(flavor, path)
-    let (root, steps) = path_steps_in(flavor, clean, what)?
-    let seen_missing = false
-    let last_stat: Option<std.sys.Stat> = .None
-    if root.len() > 0 {
-        match lstat_optional(flavor, root)? {
-            .Some(st) => {
-                let want: CompKind = if steps.len() > 0 { .Dir } else { .Any }
-                check_component_stat(st, what, path, root, want)?
-                last_stat = .Some(st)
-            },
-            .None => seen_missing = true,
-        }
-    }
-    for i in 0..steps.len() {
-        let step = steps[i]
-        if seen_missing {
-            if step.is_parent {
-                fail .Message {
-                    message: "bopenapi: ${what} '${path}' contains '..' after missing component",
-                }
-            }
-            last_stat = .None
-            continue
-        }
-        match lstat_optional(flavor, step.prefix)? {
-            .None => { seen_missing = true; last_stat = .None },
-            .Some(st) => {
-                let want: CompKind = if i + 1 < steps.len() { .Dir } else { .Any }
-                check_component_stat(st, what, path, step.prefix, want)?
-                last_stat = .Some(st)
-            },
-        }
-    }
-    last_stat
-}
-
-/// Creates missing components of `path` top-down, re-checking each component
-/// with `lstat` and refusing `..` after a newly created component.
-priv fn make_dir_chain(
+priv fn make_dir_all_checked(
     flavor: std.path.PathFlavor,
     path: str,
 ) needs { std.sys.Fs } fails { OpError } {
-    let (root, steps) = path_steps_in(flavor, path, "output directory")?
-    let created = false
-    if root.len() > 0 {
-        if lstat_optional(flavor, root)? is .Some(st) {
-            check_component_stat(st, "output directory", path, root, .Dir)?
-        }
-    }
-    for i in 0..steps.len() {
-        let step = steps[i]
-        if step.is_parent && created {
-            fail .Message {
-                message: "bopenapi: --out '${path}' contains '..' after missing component",
-            }
-        }
-        match lstat_optional(flavor, step.prefix)? {
-            .Some(st) => check_component_stat(st, "output directory", path, step.prefix, .Dir)?,
-            .None => {
-                std.sys.Fs.create_dir(step.prefix) catch {
-                    e => {
-                        if !(e.kind is .Exists) {
-                            fail .Message { message: "bopenapi: cannot create '${path}': ${e}" }
-                        }
-                        let .Some(st) = lstat_optional(flavor, step.prefix)? else {
-                            fail .Message { message: "bopenapi: cannot create '${path}': ${e}" }
-                        }
-                        check_component_stat(st, "output directory", path, step.prefix, .Dir)?
-                    },
-                }
-                created = true
-            },
-        }
+    try {
+        std.sys.Fs.make_dir_all_nofollow(path, flavor)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail .Message { message: "bopenapi: cannot create '${path}': ${kind}" }
+        },
+        e => fail path_check_error(e, "output directory", path),
     }
 }
 
@@ -370,10 +245,7 @@ priv fn check_target_safe(
     if std.path.normalize_in(flavor, target) == norm_in {
         fail .Message { message: "bopenapi: ${what} '${target}' collides with input" }
     }
-    if lstat_optional(flavor, target)? is .Some(ts) {
-        if ts.kind is .Symlink {
-            fail .Message { message: "bopenapi: refusing symlink ${what} '${target}'" }
-        }
+    if stat_nofollow_checked(flavor, target, what)? is .Some(ts) {
         if same_file(in_stat, ts) {
             fail .Message { message: "bopenapi: ${what} '${target}' collides with input" }
         }
@@ -385,7 +257,7 @@ priv fn read_text_checked(
     path: str,
     what: str,
 ) -> (std.sys.Stat, str) needs { std.sys.Fs } fails { OpError } {
-    let .Some(s) = refuse_symlink_chain(flavor, path, what)? else {
+    let .Some(s) = stat_nofollow_checked(flavor, path, what)? else {
         fail .Message { message: "bopenapi: file not found '${path}'" }
     }
     if !(s.kind is .File) {
@@ -417,7 +289,7 @@ priv fn check_one_file(
     expected: str,
     mut drift: Vec<str>,
 ) needs { std.sys.Fs } fails { OpError } {
-    match lstat_optional(flavor, target)? {
+    match stat_nofollow_checked(flavor, target, "output file")? {
         .None => drift.push("missing: ${rel}"),
         .Some(s) => if !(s.kind is .File) {
             drift.push("not a file: ${rel}")
@@ -445,15 +317,15 @@ priv fn execute(cfg: Config) needs { std.sys.Fs } fails { OpError } {
         e => fail .Message { message: "bopenapi: codegen failed: ${e}" },
     }
     let manifest = openapi.render_manifest(files.view_of())
-    let out_dir = strip_trailing_seps(flavor, cfg.out_dir)
-    let manifest_path = std.path.join_in(flavor, out_dir, openapi.MANIFEST_FILE)
-
-    let out_stat = refuse_symlink_chain(flavor, out_dir, "output directory")?
+    let out_stat = stat_nofollow_checked(flavor, cfg.out_dir, "output directory")?
     if out_stat is .Some(s) {
         if !(s.kind is .Dir) {
             fail .Message { message: "bopenapi: --out '${cfg.out_dir}' is not a directory" }
         }
     }
+    let trimmed_out = std.path.trim_dir_in(flavor, cfg.out_dir)
+    let out_dir = if trimmed_out.len() == 0 { cfg.out_dir.clone() } else { trimmed_out }
+    let manifest_path = std.path.join_in(flavor, out_dir, openapi.MANIFEST_FILE)
 
     let norm_in = std.path.normalize_in(flavor, cfg.input)
     for i in 0..files.len() {
@@ -465,7 +337,7 @@ priv fn execute(cfg: Config) needs { std.sys.Fs } fails { OpError } {
     match cfg.mode {
         .Generate => {
             if out_stat is .None {
-                make_dir_chain(flavor, out_dir)?
+                make_dir_all_checked(flavor, out_dir)?
             }
             for i in 0..files.len() {
                 let target = std.path.join_in(flavor, out_dir, files[i].output_path)
