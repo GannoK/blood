@@ -13,7 +13,7 @@ Optional desktop integration sibling package (`namespace ui.desktop`; `caps: []`
 - `darwin/` — Darwin Keychain shim (`keychain_darwin.m`; linked on macOS with `Foundation` and `Security`)
 - `desktop_abi.h`, `desktop_url.h`, `desktop_stub.c` — C ABI header, shared internal URL syntax validator, and `Unsupported` stub linked on Linux
 - `mac/` — macOS implementation (`desktop_mac.m`) and native test files (`desktop_mac_test_hooks.h`, `desktop_mac_tests.m`)
-- `win/` — Windows C23 Win32/COM implementation (`desktop_win.c`, where dock badges and notifications return `Unsupported`, and `cred_win.c` for Credential Manager via `advapi32`, 2,560-byte secret cap)
+- `win/` — Windows C23 Win32/COM implementation (`desktop_win.c`, where dock badges and notifications return `Unsupported`, and `cred_win.c` for Credential Manager via `advapi32`, 2,560-byte secret cap; `CRED_PERSIST_LOCAL_MACHINE` stores entries per current Windows user on the local machine, not roamed and readable by any process of that user, so pick an application-specific `service_name`)
 - `desktop_tests.blood`, `cred_tests.blood`, `cred_live_tests.blood` — unit tests
 
 ## Check & test
@@ -21,4 +21,10 @@ Optional desktop integration sibling package (`namespace ui.desktop`; `caps: []`
 ```sh
 blood check pkg/ui/desktop/
 blood test pkg/ui/desktop/
+```
+
+The default suite does not touch a live credential vault (so it also passes in Windows logon sessions without a credential store). To run the live Windows Credential Manager round-trip under an isolated account with a credential store:
+
+```sh
+BLOOD_UI_CRED_LIVE_TEST=1 BLOOD_NO_VERDICT_CACHE=1 blood test -k "round-trips on Windows Credential Manager" pkg/ui/desktop/cred_live_tests.blood
 ```

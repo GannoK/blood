@@ -4,7 +4,7 @@
  * translation unit builds identically on macOS and iOS targets. All operations talk
  * directly to Security.framework with no in-memory plaintext cache.
  */
-#include "cred_abi.h"
+#include "../cred_abi.h"
 
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>

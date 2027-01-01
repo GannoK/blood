@@ -28,7 +28,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "cred_abi.h"
+#include "../cred_abi.h"
 
 /* `blood:v1:` (9) + hex(svc) (<= 512) + `:` (1) + hex(acct) (<= 512) + NUL (1). */
 #define BLOOD_UI_CRED_WIN_TARGET_CAP (9u + 2u * BLOOD_UI_CRED_MAX_KEY_BYTES + 1u + 2u * BLOOD_UI_CRED_MAX_KEY_BYTES + 1u)
@@ -38,6 +38,8 @@
 static_assert(BLOOD_UI_CRED_MAX_KEY_BYTES <= (uint64_t)INT_MAX, "key byte cap fits int");
 static_assert(BLOOD_UI_CRED_WIN_TARGET_CAP <= (size_t)CRED_MAX_GENERIC_TARGET_NAME_LENGTH,
               "encoded TargetName fits CRED_MAX_GENERIC_TARGET_NAME_LENGTH");
+static_assert(CRED_MAX_CREDENTIAL_BLOB_SIZE == 2560,
+              "Win32 blob cap matches documented 2,560-byte limit");
 static_assert((uint64_t)CRED_MAX_CREDENTIAL_BLOB_SIZE <= (uint64_t)BLOOD_UI_CRED_MAX_SECRET_BYTES,
               "Win32 blob cap does not exceed BLOOD_UI_CRED_MAX_SECRET_BYTES");
 static_assert(CRED_MAX_STRING_LENGTH >= 2, "CRED_MAX_STRING_LENGTH holds at least 1 WCHAR + NUL");
