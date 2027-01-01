@@ -565,6 +565,7 @@ priv fn compile_join_read(p: Pager, schema: Schema, move q: Query) -> CompiledJo
                 copy_col.generated_virtual = true
                 copy_col.slot = -1
             }
+            if dflt_short_unsupported(c.dflt) { copy_col.dflt = .Unsupported }
             copy_col.visibility = c.visibility
             copy_col.source = i.to_u32()
             cols.push(move copy_col)
@@ -843,34 +844,81 @@ priv fn reset_probe_key_peaks(mut probes: Vec<ProbeState>) {
     }
 }
 
+priv fn reset_join_exec(
+    q: Query, hash_key: std.crypto.SipKey, saved_steps: u64, saved_tvf_ret: u64,
+    mut tuple: Tuple, mut probes: Vec<ProbeState>, mut outer_walk: TableCursor, mut acc: Acc,
+) {
+    for i in 0..tuple.values.len() { tuple.values[i] = Val.Null }
+    tuple.bytes.clear()
+    tuple.key.clear()
+    tuple.key_peak = 0
+    tuple.steps = saved_steps
+    tuple.guard_skipped = false
+    tuple.pending_inner_res = .None
+    for i in 0..probes.len() { probes[i] = empty_probe_state() }
+    outer_walk = idle_walk()
+    acc = accumulator_with_key(q, acc.header, hash_key)
+    acc.tvf_retained = saved_tvf_ret
+}
+
+/// True when an unforced, buffered (`!q.stream`) ordered-stream secondary index
+/// scan on the driving source may retry as `.FullTable` after `Error.Unsupported`
+/// (e.g. an index entry exceeding `MAX_BUFFERED_RECORD` or a reserved serial type).
+/// Driving-source `WHERE` predicates are never stripped from `steps[0]`, and `out`
+/// is untouched while `!q.stream`.
+priv fn can_fallback_outer_index(
+    q: Query, t: TableRef, schema: Schema, table: Table, s0: u64, start: u64, access: SourceAccess,
+) -> bool {
+    if q.stream || q.sources[s0].hint is .Force { return false }
+    let .IndexScan(plan, _, _) = access else { return false }
+    !(plan.tail is .Clustered) &&
+        !(outer_index_plan_stream(q, t, schema, table, q.sources[s0].hint, start, plan) is .Off)
+}
+
 priv fn run_cached_steps(mut p: Pager, mut jp: JoinPlan, t: TableRef, schema: Schema, cs: CachedJoinSteps, access: SourceAccess, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
     init_tuple_snap(mut p, mut jp.tuple)
     let saved_tvf_ret: u64 = acc.tvf_retained
+    let saved_steps: u64 = jp.tuple.steps
+    let saved_filter: Option<ExprId> = jp.query.filter
+    let hide_filter: bool = cs.filter_done && p.fast_paths
+    if hide_filter {
+        // `cs.filter_done` is set only when `all_safe` held, so clearing `filter`
+        // preserves `can_cap_outer_stream(..., .SafeOnly)` inside `join_outer`.
+        jp.tuple.skip_filter = true
+        jp.query.filter = .None
+    }
     defer {
+        if hide_filter { jp.query.filter = saved_filter; jp.tuple.skip_filter = false }
         jp.tuple.memo_gen = 0
         acc.tvf_retained = saved_tvf_ret
         reset_probe_key_peaks(mut jp.probes)
     }
     let empty_env: Scope = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: schema.hash_key }
-    if cs.filter_done && p.fast_paths {
-        jp.tuple.skip_filter = true
-        let saved_filter: Option<ExprId> = jp.query.filter
-        jp.query.filter = .None
-        defer { jp.query.filter = saved_filter; jp.tuple.skip_filter = false }
-        join_outer(
-            mut p, mut jp.query, t, schema, schema.tables[cs.outer_table_idx],
-            jp.scans[cs.outer_source], cs.outer_split, access, empty_env, [],
-            jp.scans.view_of(), cs.steps.view_of(),
-            mut jp.tuple, mut jp.probes, mut jp.outer_walk, mut acc, mut out,
-        )?
-        return
-    }
-    join_outer(
-        mut p, mut jp.query, t, schema, schema.tables[cs.outer_table_idx],
+    let table = schema.tables[cs.outer_table_idx]
+    let ran = try join_outer(
+        mut p, mut jp.query, t, schema, table,
         jp.scans[cs.outer_source], cs.outer_split, access, empty_env, [],
         jp.scans.view_of(), cs.steps.view_of(),
         mut jp.tuple, mut jp.probes, mut jp.outer_walk, mut acc, mut out,
-    )?
+    )
+    match ran {
+        .Ok(()) => (),
+        .Err(.Unsupported) if can_fallback_outer_index(
+            jp.query, t, schema, table, cs.outer_source, cs.steps[0].start, access,
+        ) => {
+            reset_join_exec(
+                jp.query, schema.hash_key, saved_steps, saved_tvf_ret,
+                mut jp.tuple, mut jp.probes, mut jp.outer_walk, mut acc,
+            )
+            join_outer(
+                mut p, mut jp.query, t, schema, table,
+                jp.scans[cs.outer_source], cs.outer_split, .FullTable, empty_env, [],
+                jp.scans.view_of(), cs.steps.view_of(),
+                mut jp.tuple, mut jp.probes, mut jp.outer_walk, mut acc, mut out,
+            )?
+        }
+        .Err(err) => fail err,
+    }
 }
 
 @inline
@@ -995,15 +1043,7 @@ priv fn plan_and_run_relations(
         .Err(err) => fail err,
     }
     restore_outer_tables(schema, mut env, ids, orig_outer[0..n], saved_env_retained)
-    for i in 0..tuple.values.len() { tuple.values[i] = Val.Null }
-    tuple.bytes.clear()
-    tuple.key.clear()
-    tuple.key_peak = 0
-    tuple.steps = saved_steps
-    for i in 0..probes.len() { probes[i] = empty_probe_state() }
-    outer_walk = idle_walk()
-    acc = accumulator_with_key(q, acc.header, env.hash_key)
-    acc.tvf_retained = saved_tvf_ret
+    reset_join_exec(q, env.hash_key, saved_steps, saved_tvf_ret, mut tuple, mut probes, mut outer_walk, mut acc)
     order_mode = .Baseline
     plan_and_run_once(
         mut p, mut q, t, schema, mut env, ids, starts, widths, scans, has_left,
@@ -1172,11 +1212,30 @@ priv fn plan_and_run_once(
         if outer_order_index_upgrade(q, t, schema, tidx0, s0, starts, ests[s0]) is .Some((ord_plan, _)) {
             ests[s0].access = .IndexScan(ord_plan, false, false)
         }
-        join_outer(
-            mut p, mut q, t, schema, schema.tables[tidx0], scans[s0], .Unbuilt,
+        let table0 = schema.tables[tidx0]
+        let outer_steps: u64 = tuple.steps
+        let outer_ret: u64 = acc.tvf_retained
+        let ran = try join_outer(
+            mut p, mut q, t, schema, table0, scans[s0], .Unbuilt,
             ests[s0].access, env, ids, scans, steps.view_of(),
             mut tuple, mut probes, mut outer_walk, mut acc, mut out,
-        )?
+        )
+        match ran {
+            .Ok(()) => (),
+            .Err(.Unsupported) if can_fallback_outer_index(
+                q, t, schema, table0, s0, steps[0].start, ests[s0].access,
+            ) => {
+                ests[s0].access = .FullTable
+                can_cache_steps = false
+                reset_join_exec(q, env.hash_key, outer_steps, outer_ret, mut tuple, mut probes, mut outer_walk, mut acc)
+                join_outer(
+                    mut p, mut q, t, schema, table0, scans[s0], .Unbuilt,
+                    .FullTable, env, ids, scans, steps.view_of(),
+                    mut tuple, mut probes, mut outer_walk, mut acc, mut out,
+                )?
+            }
+            .Err(err) => fail err,
+        }
     } else {
         join_next(mut p, mut q, t, schema, env, ids, scans, steps.view_of(), 0, mut tuple, mut probes, mut acc, mut out)?
     }

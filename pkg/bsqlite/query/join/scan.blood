@@ -650,61 +650,30 @@ priv fn outer_rowid_stream(q: Query, table: Table, start: u64) -> OuterStream {
 }
 
 /// Returns `(cap, reverse)` when an unaggregated join's `ORDER BY ... LIMIT`
-/// matches `keys` (plus the implicit ascending `BINARY` rowid tail on a
-/// full-column rowid index) starting past `plan_ord_start(access)` in one
-/// consistent physical direction. Callers verify `!has_second_phase(plan)`.
+/// matches `keys` via `match_index_order_dir` and every projection, `ON`, and
+/// `WHERE` expression is infallible (with no TVF sources), so changing scan
+/// order or stopping early cannot suppress runtime errors on skipped rows.
+/// Callers verify `!has_second_phase(plan)`.
 priv fn outer_index_keys_order(
-    q: Query, table: Table, start: u64, keys: [IndexKey], arity: u64, access: IndexAccess,
+    q: Query, t: TableRef, table: Table, start: u64,
+    keys: [IndexKey], arity: u64, access: IndexAccess,
 ) -> Option<(u64, bool)> {
     if q.has_agg || q.group_by.len() != 0 || q.having is .Some { return .None }
     let .Some(cap) = outer_stream_cap(q) else { return .None }
-    let nkeys: u64 = keys.len
-    let ord_start: u64 = plan_ord_start(access)
-    let has_rowid_tail: bool = !table.without_rowid && nkeys > 0 && nkeys == arity
-    let total_keys: u64 = nkeys + if has_rowid_tail { 1 } else { 0 }
-    if ord_start > nkeys || q.order.len() > total_keys - ord_start { return .None }
-    let rev: bool = false
-    for i in 0..q.order.len() {
-        let o = q.order[i]
-        let .Some(c) = unwrap_src_col(q, o.expr) else { return .None }
-        if c < start { return .None }
-        let local: u64 = c - start
-        let coll: Collation = expr_coll(q, o.expr)
-        let pos: u64 = ord_start + i
-        let key_desc: bool = if pos == nkeys {
-            if !(coll is .Binary) || !is_src_rowid_local(table, local) { return .None }
-            false
-        } else {
-            let key = keys[pos]
-            if key.coll is .Unknown || coll != key.coll || key.column.to_u64() >= table.cols.len() {
-                return .None
-            }
-            let is_ipk: bool = !table.without_rowid && table.rowid_alias == .Some(key.column)
-            let matched: bool = if is_ipk {
-                is_src_rowid_local(table, local)
-            } else {
-                local_to_table_col(table, local) == .Some(key.column)
-            }
-            if !matched || col_spec_may_fail(table.cols[key.column]) { return .None }
-            if !is_ipk && null_rank_of(o.nulls, o.desc) != null_rank_of(.Native, o.desc) {
-                return .None
-            }
-            key.desc
-        }
-        let term_rev: bool = o.desc != key_desc
-        if i == 0 { rev = term_rev }
-        else if term_rev != rev { return .None }
+    let .Some(rev) = match_index_order_dir(q, table_ref_of(table), .Join { start }, keys, arity, access) else {
+        return .None
     }
+    if !all_proj_safe(q, t) || !can_cap_outer_stream(q, t, [], 0, .SafeOnly) { return .None }
     .Some((cap, rev))
 }
 
 priv fn outer_index_plan_stream(
-    q: Query, schema: Schema, table: Table, hint: IndexHint, start: u64, plan: IndexPlan,
+    q: Query, t: TableRef, schema: Schema, table: Table, hint: IndexHint, start: u64, plan: IndexPlan,
 ) -> OuterStream {
     if q.order.len() == 0 || q.limit is .None || has_second_phase(plan) { return .Off }
     if table.without_rowid && !(table.cluster is .Some(c) && c.ordered) { return .Off }
     let .Some(keys) = plan_index_keys_for(schema, table.name, hint, plan) else { return .Off }
-    match outer_index_keys_order(q, table, start, keys, plan.arity, plan.access) {
+    match outer_index_keys_order(q, t, table, start, keys, plan.arity, plan.access) {
         .Some((cap, reverse)) => .Rows { reverse, cap },
         .None => .Off,
     }
@@ -714,7 +683,7 @@ priv fn outer_index_plan_stream(
 /// otherwise the narrowest non-partial secondary index) that satisfies `q`'s
 /// `ORDER BY ... LIMIT` for driving source `table_idx` at tuple offset `start`.
 priv fn choose_outer_order_index(
-    q: Query, schema: Schema, table_idx: u64, hint: IndexHint, start: u64,
+    q: Query, t: TableRef, schema: Schema, table_idx: u64, hint: IndexHint, start: u64,
 ) -> Option<(IndexPlan, u64)> {
     if !(hint is .Auto) || q.has_agg || q.group_by.len() != 0 || q.having is .Some { return .None }
     if outer_stream_cap(q) is .None { return .None }
@@ -724,7 +693,7 @@ priv fn choose_outer_order_index(
         if !cluster.ordered { return .None }
         let ckeys = cluster.terms.view_of()
         if table.root >= 2 && ckeys.len > 0 &&
-            outer_index_keys_order(q, table, start, ckeys, ckeys.len, .All) is .Some((cap, _)) {
+            outer_index_keys_order(q, t, table, start, ckeys, ckeys.len, .All) is .Some((cap, _)) {
             return .Some((IndexPlan { tail: .Clustered(table_idx), root: table.root, arity: ckeys.len, access: .All }, cap))
         }
     }
@@ -733,7 +702,7 @@ priv fn choose_outer_order_index(
         let ix = schema.indexes[i]
         if !usable_table_index(ix, table) { continue }
         let keys = ix.layout.keys.view_of()
-        let .Some((cap, _)) = outer_index_keys_order(q, table, start, keys, ix.layout.arity, .All) else { continue }
+        let .Some((cap, _)) = outer_index_keys_order(q, t, table, start, keys, ix.layout.arity, .All) else { continue }
         if best is .Some((prev, _)) && ix.layout.arity >= prev.arity { continue }
         let tail: IndexTail = if table.without_rowid { .Primary(i) } else { .Rowid }
         best = .Some((IndexPlan { tail, root: ix.root, arity: ix.layout.arity, access: .All }, cap))
@@ -1198,7 +1167,7 @@ priv fn join_outer(
     let post_f = sp0.post_filters.view_of()
     let stream: OuterStream = match cur_access {
         .RowidRange | .FullTable => outer_rowid_stream(q, table, start),
-        .IndexScan(plan, _, _) => outer_index_plan_stream(q, schema, table, q.sources[sp0.source].hint, start, plan),
+        .IndexScan(plan, _, _) => outer_index_plan_stream(q, t, schema, table, q.sources[sp0.source].hint, start, plan),
         _ => .Off,
     }
     // `join_next` indexes `probes` starting at `k = 1`, so slot 0 holds reusable outer cursor scratch.
