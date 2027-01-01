@@ -104,8 +104,63 @@ pub fn step_count_flag(dec: DecodedClosed, counted: bool) -> compiler.StepCount 
     }
 }
 
-priv fn push_signature_nominal(mut seen: Set<LayoutId>, mut order: Vec<LayoutId>, id: LayoutId) {
-    if seen.insert(id) { order.push(id) }
+priv fn note_nominal_ordinal(mut ordinals: Map<LayoutId, u64>, mut order: Vec<LayoutId>, id: LayoutId) -> u64 {
+    if ordinals.get_cloned(id) is .Some(ord) { return ord }
+    let ord = order.len()
+    ordinals.insert(id, ord)
+    order.push(id)
+    ord
+}
+
+/// Collect the transitive `NominalLayout` closure reachable from `roots` and `failure` in
+/// first-seen BFS order, failing closed if any reachable `LayoutId` is absent. All `defs` edges
+/// (declaration order) drain before any unvisited `Enum.group` peer is enqueued, so every
+/// `defs`-reachable SCC member gets a `LayoutId`-independent ordinal regardless of `group` order.
+priv fn collect_nominal_closure(
+    roots: [LayoutId],
+    failure: Option<FailureSet>,
+    table: view Map<LayoutId, NominalLayout>,
+    missing_reason: str,
+) -> (Vec<LayoutId>, Map<LayoutId, u64>) fails { compiler.BodyGap } {
+    let ordinals = Map.new<LayoutId, u64>()
+    let order: Vec<LayoutId> = []
+    for d in roots { let _ = note_nominal_ordinal(mut ordinals, mut order, d) }
+    if failure is .Some(fs) {
+        let _ = note_nominal_ordinal(mut ordinals, mut order, fs.result_layout)
+        for d in fs.defs { let _ = note_nominal_ordinal(mut ordinals, mut order, d) }
+        for g in fs.group { let _ = note_nominal_ordinal(mut ordinals, mut order, g) }
+    }
+    let pending_group: Vec<LayoutId> = []
+    let i: u64 = 0u64
+    let gi: u64 = 0u64
+    loop {
+        while i < order.len() {
+            let cur = order[i]
+            i += 1u64
+            let .Some(nom) = table.get_view(cur) else {
+                fail compiler.BodyGap { reason: missing_reason.clone() }
+            }
+            match nom {
+                .Struct { defs, .. } => {
+                    for d in defs { let _ = note_nominal_ordinal(mut ordinals, mut order, d) }
+                }
+                .Enum { group, defs, .. } => {
+                    for d in defs { let _ = note_nominal_ordinal(mut ordinals, mut order, d) }
+                    for g in group { pending_group.push(g) }
+                }
+            }
+        }
+        let added = false
+        while gi < pending_group.len() {
+            let g = pending_group[gi]
+            gi += 1u64
+            let before = order.len()
+            let _ = note_nominal_ordinal(mut ordinals, mut order, g)
+            if order.len() > before { added = true; break }
+        }
+        if !added { break }
+    }
+    (order, ordinals)
 }
 
 /// Pack the length-framed, sorted transitive `NominalLayout` closure reachable from `roots` and
@@ -121,31 +176,7 @@ priv fn pack_signature_nominals(
         bind.Pack.pack(0u64, mut bytes.items)
         return
     }
-    let seen = Set.new<LayoutId>()
-    let order: Vec<LayoutId> = []
-    for d in roots { push_signature_nominal(mut seen, mut order, d) }
-    if failure is .Some(fs) {
-        push_signature_nominal(mut seen, mut order, fs.result_layout)
-        for g in fs.group { push_signature_nominal(mut seen, mut order, g) }
-        for d in fs.defs { push_signature_nominal(mut seen, mut order, d) }
-    }
-    let i: u64 = 0u64
-    while i < order.len() {
-        let cur = order[i]
-        i += 1u64
-        let .Some(nom) = table.get_view(cur) else {
-            fail compiler.BodyGap { reason: missing_reason.clone() }
-        }
-        match nom {
-            .Struct { defs, .. } => {
-                for d in defs { push_signature_nominal(mut seen, mut order, d) }
-            }
-            .Enum { group, defs, .. } => {
-                for g in group { push_signature_nominal(mut seen, mut order, g) }
-                for d in defs { push_signature_nominal(mut seen, mut order, d) }
-            }
-        }
-    }
+    let (order, _) = collect_nominal_closure(roots, failure, table, missing_reason)?
     // cache-key: order-independent: reachable nominal entries are keyed by unique LayoutId
     order.sort_unstable_by({ a, b => blood.codec.external_ref_cmp(a.hash, b.hash) })
     bind.Pack.pack(order.len(), mut bytes.items)
@@ -155,6 +186,81 @@ priv fn pack_signature_nominals(
         }
         bind.Pack.pack(lid, mut bytes.items)
         bind.Pack.pack(nom, mut bytes.items)
+    }
+}
+
+priv fn pack_nominal_ordinals(
+    ids: [LayoutId],
+    ordinals: view Map<LayoutId, u64>,
+    missing_reason: str,
+    mut bytes: Vec<u8>,
+) fails { compiler.BodyGap } {
+    bind.Pack.pack(ids.len(), mut bytes.items)
+    for id in ids {
+        let ord = ordinals.get_cloned(id) ?? fail compiler.BodyGap { reason: missing_reason.clone() }
+        bind.Pack.pack(ord, mut bytes.items)
+    }
+}
+
+/// Pack the transitive `NominalLayout` closure reachable from `roots` with every `LayoutId`
+/// replaced by its first-seen traversal-local ordinal, so digests stay identical across stores
+/// with diverged definition lineages. `Enum.group` is a membership set and is packed sorted and
+/// deduplicated by ordinal. Exhaustively destructures `NominalLayout` so new fields cannot drop.
+priv fn pack_canonical_nominals(
+    roots: [LayoutId],
+    table: view Map<LayoutId, NominalLayout>,
+    missing_reason: str,
+    mut bytes: Vec<u8>,
+) fails { compiler.BodyGap } {
+    if roots.len() == 0u64 {
+        bind.Pack.pack(0u64, mut bytes.items)
+        return
+    }
+    let (order, ordinals) = collect_nominal_closure(roots, .None, table, missing_reason)?
+    bind.Pack.pack(order.len(), mut bytes.items)
+    for lid in order {
+        let .Some(nom) = table.get_view(lid) else {
+            fail compiler.BodyGap { reason: missing_reason.clone() }
+        }
+        match nom {
+            .Struct { id, fields, field_ranges, types, defs, repr, align, linear, interior_mut, copy } => {
+                let id_ord = ordinals.get_cloned(id) ?? fail compiler.BodyGap { reason: missing_reason.clone() }
+                bind.Pack.pack(0u8, mut bytes.items)
+                bind.Pack.pack(id_ord, mut bytes.items)
+                bind.Pack.pack(fields, mut bytes.items)
+                bind.Pack.pack(field_ranges, mut bytes.items)
+                bind.Pack.pack(types, mut bytes.items)
+                pack_nominal_ordinals(defs.view_of(), ordinals, missing_reason, mut bytes)?
+                bind.Pack.pack(repr, mut bytes.items)
+                bind.Pack.pack(align, mut bytes.items)
+                bind.Pack.pack(linear, mut bytes.items)
+                bind.Pack.pack(interior_mut, mut bytes.items)
+                bind.Pack.pack(copy, mut bytes.items)
+            }
+            .Enum { id, variants, group, types, defs, repr, align, linear, copy } => {
+                let id_ord = ordinals.get_cloned(id) ?? fail compiler.BodyGap { reason: missing_reason.clone() }
+                let g_ords: Vec<u64> = Vec.with_capacity(group.len())
+                for g in group {
+                    let g_ord = ordinals.get_cloned(g) ?? fail compiler.BodyGap { reason: missing_reason.clone() }
+                    g_ords.push(g_ord)
+                }
+                if g_ords.len() > 1u64 {
+                    // cache-key: order-independent: Enum.group is a recursive SCC membership set
+                    g_ords.sort_unstable_by({ a, b => a.cmp(b) })
+                    g_ords.dedup()
+                }
+                bind.Pack.pack(1u8, mut bytes.items)
+                bind.Pack.pack(id_ord, mut bytes.items)
+                bind.Pack.pack(variants, mut bytes.items)
+                bind.Pack.pack(g_ords, mut bytes.items)
+                bind.Pack.pack(types, mut bytes.items)
+                pack_nominal_ordinals(defs.view_of(), ordinals, missing_reason, mut bytes)?
+                bind.Pack.pack(repr, mut bytes.items)
+                bind.Pack.pack(align, mut bytes.items)
+                bind.Pack.pack(linear, mut bytes.items)
+                bind.Pack.pack(copy, mut bytes.items)
+            }
+        }
     }
 }
 
@@ -202,27 +308,28 @@ pub fn physical_signature(
     blood.digest(blood.DEV_SIGNATURE_DOMAIN, bytes.view_of())
 }
 
-/// Digest of the length-framed, sorted transitive `NominalLayout` closure reachable from `roots`
-/// (via `defs` and `Enum.group`), failing closed with `compiler.BodyGap` on any missing reachable
-/// `LayoutId`. Callers can memoize this per distinct sorted, deduplicated root set.
+/// Digest of the length-framed transitive `NominalLayout` closure reachable from `roots` (via
+/// `defs` and `Enum.group`), canonicalizing every `LayoutId` to its first-seen traversal-local
+/// ordinal and failing closed with `compiler.BodyGap` on any missing reachable `LayoutId`.
+/// Callers must preserve `roots`' first-seen order (do not sort by store-local `LayoutId` hash)
+/// and may memoize per distinct first-seen-deduplicated root sequence.
 pub fn baked_const_closure_digest(
     roots: [LayoutId],
     table: view Map<LayoutId, NominalLayout>,
 ) -> blood.Hash fails { compiler.BodyGap } {
     let bytes: Vec<u8> = []
-    // cache-key: order-independent: reachable nominal entries are keyed by unique LayoutId
-    pack_signature_nominals(roots, .None, table, "missing nominal layout for baked constant", mut bytes)?
+    pack_canonical_nominals(roots, table, "missing nominal layout for baked constant", mut bytes)?
     blood.digest(blood.BAKED_CONST_CLOSURE_DOMAIN, bytes.view_of())
 }
 
 /// Digest of a baked constant for `UnitSummary.unit_digest`.
 ///
 /// `data.{nodes, root, ty, refs}` carry declaration-order fields and slot-relative paths without
-/// layout metadata, and `LayoutId` values are lineage keys rather than layout digests. Pass
-/// `.Some(closure)` from `baked_const_closure_digest` on direct dev-image builds to pack tag `1u8`,
-/// the resolved `(slice.ty, slice.types, slice.defs)`, and the transitive `NominalLayout` closure
-/// digest, or `.None` on the Release path to pack tag `0u8` so `stamp_only` and full unit
-/// projection agree.
+/// layout metadata, and `LayoutId` values are store-local lineage keys rather than layout digests.
+/// Pass `.Some(closure)` from `baked_const_closure_digest` (computed over `slice.defs` in
+/// first-seen order) on direct dev-image builds to pack tag `1u8`, `slice.ty`, `slice.types`,
+/// `slice.defs` mapped to first-seen root ordinals, and `closure`, or `.None` on the Release path
+/// to pack tag `0u8` so `stamp_only` and full unit projection agree.
 pub fn baked_const_digest(
     data: blood.Baked,
     slice: UnitConstSlice,
@@ -239,7 +346,15 @@ pub fn baked_const_digest(
             bind.Pack.pack(1u8, mut bytes.items)
             bind.Pack.pack(slice.ty, mut bytes.items)
             bind.Pack.pack(slice.types, mut bytes.items)
-            bind.Pack.pack(slice.defs, mut bytes.items)
+            bind.Pack.pack(slice.defs.len(), mut bytes.items)
+            if slice.defs.len() > 0u64 {
+                let ordinals = Map.new<LayoutId, u64>()
+                let order: Vec<LayoutId> = []
+                for d in slice.defs {
+                    let ord = note_nominal_ordinal(mut ordinals, mut order, d)
+                    bind.Pack.pack(ord, mut bytes.items)
+                }
+            }
             bind.Pack.pack(closure, mut bytes.items)
         }
     }
