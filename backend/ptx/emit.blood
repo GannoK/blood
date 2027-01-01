@@ -50,40 +50,56 @@ priv fn entry_param_index(f: backend.ir.Func, params: [backend.ir.Val], v: backe
     backend.ir.NONE.to_u64()
 }
 
-priv fn analyze_byval(mut e: Emitter, f: backend.ir.Func, sig: backend.ir.Sig) {
+priv fn byval_direct_load_ok(inst: backend.ir.Inst) -> bool {
+    inst.op == .Load && (inst.flags & (backend.ir.MEM_VOLATILE | backend.ir.MEM_AS_MASK)) == 0
+}
+
+priv fn analyze_byval(mut e: Emitter, f: backend.ir.Func, sig: backend.ir.Sig, order: [backend.ir.BlockId]) {
     let params = f.blocks[f.entry.idx()].params.view_of()
     e.byval_direct = Vec.filled<bool>(sig.params.len(), false)
     e.byval_copy_offset = Vec.filled<u32>(sig.params.len(), backend.ir.NONE)
+    let any_byval = false
     for pi in 0..sig.params.len() {
         if (sig.params[pi].attrs & backend.ir.PATTR_BYVAL) != 0 {
             e.byval_direct[pi] = true
+            any_byval = true
         }
     }
-    for ii in 0..f.insts.len() {
-        let inst = f.insts[ii]
-        let uses: Vec<backend.ir.Val> = []
-        f.inst_uses(backend.ir.InstId.from_idx(ii), mut uses)
-        for ui in 0..uses.len() {
-            let pi = entry_param_index(f, params, uses[ui])
-            if pi >= sig.params.len() || !e.byval_direct[pi] { continue }
-            if inst.op != .Load && !(inst.op == .PtrAdd && inst.b == backend.ir.NONE) {
-                e.byval_direct[pi] = false
+    if !any_byval { return }
+    let uses: Vec<backend.ir.Val> = []
+    for blk in order {
+        for iid in f.blocks[blk.idx()].insts {
+            let inst = f.insts[iid.idx()]
+            uses.clear()
+            f.inst_uses(iid, mut uses)
+            for ui in 0..uses.len() {
+                let pi = entry_param_index(f, params, uses[ui])
+                if pi >= sig.params.len() || !e.byval_direct[pi] { continue }
+                if !byval_direct_load_ok(inst) && !(inst.op == .PtrAdd && inst.b == backend.ir.NONE) {
+                    e.byval_direct[pi] = false
+                }
             }
         }
     }
-    // A constant PtrAdd is direct only when every use of its result is a Load.
-    for ii in 0..f.insts.len() {
-        let inst = f.insts[ii]
-        if inst.op != .PtrAdd || inst.b != backend.ir.NONE || inst.res == backend.ir.NONE { continue }
-        let pi = entry_param_index(f, params, backend.ir.Val { id: inst.a })
-        if pi >= sig.params.len() || !e.byval_direct[pi] { continue }
-        let result = backend.ir.Val { id: inst.res }
-        for jj in 0..f.insts.len() {
-            let uses: Vec<backend.ir.Val> = []
-            f.inst_uses(backend.ir.InstId.from_idx(jj), mut uses)
-            for ui in 0..uses.len() {
-                if f.resolve(uses[ui]).id == f.resolve(result).id && f.insts[jj].op != .Load {
-                    e.byval_direct[pi] = false
+    // A constant PtrAdd is direct only when every reachable use is a plain generic Load
+    // (chained PtrAdds, volatile loads, and explicit address-space loads force a local copy).
+    for blk in order {
+        for iid in f.blocks[blk.idx()].insts {
+            let inst = f.insts[iid.idx()]
+            if inst.op != .PtrAdd || inst.b != backend.ir.NONE || inst.res == backend.ir.NONE { continue }
+            let pi = entry_param_index(f, params, backend.ir.Val { id: inst.a })
+            if pi >= sig.params.len() || !e.byval_direct[pi] { continue }
+            let result_id = f.resolve(backend.ir.Val { id: inst.res }).id
+            for ublk in order {
+                for jid in f.blocks[ublk.idx()].insts {
+                    let uinst = f.insts[jid.idx()]
+                    uses.clear()
+                    f.inst_uses(jid, mut uses)
+                    for ui in 0..uses.len() {
+                        if f.resolve(uses[ui]).id == result_id && !byval_direct_load_ok(uinst) {
+                            e.byval_direct[pi] = false
+                        }
+                    }
                 }
             }
         }
@@ -95,44 +111,61 @@ priv fn align_up(value: u64, align: u64) -> u64 {
     (value + align - 1) & (0xFFFF_FFFF_FFFF_FFFF ^ (align - 1))
 }
 
-priv fn layout_locals(mut e: Emitter, f: backend.ir.Func, sig: backend.ir.Sig) -> u64 fails { Error } {
+priv fn layout_locals(mut e: Emitter, f: backend.ir.Func, sig: backend.ir.Sig, order: [backend.ir.BlockId]) -> u64 fails { Error } {
     e.slot_offsets = Vec.filled<u32>(f.slots.len(), backend.ir.NONE)
     let used = Vec.filled<bool>(f.slots.len(), false)
-    for ii in 0..f.insts.len() {
-        let inst = f.insts[ii]
-        if inst.op == .StackAddr && inst.a.to_u64() < f.slots.len() {
-            used[inst.a.to_u64()] = true
+    for blk in order {
+        for iid in f.blocks[blk.idx()].insts {
+            let inst = f.insts[iid.idx()]
+            if inst.op == .StackAddr && inst.a.to_u64() < f.slots.len() {
+                used[inst.a.to_u64()] = true
+            }
         }
     }
+    let limit: u64 = 0xFFFF_FFFF
     let total: u64 = 0
     let max_align: u64 = 1
+    let needs_depot = false
     e.local_align = 1
     for si in 0..f.slots.len() {
         let slot = f.slots[si]
         if slot.dead || !used[si] { continue }
+        needs_depot = true
         let align = 1u64 << slot.align_log2.to_u64()
         total = align_up(total, align)
-        if total > 0xFFFF_FFFF {
+        let sz = slot.size.to_u64()
+        if total >= limit || sz > limit - total {
             fail unsupported(f.name, "local depot exceeds 32-bit offset range")
         }
         e.slot_offsets[si] = total.to_u32()
-        total += slot.size.to_u64()
+        total += sz
         if align > max_align { max_align = align }
     }
     for pi in 0..sig.params.len() {
         let p = sig.params[pi]
-        if (p.attrs & backend.ir.PATTR_BYVAL) == 0 || e.byval_direct[pi] { continue }
-        let align = if p.abi_align() == 0 { 1u64 } else { p.abi_align().to_u64() }
+        if (p.attrs & backend.ir.PATTR_BYVAL) == 0 { continue }
+        if p.byval_size > MAX_BYVAL_BYTES {
+            fail unsupported(f.name, "byval parameter exceeds $MAX_BYVAL_BYTES bytes")
+        }
+        if e.byval_direct[pi] { continue }
+        needs_depot = true
+        let align = byval_align(p).to_u64()
         total = align_up(total, align)
-        if total > 0xFFFF_FFFF {
+        let sz = p.byval_size.to_u64()
+        if total >= limit || sz > limit - total {
             fail unsupported(f.name, "byval local depot exceeds 32-bit offset range")
         }
         e.byval_copy_offset[pi] = total.to_u32()
-        total += p.byval_size.to_u64()
+        total += sz
         if align > max_align { max_align = align }
     }
+    if needs_depot && total == 0 { total = 1 }
+    let aligned = align_up(total, max_align)
+    if aligned > limit {
+        fail unsupported(f.name, "local depot exceeds 32-bit offset range")
+    }
     e.local_align = max_align.to_u32()
-    align_up(total, max_align)
+    aligned
 }
 
 priv fn push_reg_decls(mut out: str, counts: Counts) {
@@ -172,7 +205,7 @@ priv fn ret_pack_layout(rets: [backend.ir.Ty], stop: u64) -> (u64, u64) {
 
 priv fn push_ret_decl(mut out: str, stem: str, rets: [backend.ir.Ty]) fails { Error } {
     if rets.len() == 1 {
-        push_param_decl(mut out, "${stem}_ret_0", backend.ir.Param.plain(rets[0]))?
+        push_param_decl(mut out, "${stem}_ret_0", backend.ir.Param.plain(rets[0]), .Device)?
     } else if rets.len() > 1 {
         // PTX allows at most one .param return slot; pack multi-value returns into one aligned byte array.
         let (total, al) = ret_pack_layout(rets, rets.len())
@@ -181,8 +214,90 @@ priv fn push_ret_decl(mut out: str, stem: str, rets: [backend.ir.Ty]) fails { Er
     }
 }
 
-priv fn emit_param_load(mut e: Emitter, f: backend.ir.Func, name: str, ty: backend.ir.Ty, v: backend.ir.Val) {
+priv fn emit_param_load(mut e: Emitter, f: backend.ir.Func, name: str, ty: backend.ir.Ty, v: backend.ir.Val, abi: ParamAbi) {
+    if abi == .Device && !ty.is_vec() {
+        let dst = value_reg(e, f, v, 0)
+        if ty == .I1 {
+            let r = tmp_reg(mut e, .R)
+            e.body.push("\tld.param.u32 $r, [$name];\n")
+            e.body.push("\tand.b32 $r, $r, 1;\n")
+            e.body.push("\tsetp.ne.u32 $dst, $r, 0;\n")
+            return
+        }
+        if ty == .I8 {
+            e.body.push("\tld.param.u32 $dst, [$name];\n")
+            mask_i8(mut e, dst)
+            return
+        }
+        if ty == .I16 {
+            let r = tmp_reg(mut e, .R)
+            e.body.push("\tld.param.u32 $r, [$name];\n")
+            e.body.push("\tcvt.u16.u32 $dst, $r;\n")
+            return
+        }
+    }
     emit_param_load_at(mut e, f, name, 0, ty, v)
+}
+
+priv fn emit_device_param_store(mut e: Emitter, name: str, ty: backend.ir.Ty, src: str, indent: str) {
+    if ty == .I1 {
+        let r = tmp_reg(mut e, .R)
+        e.body.push("${indent}selp.u32 $r, 1, 0, $src;\n")
+        e.body.push("${indent}st.param.u32 [$name], $r;\n")
+    } else if ty == .I8 {
+        let r = unsigned_reg(mut e, .I8, src)
+        e.body.push("${indent}st.param.u32 [$name], $r;\n")
+    } else if ty == .I16 {
+        let r = tmp_reg(mut e, .R)
+        e.body.push("${indent}cvt.u32.u16 $r, $src;\n")
+        e.body.push("${indent}st.param.u32 [$name], $r;\n")
+    } else {
+        e.body.push("${indent}st.param.${mem_store_type(ty)} [$name], $src;\n")
+    }
+}
+
+priv fn emit_byval_copy(mut e: Emitter, param_name: str, raw_dst: str, size: u64, align: u64) {
+    if size == 0 { return }
+    let chunk: u64 = if align >= 8 && size >= 8 { 8 } else if align >= 4 && size >= 4 { 4 } else { 1 }
+    let bits = chunk * 8
+    let tmp = tmp_reg(mut e, if chunk == 8 { .Rd } else { .R })
+    let off: u64 = 0
+    if size > 128 {
+        let bulk = size - (size % chunk)
+        let pbase = tmp_reg(mut e, .Rd)
+        let idx = tmp_reg(mut e, .Rd)
+        let addr = tmp_reg(mut e, .Rd)
+        let done_p = tmp_reg(mut e, .Pred)
+        let loop_lbl = fresh_label(mut e, "byval_loop")
+        let done_lbl = fresh_label(mut e, "byval_done")
+        e.body.push("\tmov.u64 $pbase, $param_name;\n")
+        e.body.push("\tmov.u64 $idx, 0;\n")
+        e.body.push("$loop_lbl:\n")
+        e.body.push("\tsetp.ge.u64 $done_p, $idx, $bulk;\n")
+        e.body.push("\t@$done_p bra $done_lbl;\n")
+        e.body.push("\tadd.u64 $addr, $pbase, $idx;\n")
+        e.body.push("\tld.param.u$bits $tmp, [$addr];\n")
+        e.body.push("\tadd.u64 $addr, $raw_dst, $idx;\n")
+        e.body.push("\tst.local.u$bits [$addr], $tmp;\n")
+        e.body.push("\tadd.u64 $idx, $idx, $chunk;\n")
+        e.body.push("\tbra $loop_lbl;\n")
+        e.body.push("$done_lbl:\n")
+        off = bulk
+    } else {
+        while off + chunk <= size {
+            e.body.push("\tld.param.u$bits $tmp, [$param_name+$off];\n")
+            e.body.push("\tst.local.u$bits [$raw_dst+$off], $tmp;\n")
+            off += chunk
+        }
+    }
+    if off < size {
+        let byte = if chunk == 8 { tmp_reg(mut e, .R) } else { tmp }
+        while off < size {
+            e.body.push("\tld.param.u8 $byte, [$param_name+$off];\n")
+            e.body.push("\tst.local.u8 [$raw_dst+$off], $byte;\n")
+            off += 1
+        }
+    }
 }
 
 priv fn emit_param_load_at(mut e: Emitter, f: backend.ir.Func, name: str, base_off: u64, ty: backend.ir.Ty, v: backend.ir.Val) {
@@ -212,6 +327,7 @@ priv fn emit_param_load_at(mut e: Emitter, f: backend.ir.Func, name: str, base_o
 
 priv fn emit_entry_prologue(mut e: Emitter, f: backend.ir.Func, sig: backend.ir.Sig, name: str) {
     let params = f.blocks[f.entry.idx()].params.view_of()
+    let abi: ParamAbi = if sig.cc == .PtxKernel { .Entry } else { .Device }
     for pi in 0..sig.params.len() {
         if pi >= params.len() { break }
         let p = sig.params[pi]
@@ -223,13 +339,9 @@ priv fn emit_entry_prologue(mut e: Emitter, f: backend.ir.Func, sig: backend.ir.
             e.body.push("\tmov.u64 $raw, __local_depot;\n")
             if local_off != 0 { e.body.push("\tadd.u64 $raw, $raw, $local_off;\n") }
             e.body.push("\tcvta.local.u64 $generic, $raw;\n")
-            for off in 0..p.byval_size.to_u64() {
-                let byte = tmp_reg(mut e, .R)
-                e.body.push("\tld.param.u8 $byte, [${name}_param_$pi+$off];\n")
-                e.body.push("\tst.local.u8 [$raw+$off], $byte;\n")
-            }
+            emit_byval_copy(mut e, "${name}_param_$pi", raw, p.byval_size.to_u64(), byval_align(p).to_u64())
         } else {
-            emit_param_load(mut e, f, "${name}_param_$pi", p.ty, params[pi])
+            emit_param_load(mut e, f, "${name}_param_$pi", p.ty, params[pi], abi)
         }
     }
 }
@@ -251,7 +363,7 @@ priv fn push_offset(mut out: str, base: str, offset: i64) {
         out.push("+$offset")
     } else if offset < 0 {
         let magnitude = if offset == -9223372036854775807 - 1 { 0x8000000000000000 } else { (-offset).to_u64() }
-        out.push("-$magnitude")
+        out.push("+-$magnitude")
     }
     out.push("]")
 }
@@ -276,16 +388,48 @@ priv fn direct_byval_base(e: Emitter, f: backend.ir.Func, sig: backend.ir.Sig, p
     (backend.ir.NONE.to_u64(), 0)
 }
 
-priv fn memory_address(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Module, syms: Symbols, ptr: backend.ir.Val, offset: i64, flags: u8) -> Address {
-    let space = backend.ir.mem_addr_space(flags)
+priv fn check_volatile_space(e: Emitter, space: str) fails { Error } {
+    if space == "param" {
+        fail unsupported("memory access", "volatile access to .param is not supported in PTX")
+    }
+    if space == "local" && e.ptx_ver < 91 {
+        fail unsupported("memory access", "volatile .local access requires PTX ISA 9.1 or later")
+    }
+}
+
+priv fn global_addr_base(f: backend.ir.Func, m: backend.ir.Module, start: backend.ir.Val) -> Option<(u64, i64)> {
+    let cur = f.resolve(start)
+    let acc: i64 = 0
+    for _ in 0..16 {
+        if cur.idx() >= f.val_def.len() { return .None }
+        let def = f.val_def[cur.idx()]
+        if def.kind != .Inst || def.owner.to_u64() >= f.insts.len() { return .None }
+        let inst = f.insts[def.owner.to_u64()]
+        if inst.op == .GlobalAddr && inst.a.to_u64() < m.globals.len() {
+            return .Some((inst.a.to_u64(), acc + inst.b.to_i32().to_i64()))
+        }
+        if inst.op == .PtrAdd && inst.b == backend.ir.NONE {
+            acc += inst.c.to_i32().to_i64()
+            cur = f.resolve(backend.ir.Val { id: inst.a })
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn memory_address(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Module, syms: Symbols, ptr: backend.ir.Val, offset: i64, flags: u8) -> Address fails { Error } {
+    let .Some(space) = backend.ir.mem_addr_space(flags) else {
+        fail unsupported("memory access", "invalid memory address-space flags")
+    }
     let rv = f.resolve(ptr)
-    if space == 3 {
+    if space == backend.ir.ADDR_SPACE_SHARED {
         let r = tmp_reg(mut e, .R)
         let src = value_reg(e, f, rv, 0)
         e.body.push("\tcvt.u32.u64 $r, $src;\n")
         return Address { base: r, space: "shared", offset }
     }
-    if space == 1 {
+    if space == backend.ir.ADDR_SPACE_GLOBAL {
         return Address { base: value_reg(e, f, rv, 0), space: "global", offset }
     }
     if rv.idx() < f.val_def.len() {
@@ -299,9 +443,20 @@ priv fn memory_address(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Module,
             if inst.op == .GlobalAddr && inst.a.to_u64() < m.globals.len() {
                 return Address {
                     base: syms.globals[inst.a.to_u64()].clone(),
-                    space: if m.globals[inst.a.to_u64()].addr_space == 3 { "shared" } else { "global" },
+                    space: if m.globals[inst.a.to_u64()].addr_space == backend.ir.ADDR_SPACE_SHARED { "shared" } else { "global" },
                     offset: inst.b.to_i32().to_i64() + offset,
                 }
+            }
+        }
+    }
+    // Raw state-space GlobalAddr omits cvta; fold constant PtrAdd chains back to the symbol's space.
+    if global_addr_base(f, m, rv) is .Some((gi, goff)) {
+        let gas = m.globals[gi].addr_space
+        if gas == backend.ir.ADDR_SPACE_SHARED || gas == backend.ir.ADDR_SPACE_GLOBAL {
+            return Address {
+                base: syms.globals[gi].clone(),
+                space: if gas == backend.ir.ADDR_SPACE_SHARED { "shared" } else { "global" },
+                offset: goff + offset,
             }
         }
     }
@@ -456,8 +611,9 @@ priv fn vector_memory_group(ty: backend.ir.Ty, align_log2: u8) -> bool {
 priv fn emit_load(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Module, syms: Symbols, inst: backend.ir.Inst) fails { Error } {
     let ty = inst.ty
     let align = 1u64 << inst.extra.to_u64()
-    let address = memory_address(mut e, f, m, syms, backend.ir.Val { id: inst.a }, inst.b.to_i32().to_i64(), inst.flags)
+    let address = memory_address(mut e, f, m, syms, backend.ir.Val { id: inst.a }, inst.b.to_i32().to_i64(), inst.flags)?
     let volatile = (inst.flags & backend.ir.MEM_VOLATILE) != 0
+    if volatile { check_volatile_space(e, address.space)? }
     let dst = backend.ir.Val { id: inst.res }
     if ty.is_vec() && !volatile && vector_memory_group(ty, inst.extra) {
         let regs: str = "{"
@@ -482,8 +638,9 @@ priv fn emit_load(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Module, syms
 priv fn emit_store(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Module, syms: Symbols, inst: backend.ir.Inst) fails { Error } {
     let ty = inst.ty
     let align = 1u64 << inst.extra.to_u64()
-    let address = memory_address(mut e, f, m, syms, backend.ir.Val { id: inst.a }, inst.c.to_i32().to_i64(), inst.flags)
+    let address = memory_address(mut e, f, m, syms, backend.ir.Val { id: inst.a }, inst.c.to_i32().to_i64(), inst.flags)?
     let volatile = (inst.flags & backend.ir.MEM_VOLATILE) != 0
+    if volatile { check_volatile_space(e, address.space)? }
     let src = backend.ir.Val { id: inst.b }
     if ty.is_vec() && !volatile && vector_memory_group(ty, inst.extra) {
         let regs: str = "{"
@@ -543,13 +700,17 @@ priv fn address_with_index(mut e: Emitter, address: Address, index: str) -> str 
     dst
 }
 
-priv fn emit_memset(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Module, syms: Symbols, inst: backend.ir.Inst) {
-    let dst = memory_address(mut e, f, m, syms, backend.ir.Val { id: inst.a }, 0, inst.flags)
+priv fn emit_memset(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Module, syms: Symbols, inst: backend.ir.Inst) fails { Error } {
+    if (inst.flags & backend.ir.MEM_AS_MASK) != 0 {
+        fail unsupported("memset", "address-space flags are not supported on memset")
+    }
+    let dst = memory_address(mut e, f, m, syms, backend.ir.Val { id: inst.a }, 0, inst.flags)?
     let len_val = backend.ir.Val { id: inst.c }
     let byte = unsigned_reg(mut e, .I8, value_reg(e, f, backend.ir.Val { id: inst.b }, 0))
     let volatile = (inst.flags & backend.ir.MEM_VOLATILE) != 0
+    if volatile { check_volatile_space(e, dst.space)? }
     if const_int(f, len_val) is .Some(n) && n <= 128 {
-        let width: u32 = if inst.extra >= 3 && n >= 8 { 8 } else if inst.extra >= 2 && n >= 4 { 4 } else { 1 }
+        let width: u64 = if inst.extra >= 3 && n >= 8 { 8 } else if inst.extra >= 2 && n >= 4 { 4 } else { 1 }
         let off: u64 = 0
         while off < n {
             let left = n - off
@@ -570,7 +731,7 @@ priv fn emit_memset(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Module, sy
             e.body.push(".u$bits ")
             push_offset(mut e.body, dst.base, dst.offset + off.to_i64())
             e.body.push(", $value;\n")
-            off += w.to_u64()
+            off += w
         }
         return
     }
@@ -678,10 +839,17 @@ priv fn address_compare_reg(mut e: Emitter, address: Address, generic: bool) -> 
     raw
 }
 priv fn emit_memcpy(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Module, syms: Symbols, inst: backend.ir.Inst) fails { Error } {
-    let dst = memory_address(mut e, f, m, syms, backend.ir.Val { id: inst.a }, 0, inst.flags)
-    let src = memory_address(mut e, f, m, syms, backend.ir.Val { id: inst.b }, 0, inst.flags)
+    if (inst.flags & backend.ir.MEM_AS_MASK) != 0 {
+        fail unsupported("memcpy", "address-space flags are not supported on memcpy/memmove")
+    }
+    let dst = memory_address(mut e, f, m, syms, backend.ir.Val { id: inst.a }, 0, inst.flags)?
+    let src = memory_address(mut e, f, m, syms, backend.ir.Val { id: inst.b }, 0, inst.flags)?
     let len_val = backend.ir.Val { id: inst.c }
     let volatile = (inst.flags & backend.ir.MEM_VOLATILE) != 0
+    if volatile {
+        check_volatile_space(e, src.space)?
+        check_volatile_space(e, dst.space)?
+    }
     if inst.op == .Memcpy && const_int(f, len_val) is .Some(n) && n <= 128 {
         let width: u64 = if inst.extra >= 3 && n >= 8 { 8 } else if inst.extra >= 2 && n >= 4 { 4 } else { 1 }
         let off: u64 = 0
@@ -853,6 +1021,9 @@ priv fn emit_inline_asm(mut e: Emitter, f: backend.ir.Func, id: backend.ir.InstI
             fail unsupported("inline asm", "unknown output constraint or modifier")
         }
         let ty = f.ty_of(results[oi])
+        if ty.lanes() != 1 {
+            fail unsupported("inline asm", "vector inline asm outputs are unsupported")
+        }
         let native = reg_class(ty)
         let original = value_reg(e, f, results[oi], 0)
         let actual = if expected == native { original.clone() } else { tmp_reg(mut e, expected) }
@@ -887,11 +1058,26 @@ priv fn emit_inline_asm(mut e: Emitter, f: backend.ir.Func, id: backend.ir.InstI
             continue
         }
         if c == "n" || c == "i" {
+            if ty.lanes() != 1 {
+                fail unsupported("inline asm", "vector inline asm immediates are unsupported")
+            }
             let .Some(value) = const_int(f, v) else {
                 fail unsupported("inline asm", "an n or i constraint requires an integer constant")
             }
-            operands.push("$value")
+            let signed: i64 = if ty == .I8 {
+                value.to_u8().to_i8().to_i64()
+            } else if ty == .I16 {
+                value.to_u16().to_i16().to_i64()
+            } else if ty == .I32 {
+                value.to_u32().to_i32().to_i64()
+            } else {
+                value.to_i64()
+            }
+            operands.push("$signed")
             continue
+        }
+        if ty.lanes() != 1 {
+            fail unsupported("inline asm", "vector inline asm inputs are unsupported")
         }
         let native = reg_class(ty)
         let .Some(expected) = asm_constraint_class(c) else {
@@ -919,23 +1105,33 @@ priv fn emit_inline_asm(mut e: Emitter, f: backend.ir.Func, id: backend.ir.InstI
             let expected = reg_class(output_ty[oi])
             move_asm_value(mut e, output_ty[oi], output_dst[oi], output_tmp[oi], output_class[oi], expected)?
         }
+        if output_ty[oi] == .I8 {
+            mask_i8(mut e, output_dst[oi])
+        }
     }
 }
 
 priv fn emit_nvvm_intrinsic(mut e: Emitter, f: backend.ir.Func, inst: backend.ir.Inst, kind: backend.ir.Intrinsic) fails { Error } {
+    let has_extra_res = inst.res2 != backend.ir.NONE || inst.has_multi_res()
     if kind == .NvvmBarrier0 {
+        if inst.c != 0 || inst.res != backend.ir.NONE || has_extra_res {
+            fail unsupported("NVVM intrinsic", "barrier0 expects () -> void")
+        }
         e.body.push("\tbar.sync 0;\n")
         return
     }
     if kind == .NvvmBarWarpSync {
-        let mask = value_reg(e, f, backend.ir.Val { id: f.pool[inst.b.to_u64()] }, 0)
+        if inst.c != 1 || inst.b.to_u64() >= f.pool.len() || inst.res != backend.ir.NONE || has_extra_res {
+            fail unsupported("NVVM intrinsic", "bar_warp_sync expects (i32) -> void")
+        }
+        let mask_val = backend.ir.Val { id: f.pool[inst.b.to_u64()] }
+        if f.ty_of(mask_val) != .I32 {
+            fail unsupported("NVVM intrinsic", "bar_warp_sync mask must be i32")
+        }
+        let mask = value_reg(e, f, mask_val, 0)
         e.body.push("\tbar.warp.sync $mask;\n")
         return
     }
-    if inst.res == backend.ir.NONE {
-        fail unsupported("NVVM intrinsic", "missing result register")
-    }
-    let dst = value_reg(e, f, backend.ir.Val { id: inst.res }, 0)
     let source = match kind {
         .NvvmTidX => "%tid.x",
         .NvvmTidY => "%tid.y",
@@ -952,6 +1148,10 @@ priv fn emit_nvvm_intrinsic(mut e: Emitter, f: backend.ir.Func, inst: backend.ir
         .NvvmLaneId => "%laneid",
         _ => fail unsupported("intrinsic", "non-NVVM intrinsic on NVPTX"),
     }
+    if inst.c != 0 || inst.res == backend.ir.NONE || has_extra_res || inst.ty != .I32 {
+        fail unsupported("NVVM intrinsic", "special-register intrinsic expects () -> i32")
+    }
+    let dst = value_reg(e, f, backend.ir.Val { id: inst.res }, 0)
     e.body.push("\tmov.u32 $dst, $source;\n")
 }
 
@@ -972,7 +1172,7 @@ priv fn emit_helper_call(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Modul
     }
     for pi in 0..m.sigs[sid].params.len() {
         e.body.push("\t\t")
-        push_param_decl(mut e.body, "${stem}_param_$pi", m.sigs[sid].params[pi])?
+        push_param_decl(mut e.body, "${stem}_param_$pi", m.sigs[sid].params[pi], .Device)?
         e.body.push(";\n")
     }
     for pi in 0..m.sigs[sid].params.len() {
@@ -981,6 +1181,10 @@ priv fn emit_helper_call(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Modul
             fail unsupported(m.funcs[inst.a.to_u64()].name, "byval helper arguments are not supported")
         }
         let v = backend.ir.Val { id: f.pool[inst.b.to_u64() + pi] }
+        if !p.ty.is_vec() {
+            emit_device_param_store(mut e, "${stem}_param_$pi", p.ty, value_reg(e, f, v, 0), "\t\t")
+            continue
+        }
         for lane in 0..p.ty.lanes() {
             let lane_ty = p.ty.lane_ty()
             let src = value_reg(e, f, v, lane)
@@ -1001,12 +1205,16 @@ priv fn emit_helper_call(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Modul
     } else if m.sigs[sid].rets.len() > 1 {
         e.body.push("(${stem}_ret), ")
     }
-    e.body.push("${syms.funcs[inst.a.to_u64()]}, (")
-    for pi in 0..m.sigs[sid].params.len() {
-        if pi > 0 { e.body.push(", ") }
-        e.body.push("${stem}_param_$pi")
+    e.body.push("${syms.funcs[inst.a.to_u64()]}")
+    if !m.sigs[sid].params.is_empty() {
+        e.body.push(", (")
+        for pi in 0..m.sigs[sid].params.len() {
+            if pi > 0 { e.body.push(", ") }
+            e.body.push("${stem}_param_$pi")
+        }
+        e.body.push(")")
     }
-    e.body.push(");\n")
+    e.body.push(";\n")
     let results: Vec<backend.ir.Val> = []
     f.inst_results(id, mut results)
     let multi_ret = m.sigs[sid].rets.len() > 1
@@ -1015,7 +1223,7 @@ priv fn emit_helper_call(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Modul
             let (roff, _) = ret_pack_layout(m.sigs[sid].rets.view_of(), ri)
             emit_param_load_at(mut e, f, "${stem}_ret", roff, m.sigs[sid].rets[ri], results[ri])
         } else {
-            emit_param_load(mut e, f, "${stem}_ret_$ri", m.sigs[sid].rets[ri], results[ri])
+            emit_param_load(mut e, f, "${stem}_ret_$ri", m.sigs[sid].rets[ri], results[ri], .Device)
         }
     }
     e.body.push("\t}\n")
@@ -1028,8 +1236,10 @@ priv fn emit_call(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Module, syms
         return
     }
     if m.intrinsic_of(backend.ir.FuncId { id: inst.a }) is .Some(kind) {
-        emit_nvvm_intrinsic(mut e, f, inst, kind)?
-        return
+        if kind.arch() == .Some(.Nvptx64) || m.funcs[inst.a.to_u64()].body is .None {
+            emit_nvvm_intrinsic(mut e, f, inst, kind)?
+            return
+        }
     }
     emit_helper_call(mut e, f, m, syms, id)?
 }
@@ -1087,7 +1297,7 @@ priv fn emit_stack_addr(mut e: Emitter, f: backend.ir.Func, inst: backend.ir.Ins
     let dst = value_reg(e, f, backend.ir.Val { id: inst.res }, 0)
     let offset = e.slot_offsets[inst.a.to_u64()].to_i64() + inst.b.to_i32().to_i64()
     e.body.push("\tmov.u64 $raw, __local_depot;\n")
-    if offset != 0 { e.body.push("\tadd.u64 $raw, $raw, $offset;\n") }
+    if offset != 0 { e.body.push("\tadd.s64 $raw, $raw, $offset;\n") }
     e.body.push("\tcvta.local.u64 $dst, $raw;\n")
 }
 
@@ -1097,29 +1307,34 @@ priv fn emit_global_addr(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Modul
     if m.globals[inst.a.to_u64()].addr_space == 3 {
         let r = tmp_reg(mut e, .R)
         e.body.push("\tmov.u32 $r, $sym;\n")
-        if inst.b != 0 { e.body.push("\tadd.u32 $r, $r, ${inst.b.to_i32()};\n") }
+        if inst.b != 0 { e.body.push("\tadd.s32 $r, $r, ${inst.b.to_i32()};\n") }
         e.body.push("\tcvt.u64.u32 $dst, $r;\n")
     } else if m.globals[inst.a.to_u64()].addr_space == 1 {
         e.body.push("\tmov.u64 $dst, $sym;\n")
-        if inst.b != 0 { e.body.push("\tadd.u64 $dst, $dst, ${inst.b.to_i32()};\n") }
+        if inst.b != 0 { e.body.push("\tadd.s64 $dst, $dst, ${inst.b.to_i32()};\n") }
     } else {
         let raw = tmp_reg(mut e, .Rd)
         e.body.push("\tmov.u64 $raw, $sym;\n")
-        if inst.b != 0 { e.body.push("\tadd.u64 $raw, $raw, ${inst.b.to_i32()};\n") }
+        if inst.b != 0 { e.body.push("\tadd.s64 $raw, $raw, ${inst.b.to_i32()};\n") }
         e.body.push("\tcvta.global.u64 $dst, $raw;\n")
     }
 }
 
 priv fn emit_ptr_add(mut e: Emitter, f: backend.ir.Func, inst: backend.ir.Inst) {
+    if inst.b == backend.ir.NONE {
+        let params = f.blocks[f.entry.idx()].params.view_of()
+        let pi = entry_param_index(f, params, backend.ir.Val { id: inst.a })
+        if pi < e.byval_direct.len() && e.byval_direct[pi] { return }
+    }
     let dst = value_reg(e, f, backend.ir.Val { id: inst.res }, 0)
     let base = value_reg(e, f, backend.ir.Val { id: inst.a }, 0)
     if inst.b == backend.ir.NONE {
-        e.body.push("\tadd.u64 $dst, $base, ${inst.c.to_i32()};\n")
+        e.body.push("\tadd.s64 $dst, $base, ${inst.c.to_i32()};\n")
     } else {
         let index = value_reg(e, f, backend.ir.Val { id: inst.b }, 0)
         let tmp = tmp_reg(mut e, .Rd)
         e.body.push("\tadd.u64 $tmp, $base, $index;\n")
-        e.body.push("\tadd.u64 $dst, $tmp, ${inst.c.to_i32()};\n")
+        e.body.push("\tadd.s64 $dst, $tmp, ${inst.c.to_i32()};\n")
     }
 }
 
@@ -1233,7 +1448,7 @@ priv fn emit_regular_inst(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Modu
             return
         }
         .Memset => {
-            emit_memset(mut e, f, m, syms, inst)
+            emit_memset(mut e, f, m, syms, inst)?
             return
         }
         .Call => {
@@ -1453,7 +1668,7 @@ priv fn emit_regular_inst(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Modu
     }
     if op == .Clz || op == .Ctz || op == .Popcnt || op == .Bitrev {
         for lane in 0..ty.lanes() {
-            emit_bit_count(mut e, op, ty.lane_ty(), value_reg(e, f, backend.ir.Val { id: inst.res }, lane), value_reg(e, f, backend.ir.Val { id: inst.a }, lane))
+            emit_bit_count(mut e, op, ty.lane_ty(), value_reg(e, f, backend.ir.Val { id: inst.res }, lane), value_reg(e, f, backend.ir.Val { id: inst.a }, lane))?
         }
         return
     }
@@ -1606,6 +1821,10 @@ priv fn emit_return(mut e: Emitter, f: backend.ir.Func, m: backend.ir.Module, sy
         let v = backend.ir.Val { id: f.pool[inst.a.to_u64() + ri] }
         let base_off = if multi_ret { ret_pack_layout(m.sigs[sid].rets.view_of(), ri).0 } else { 0 }
         let base = if multi_ret { "${e.func_sym}_ret" } else { "${e.func_sym}_ret_$ri" }
+        if !multi_ret && !ty.is_vec() {
+            emit_device_param_store(mut e, base, ty, value_reg(e, f, v, 0), "\t")
+            continue
+        }
         for lane in 0..ty.lanes() {
             let lane_ty = ty.lane_ty()
             let src = value_reg(e, f, v, lane)
@@ -1666,9 +1885,11 @@ priv fn push_function_signature(mut out: str, m: backend.ir.Module, syms: Symbol
     let sid = m.funcs[fi].sig.idx()
     let name = syms.funcs[fi].clone()
     let kernel = m.sigs[sid].cc == .PtxKernel
+    let abi: ParamAbi = if kernel { .Entry } else { .Device }
     if kernel {
         out.push(".visible .entry $name(")
     } else {
+        out.push(ptx_linkage_prefix(m.funcs[fi].linkage))
         out.push(".func ")
         if m.sigs[sid].rets.len() > 0 {
             out.push("(")
@@ -1680,14 +1901,15 @@ priv fn push_function_signature(mut out: str, m: backend.ir.Module, syms: Symbol
     for pi in 0..m.sigs[sid].params.len() {
         if pi > 0 { out.push(",") }
         out.push("\n\t")
-        push_param_decl(mut out, "${name}_param_$pi", m.sigs[sid].params[pi])?
+        push_param_decl(mut out, "${name}_param_$pi", m.sigs[sid].params[pi], abi)?
     }
     out.push("\n)\n")
     if kernel && m.funcs[fi].kernel is .Some(meta) {
-        if meta.max_ntid_x > 0 {
+        if meta.max_ntid_x > 0 || meta.max_ntid_y > 0 || meta.max_ntid_z > 0 {
+            let x = if meta.max_ntid_x == 0 { 1 } else { meta.max_ntid_x }
             let y = if meta.max_ntid_y == 0 { 1 } else { meta.max_ntid_y }
             let z = if meta.max_ntid_z == 0 { 1 } else { meta.max_ntid_z }
-            out.push(".maxntid ${meta.max_ntid_x}, $y, $z\n")
+            out.push(".maxntid $x, $y, $z\n")
         }
         if meta.min_cta_sm > 0 { out.push(".minnctapersm ${meta.min_cta_sm}\n") }
         if meta.cluster_x > 1 || meta.cluster_y > 1 || meta.cluster_z > 1 {
@@ -1699,7 +1921,7 @@ priv fn push_function_signature(mut out: str, m: backend.ir.Module, syms: Symbol
     }
 }
 
-priv fn emit_function(m: backend.ir.Module, fi: u64, syms: Symbols, options: Options) -> Emitted fails { Error } {
+priv fn emit_function(m: backend.ir.Module, fi: u64, syms: Symbols, options: Options, ptx_ver: u32) -> Emitted fails { Error } {
     let .Some(f) = m.funcs[fi].body else { fail internal(m.funcs[fi].name, "missing function body") }
     if options.sm == "sm_89" && m.funcs[fi].kernel is .Some(meta) {
         if meta.cluster_x > 1 || meta.cluster_y > 1 || meta.cluster_z > 1 {
@@ -1724,33 +1946,26 @@ priv fn emit_function(m: backend.ir.Module, fi: u64, syms: Symbols, options: Opt
         local_align: 1,
         next_label: 0,
         last_loc: backend.ir.SrcLoc.unset(),
+        ptx_ver,
         ftz_f32: options.ftz_f32 || (m.funcs[fi].kernel is .Some(k) && k.ftz_f32),
         debug_line: options.emit_debug_line,
     }
-    allocate_values(mut e, f)
-    analyze_byval(mut e, f, m.sigs[sid])
-    let local_bytes = layout_locals(mut e, f, m.sigs[sid])?
-    let insts: u64 = 0
-    let entry_next = if !f.emit_order.is_empty() && f.emit_order[0] != f.entry {
-        f.emit_order[0]
-    } else if f.emit_order.len() > 1 {
-        f.emit_order[1]
-    } else {
-        backend.ir.BlockId.none()
-    }
-    insts += emit_block(mut e, f, m, syms, f.entry, entry_next)?
+    let flow = backend.ir.FlowGraph.compute(f)
+    let order: Vec<backend.ir.BlockId> = Vec.with_capacity<backend.ir.BlockId>(f.emit_order.len() + 1)
+    order.push(f.entry)
     for bi in 0..f.emit_order.len() {
         let block_id = f.emit_order[bi]
-        if block_id != f.entry {
-            let next_block = if bi + 1 < f.emit_order.len() && f.emit_order[bi + 1] != f.entry {
-                f.emit_order[bi + 1]
-            } else if bi + 2 < f.emit_order.len() && f.emit_order[bi + 1] == f.entry {
-                f.emit_order[bi + 2]
-            } else {
-                backend.ir.BlockId.none()
-            }
-            insts += emit_block(mut e, f, m, syms, block_id, next_block)?
+        if block_id != f.entry && flow.is_reachable(block_id) {
+            order.push(block_id)
         }
+    }
+    allocate_values(mut e, f)
+    analyze_byval(mut e, f, m.sigs[sid], order.view_of())
+    let local_bytes = layout_locals(mut e, f, m.sigs[sid], order.view_of())?
+    let insts: u64 = 0
+    for oi in 0..order.len() {
+        let next_block = if oi + 1 < order.len() { order[oi + 1] } else { backend.ir.BlockId.none() }
+        insts += emit_block(mut e, f, m, syms, order[oi], next_block)?
     }
     let out: str = ""
     push_function_signature(mut out, m, syms, fi)?

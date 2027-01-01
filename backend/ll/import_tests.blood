@@ -10150,7 +10150,7 @@ define i32 @asm16() {
             } else if nr == 1 {
                 saw1 = true
                 assert (fd.attrs & backend.ir.FATTR_READNONE) != 0
-                assert (fd.attrs & backend.ir.FATTR_NOTRAP) != 0
+                assert (fd.attrs & backend.ir.FATTR_NOTRAP) == 0
             } else if nr == 4 {
                 saw4 = true
                 assert std.text.contains(spec.constraints, ",n")
@@ -10315,4 +10315,77 @@ attributes #0 = { "denormal-fp-math-f32"="preserve-sign" }
     let .Some(a64id) = a64m.find_func("cpu_arm64") else { assert false; return }
     assert a64m.funcs[a64id.idx()].kernel is .None
     assert a64m.funcs[a64id.idx()].body is .Some(_)
+}
+
+test "import NVPTX inline asm stays conservative without explicit memory/speculatable and guards convergent" {
+    let src = r#"
+target triple = "nvptx64-nvidia-cuda"
+define i32 @f(ptr %p, i32 %x) {
+  %a = call i32 asm "ldu.global.u32 $0, [$1];", "=r,l"(ptr %p)
+  %b = call i32 asm "ld.global.u32 $0, [$1]; st.global.u32 [$1], $0;", "=r,l"(ptr %p)
+  %c = call i32 asm "mov.u32 $0, $1;", "=r,r"(i32 %x) memory(none) speculatable
+  %d = call i32 asm "shfl.sync.idx.b32 $0, $1, 0, 31, -1;", "=r,r"(i32 %x) memory(none) convergent
+  %e = call i32 asm "ld.global.u32 $0, [$1];", "=r,l"(ptr %p) memory(read) convergent
+  %s0 = add i32 %a, %b
+  %s1 = add i32 %c, %d
+  %s2 = add i32 %s0, %s1
+  %s3 = add i32 %s2, %e
+  ret i32 %s3
+}
+"#
+    let m = import_module(src, "nvptx_asm_attrs")?
+    assert lli_test_verify_ok(m)
+    let seen: u64 = 0
+    for fd in m.funcs {
+        let .Some(spec) = fd.inline_asm else { continue }
+        seen += 1
+        if std.text.contains(spec.template, "ldu.global") || std.text.contains(spec.template, "st.global") {
+            let pure = backend.ir.FATTR_READNONE | backend.ir.FATTR_READONLY | backend.ir.FATTR_NOTRAP | backend.ir.FATTR_NOSYNC
+            assert (fd.attrs & pure) == 0
+        } else if std.text.contains(spec.template, "mov.u32") {
+            let want = backend.ir.FATTR_READNONE | backend.ir.FATTR_NOTRAP | backend.ir.FATTR_NOSYNC
+            assert (fd.attrs & want) == want
+        } else if std.text.contains(spec.template, "shfl.sync") {
+            assert (fd.attrs & backend.ir.FATTR_CONVERGENT) != 0
+            assert (fd.attrs & (backend.ir.FATTR_NOSYNC | backend.ir.FATTR_NOTRAP | backend.ir.FATTR_READNONE)) == 0
+        } else {
+            assert (fd.attrs & (backend.ir.FATTR_CONVERGENT | backend.ir.FATTR_READONLY)) == (backend.ir.FATTR_CONVERGENT | backend.ir.FATTR_READONLY)
+            assert (fd.attrs & backend.ir.FATTR_NOSYNC) == 0
+        }
+    }
+    assert seen == 5
+}
+
+test "import rejects non-generic slot aggregate memops, atomics, malformed NVVM ret, and CPU ptx_device" {
+    // [F1.4]
+    let agg_ld = "target triple = \"nvptx64-nvidia-cuda\"\ndefine void @f(ptr addrspace(3) %p, ptr %q) {\n  %v = load [32 x i64], ptr addrspace(3) %p\n  store [32 x i64] %v, ptr %q\n  ret void\n}\n"
+    assert (try import_module(agg_ld, "agg_ld")) is .Err(_)
+    let agg_st = "target triple = \"nvptx64-nvidia-cuda\"\ndefine void @f(ptr %p, ptr addrspace(1) %q) {\n  %v = load [32 x i64], ptr %p\n  store [32 x i64] %v, ptr addrspace(1) %q\n  ret void\n}\n"
+    assert (try import_module(agg_st, "agg_st")) is .Err(_)
+
+    // [F1.15]
+    let rmw = "target triple = \"nvptx64-nvidia-cuda\"\ndefine i32 @f(ptr addrspace(3) %p) {\n  %r = atomicrmw add ptr addrspace(3) %p, i32 1 seq_cst\n  ret i32 %r\n}\n"
+    assert (try import_module(rmw, "rmw_as3")) is .Err(_)
+    let cas = "target triple = \"nvptx64-nvidia-cuda\"\ndefine i32 @f(ptr addrspace(1) %p) {\n  %r = cmpxchg ptr addrspace(1) %p, i32 0, i32 1 seq_cst seq_cst\n  %v = extractvalue { i32, i1 } %r, 0\n  ret i32 %v\n}\n"
+    assert (try import_module(cas, "cas_as1")) is .Err(_)
+
+    // NOTES: malformed {} return type on NVVM barrier.
+    let bad_bar = "target triple = \"nvptx64-nvidia-cuda\"\ndeclare {} @llvm.nvvm.barrier0()\ndefine void @f() {\n  %r = call {} @llvm.nvvm.barrier0()\n  ret void\n}\n"
+    assert (try import_module(bad_bar, "bad_bar")) is .Err(_)
+
+    // [F1.20]: PackedVec64 uses module triple when opts.target is .None.
+    let v64 = "target triple = \"nvptx64-nvidia-cuda\"\ndefine <2 x float> @id(<2 x float> %x) {\n  ret <2 x float> %x\n}\n"
+    let vm = import_module(v64, "v64_triple")?
+    let .Some(vfid) = vm.find_func("id") else { assert false; return }
+    let vsid = vm.funcs[vfid.idx()].sig.idx()
+    assert vm.sigs[vsid].params[0].ty == .I64 && vm.sigs[vsid].rets[0] == .I64
+
+    // [F1.22]: ptx_device and cc 72 rejected on non-NVPTX64, accepted and ABI-bound on NVPTX64.
+    let cpu_pd = "target triple = \"x86_64-unknown-linux-gnu\"\ndefine ptx_device void @f() { ret void }\n"
+    assert (try import_module(cpu_pd, "cpu_pd")) is .Err(_)
+    let cpu_72 = "target triple = \"x86_64-unknown-linux-gnu\"\ndefine cc 72 void @f() { ret void }\n"
+    assert (try import_module(cpu_72, "cpu_72")) is .Err(_)
+    let nv_pd = "target triple = \"nvptx64-nvidia-cuda\"\ndefine ptx_device void @f() { ret void }\ndefine cc 72 void @g() { ret void }\n"
+    let nvm = import_module(nv_pd, "nv_pd")?
+    assert nvm.bound_abi() == .Some(.Nvptx64)
 }

@@ -1,5 +1,6 @@
 namespace backend.ptx
 
+/// Configuration for PTX text emission.
 pub struct Options {
     pub sm: str = "sm_89",
     pub ptx_version: str = "9.2",
@@ -7,12 +8,14 @@ pub struct Options {
     pub ftz_f32: bool = false,
 }
 
+/// Error returned when a module cannot be lowered to PTX.
 @derive(Show)
 pub enum Error {
     Unsupported { item: str, what: str },
     Internal { item: str, what: str },
 }
 
+/// Format a human-readable diagnostic message for a PTX emission error.
 pub fn Error.message(e: Error) -> str {
     match e {
         .Unsupported { item, what } => {
@@ -24,6 +27,7 @@ pub fn Error.message(e: Error) -> str {
     }
 }
 
+/// Summary counts produced by `compile_module`.
 @derive(Copy, Eq, Show)
 pub struct Stats {
     pub entries: u64 = 0,
@@ -32,24 +36,67 @@ pub struct Stats {
     pub local_bytes: u64 = 0,
 }
 
-pub fn sm_ok(sm: str) -> bool {
+/// Return true when `sm` is a supported NVPTX GPU architecture.
+pub fn is_supported_sm(sm: str) -> bool {
     sm == "sm_89" || sm == "sm_90a" || sm == "sm_100a" || sm == "sm_103a" || sm == "sm_120a"
 }
 
+/// Validate a dotted PTX ISA version (`8.0`..`8.8` or `9.0`..`9.3`).
 pub fn normalize_ptx_version(v: str) -> Option<str> {
-    if v.len() == 2 && v.byte(0) >= '8' && v.byte(0) <= '9' && v.byte(1) >= '0' && v.byte(1) <= '9' {
-        if v.byte(0) == '9' && v.byte(1) > '3' { return .None }
-        let out: str = ""
-        out.push(v[0..1])
-        out.push(".")
-        out.push(v[1..2])
-        return .Some(out)
-    }
     if v.len() == 3 && v.byte(1) == '.' && v.byte(0) >= '8' && v.byte(0) <= '9' && v.byte(2) >= '0' && v.byte(2) <= '9' {
+        // PTX ISA jumped directly from 8.8 to 9.0.
+        if v.byte(0) == '8' && v.byte(2) > '8' { return .None }
         if v.byte(0) == '9' && v.byte(2) > '3' { return .None }
         return .Some(v.clone())
     }
     .None
+}
+
+// Maximum PTX byval parameter size (matches the 32 KiB kernel parameter space on sm_70+).
+priv const MAX_BYVAL_BYTES: u32 = 32768
+
+priv fn ptx_version_code(v: str) -> u32 {
+    (v.byte(0) - '0').to_u32() * 10 + (v.byte(2) - '0').to_u32()
+}
+
+priv fn min_ptx_version(sm: str) -> (u32, str) {
+    if sm == "sm_100a" {
+        (86, "8.6")
+    } else if sm == "sm_120a" {
+        (87, "8.7")
+    } else if sm == "sm_103a" {
+        (88, "8.8")
+    } else {
+        (80, "8.0")
+    }
+}
+
+priv fn byval_align(p: backend.ir.Param) -> u32 {
+    let al = p.abi_align()
+    if al == 0 { 8 } else { al }
+}
+
+@derive(Copy, Eq)
+priv enum ParamAbi {
+    Entry,
+    Device,
+}
+
+priv fn ptx_linkage_prefix(l: backend.ir.Linkage) -> str {
+    match l {
+        .External => ".visible ",
+        .Weak | .WeakOdr | .LinkOnce | .LinkOnceOdr => ".weak ",
+        .Internal | .Private => "",
+        .Import | .ExternWeak | .AvailableExternally => ".extern ",
+    }
+}
+
+priv fn is_nvvm_intrinsic_func(m: backend.ir.Module, fi: u64) -> bool {
+    if m.intrinsic_of(backend.ir.FuncId.from_idx(fi)) is .Some(kind) {
+        kind.arch() == .Some(.Nvptx64)
+    } else {
+        false
+    }
 }
 
 priv fn unsupported(item: str, what: str) -> Error {
@@ -102,6 +149,7 @@ priv struct Emitter {
     local_align: u32,
     next_label: u32,
     last_loc: backend.ir.SrcLoc,
+    ptx_ver: u32,
     ftz_f32: bool,
     debug_line: bool,
 }
@@ -163,21 +211,36 @@ priv fn symbol_unique(syms: Symbols, raw: str, id: u64) -> str {
     }
 }
 
-priv fn build_symbols(m: backend.ir.Module) -> Symbols {
+priv fn build_symbols(m: backend.ir.Module) -> Symbols fails { Error } {
     let syms = Symbols {
         funcs: Vec.filled<str>(m.funcs.len(), ""),
         globals: Vec.filled<str>(m.globals.len(), ""),
     }
-    // Reserve names that must remain exact before sanitizing any other symbol.
+    // Reserve all emitted/referenced non-local and kernel names before sanitizing locals.
     for fi in 0..m.funcs.len() {
-        if m.sigs[m.funcs[fi].sig.idx()].cc == .PtxKernel && symbol_valid(m.funcs[fi].name) && !symbol_used(syms, m.funcs[fi].name) {
-            syms.funcs[fi] = m.funcs[fi].name.clone()
+        if m.funcs[fi].inline_asm is .Some(_) || is_nvvm_intrinsic_func(m, fi) { continue }
+        let is_kernel = m.sigs[m.funcs[fi].sig.idx()].cc == .PtxKernel
+        if !is_kernel && m.funcs[fi].linkage.is_local() { continue }
+        if !function_emitted(m.funcs[fi]) && !module_refs_func(m, fi) { continue }
+        let name = m.funcs[fi].name.clone()
+        if !symbol_valid(name) {
+            fail unsupported(name, "non-local or kernel symbol is not a valid PTX identifier")
         }
+        if symbol_used(syms, name) {
+            fail unsupported(name, "duplicate non-local PTX symbol name")
+        }
+        syms.funcs[fi] = move name
     }
     for gi in 0..m.globals.len() {
-        if m.globals[gi].addr_space == 3 && m.globals[gi].init is .Extern && symbol_valid(m.globals[gi].name) && !symbol_used(syms, m.globals[gi].name) {
-            syms.globals[gi] = m.globals[gi].name.clone()
+        if m.globals[gi].linkage.is_local() { continue }
+        let name = m.globals[gi].name.clone()
+        if !symbol_valid(name) {
+            fail unsupported(name, "non-local global symbol is not a valid PTX identifier")
         }
+        if symbol_used(syms, name) {
+            fail unsupported(name, "duplicate non-local PTX symbol name")
+        }
+        syms.globals[gi] = move name
     }
     for fi in 0..m.funcs.len() {
         if syms.funcs[fi].is_empty() {
@@ -232,31 +295,41 @@ priv fn push_global(mut out: str, m: backend.ir.Module, syms: Symbols, gi: u64) 
         fail unsupported(m.globals[gi].name, "invalid global address space")
     }
     let external = m.globals[gi].init is .Extern
-    out.push(if external { ".extern ." } else { "." })
+    if external {
+        out.push(".extern .")
+    } else {
+        out.push(ptx_linkage_prefix(m.globals[gi].linkage))
+        out.push(".")
+    }
     out.push(space)
     out.push(" .align ${m.globals[gi].align} .b8 $sym[")
     match m.globals[gi].init {
         .Extern => out.push("];\n"),
         .Zero(n) => {
-            out.push_u64(n)
+            out.push_u64(if n == 0 { 1 } else { n })
             out.push("];\n")
         }
         .Bytes(bs) => {
-            out.push_u64(bs.len())
-            out.push("] = {")
-            for i in 0..bs.len() {
-                if i > 0 { out.push(", ") }
-                out.push_u64(bs[i].to_u64())
+            if bs.is_empty() {
+                out.push("1] = {0};\n")
+            } else {
+                out.push_u64(bs.len())
+                out.push("] = {")
+                for i in 0..bs.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push_u64(bs[i].to_u64())
+                }
+                out.push("};\n")
             }
-            out.push("};\n")
         }
     }
 }
 
-priv fn scalar_param_type(ty: backend.ir.Ty) -> str {
+priv fn scalar_param_type(ty: backend.ir.Ty, abi: ParamAbi) -> str {
     match ty {
-        .I1 | .I8 => ".u8",
-        .I16 => ".u16",
+        // PTX ABI compilation forbids predicate, 8-bit, and 16-bit device-function .param slots.
+        .I1 | .I8 => if abi == .Device { ".u32" } else { ".u8" },
+        .I16 => if abi == .Device { ".u32" } else { ".u16" },
         .I32 => ".u32",
         .I64 | .Ptr => ".u64",
         .F32 => ".f32",
@@ -265,13 +338,17 @@ priv fn scalar_param_type(ty: backend.ir.Ty) -> str {
     }
 }
 
-priv fn push_param_decl(mut out: str, name: str, p: backend.ir.Param) fails { Error } {
+priv fn push_param_decl(mut out: str, name: str, p: backend.ir.Param, abi: ParamAbi) fails { Error } {
     if (p.attrs & backend.ir.PATTR_BYVAL) != 0 {
-        let align = if p.abi_align() == 0 { 1 } else { p.abi_align() }
-        out.push(".param .align $align .b8 $name[${p.byval_size}]")
+        if p.byval_size > MAX_BYVAL_BYTES {
+            fail unsupported(name, "byval parameter exceeds $MAX_BYVAL_BYTES bytes")
+        }
+        let align = byval_align(p)
+        let sz = if p.byval_size == 0 { 1 } else { p.byval_size }
+        out.push(".param .align $align .b8 $name[$sz]")
         return
     }
-    let scalar = scalar_param_type(p.ty)
+    let scalar = scalar_param_type(p.ty, abi)
     if !scalar.is_empty() {
         out.push(".param $scalar $name")
         return
@@ -288,7 +365,11 @@ priv fn push_func_prototype(mut out: str, m: backend.ir.Module, syms: Symbols, f
     let sid = m.funcs[fi].sig.idx()
     if m.sigs[sid].cc == .PtxKernel || m.sigs[sid].variadic { return }
     let name = syms.funcs[fi].clone()
-    if external { out.push(".extern ") }
+    if external {
+        out.push(".extern ")
+    } else {
+        out.push(ptx_linkage_prefix(m.funcs[fi].linkage))
+    }
     out.push(".func ")
     if m.sigs[sid].rets.len() > 0 {
         out.push("(")
@@ -298,7 +379,7 @@ priv fn push_func_prototype(mut out: str, m: backend.ir.Module, syms: Symbols, f
     out.push("$name(")
     for pi in 0..m.sigs[sid].params.len() {
         if pi > 0 { out.push(", ") }
-        push_param_decl(mut out, "${name}_param_$pi", m.sigs[sid].params[pi])?
+        push_param_decl(mut out, "${name}_param_$pi", m.sigs[sid].params[pi], .Device)?
     }
     out.push(");\n")
 }
@@ -348,14 +429,20 @@ priv fn debug_path(df: backend.ir.DebugFile) -> str {
     }
 }
 
-pub fn compile_module(m: backend.ir.Module, options: Options) -> (str, Stats) fails { Error } {
-    if !sm_ok(options.sm) {
+/// Lower a legalized IR module to PTX assembly text and emission statistics.
+pub fn compile_module(m: backend.ir.Module, options: Options = Options {}) -> (str, Stats) fails { Error } {
+    if !is_supported_sm(options.sm) {
         fail unsupported("target", "unsupported GPU architecture ${options.sm}")
     }
     let .Some(version) = normalize_ptx_version(options.ptx_version) else {
         fail unsupported("target", "unsupported PTX version ${options.ptx_version}")
     }
-    let syms = build_symbols(m)
+    let ver_code = ptx_version_code(version)
+    let (min_code, min_str) = min_ptx_version(options.sm)
+    if ver_code < min_code {
+        fail unsupported("target", "GPU architecture ${options.sm} requires PTX version $min_str or later (got $version)")
+    }
+    let syms = build_symbols(m)?
     let out = "// Generated by bb PTX emitter\n"
     out.push(".version $version\n.target ${options.sm}\n.address_size 64\n")
     if options.emit_debug_line {
@@ -372,7 +459,8 @@ pub fn compile_module(m: backend.ir.Module, options: Options) -> (str, Stats) fa
     // Definitions and referenced external helpers all receive prototypes, making
     // emission order irrelevant to ptxas.
     for fi in 0..m.funcs.len() {
-        if m.intrinsic_of(backend.ir.FuncId.from_idx(fi)) is .Some(_) || m.funcs[fi].inline_asm is .Some(_) { continue }
+        if is_nvvm_intrinsic_func(m, fi) || m.funcs[fi].inline_asm is .Some(_) { continue }
+        if m.intrinsic_of(backend.ir.FuncId.from_idx(fi)) is .Some(_) && m.funcs[fi].body is .None { continue }
         if m.sigs[m.funcs[fi].sig.idx()].cc == .PtxKernel { continue }
         if function_emitted(m.funcs[fi]) {
             push_func_prototype(mut out, m, syms, fi, false)?
@@ -383,7 +471,7 @@ pub fn compile_module(m: backend.ir.Module, options: Options) -> (str, Stats) fa
     let stats = Stats {}
     for fi in 0..m.funcs.len() {
         if !function_emitted(m.funcs[fi]) { continue }
-        let emitted = emit_function(m, fi, syms, options)?
+        let emitted = emit_function(m, fi, syms, options, ver_code)?
         out.push(emitted.text)
         stats.insts += emitted.insts
         stats.local_bytes += emitted.local_bytes
