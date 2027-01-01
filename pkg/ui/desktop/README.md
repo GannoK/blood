@@ -23,8 +23,22 @@ blood check pkg/ui/desktop/
 blood test pkg/ui/desktop/
 ```
 
-The default suite does not touch a live credential vault (so it also passes in Windows logon sessions without a credential store). To run the live Windows Credential Manager round-trip under an isolated account with a credential store:
+The default suite does not touch a live credential vault (so it also passes in Windows logon sessions without a credential store). The live Windows Credential Manager round-trip is a separate standalone target in [`tools/verify/windows-cred/`](../../../tools/verify/windows-cred/) (outside `workspace.blood`); stage it into a disposable workspace and run it under an isolated account with a credential store:
 
-```sh
-BLOOD_UI_CRED_LIVE_TEST=1 BLOOD_NO_VERDICT_CACHE=1 blood test -k "round-trips on Windows Credential Manager" pkg/ui/desktop/cred_live_tests.blood
+```powershell
+$ws = Join-Path $env:TEMP "windows-cred-ws-$PID"
+New-Item -ItemType Directory -Force -Path "$ws/pkg/ui", "$ws/tools/verify" | Out-Null
+Copy-Item -Recurse std "$ws/std"
+Copy-Item -Recurse pkg/ui/desktop "$ws/pkg/ui/desktop"
+Copy-Item -Recurse tools/verify/windows-cred "$ws/tools/verify/windows-cred"
+Set-Content -Path "$ws/workspace.blood" -Value 'Workspace { members: ["std", "pkg/ui/desktop", "tools/verify/windows-cred"] }'
+Push-Location $ws
+try {
+  $env:BLOOD_STD_STORE = "0"
+  blood build --dev windows_cred.main -o "$ws/windows-cred.exe"
+  & "$ws/windows-cred.exe"
+} finally {
+  Pop-Location
+  Remove-Item -LiteralPath $ws -Recurse -Force
+}
 ```
