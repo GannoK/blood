@@ -661,3 +661,139 @@ test "shrink_outputs compacts oversized answer slack and preserves bytes and var
         }
     }
 }
+
+test "demote_installed_body_facets honors cap and keeps evidence, order, and presence" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lf_setup()?
+            let src1 =
+                "fn leaf(x: u64) -> u64 { x + 1 }\npub fn caller(x: u64) -> u64 { leaf(x) }\n"
+            let id_caller = blood_core.DefId { hi: IMAGE_WRITER, lo: 2 }
+            let check = member_product(id_caller, .Check)
+            let access = member_product(id_caller, .Access)
+            let typed_key = output_key(check, .TypedCore)
+            let slots_key = output_key(check, .SlotRefs)
+            let unit_key = output_key(access, .CheckedUnit)
+            let req = cutoff_request()
+            req.copy_answers = false
+
+            let cs = real_check(src1, req.clone())?
+            assert cs.is_clean()
+            let base_seal = cs.pinned_seal() ?? fail NotFound {}
+            let want_core = cs.output(check, .TypedCore)? ?? fail NotFound {}
+            let want_core_d = cs.output_digest(check, .TypedCore)? ?? fail NotFound {}
+            let want_unit_d = cs.output_digest(access, .CheckedUnit)? ?? fail NotFound {}
+            let want_obs_check = observed_facets(mut cs.reader, check, true)?
+            let want_obs_access = observed_facets(mut cs.reader, access, true)?
+            let want_packed_check: Vec<u8> = []
+            cs.pack_memo_facets(check, mut want_packed_check)?
+            let want_memo_ev = cs.memo_replay_evidence()?.0
+
+            // Below default cache_cap_bytes, nothing is demoted.
+            assert demote_installed_body_facets(cs.reader.cache, mut cs.reader.wave) == 0u64
+            assert !cs.reader.wave.demoted
+
+            // Dirty cache refuses demotion even at cap 0.
+            cs.reader.cache.set_cache_cap_bytes(0u64)
+            let _ = cs.reader.cache.dirty.insert(0u32)
+            assert demote_installed_body_facets(cs.reader.cache, mut cs.reader.wave) == 0u64
+            let _ = cs.reader.cache.dirty.remove(0u32)
+
+            let freed = demote_installed_body_facets(cs.reader.cache, mut cs.reader.wave)
+            assert freed > 0u64 && cs.reader.wave.demoted
+            assert cs.reader.wave.lazy_facets.contains(typed_key)
+            assert cs.reader.wave.lazy_facets.contains(unit_key)
+            assert resident_facet(cs.reader.wave, typed_key) is .None
+            assert resident_facet(cs.reader.wave, unit_key) is .None
+            // Link-lane SlotRefs stays resident for reachability callers.
+            assert !cs.reader.wave.lazy_facets.contains(slots_key)
+            assert resident_facet(cs.reader.wave, slots_key) is .Some(_)
+
+            // Produced demoted facets still report .Present and serve digests without blob reads.
+            let check_rows = cs.reader.wave.computed.get_view(check) ?? fail NotFound {}
+            let access_rows = cs.reader.wave.computed.get_view(access) ?? fail NotFound {}
+            assert settled_output_presence(
+                cs.reader.wave, check, check_rows.view_of(), .TypedCore,
+            ) == .Present(want_core_d)
+            assert settled_output_presence(
+                cs.reader.wave, access, access_rows.view_of(), .CheckedUnit,
+            ) == .Present(want_unit_d)
+            let blobs_before = cs.reader.cache.stats.work.blobs_read
+            assert cs.output_digest(check, .TypedCore)? == .Some(want_core_d)
+            assert cs.memo_replay_evidence()?.0 == want_memo_ev
+            assert cs.reader.cache.stats.work.blobs_read == blobs_before
+
+            // Reopening appends to wave.computed, yet evidence keeps canonical memo-slot order.
+            assert cs.output(check, .TypedCore)? == .Some(want_core)
+            open_facet(mut cs.reader.cache, mut cs.reader.wave, typed_key)?
+            assert !cs.reader.wave.lazy_facets.contains(typed_key)
+            assert observed_facets(mut cs.reader, check, true)? == want_obs_check
+            assert observed_facets(mut cs.reader, access, true)? == want_obs_access
+            let got_packed_check: Vec<u8> = []
+            cs.pack_memo_facets(check, mut got_packed_check)?
+            assert got_packed_check == want_packed_check
+            cs.close()
+
+            // Incremental access_evidence_since matches before and after demoting produced .Access.
+            let src2 = "fn leaf(x: u64) -> u64 { x + 1 }\n"
+            src2.push("pub fn caller(x: u64) -> u64 { leaf(x) + 1 }\n")
+            let cs2 = real_check(src2, req)?
+            defer cs2.close()
+            assert cs2.is_clean() && cs2.reader.wave.produced.contains(access)
+            let ev_before = cs2.access_evidence_since(base_seal.image.root, 64u64)?
+                ?? fail NotFound {}
+            cs2.reader.cache.set_cache_cap_bytes(0u64)
+            assert demote_installed_body_facets(cs2.reader.cache, mut cs2.reader.wave) > 0u64
+            let ev_after = cs2.access_evidence_since(base_seal.image.root, 64u64)?
+                ?? fail NotFound {}
+            assert ev_after.products_read == ev_before.products_read
+            assert ev_after.entries == ev_before.entries
+        }
+    }
+}
+
+test "prepare_close_predecoded demotes installed Instance.CheckedUnit above cache_cap_bytes" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lf_setup()?
+            let src = "fn add_one(x: u64) -> u64 { x + 1 }\npub fn main() -> u64 { add_one(41) }\n"
+            let main_id = blood_core.DefId { hi: IMAGE_WRITER, lo: 2 }
+            let root = member_product(main_id, .Link)
+            let req = image_request(main_id, .Link)
+            req.copy_answers = false
+            req.parameters.insert(
+                close_target_key(),
+                blood_core.packed(CloseTarget { triple: "x86_64-unknown-linux-gnu" }),
+            )
+
+            let cs = real_check(src, req.clone())?
+            defer cs.close()
+            assert cs.is_clean()
+            let link = cs.selected_link(root)?
+            assert link.units.len() >= 2u64
+            let inst = link.units[0].key.instance()
+            let checked_key = output_key(inst, .CheckedUnit)
+            let link_key = output_key(root, .LinkInputs)
+            let want_checked = cs.output(inst, .CheckedUnit)? ?? fail NotFound {}
+
+            // Post-install demotion preserves LinkInputs and Instance.CheckedUnit for close.
+            cs.reader.cache.set_cache_cap_bytes(0u64)
+            assert demote_installed_body_facets(cs.reader.cache, mut cs.reader.wave) > 0u64
+            assert resident_facet(cs.reader.wave, link_key) is .Some(_)
+            assert resident_facet(cs.reader.wave, checked_key) is .Some(_)
+
+            // First close misses close-cache, decodes resident units, and demotes CheckedUnit.
+            let got_bundle = cs.closed(root)?
+            assert cs.reader.wave.lazy_facets.contains(checked_key)
+            assert resident_facet(cs.reader.wave, checked_key) is .None
+            assert cs.output(inst, .CheckedUnit)? == .Some(want_checked)
+
+            // Matches a cold non-demoted close at the same tip.
+            let cold_cs = cold_at_tip(req)?
+            defer cold_cs.close()
+            let want_bundle = cold_cs.closed(root)?
+            assert got_bundle.units.len() == want_bundle.units.len()
+            assert got_bundle.unit_by_hash == want_bundle.unit_by_hash
+        }
+    }
+}

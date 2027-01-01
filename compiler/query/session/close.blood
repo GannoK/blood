@@ -302,15 +302,75 @@ priv fn predecode_close_parallel(mut wave: Wave, count: u64, source: CloseDecode
     slots
 }
 
-/// `keys[i]`'s body stays in `slots[i]`: only the slot number enters the index, never the body. A
-/// key listed twice names its last decoded slot; both slots decode the same rows.
-priv fn predecode_close_units(mut wave: Wave, keys: [DevKey]) -> ClosePredecoded fails { QueryFault } {
+priv fn predecode_close_slots(
+    mut wave: Wave, keys: [DevKey],
+) -> Vec<Option<PredecodedUnit>> fails { QueryFault } {
     if keys.len() < CLOSE_PREDECODE_PAR_MIN {
         let serial: Vec<Option<PredecodedUnit>> = Vec.with_capacity(keys.len())
         for key in keys { serial.push(predecode_close_unit(wave.computed, key)) }
-        return index_close_slots(keys, move serial)
+        return serial
     }
-    let slots = predecode_close_parallel(mut wave, keys.len(), .Resident { keys })?
+    predecode_close_parallel(mut wave, keys.len(), .Resident { keys })?
+}
+
+/// `keys[i]`'s body stays in `slots[i]`: only the slot number enters the index, never the body. A
+/// key listed twice names its last decoded slot; both slots decode the same rows.
+priv fn predecode_close_units(
+    mut wave: Wave, keys: [DevKey],
+) -> ClosePredecoded fails { QueryFault } {
+    let slots = predecode_close_slots(mut wave, keys)?
+    index_close_slots(keys, move slots)
+}
+
+/// Decode distinct resident `Instance` keys, demoting each decoded `Instance.CheckedUnit` into
+/// `wave.lazy_facets` after every `CLOSE_DECODE_BATCH` once `resident_bytes` exceeds
+/// `cache.cache_cap_bytes` and `cache` holds a clean installed seal. Avoids holding both packed
+/// `wave.computed` bodies and decoded `PredecodedUnit`s at once without extra disk reads.
+priv fn predecode_resident_close_units(
+    cache: Cache, mut wave: Wave, keys: [DevKey], resident_bytes: u64,
+) -> ClosePredecoded fails { QueryFault } {
+    if !can_demote_installed(cache, wave) || resident_bytes <= cache.cache_cap_bytes {
+        return predecode_close_units(mut wave, keys)?
+    }
+    let blocks = cache.graph.blocks.len()
+    let inst_domain = wave.domains.at(.Instance)
+    let memo_at = Map.with_capacity<blood_core.Product, (u64, u64)>(keys.len())
+    for r in 0..cache.rows.len() {
+        for m in 0..cache.rows[r].memos.len() {
+            let probe = cache.rows[r].memos[m].probe
+            if !(probe.product.phase is .Instance) || probe.domain != inst_domain { continue }
+            if wave.computed.contains(probe.product) {
+                memo_at.insert(probe.product, (r, m))
+            }
+        }
+    }
+    let slots: Vec<Option<PredecodedUnit>> = Vec.with_capacity(keys.len())
+    let freed: u64 = 0
+    let lo: u64 = 0
+    while lo < keys.len() {
+        let hi = std.num.min<u64>(lo + CLOSE_DECODE_BATCH, keys.len())
+        let chunk = keys[lo..hi]
+        let decoded = predecode_close_slots(mut wave, chunk)?
+        let j: u64 = 0
+        for slot in move decoded {
+            let ok = slot is .Some(_)
+            slots.push(move slot)
+            if ok {
+                let p = chunk[j].instance()
+                if memo_at.get_cloned(p) is .Some((r, m)) &&
+                    wave.computed.index_of_opt(p) is .Some(idx)
+                {
+                    let n = demote_row_facets(
+                        mut wave, idx, p, cache.rows[r].memos[m], blocks, .InstanceChecked,
+                    )
+                    freed = std.u64.saturating_add(freed, n)
+                }
+            }
+            j += 1
+        }
+        lo = hi
+    }
+    if freed != 0 { dag_trim_heap() }
     index_close_slots(keys, move slots)
 }
 
@@ -387,6 +447,7 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
     let seen = Set.with_capacity<blood_core.Product>(n)
     let resident_indices: Vec<u64> = Vec.with_capacity(n)
     let resident_keys: Vec<DevKey> = Vec.with_capacity(n)
+    let resident_checked_bytes: u64 = 0
     let lazy_jobs: Vec<LazyCheckedJob> = []
     let raw_batch: Vec<RawLazyChecked> = []
     let slots: Vec<Option<PredecodedUnit>> = []
@@ -412,6 +473,7 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
         let found_checked = false
         let checked_ready = false
         let calls_ready = false
+        let checked_len: u64 = 0
         let checked_digest = blood_core.ContentDigest.zero()
         let calls_digest = blood_core.ContentDigest.zero()
         let rows = wave.computed.get_view(p) ?? fail QueryFault.MissingMemo
@@ -420,8 +482,9 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
             if out.facet is .CheckedUnit {
                 if !found_checked {
                     found_checked = true
-                    if out.answer is .Ready(_) {
+                    if out.answer is .Ready(bytes) {
                         checked_ready = true
+                        checked_len = bytes.len()
                         if track_reads { checked_digest = close_output_digest(wave, checked_key, out) }
                     }
                 }
@@ -440,6 +503,7 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
                 }
                 resident_indices.push(i)
                 resident_keys.push(row.key)
+                resident_checked_bytes = std.u64.saturating_add(resident_checked_bytes, checked_len)
             }
             continue
         }
@@ -482,10 +546,13 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
                 open_for_close(mut cache, mut wave, checked_key)?
                 if wave.computed.get_view(p) is .Some(after) {
                     for out in after.view_of() {
-                        if out.facet is .CheckedUnit && out.answer is .Ready(_) {
+                        if out.facet is .CheckedUnit && out.answer is .Ready(bytes) {
                             if track_reads { reads.checked[i] = close_output_digest(wave, checked_key, out) }
                             resident_indices.push(i)
                             resident_keys.push(row.key)
+                            resident_checked_bytes = std.u64.saturating_add(
+                                resident_checked_bytes, bytes.len(),
+                            )
                             break
                         }
                     }
@@ -494,14 +561,18 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
         }
     }
     if lazy_jobs.len() == 0 && raw_batch.len() == 0 && resident_indices.len() == n {
-        let pre = predecode_close_units(mut wave, resident_keys.view_of())?
+        let pre = predecode_resident_close_units(
+            cache, mut wave, resident_keys.view_of(), resident_checked_bytes,
+        )?
         pre.track_reads = track_reads
         return (move pre, move reads)
     }
     slots = [.None for _ in 0..n]
     index = Map.with_capacity<DevKey, u32>(n)
     if resident_keys.len() != 0 {
-        let res_pre = predecode_close_units(mut wave, resident_keys.view_of())?
+        let res_pre = predecode_resident_close_units(
+            cache, mut wave, resident_keys.view_of(), resident_checked_bytes,
+        )?
         let ri: u64 = 0
         for slot in move res_pre.slots {
             let target = resident_indices[ri]
