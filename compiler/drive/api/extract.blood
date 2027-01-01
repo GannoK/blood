@@ -27,6 +27,15 @@ priv const API_STD_TRAITS: [ApiTraitRow; 5] = [
     ApiTraitRow { origin: blood.STD_DEFAULT_ORIGIN, bit: 16u8 },
 ]
 
+@derive(Copy, Eq, std.Hash)
+priv struct ApiTyMemoKey {
+    priv home: u32
+    priv subst: u32
+    priv ty: u32
+    /// `0` for an untruncated subtree; `depth + 1` when `API_WALK_MAX_DEPTH` was hit below it.
+    priv trunc_depth: u32
+}
+
 priv struct ApiExtractor {
     priv env: blood.Sigs
     priv row_of_id: Map<blood_core.DefId, u32>
@@ -43,6 +52,9 @@ priv struct ApiExtractor {
     priv decl_ids: Vec<blood_core.DefId>
     priv types: Vec<abi.Type>
     priv type_of_key: Map<str, abi.TypeId>
+    priv subst_id_of: Map<Vec<abi.TypeId>, u32>
+    priv ty_memo: Map<ApiTyMemoKey, abi.TypeId>
+    priv trunc_count: u64
     priv probe_types: blood.Types
     priv probe_of_type: Vec<blood.TyId>
     priv type_is_open: Vec<bool>
@@ -327,6 +339,47 @@ priv fn api_lenders(rows: [blood.SigFromRow], param_count: u64) -> Vec<u32> {
     set.to_vec_cloned()
 }
 
+priv fn api_fn_lenders(
+    mut cs: blood.query.QuerySession,
+    id: blood_core.DefId,
+    from: Vec<blood.SigFromRow>,
+    intrinsic: Option<str>,
+    param_count: u64,
+) -> Vec<u32> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if blood.own.op_has_result_from(from) {
+        return api_lenders(from.view_of(), param_count)
+    }
+    if intrinsic is .Some(name) {
+        // Intrinsics publish an empty `BodyFactsSig {}`; project `Row.views_first` (unconditional
+        // param 0 view in `compiler/own/sig/bodiless.blood`) and leave other intrinsics `[]`.
+        if blood.intrinsics.row_of(name) is .Some(row)
+            && row.views_first && row.element_of is .None && param_count > 0u64
+        {
+            return [0u32]
+        }
+        return []
+    }
+    let .Some(loan) = cs.access_loan(id)? else { fail blood.query.QueryFault.MissingFacet }
+    if loan.sig is .Some(facts) {
+        if facts.result_origins.is_empty() { return [] }
+        let set = std.BTreeSet.new<u32>()
+        for row in facts.result_origins[0] {
+            for s in row.sources {
+                let named: Option<u32> = match s {
+                    .CallableEnv { input, .. } => .Some(input)
+                    _ => s.input()
+                }
+                if named is .Some(input) && input.to_u64() < param_count {
+                    let _ = set.insert(input)
+                }
+            }
+        }
+        return set.to_vec_cloned()
+    }
+    if loan.is_deferred { return [] }
+    fail blood.query.QueryFault.MissingFacet
+}
+
 priv fn api_split_path(ns: str, label: str) -> Vec<str> {
     let out: Vec<str> = []
     if ns != "" {
@@ -448,7 +501,11 @@ priv fn api_intern_nominal(
     is_self_decl: bool,
     depth: u32,
 ) -> abi.TypeId needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    if depth > API_WALK_MAX_DEPTH || row.to_u64() >= ex.env.sig_count() {
+    if depth > API_WALK_MAX_DEPTH {
+        ex.trunc_count += 1u64
+        return api_intern_opaque(mut ex)
+    }
+    if row.to_u64() >= ex.env.sig_count() {
         return api_intern_opaque(mut ex)
     }
     let key = if is_self_decl { "D:$row" } else { "N:$row(${api_join_type_ids(arg_ids)})" }
@@ -514,6 +571,7 @@ priv fn api_intern_nominal(
     let decl_idx = api_intern_decl(mut ex, mut cs, def_id)?
     let stored_args: Vec<abi.TypeId> = if is_self_decl { [] } else { eff_args.clone() }
     let subst: Vec<abi.TypeId> = if is_self_decl { [] } else { eff_args.clone() }
+    let subst_id = api_intern_subst(mut ex, subst.view_of())
     let qname = api_qname(mut ex, mut cs, def_id)
 
     match sig.node {
@@ -524,7 +582,7 @@ priv fn api_intern_nominal(
             for fi in 0..fields.len() {
                 let f = fields[fi]
                 if f.private { has_hidden = true; continue }
-                let fty = api_intern_type(mut ex, mut cs, row, sig.types, f.ty, subst.view_of(), depth + 1)?
+                let fty = api_intern_type_in(mut ex, mut cs, row, sig.types, f.ty, subst.view_of(), subst_id, depth + 1)?
                 let falign: Option<u32> = if f.align != 0u32 { .Some(f.align) } else { .None }
                 let fdef = api_default_from_sig_value(sig, f.has_default, f.default)
                 pub_fields.push(abi.Field { name: f.name.clone(), ty: fty, align: falign, default: fdef })
@@ -552,7 +610,7 @@ priv fn api_intern_nominal(
                 let vfields: Vec<abi.Field> = []
                 for f in v.fields {
                     if f.private { has_hidden = true; continue }
-                    let fty = api_intern_type(mut ex, mut cs, row, sig.types, f.ty, subst.view_of(), depth + 1)?
+                    let fty = api_intern_type_in(mut ex, mut cs, row, sig.types, f.ty, subst.view_of(), subst_id, depth + 1)?
                     let falign: Option<u32> = if f.align != 0u32 { .Some(f.align) } else { .None }
                     let fdef = api_default_from_sig_value(sig, f.has_default, f.default)
                     vfields.push(abi.Field { name: f.name.clone(), ty: fty, align: falign, default: fdef })
@@ -574,7 +632,7 @@ priv fn api_intern_nominal(
             }
         }
         .Refined { base, .. } => {
-            let base_ty = api_intern_type(mut ex, mut cs, row, sig.types, base, subst.view_of(), depth + 1)?
+            let base_ty = api_intern_type_in(mut ex, mut cs, row, sig.types, base, subst.view_of(), subst_id, depth + 1)?
             let (pred_digest, rule_doc) = match (try qv2_decode_session_member(mut cs, def_id)).ok() {
                 .Some((member, def)) => (api_content_digest_hex(.Some(def.stem), sig), member.sidecar.docs.clone())
                 .None => (api_content_digest_hex(.None, sig), "")
@@ -591,6 +649,15 @@ priv fn api_intern_nominal(
     idx
 }
 
+priv fn api_intern_subst(mut ex: ApiExtractor, subst: [abi.TypeId]) -> u32 {
+    if subst.is_empty() { return 0u32 }
+    let key = subst.to_vec()
+    if ex.subst_id_of.get_cloned(key) is .Some(id) { return id }
+    let id = (ex.subst_id_of.len() + 1u64).to_u32()
+    ex.subst_id_of.insert(move key, id)
+    id
+}
+
 priv fn api_intern_type(
     mut ex: ApiExtractor,
     mut cs: blood.query.QuerySession,
@@ -600,10 +667,51 @@ priv fn api_intern_type(
     subst: [abi.TypeId],
     depth: u32,
 ) -> abi.TypeId needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let subst_id = api_intern_subst(mut ex, subst)
+    api_intern_type_in(mut ex, mut cs, home_row, types, ty, subst, subst_id, depth)?
+}
+
+priv fn api_intern_type_in(
+    mut ex: ApiExtractor,
+    mut cs: blood.query.QuerySession,
+    home_row: u32,
+    types: blood.Types,
+    ty: blood.TyId,
+    subst: [abi.TypeId],
+    subst_id: u32,
+    depth: u32,
+) -> abi.TypeId needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let i = blood.Ordinal.index(ty)
-    if depth > API_WALK_MAX_DEPTH || i >= types.nodes.len() {
+    if i >= types.nodes.len() {
         return api_intern_opaque(mut ex)
     }
+    let mkey = ApiTyMemoKey { home: home_row, subst: subst_id, ty: i.to_u32(), trunc_depth: 0u32 }
+    if ex.ty_memo.get_cloned(mkey) is .Some(id) { return id }
+    if depth > API_WALK_MAX_DEPTH {
+        ex.trunc_count += 1u64
+        return api_intern_opaque(mut ex)
+    }
+    let tkey = ApiTyMemoKey { home: home_row, subst: subst_id, ty: i.to_u32(), trunc_depth: depth + 1u32 }
+    if ex.ty_memo.get_cloned(tkey) is .Some(id) {
+        ex.trunc_count += 1u64
+        return id
+    }
+    let before = ex.trunc_count
+    let res = api_intern_type_uncached(mut ex, mut cs, home_row, types, i, subst, subst_id, depth)?
+    ex.ty_memo.insert(if ex.trunc_count == before { mkey } else { tkey }, res)
+    res
+}
+
+priv fn api_intern_type_uncached(
+    mut ex: ApiExtractor,
+    mut cs: blood.query.QuerySession,
+    home_row: u32,
+    types: blood.Types,
+    i: u64,
+    subst: [abi.TypeId],
+    subst_id: u32,
+    depth: u32,
+) -> abi.TypeId needs { std.sys.Fs } fails { blood.query.QueryFault } {
     match types.nodes[i] {
         .Unit => {
             if ex.type_of_key.get_cloned("unit") is .Some(id) { return id }
@@ -656,7 +764,7 @@ priv fn api_intern_type(
             api_intern_param_type(mut ex, index)
         }
         .Slice { elem } => {
-            let e = api_intern_type(mut ex, mut cs, home_row, types, elem, subst, depth + 1)?
+            let e = api_intern_type_in(mut ex, mut cs, home_row, types, elem, subst, subst_id, depth + 1)?
             let key = "slice:${e.raw()}"
             if ex.type_of_key.get_cloned(key) is .Some(id) { return id }
             let p = api_push_probe(mut ex, .Slice { elem: ex.probe_of_type[e.raw().to_u64()] })
@@ -665,7 +773,7 @@ priv fn api_intern_type(
             id
         }
         .Buf { elem } => {
-            let e = api_intern_type(mut ex, mut cs, home_row, types, elem, subst, depth + 1)?
+            let e = api_intern_type_in(mut ex, mut cs, home_row, types, elem, subst, subst_id, depth + 1)?
             let key = "buf:${e.raw()}"
             if ex.type_of_key.get_cloned(key) is .Some(id) { return id }
             let p = api_push_probe(mut ex, .Buf { elem: ex.probe_of_type[e.raw().to_u64()] })
@@ -674,7 +782,7 @@ priv fn api_intern_type(
             id
         }
         .View { elem } => {
-            let e = api_intern_type(mut ex, mut cs, home_row, types, elem, subst, depth + 1)?
+            let e = api_intern_type_in(mut ex, mut cs, home_row, types, elem, subst, subst_id, depth + 1)?
             let key = "view:${e.raw()}"
             if ex.type_of_key.get_cloned(key) is .Some(id) { return id }
             let p = api_push_probe(mut ex, .View { elem: ex.probe_of_type[e.raw().to_u64()] })
@@ -683,7 +791,7 @@ priv fn api_intern_type(
             id
         }
         .Mut { elem } => {
-            let e = api_intern_type(mut ex, mut cs, home_row, types, elem, subst, depth + 1)?
+            let e = api_intern_type_in(mut ex, mut cs, home_row, types, elem, subst, subst_id, depth + 1)?
             let key = "mut:${e.raw()}"
             if ex.type_of_key.get_cloned(key) is .Some(id) { return id }
             let p = api_push_probe(mut ex, .Mut { elem: ex.probe_of_type[e.raw().to_u64()] })
@@ -692,7 +800,7 @@ priv fn api_intern_type(
             id
         }
         .Array { len, elem } => {
-            let e = api_intern_type(mut ex, mut cs, home_row, types, elem, subst, depth + 1)?
+            let e = api_intern_type_in(mut ex, mut cs, home_row, types, elem, subst, subst_id, depth + 1)?
             let key = "arr:$len:${e.raw()}"
             if ex.type_of_key.get_cloned(key) is .Some(id) { return id }
             let p = api_push_probe(mut ex, .Array { len, elem: ex.probe_of_type[e.raw().to_u64()] })
@@ -701,7 +809,7 @@ priv fn api_intern_type(
             id
         }
         .Simd { lane, width } => {
-            let l = api_intern_type(mut ex, mut cs, home_row, types, lane, subst, depth + 1)?
+            let l = api_intern_type_in(mut ex, mut cs, home_row, types, lane, subst, subst_id, depth + 1)?
             let key = "simd:$width:${l.raw()}"
             if ex.type_of_key.get_cloned(key) is .Some(id) { return id }
             let p = api_push_probe(mut ex, .Simd { lane: ex.probe_of_type[l.raw().to_u64()], width })
@@ -713,7 +821,7 @@ priv fn api_intern_type(
             let ids: Vec<abi.TypeId> = []
             let open = false
             for it in items {
-                let x = api_intern_type(mut ex, mut cs, home_row, types, it, subst, depth + 1)?
+                let x = api_intern_type_in(mut ex, mut cs, home_row, types, it, subst, subst_id, depth + 1)?
                 if ex.type_is_open[x.raw().to_u64()] { open = true }
                 ids.push(x)
             }
@@ -726,7 +834,7 @@ priv fn api_intern_type(
             id
         }
         .Fn { params, ret } => {
-            let (ps, sp, r, open, key) = api_intern_fn_parts(mut ex, mut cs, home_row, types, params.view_of(), ret, subst, "fn", depth + 1)?
+            let (ps, sp, r, open, key) = api_intern_fn_parts(mut ex, mut cs, home_row, types, params.view_of(), ret, subst, subst_id, "fn", depth + 1)?
             if ex.type_of_key.get_cloned(key) is .Some(id) { return id }
             let p = api_push_probe(mut ex, .Fn { params: sp, ret: ex.probe_of_type[r.raw().to_u64()] })
             let id = api_reserve_type(mut ex, key, p, open, .None, .None)
@@ -735,7 +843,7 @@ priv fn api_intern_type(
         }
         .Closure { params, ret, forwards_fails } => {
             let tag = if forwards_fails { "closf" } else { "clos" }
-            let (ps, sp, r, open, key) = api_intern_fn_parts(mut ex, mut cs, home_row, types, params.view_of(), ret, subst, tag, depth + 1)?
+            let (ps, sp, r, open, key) = api_intern_fn_parts(mut ex, mut cs, home_row, types, params.view_of(), ret, subst, subst_id, tag, depth + 1)?
             if ex.type_of_key.get_cloned(key) is .Some(id) { return id }
             let p = api_push_probe(mut ex, .Closure { params: sp, ret: ex.probe_of_type[r.raw().to_u64()], forwards_fails })
             let id = api_reserve_type(mut ex, key, p, open, .None, .None)
@@ -748,7 +856,7 @@ priv fn api_intern_type(
             }
             let arg_ids: Vec<abi.TypeId> = []
             for a in args {
-                arg_ids.push(api_intern_type(mut ex, mut cs, home_row, types, a, subst, depth + 1)?)
+                arg_ids.push(api_intern_type_in(mut ex, mut cs, home_row, types, a, subst, subst_id, depth + 1)?)
             }
             api_intern_nominal(mut ex, mut cs, target_row, arg_ids.view_of(), false, depth + 1)?
         }
@@ -764,6 +872,7 @@ priv fn api_intern_fn_parts(
     params: [blood.SigParam],
     ret: blood.TyId,
     subst: [abi.TypeId],
+    subst_id: u32,
     tag: str,
     depth: u32,
 ) -> (Vec<abi.Param>, Vec<blood.SigParam>, abi.TypeId, bool, str) needs { std.sys.Fs } fails { blood.query.QueryFault } {
@@ -772,7 +881,7 @@ priv fn api_intern_fn_parts(
     let open = false
     let key = "$tag("
     for i in 0..params.len() {
-        let pt = api_intern_type(mut ex, mut cs, home_row, types, params[i].ty, subst, depth)?
+        let pt = api_intern_type_in(mut ex, mut cs, home_row, types, params[i].ty, subst, subst_id, depth)?
         if ex.type_is_open[pt.raw().to_u64()] { open = true }
         let pass = api_pass(params[i].binder)
         if i > 0 { key.push(",") }
@@ -780,7 +889,7 @@ priv fn api_intern_fn_parts(
         ps.push(abi.Param { name: "", pass, ty: pt })
         sp.push(blood.SigParam { binder: params[i].binder, ty: ex.probe_of_type[pt.raw().to_u64()] })
     }
-    let r = api_intern_type(mut ex, mut cs, home_row, types, ret, subst, depth)?
+    let r = api_intern_type_in(mut ex, mut cs, home_row, types, ret, subst, subst_id, depth)?
     if ex.type_is_open[r.raw().to_u64()] { open = true }
     key.push(")->${r.raw()}")
     (ps, sp, r, open, key)
@@ -877,6 +986,7 @@ priv fn api_extract_ops(
     default_ords: [u32],
     op_param_names: [Vec<str>],
 ) -> Vec<abi.Operation> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let is_foreign = sig.node is .Service { foreign: true, .. }
     let out: Vec<abi.Operation> = []
     for oi in 0..ops.len() {
         let op = ops[oi]
@@ -884,7 +994,14 @@ priv fn api_extract_ops(
         let names: Vec<str> = if oi < op_param_names.len() { op_param_names[oi].clone() } else { [] }
         let params = api_extract_params(mut ex, mut cs, home_row, sig, op.params.view_of(), op.defaults.view_of(), names.view_of())?
         let result = api_intern_type(mut ex, mut cs, home_row, sig.types, op.ret, [], 0u32)?
-        let lenders = api_lenders(op.from.view_of(), op.params.len())
+        let lenders = if is_foreign {
+            api_lenders(op.from.view_of(), op.params.len())
+        } else {
+            match blood.own.effective_op_from(ex.env, home_row, op) {
+                .Rows { rows } => api_lenders(rows.view_of(), op.params.len())
+                .Ambiguous { .. } => fail blood.query.QueryFault.Unavailable
+            }
+        }
         let fails = api_extract_fails(mut ex, mut cs, home_row, op.fails.view_of())?
         let has_default = for d in default_ords {
             if d.to_u64() == oi { break true }
@@ -1061,11 +1178,11 @@ priv fn api_intern_decl(
     let target_os: Vec<str> = []
 
     let body: abi.Decl.Body = match sig.node {
-        .Fn { params, ret, needs, fails, from, export_name, forwards_fails, defaults, .. } => {
+        .Fn { params, ret, needs, fails, intrinsic, from, export_name, forwards_fails, defaults, .. } => {
             let pnames: Vec<str> = if !op_params.is_empty() { op_params[0].clone() } else { [] }
             let ap = api_extract_params(mut ex, mut cs, row, sig, params.view_of(), defaults.view_of(), pnames.view_of())?
             let result = api_intern_type(mut ex, mut cs, row, sig.types, ret, [], 0u32)?
-            let lenders = api_lenders(from.view_of(), params.len())
+            let lenders = api_fn_lenders(mut cs, id, from, intrinsic, params.len())?
             let need_ids = api_extract_decl_refs(mut ex, mut cs, row, needs.view_of(), false)?
             let fail_ids = api_extract_fails(mut ex, mut cs, row, fails.view_of())?
             let (pre, post, signal_safe, fn_mask) = match decoded {
@@ -1153,197 +1270,232 @@ priv fn api_intern_decl(
     .Some(idx)
 }
 
-priv const API_SECRET_NONE: u32 = 0u32
-priv const API_SECRET_YES: u32 = 1u32
-priv const API_SECRET_MAX_NODES: u64 = 16384u64
-
-@derive(Eq, std.Hash)
-priv struct ApiSecretKey {
-    priv row: u32
-    priv args: Vec<u32>
+/// Exact per-nominal-row secret-reachability summary over `env`: `direct[r]` holds when row `r`
+/// reaches a secret root independent of its type arguments; `uses[param_off[r] + j]` holds when
+/// row `r` can reach its `j`-th type parameter through fields/variants (including `priv` ones).
+priv struct ApiSecretSummary {
+    priv direct: Vec<bool>
+    priv transparent: Vec<bool>
+    priv param_off: Vec<u64>
+    priv uses: Vec<bool>
 }
 
-priv struct ApiSecretWork {
-    priv node: u32
-    priv row: u32
-    priv args: Vec<u32>
-    priv inst_depth: u32
+@inline
+priv fn ApiSecretSummary.uses_arg(s: ApiSecretSummary, row: u64, j: u64) -> bool {
+    if s.transparent[row] { return true }
+    let off = s.param_off[row]
+    j < s.param_off[row + 1u64] - off && s.uses[off + j]
 }
 
-priv struct ApiSecretGraph {
-    priv by_key: Map<ApiSecretKey, u32>
-    priv rev: Vec<Vec<u32>>
-    priv queue: Vec<ApiSecretWork>
-}
-
-priv fn api_secret_add_edge(mut g: ApiSecretGraph, parent: u32, child: u32) {
-    if child == API_SECRET_NONE || child == parent { return }
-    g.rev[child.to_u64()].push(parent)
-}
-
-priv fn api_secret_any(mut g: ApiSecretGraph, kids: [u32]) -> u32 {
-    let kept: Vec<u32> = []
-    for k in kids {
-        if k == API_SECRET_YES { return API_SECRET_YES }
-        if k != API_SECRET_NONE && !kept.contains(k) { kept.push(k) }
+@inline
+priv fn api_secret_resolve_row(env: blood.Sigs, home_row: u32, slot: blood.SlotPath) -> Option<u32> {
+    let r = if slot.is_self() {
+        if home_row == std.u32.MAX { return .None } else { home_row }
+    } else {
+        blood.row_from(env, home_row, slot) ?? return .None
     }
-    if kept.is_empty() { return API_SECRET_NONE }
-    if kept.len() == 1u64 { return kept[0] }
-    kept.sort()
-    let key = ApiSecretKey { row: std.u32.MAX, args: kept.clone() }
-    if g.by_key.get_cloned(key) is .Some(id) { return id }
-    if g.rev.len() >= API_SECRET_MAX_NODES { return API_SECRET_YES }
-    let id = g.rev.len().to_u32()
-    g.rev.push([])
-    g.by_key.insert(move key, id)
-    for k in kept { api_secret_add_edge(mut g, id, k) }
-    id
+    if r.to_u64() < env.sig_count() { .Some(r) } else { .None }
 }
 
-priv fn api_secret_intern_nominal(
-    mut g: ApiSecretGraph,
-    row: u32,
-    move args: Vec<u32>,
-    inst_depth: u32,
-) -> u32 {
-    let key = ApiSecretKey { row, args: args.clone() }
-    if g.by_key.get_cloned(key) is .Some(id) { return id }
-    let next_depth = if args.is_empty() { inst_depth } else { inst_depth + 1u32 }
-    if (!args.is_empty() && next_depth > API_WALK_MAX_DEPTH) || g.rev.len() >= API_SECRET_MAX_NODES {
-        return API_SECRET_YES
-    }
-    let id = g.rev.len().to_u32()
-    g.rev.push([])
-    g.by_key.insert(move key, id)
-    g.queue.push(ApiSecretWork { node: id, row, args, inst_depth: next_depth })
-    id
-}
-
-priv fn api_secret_intern_ty(
-    env: blood.Sigs,
-    home_row: u32,
-    types: blood.Types,
-    ty: blood.TyId,
-    arg_nodes: [u32],
-    inst_depth: u32,
-    ty_depth: u32,
-    mut memo: Map<u64, u32>,
-    mut g: ApiSecretGraph,
-) -> u32 {
-    if ty_depth > API_WALK_MAX_DEPTH { return API_SECRET_YES }
-    let i = blood.Ordinal.index(ty)
-    if i >= types.nodes.len() { return API_SECRET_NONE }
-    if memo.get_cloned(i) is .Some(cached) { return cached }
-    let res: u32 = match types.nodes[i] {
-        .Unit | .Never | .Bool | .Int | .Float | .Str | .Fn | .Closure | .Infer | .Variant => API_SECRET_NONE
-        .Param { index } => if index.to_u64() < arg_nodes.len() { arg_nodes[index.to_u64()] } else { API_SECRET_NONE }
-        .Slice { elem } | .Buf { elem } | .View { elem } | .Mut { elem } | .Array { elem, .. } =>
-            api_secret_intern_ty(env, home_row, types, elem, arg_nodes, inst_depth, ty_depth + 1u32, mut memo, mut g)
-        .Simd { lane, .. } =>
-            api_secret_intern_ty(env, home_row, types, lane, arg_nodes, inst_depth, ty_depth + 1u32, mut memo, mut g)
-        .Tuple { items } => {
-            let kids: Vec<u32> = Vec.with_capacity(items.len())
-            for it in items {
-                kids.push(api_secret_intern_ty(env, home_row, types, it, arg_nodes, inst_depth, ty_depth + 1u32, mut memo, mut g))
+priv fn api_secret_push_roots(sig: blood.Sig, mut stack: Vec<blood.TyId>) {
+    match sig.node {
+        .Struct { fields, .. } => { for f in fields { stack.push(f.ty) } }
+        .Enum { variants, .. } => {
+            for v in variants {
+                for f in v.fields { stack.push(f.ty) }
             }
-            api_secret_any(mut g, kids.view_of())
         }
-        .Named { slot, args } => {
-            let resolved: Option<u32> = if slot.is_self() {
-                if home_row == std.u32.MAX { .None } else { .Some(home_row) }
-            } else {
-                blood.row_from(env, home_row, slot)
-            }
-            match resolved {
-                .Some(r) if r.to_u64() < env.sig_count() => {
-                    let sig = env.sig_view(r.to_u64())
-                    let origin_opt: Option<blood.NominalOrigin> = match sig.node {
-                        .Struct { origin, .. } | .Enum { origin, .. } | .Refined { origin, .. } => .Some(origin)
-                        _ => .None
-                    }
-                    if origin_opt is .Some(origin) && api_is_secret_origin(origin) {
-                        API_SECRET_YES
-                    } else {
-                        let kids: Vec<u32> = Vec.with_capacity(args.len())
-                        for a in args {
-                            kids.push(api_secret_intern_ty(env, home_row, types, a, arg_nodes, inst_depth, ty_depth + 1u32, mut memo, mut g))
-                        }
-                        if origin_opt is .Some(origin) && api_is_transparent_origin(origin) {
-                            api_secret_any(mut g, kids.view_of())
-                        } else {
-                            api_secret_intern_nominal(mut g, r, move kids, inst_depth)
-                        }
-                    }
+        .Refined { base, .. } => stack.push(base)
+        _ => {}
+    }
+}
+
+priv fn api_secret_record_deps(env: blood.Sigs, r: u32, mut rev: Vec<Vec<u32>>) {
+    let sig = env.sig_view(r.to_u64())
+    let stack: Vec<blood.TyId> = []
+    api_secret_push_roots(sig, mut stack)
+    if stack.is_empty() { return }
+    let seen = Vec.filled<bool>(sig.types.nodes.len(), false)
+    let seen_q = Set.new<u32>()
+    while (try stack.pop()) is .Ok(ty) {
+        let i = blood.Ordinal.index(ty)
+        if i >= seen.len() || seen[i] { continue }
+        seen[i] = true
+        match sig.types.nodes[i] {
+            .Slice { elem } | .Buf { elem } | .View { elem } | .Mut { elem } | .Array { elem, .. } =>
+                stack.push(elem)
+            .Simd { lane, .. } => stack.push(lane)
+            .Tuple { items } => { for it in items { stack.push(it) } }
+            .Named { slot, args } => {
+                if api_secret_resolve_row(env, r, slot) is .Some(q) && seen_q.insert(q) {
+                    rev[q.to_u64()].push(r)
                 }
-                _ => API_SECRET_NONE
+                for a in args { stack.push(a) }
             }
+            _ => {}
         }
     }
-    memo.insert(i, res)
-    res
 }
 
-/// Compute `contains_secret` once for every probe type in `O(V + E)` over the instantiated type
-/// graph (including `priv` fields and variants before redaction), propagating backwards from
-/// `std.Redacted` / `std.crypto.Secret` so cycles and shared diamonds are exact and linear.
+priv fn api_secret_scan_row(env: blood.Sigs, r: u32, mut sum: ApiSecretSummary) -> bool {
+    let ru = r.to_u64()
+    if sum.direct[ru] { return false }
+    let sig = env.sig_view(ru)
+    let stack: Vec<blood.TyId> = []
+    api_secret_push_roots(sig, mut stack)
+    if stack.is_empty() { return false }
+    let seen = Vec.filled<bool>(sig.types.nodes.len(), false)
+    let off = sum.param_off[ru]
+    let k = sum.param_off[ru + 1u64] - off
+    let changed = false
+    while (try stack.pop()) is .Ok(ty) {
+        let i = blood.Ordinal.index(ty)
+        if i >= seen.len() || seen[i] { continue }
+        seen[i] = true
+        match sig.types.nodes[i] {
+            .Param { index } => {
+                let j = index.to_u64()
+                if j < k && !sum.uses[off + j] {
+                    sum.uses[off + j] = true
+                    changed = true
+                }
+            }
+            .Slice { elem } | .Buf { elem } | .View { elem } | .Mut { elem } | .Array { elem, .. } =>
+                stack.push(elem)
+            .Simd { lane, .. } => stack.push(lane)
+            .Tuple { items } => { for it in items { stack.push(it) } }
+            .Named { slot, args } => {
+                let .Some(q) = api_secret_resolve_row(env, r, slot) else { continue }
+                let qu = q.to_u64()
+                if sum.direct[qu] {
+                    sum.direct[ru] = true
+                    return true
+                }
+                for j in 0..args.len() {
+                    if sum.uses_arg(qu, j) { stack.push(args[j]) }
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// Compute exact `contains_secret` for every probe type via a least-fixed-point nominal
+/// parameter-dependency summary over `env` (including `priv` fields and variants before redaction),
+/// followed by one iterative reverse BFS over `probe_types`. Handles cycles, shared diamonds,
+/// branching generic instantiations, and polymorphic recursion with no node or depth cutoff.
 priv fn api_compute_contains_secret(
     env: blood.Sigs,
     probe_types: blood.Types,
     probes: [blood.TyId],
 ) -> Vec<bool> {
-    let g = ApiSecretGraph {
-        by_key: Map.new<ApiSecretKey, u32>(),
-        rev: [[], []],
-        queue: [],
+    let n = env.sig_count()
+    let direct = Vec.filled<bool>(n, false)
+    let transparent = Vec.filled<bool>(n, false)
+    let param_off: Vec<u64> = Vec.with_capacity(n + 1u64)
+    let total_params = 0u64
+    let rev: Vec<Vec<u32>> = [Vec.new<u32>() for _ in 0..n]
+    let in_queue = Vec.filled<bool>(n, false)
+    let queue: Vec<u32> = []
+    for r in 0..n {
+        param_off.push(total_params)
+        let sig = env.sig_view(r)
+        total_params += sig.generics.len()
+        let origin_opt: Option<blood.NominalOrigin> = match sig.node {
+            .Struct { origin, .. } | .Enum { origin, .. } | .Refined { origin, .. } => .Some(origin)
+            _ => .None
+        }
+        let .Some(origin) = origin_opt else { continue }
+        if api_is_secret_origin(origin) {
+            direct[r] = true
+        } else if api_is_transparent_origin(origin) {
+            transparent[r] = true
+        } else {
+            let ru = r.to_u32()
+            api_secret_record_deps(env, ru, mut rev)
+            in_queue[r] = true
+            queue.push(ru)
+        }
     }
-    let probe_memo = Map.new<u64, u32>()
-    let roots: Vec<u32> = Vec.with_capacity(probes.len())
-    for pt in probes {
-        roots.push(api_secret_intern_ty(env, std.u32.MAX, probe_types, pt, [], 0u32, 0u32, mut probe_memo, mut g))
+    param_off.push(total_params)
+    let sum = ApiSecretSummary {
+        direct,
+        transparent,
+        param_off,
+        uses: Vec.filled<bool>(total_params, false),
     }
     let qi = 0u64
-    while qi < g.queue.len() {
-        let work = g.queue[qi].clone()
+    while qi < queue.len() {
+        let r = queue[qi]
         qi += 1u64
-        let sig = env.sig_view(work.row.to_u64())
-        let local_memo = Map.new<u64, u32>()
-        match sig.node {
-            .Struct { fields, .. } => {
-                for f in fields {
-                    let cid = api_secret_intern_ty(env, work.row, sig.types, f.ty, work.args.view_of(), work.inst_depth, 0u32, mut local_memo, mut g)
-                    api_secret_add_edge(mut g, work.node, cid)
+        in_queue[r.to_u64()] = false
+        if api_secret_scan_row(env, r, mut sum) {
+            for parent in rev[r.to_u64()] {
+                if !in_queue[parent.to_u64()] {
+                    in_queue[parent.to_u64()] = true
+                    queue.push(parent)
                 }
             }
-            .Enum { variants, .. } => {
-                for v in variants {
-                    for f in v.fields {
-                        let cid = api_secret_intern_ty(env, work.row, sig.types, f.ty, work.args.view_of(), work.inst_depth, 0u32, mut local_memo, mut g)
-                        api_secret_add_edge(mut g, work.node, cid)
+        }
+    }
+
+    let m = probe_types.nodes.len()
+    let rev_ty: Vec<Vec<u32>> = [Vec.new<u32>() for _ in 0..m]
+    let secret_ty = Vec.filled<bool>(m, false)
+    let bfs: Vec<u32> = []
+    for i in 0..m {
+        let iu = i.to_u32()
+        match probe_types.nodes[i] {
+            .Slice { elem } | .Buf { elem } | .View { elem } | .Mut { elem } | .Array { elem, .. } => {
+                let ci = blood.Ordinal.index(elem)
+                if ci < m { rev_ty[ci].push(iu) }
+            }
+            .Simd { lane, .. } => {
+                let ci = blood.Ordinal.index(lane)
+                if ci < m { rev_ty[ci].push(iu) }
+            }
+            .Tuple { items } => {
+                for it in items {
+                    let ci = blood.Ordinal.index(it)
+                    if ci < m { rev_ty[ci].push(iu) }
+                }
+            }
+            .Named { slot, args } => {
+                let .Some(q) = api_secret_resolve_row(env, std.u32.MAX, slot) else { continue }
+                let qu = q.to_u64()
+                if sum.direct[qu] {
+                    secret_ty[i] = true
+                    bfs.push(iu)
+                } else {
+                    for j in 0..args.len() {
+                        if sum.uses_arg(qu, j) {
+                            let ci = blood.Ordinal.index(args[j])
+                            if ci < m { rev_ty[ci].push(iu) }
+                        }
                     }
                 }
-            }
-            .Refined { base, .. } => {
-                let cid = api_secret_intern_ty(env, work.row, sig.types, base, work.args.view_of(), work.inst_depth, 0u32, mut local_memo, mut g)
-                api_secret_add_edge(mut g, work.node, cid)
             }
             _ => {}
         }
     }
-    let secret = Vec.filled<bool>(g.rev.len(), false)
-    secret[API_SECRET_YES.to_u64()] = true
-    let bfs: Vec<u32> = [API_SECRET_YES]
     let bi = 0u64
     while bi < bfs.len() {
         let u = bfs[bi]
         bi += 1u64
-        for parent in g.rev[u.to_u64()] {
-            if !secret[parent.to_u64()] {
-                secret[parent.to_u64()] = true
+        for parent in rev_ty[u.to_u64()] {
+            if !secret_ty[parent.to_u64()] {
+                secret_ty[parent.to_u64()] = true
                 bfs.push(parent)
             }
         }
     }
-    [secret[r.to_u64()] for r in roots]
+    let out: Vec<bool> = Vec.with_capacity(probes.len())
+    for pt in probes {
+        let i = blood.Ordinal.index(pt)
+        out.push(i < m && secret_ty[i])
+    }
+    out
 }
 
 priv struct ApiContractPool {
@@ -1408,18 +1560,16 @@ priv fn api_load_contract_closure(
         if !pool.rows.contains(id) && seen.insert(id) { pending.push(id) }
     }
     let attempted = Set.new<blood_core.DefId>()
-    let rounds = 0u32
-    while !pending.is_empty() && rounds < 32u32 {
-        rounds += 1u32
+    while !pending.is_empty() {
         let missing: Vec<blood_core.DefId> = []
         api_drain_contract_session(mut cs, mut pending, mut seen, mut pool, mut missing)?
         let to_inspect: Vec<blood_core.DefId> = []
         let products: Vec<blood_core.Product> = []
         for id in missing {
-            if !pool.rows.contains(id) && attempted.insert(id) {
-                to_inspect.push(id)
-                products.push(blood.query.member_product(id, .Contract))
-            }
+            if pool.rows.contains(id) { continue }
+            if !attempted.insert(id) { fail blood.query.QueryFault.MissingFacet }
+            to_inspect.push(id)
+            products.push(blood.query.member_product(id, .Contract))
         }
         if products.is_empty() { break }
         let sub_req = blood.query.QueryRequest {
@@ -1431,7 +1581,13 @@ priv fn api_load_contract_closure(
         defer sub_cs.close()
         let next_missing: Vec<blood_core.DefId> = []
         api_drain_contract_session(mut sub_cs, mut to_inspect, mut seen, mut pool, mut next_missing)?
-        pending = [id for id in next_missing if !pool.rows.contains(id) && !attempted.contains(id)]
+        let next_pending: Vec<blood_core.DefId> = []
+        for id in next_missing {
+            if pool.rows.contains(id) { continue }
+            if attempted.contains(id) { fail blood.query.QueryFault.MissingFacet }
+            next_pending.push(id)
+        }
+        pending = move next_pending
     }
 }
 
@@ -1475,11 +1631,11 @@ priv fn api_probe_impl_bucket(
     }
 }
 
-priv fn api_build_trait_query(
+priv fn api_build_trait_env(
     ex: ApiExtractor,
     rows: Map<blood_core.DefId, blood.query.FrontSigRow>,
     impl_ids: [blood_core.DefId],
-) -> Option<blood.check.SigTraitQuery> {
+) -> (blood.Sigs, [Option<u16>; 5]) fails { blood.query.QueryFault, HostRefusal } {
     // Keep `0..ex.slot_rows.len()` aligned with `ex.probe_types` slot indices.
     let slins: Vec<Option<blood.ingest.Lineage>> = Vec.with_capacity(ex.slot_rows.len() + impl_ids.len())
     let first_id: Option<blood_core.DefId> = .None
@@ -1489,53 +1645,41 @@ priv fn api_build_trait_query(
         slins.push(.Some(blood.query.as_lineage(id)))
     }
     for cid in impl_ids {
-        if !rows.contains(cid) || !blood.slot_index_fits(slins.len()) { continue }
+        if !rows.contains(cid) { fail blood.query.QueryFault.MissingFacet }
+        if !blood.slot_index_fits(slins.len()) {
+            fail HostRefusal { text: "blood api: trait query exceeded the maximum slot count" }
+        }
         if first_id is .None { first_id = .Some(cid) }
         slins.push(.Some(blood.query.as_lineage(cid)))
     }
-    let .Some(anchor) = first_id else { return .None }
+    let .Some(anchor) = first_id else { fail blood.query.QueryFault.MissingFacet }
     let own_lin = blood.query.as_lineage(anchor)
     let own_hash = blood.slot_lineage_handle(anchor.hi, anchor.lo)
     let builder = blood.query.RowsEnvBuilder.new(own_lin, slins.view_of())
     while builder.next_needed() is .Some(id) {
         let .Some(row) = rows.get_view(id) else {
-            builder.supply_missing(id)
-            continue
+            fail blood.query.QueryFault.MissingFacet
         }
         if id == anchor { own_hash = row.def_hash }
         builder.supply_row(id, row.def_hash, row.sig.clone(), row.edges.view_of())
     }
     let trait_env = builder.finish(own_lin, own_hash, slins.view_of(), [])
-    // Expose loaded std trait and marker trait rows as slots for `std_trait_slot` and open-generic
-    // parameter bounds (matching `Type.Properties`'s preservation contract for open generics).
-    let param_bounds: Vec<blood.SigBound> = []
-    let seen_origins = Set.new<blood.NominalOrigin>()
+    // Expose loaded `API_STD_TRAITS` rows as slots for `std_trait_slot` and per-trait isolated
+    // open-generic parameter bounds.
+    let trait_slots: [Option<u16>; 5] = [.None; 5]
     for r in 0..trait_env.sig_count() {
         let .Trait { origin, .. } = trait_env.sig_view(r).node else { continue }
-        let is_std = for tr in API_STD_TRAITS {
-            if tr.origin == origin { break true }
-        } else { false }
-        if !is_std && blood.marker_trait_origin(origin) is .None { continue }
-        if !seen_origins.insert(origin) { continue }
-        let next_slot = trait_env.slot.len()
-        if !blood.slot_index_fits(next_slot) { continue }
-        trait_env.slot.push(r.to_u32())
-        param_bounds.push(blood.SigBound {
-            target: blood.SlotPath { slots: [next_slot.to_u16()] },
-            args: [],
-        })
+        for ti in 0..API_STD_TRAITS.len() {
+            if API_STD_TRAITS[ti].origin != origin || trait_slots[ti] is .Some { continue }
+            let next_slot = trait_env.slot.len()
+            if !blood.slot_index_fits(next_slot) {
+                fail HostRefusal { text: "blood api: trait query exceeded the maximum slot count" }
+            }
+            trait_env.slot.push(r.to_u32())
+            trait_slots[ti] = .Some(next_slot.to_u16())
+        }
     }
-    let generics: Vec<blood.SigGeneric> = [
-        blood.SigGeneric { bounds: param_bounds.clone() } for _ in 0..ex.max_params
-    ]
-    let own = blood.Sig {
-        hash: blood.zero_hash(),
-        generics,
-        types: ex.probe_types.clone(),
-        node: .Bundle,
-        values: [],
-    }
-    .Some(blood.check.SigTraitQuery.new(move trait_env, move own))
+    (trait_env, trait_slots)
 }
 
 priv fn api_populate_trait_flags(
@@ -1544,26 +1688,23 @@ priv fn api_populate_trait_flags(
     pin: blood.query.PinnedCheckout,
     request: blood.query.QueryRequest,
     mut pool: ApiContractPool,
-) needs { std.sys.Fs, std.sys.Process } fails { blood.query.QueryFault } {
-    let unique_heads: Vec<blood.query.ImplHead> = []
-    let seen_heads = Set.new<blood.query.ImplHead>()
+) needs { std.sys.Fs, std.sys.Process } fails { blood.query.QueryFault, HostRefusal } {
+    let heads = Set.new<blood.query.ImplHead>()
     let saw_array = false
     for h in ex.type_head {
-        if h is .Some(head) && seen_heads.insert(head) {
-            if head is .Array { saw_array = true }
-            unique_heads.push(head)
-        }
+        if h is .Some(head) && heads.insert(head) && head is .Array { saw_array = true }
     }
-    if unique_heads.is_empty() { return }
+    if heads.is_empty() { return }
     // `[T; N]` satisfies `std.Eq` through `impl<T: std.Eq> std.Eq for [T]`.
-    if saw_array && seen_heads.insert(.Slice) { unique_heads.push(.Slice) }
+    if saw_array { let _ = heads.insert(.Slice) }
 
     let probed = Set.new<(blood.NominalOrigin, blood.query.ImplHead)>()
+    let full_traits = Map.new<blood.NominalOrigin, u64>()
     let seen_impls = Set.new<blood_core.DefId>()
     let impl_ids: Vec<blood_core.DefId> = []
     let newly_found: Vec<blood_core.DefId> = []
     for tr in API_STD_TRAITS {
-        for head in unique_heads {
+        for head in heads.items_view() {
             api_probe_impl_bucket(mut cs, tr.origin, head, mut probed, mut seen_impls, mut impl_ids, mut newly_found)?
         }
         api_probe_impl_bucket(mut cs, tr.origin, .Wildcard, mut probed, mut seen_impls, mut impl_ids, mut newly_found)?
@@ -1573,42 +1714,47 @@ priv fn api_populate_trait_flags(
     pool.follow_defaults = false
     let n = ex.types.len()
     let flags = Vec.filled<u8>(n, 0u8)
-    let round = 0u32
-    while round < 16u32 {
-        round += 1u32
+    // Terminates because `seen_impls` and `probed` deduplicate over the finite pinned checkout.
+    loop {
         if !newly_found.is_empty() {
             api_load_contract_closure(mut cs, pin, request, newly_found.view_of(), mut pool)?
             newly_found.clear()
         }
-        let .Some(q) = api_build_trait_query(ex, pool.rows, impl_ids.view_of()) else { return }
-        for i in 0..n {
-            if ex.types[i].shape is .Param | .Opaque || ex.type_head[i] is .None { continue }
-            let pt = ex.probe_of_type[i]
-            let f = 0u8
-            for tr in API_STD_TRAITS {
-                if q.satisfies(tr.origin, pt) { f |= tr.bit }
+        let (sigs, trait_slots) = api_build_trait_env(ex, pool.rows, impl_ids.view_of())?
+        for i in 0..n { flags[i] = 0u8 }
+        let demands: Vec<blood.check.ImplDemand> = []
+        // Probe each trait with its own isolated `T: tr` assumption (reusing `sigs` with no clone)
+        // so an unrelated bound such as `impl<T: Default> Eq for Wrap<T>` never leaks into `eq`.
+        for ti in 0..API_STD_TRAITS.len() {
+            let .Some(tr_slot) = trait_slots[ti] else { continue }
+            let tr = API_STD_TRAITS[ti]
+            let bound = blood.SigBound { target: blood.SlotPath { slots: [tr_slot] }, args: [] }
+            let generics: Vec<blood.SigGeneric> = [
+                blood.SigGeneric { bounds: [bound.clone()] } for _ in 0..ex.max_params
+            ]
+            let own = blood.Sig {
+                hash: blood.zero_hash(),
+                generics,
+                types: ex.probe_types.clone(),
+                node: .Bundle,
+                values: [],
             }
-            flags[i] = f
+            let q = blood.check.SigTraitQuery.new(move sigs, move own)
+            for i in 0..n {
+                if ex.types[i].shape is .Param | .Opaque || ex.type_head[i] is .None { continue }
+                if q.satisfies(tr.origin, ex.probe_of_type[i]) { flags[i] |= tr.bit }
+            }
+            let more = q.take_demands()
+            demands.append_move(move more)
+            sigs = q.into_sigs()
         }
-        let demands = q.take_demands()
-        if demands.is_empty() { break }
-        let sigs = q.into_sigs()
-        for d in demands {
-            let tr_idx = d.trait_row.to_u64()
-            if tr_idx >= sigs.sig_count() { continue }
-            let .Trait { origin, .. } = sigs.sig_view(tr_idx).node else { continue }
-            if blood.marker_trait_origin(origin) is .Some(_) { continue }
-            match blood.query.demand_impl_head(sigs, d.head) {
-                .Some(h) => {
-                    api_probe_impl_bucket(mut cs, origin, h, mut probed, mut seen_impls, mut impl_ids, mut newly_found)?
-                }
-                .None => {
-                    for h in unique_heads {
-                        api_probe_impl_bucket(mut cs, origin, h, mut probed, mut seen_impls, mut impl_ids, mut newly_found)?
-                    }
-                }
+        if demands.is_empty() && full_traits.is_empty() { break }
+        let cands = cs.impl_demand_candidates(sigs, demands.view_of(), mut heads, mut probed, mut full_traits)?
+        for cid in cands {
+            if seen_impls.insert(cid) {
+                impl_ids.push(cid)
+                newly_found.push(cid)
             }
-            api_probe_impl_bucket(mut cs, origin, .Wildcard, mut probed, mut seen_impls, mut impl_ids, mut newly_found)?
         }
         if newly_found.is_empty() { break }
     }
@@ -1719,7 +1865,7 @@ priv fn api_extract(
     root_dir: str,
     selected: [blood_core.DefId],
     targets: [ApiLayoutTarget],
-) -> abi.Api needs { std.sys.Fs, std.sys.Process } fails { blood.query.QueryFault } {
+) -> abi.Api needs { std.sys.Fs, std.sys.Process } fails { blood.query.QueryFault, HostRefusal } {
     let path_by_id = Map.new<blood_core.DefId, str>()
     let qname_by_id = Map.new<blood_core.DefId, str>()
     for d in decls {
@@ -1785,6 +1931,9 @@ priv fn api_extract(
         decl_ids: [],
         types: [],
         type_of_key: Map.new<str, abi.TypeId>(),
+        subst_id_of: Map.new<Vec<abi.TypeId>, u32>(),
+        ty_memo: Map.new<ApiTyMemoKey, abi.TypeId>(),
+        trunc_count: 0u64,
         probe_types: blood.Types { nodes: [] },
         probe_of_type: [],
         type_is_open: [],
@@ -1819,11 +1968,8 @@ priv fn api_extract(
         if sig.node is .Test { continue }
 
         // Accumulate `caps_closure` from selected roots only.
-        let access_prod = blood.query.member_product(id, .Access)
-        if cs.output(access_prod, .ControlFlowLoan)? is .Some(raw) {
-            if (try blood.query.decode_answer<blood.query.BodyFactsSig>(raw.view_of())).ok() is .Some(bfs) {
-                if bfs.sig is .Some(fs) { ex.caps_mask |= fs.host_reach }
-            }
+        if cs.access_loan(id)? is .Some(bfs) {
+            if bfs.sig is .Some(fs) { ex.caps_mask |= fs.host_reach }
         }
         match sig.node {
             .Fn { needs, .. } => {
@@ -1849,7 +1995,6 @@ priv fn api_extract(
     }
 
     api_collect_mut_methods(mut ex, mut cs, selected)
-    // cache-key: order-independent: computes type properties only; secret-graph key sort is not hashed
     api_populate_properties(mut ex)
     api_populate_trait_flags(mut ex, mut cs, pin, request, mut pool)?
     api_link_owners(mut ex)
