@@ -892,8 +892,7 @@ test "wal_write fsync parity: no WAL enable probe, OFF skips WAL syncs, EXTRA-on
         assert lp_count(ev.view_of(), "sync /db-wal") == 0
         assert lp_count(ev.view_of(), "sync /db-journal") == 2
         assert lp_count(ev.view_of(), "sync /db") == 1
-        let want_dir: u64 = if std.os.target_os() == 2 { 0 } else { 1 }
-        assert lp_count(ev.view_of(), "sync /") == want_dir
+        assert lp_count(ev.view_of(), "sync /") == 1
         Pager.close(move p)
 
         // 2. Under OFF, fresh commit, FULL checkpoint, and TRUNCATE checkpoint emit zero syncs
@@ -915,10 +914,12 @@ test "wal_write fsync parity: no WAL enable probe, OFF skips WAL syncs, EXTRA-on
         assert !prepare_generation(mut q, after_off, .Full, guard_deadline(q))?
         let up_start = trace_lines()?.len()
         let _ = checkpoint(mut q, .Truncate, .Full)?
-        let up_ev = lp_events(up_start, ["/db", "/db-wal"])?
-        assert lp_first(up_ev.view_of(), "sync /db-wal") < lp_first(up_ev.view_of(), "write /db ")
-        assert lp_count(up_ev.view_of(), "sync /db") == 1
-        assert ww_log(q)?.stable is .Empty
+        let up_ev = lp_events(up_start, ["/db", "/db-wal", "/"])?
+        let first_main = lp_first(up_ev.view_of(), "write /db ")
+        assert lp_count(up_ev.view_of(), "sync /") == 1 && lp_first(up_ev.view_of(), "sync /") < first_main
+        assert lp_first(up_ev.view_of(), "sync /db-wal") < first_main
+        assert lp_last(up_ev.view_of(), "sync /db") > lp_last(up_ev.view_of(), "write /db ")
+        assert ww_log(q)?.stable is .Empty && q.files.off_sync == 0
         // OFF TRUNCATE on a non-empty WAL also emits zero syncs and leaves stable Unknown.
         let tr_start = trace_lines()?.len()
         lp_commit(mut q, 3, 300, b"off2", Settings { sync: .Off })?
@@ -928,9 +929,17 @@ test "wal_write fsync parity: no WAL enable probe, OFF skips WAL syncs, EXTRA-on
         assert lp_count(tr_ev.view_of(), "sync /db") == 0
         assert lp_count(tr_ev.view_of(), "sync /") == 0
         assert ww_log(q)?.stable is .Unknown
+        // A durable empty TRUNCATE after an OFF TRUNCATE drains main before the 0-byte -wal.
+        let em_start = trace_lines()?.len()
+        let _ = checkpoint(mut q, .Truncate, .Full)?
+        let em_ev = lp_events(em_start, ["/db", "/db-wal"])?
+        let em_main = lp_first(em_ev.view_of(), "sync /db")
+        let em_wal = lp_first(em_ev.view_of(), "sync /db-wal")
+        assert em_main < em_wal && em_wal < em_ev.len()
+        assert ww_log(q)?.stable is .Empty && q.files.off_sync == 0
     }
     // 3. Clean close: OFF emits 0 syncs; NORMAL and FULL omit post-unlink sync /; EXTRA emits it.
-    for (mode, want_wal, want_main, want_dir_posix) in [
+    for (mode, want_wal, want_main, want_dir) in [
         ("OFF", 0u64, 0u64, 0u64),
         ("NORMAL", 1u64, 1u64, 0u64),
         ("FULL", 1u64, 1u64, 0u64),
@@ -947,9 +956,104 @@ test "wal_write fsync parity: no WAL enable probe, OFF skips WAL syncs, EXTRA-on
             let ev = lp_events(cs, ["/c.db", "/c.db-wal", "/"])?
             assert lp_count(ev.view_of(), "sync /c.db-wal") == want_wal
             assert lp_count(ev.view_of(), "sync /c.db") == want_main
-            let want_dir: u64 = if std.os.target_os() == 2 { 0 } else { want_dir_posix }
             assert lp_count(ev.view_of(), "sync /") == want_dir
             assert !lp_exists("/c.db-wal")? && !lp_exists("/c.db-shm")?
         }
+    }
+}
+
+test "wal_write raising synchronous from OFF repays parent dir and main barriers before crash" {
+    // 1. OFF creates -wal, then FULL+fullfsync commits on the same connection (shared & exclusive):
+    //    the deferred parent-directory sync is repaid so dropping unsynced updates keeps both rows.
+    for excl in [false, true] {
+        if !excl && !shared_wal_supported() { continue }
+        provide { TraceDisk, std.sys.SimFs } {
+            {
+                let init = Database.open_writer("/d.db", "/")?
+                defer Database.close(move init)
+                let _ = init.exec("PRAGMA synchronous=EXTRA; PRAGMA journal_mode=WAL; CREATE TABLE t(x INT)")?
+            }
+            assert !lp_exists("/d.db-wal")?
+            {
+                let w = Database.open_writer("/d.db", "/")?
+                defer close_database_with(move w, .Keep)
+                if excl { let _ = w.exec("PRAGMA locking_mode=EXCLUSIVE")? }
+                let _ = w.exec("PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=OFF")?
+                let s0 = trace_lines()?.len()
+                let _ = w.exec("INSERT INTO t VALUES(1)")?
+                let ev0 = lp_events(s0, ["/d.db", "/d.db-wal", "/"])?
+                assert lp_count(ev0.view_of(), "sync /") == 0 && lp_count(ev0.view_of(), "sync /d.db-wal") == 0
+                assert (w.session.pager.files.off_sync & OFF_SYNC_DIR) != 0
+                let expected = 3i64
+                if !excl {
+                    // Force a shared snapshot refresh (wal.blood sets handoff = .Adopted) before raising sync.
+                    let w2 = Database.open_writer("/d.db", "/")?
+                    defer close_database_with(move w2, .Keep)
+                    let _ = w2.exec("PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=OFF; INSERT INTO t VALUES(4)")?
+                    expected = 7
+                }
+                let s1 = trace_lines()?.len()
+                let _ = w.exec("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; INSERT INTO t VALUES(2)")?
+                let ev1 = lp_events(s1, ["/d.db", "/d.db-wal", "/"])?
+                assert lp_count(ev1.view_of(), "sync /") == 1
+                assert w.session.pager.files.off_sync == 0
+                assert dr_int(mut w, "SELECT sum(x) FROM t")? == expected
+            }
+            dr_crash_drop_all()
+            let r = Database.open_writer("/d.db", "/")?
+            defer Database.close(move r)
+            let want = if excl { 3i64 } else { 7i64 }
+            assert dr_int(mut r, "SELECT sum(x) FROM t")? == want
+        }
+    }
+    // 2. Two tables on separate leaves: FULL update A, OFF TRUNCATE/RESTART (volatile main),
+    //    then FULL update B and crash; main must drain before the new WAL generation overwrites A.
+    for excl in [false, true] {
+        if !excl && !shared_wal_supported() { continue }
+        for reset in ["TRUNCATE", "RESTART"] {
+            provide { TraceDisk, std.sys.SimFs } {
+                {
+                    let init = Database.open_writer("/m.db", "/")?
+                    defer Database.close(move init)
+                    let _ = init.exec("PRAGMA synchronous=EXTRA; PRAGMA journal_mode=WAL; CREATE TABLE a(x INT); CREATE TABLE b(x INT); INSERT INTO a VALUES(10); INSERT INTO b VALUES(20)")?
+                }
+                {
+                    let w = Database.open_writer("/m.db", "/")?
+                    defer close_database_with(move w, .Keep)
+                    if excl { let _ = w.exec("PRAGMA locking_mode=EXCLUSIVE")? }
+                    let _ = w.exec("PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; UPDATE a SET x=11")?
+                    let s0 = trace_lines()?.len()
+                    let _ = w.exec("PRAGMA synchronous=OFF; PRAGMA wal_checkpoint($reset)")?
+                    let ev0 = lp_events(s0, ["/m.db", "/m.db-wal", "/"])?
+                    assert lp_count(ev0.view_of(), "sync /m.db") == 0 && lp_count(ev0.view_of(), "sync /m.db-wal") == 0
+                    assert (w.session.pager.files.off_sync & OFF_SYNC_MAIN) != 0
+                    let s1 = trace_lines()?.len()
+                    let _ = w.exec("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; UPDATE b SET x=21")?
+                    let ev1 = lp_events(s1, ["/m.db", "/m.db-wal", "/"])?
+                    let main_sync = lp_first(ev1.view_of(), "sync /m.db")
+                    let wal_write = lp_first(ev1.view_of(), "write /m.db-wal ")
+                    assert main_sync < wal_write && wal_write < ev1.len()
+                    assert w.session.pager.files.off_sync == 0
+                }
+                dr_crash_drop_all()
+                let r = Database.open_writer("/m.db", "/")?
+                defer Database.close(move r)
+                assert dr_int(mut r, "SELECT x FROM a")? == 11
+                assert dr_int(mut r, "SELECT x FROM b")? == 21
+            }
+        }
+    }
+    // 3. OFF TRUNCATE followed by FULL close (without another commit) drains main before retiring.
+    provide { TraceDisk, std.sys.SimFs } {
+        {
+            let w = Database.open_writer("/k.db", "/")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA synchronous=EXTRA; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE a(x INT); INSERT INTO a VALUES(11)")?
+            let _ = w.exec("PRAGMA synchronous=OFF; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA synchronous=FULL")?
+        }
+        dr_crash_drop_all()
+        let r = Database.open_writer("/k.db", "/")?
+        defer Database.close(move r)
+        assert dr_int(mut r, "SELECT x FROM a")? == 11
     }
 }
