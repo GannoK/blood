@@ -25,9 +25,12 @@ BLOOD=/path/to/blood
 )
 ```
 
-Set `BLD_STRICT=1` to fail instead of skipping when optional oracle tools are missing. Explicit tool
-overrides (such as `BLD_BIN`, `BLD_CC`, `BLD_CXX`, `BLD_WASM_LD`, `BLD_WASM_AR`, `BLD_WASM_JS`,
-`BLD_WASM_READOBJ`, and `BLD_BLOOD_BIN`) fail when set to a path that cannot be resolved, even when
-`BLD_STRICT` is unset. Leave `BLOOD_STD_STORE` unset (or pointing at a sealed std store) when
-running `m6b_wasm_tests.blood` with `BLD_BLOOD_BIN`, so the nested `blood build` in its temporary
-directory can resolve `std`.
+Set `BLD_STRICT=1` to fail instead of skipping when optional oracle tools are missing. In the
+Wasm32 suite (`m6b_wasm_tests.blood`), once `BLD_BIN` is set, explicit tool overrides (`BLD_BIN`,
+`BLD_CC`, `BLD_CXX`, `BLD_WASM_LD`, `BLD_WASM_AR`, `BLD_WASM_JS`, `BLD_WASM_READOBJ`, and
+`BLD_BLOOD_BIN`) accept either an existing path containing `/` or a bare executable name in an
+absolute `PATH` entry (via `std.sys.which`), and fail when unresolved even when `BLD_STRICT` is
+unset. When both `BLD_BIN` and `BLD_STRICT` are unset, the Wasm32 suite skips before resolving the
+other overrides; the ELF and Mach-O loaders keep their own tool-resolution rules. Leave
+`BLOOD_STD_STORE` unset (or pointing at a sealed std store) when running `m6b_wasm_tests.blood`
+with `BLD_BLOOD_BIN`, so the nested `blood build` in its temporary directory can resolve `std`.
