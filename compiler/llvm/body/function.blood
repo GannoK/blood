@@ -602,7 +602,23 @@ priv fn emit_function_blocks(
                 run.state.debug = DebugInfo.Dwarfd { location: debug_location_col(mut e.md, scope, ln, col) }
             }
             if tre.active && b == tre.block_idx && j == tre.call_inst_j {
-                emit_tre_latch(mut e.out, mut run.state, tre, e.memo.abi.ptr)
+                let BirOp.Call { dst, callee, args } = run.ops[next] else { fail BodyGap { reason: "TRE plan expected Call" } }
+                let ovf_n = emit_tre_latch(mut e.out, mut run.state, tre, e.memo.abi.ptr)
+                // Cold overflow exit: evaluate the original tail call first so any inner trap or
+                // divergence still fires before this outer addition's overflow trap, without
+                // keeping a sticky overflow flag live across the loop.
+                push_ir_label_id(mut e.out, "tre_ovf_", ovf_n)
+                run.state.at = Option<InstPosition>.Some(InstPosition { block: id, index: j, origin })
+                run.state.call_slots = CallSlots { block: id, inst: j, next: 0 }
+                push_direct_call(mut e, mut run.state, run.ctx, m, dst, callee, args)?
+                run.state.moved.clear()
+                run.state.at = Option<InstPosition>.None
+                if dbg_on {
+                    let scope = dwarf_origin_scope(run.flow, tre.add_origin)
+                    let (ln, col) = profile_origin_loc(run.source, tre.add_origin)
+                    run.state.debug = DebugInfo.Dwarfd { location: debug_location_col(mut e.md, scope, ln, col) }
+                }
+                push_body_trap(mut e.out, mut run.state, tre.add_origin, BirTrapKind.IntegerOverflow)
                 next = bstart + run.ctx.f.blocks[b].insts.len()
                 break true
             }
@@ -1301,9 +1317,9 @@ priv fn tre_classify_params(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<B
 
 /// Plans unsigned checked-add accumulator tail-recursion elimination deterministically from `c`,
 /// `ops`, and `frame` so `prepare_function` and `emit_function_blocks` agree without altering the
-/// public emitter signatures. Unsigned addition overflow is strictly associative, and deferring
-/// the overflow check to `Return` via `%__tre_ovf` preserves exact trap ordering (a later
-/// iteration's bounds/overflow trap fires before the eliminated outer addition's trap).
+/// public emitter signatures. Unsigned addition is monotone, so once `%__tre_acc + other`
+/// overflows, branching to a cold `tre_ovf_` block that runs the original recursive call before
+/// trapping preserves exact trap ordering and divergence without a loop-carried overflow flag.
 priv fn plan_checked_add_tre(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<BirOp>, frame: ValueFrame, g: TreGates) -> TrePlan {
     if !(g.steps is StepCount.Off) || g.saves_heap || g.saves_copies
         || g.has_lifetimes || g.has_buf_pushes || g.has_divisions {
@@ -1443,8 +1459,6 @@ priv fn emit_tre_entry(mut out: str, mut fe: FnEmitter, tre: TrePlan, ptr_w: Ptr
     let al_s = ir_id("", tre.align)
     inst_ir2(mut out, fe, "  %__tre_acc = alloca ~0, align ~1", tre.llvm_ty, al_s)
     inst_ir2(mut out, fe, "  store ~0 0, ptr %__tre_acc, align ~1", tre.llvm_ty, al_s)
-    inst_push(mut out, fe, "  %__tre_ovf = alloca i1, align 1")
-    inst_push(mut out, fe, "  store i1 false, ptr %__tre_ovf, align 1")
     for u in tre.updates {
         if u.kind is TreParamKind.BorrowPtr { cell_ptr } {
             let pal_s = ir_id("", pal)
@@ -1456,9 +1470,10 @@ priv fn emit_tre_entry(mut out: str, mut fe: FnEmitter, tre: TrePlan, ptr_w: Ptr
     fe.looped = true
 }
 
-/// Emits the accumulator fold, two-phase parameter update, and back-edge branch to `%bb_0` at the
-/// eliminated recursive tail-add site.
-priv fn emit_tre_latch(mut out: str, mut fe: FnEmitter, tre: TrePlan, ptr_w: PtrWidth) {
+/// Emits the accumulator fold, cold overflow branch to `%tre_ovf_<n>`, two-phase parameter update,
+/// and back-edge branch to `%bb_0` at the eliminated recursive tail-add site. Returns `<n>` so
+/// the caller emits `tre_ovf_<n>:` with the original self-call and overflow trap.
+priv fn emit_tre_latch(mut out: str, mut fe: FnEmitter, tre: TrePlan, ptr_w: PtrWidth) -> u64 {
     let n = fresh_tmp(mut fe)
     let ty = tre.llvm_ty
     let al = tre.align
@@ -1469,10 +1484,9 @@ priv fn emit_tre_latch(mut out: str, mut fe: FnEmitter, tre: TrePlan, ptr_w: Ptr
     inst_ir3(mut out, fe, "  %tre_p_~0 = call { ~1, i1 } @llvm.uadd.with.overflow.~1(~1 %tre_a0_~0, ~1 ~2)", nid, ty, other)
     inst_ir2(mut out, fe, "  %tre_a1_~0 = extractvalue { ~1, i1 } %tre_p_~0, 0", nid, ty)
     inst_ir2(mut out, fe, "  %tre_b_~0 = extractvalue { ~1, i1 } %tre_p_~0, 1", nid, ty)
-    inst_ir1(mut out, fe, "  %tre_o0_~0 = load i1, ptr %__tre_ovf, align 1", nid)
-    inst_ir1(mut out, fe, "  %tre_o1_~0 = or i1 %tre_o0_~0, %tre_b_~0", nid)
+    inst_ir2(mut out, fe, "  br i1 %tre_b_~0, label %tre_ovf_~0, label %tre_cont_~0~1", nid, cold_branch_prof(ColdEdge.Then))
+    push_ir_label_id(mut out, "tre_cont_", n)
     inst_ir3(mut out, fe, "  store ~0 %tre_a1_~1, ptr %__tre_acc, align ~2", ty, nid, al_s)
-    inst_ir1(mut out, fe, "  store i1 %tre_o1_~0, ptr %__tre_ovf, align 1", nid)
     let pal = ptr_bytes(ptr_w)
     let vals: Vec<str> = Vec.with_capacity(tre.updates.len())
     for u in tre.updates {
@@ -1500,4 +1514,5 @@ priv fn emit_tre_latch(mut out: str, mut fe: FnEmitter, tre: TrePlan, ptr_w: Ptr
         }
     }
     inst_push(mut out, fe, "  br label %bb_0")
+    n
 }
