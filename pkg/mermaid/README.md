@@ -4,7 +4,7 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 
 ## Dependencies and capabilities
 
-- Depends on `pkg/color` and `pkg/xml`, both of which also use `caps: []`.
+- Depends on `pkg/color`, `pkg/graph`, and `pkg/xml`, all of which also use `caps: []`.
 - Does not depend on `pkg/ui`; a `pkg/ui` adapter is planned as a separate package. `pkg/ui` declares native OS FFI, so importing it requires `allow_ffi: true`, as `pkg/ui/web` does. Keeping `pkg/mermaid` at `caps: []` lets CLI tools, TUI renderers, and `pkg/verify` use it without linking AppKit, Metal, wgpu, or D3D12.
 
 ## Supported scope (flowcharts)
@@ -81,7 +81,7 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 
 - `gitGraph` header (case-insensitive) with optional direction (`LR` default, `TB`/`TD`, `BT`; `RL` fails with `Error.Syntax`) and optional trailing `:`, YAML front matter `title:`, `%%` comments, and `%%{...}%%` directives.
 - Newline- or `;`-separated statements (preserving `%%` and `;` inside double-quoted strings), starting on the implicit `main` branch: `commit` (`id:`, `msg:`, `tag:`, `type: NORMAL|REVERSE|HIGHLIGHT`), `branch <name> [order: <int>]` (quoted or unquoted; creates at current `HEAD` and switches to it), `checkout <name>` / `switch <name>`, `merge <name>` (with optional commit attributes), and `cherry-pick id: "<id>" [parent: "<id>"] [tag: "..."] [msg: "..."]` (requires a matching `parent:` when picking a two-parent merge commit).
-- Omitted commit IDs and cherry-pick commits receive deterministic unique IDs (`c0`, `c1`, ...) assigned after parsing so they never collide with earlier or later explicit IDs. Merging or cherry-picking onto an unborn branch or the same head records a single parent `[other]`; otherwise `[current_head, other]`.
+- Omitted commit IDs and cherry-pick commits receive deterministic unique IDs (`c0`, `c1`, ...) assigned after parsing so they never collide with earlier or later explicit IDs; accordingly, `cherry-pick` `id:` and `parent:` must refer to explicit commit IDs. Merging or cherry-picking onto an unborn branch or the same head records a single parent `[other]`; otherwise `[current_head, other]`.
 - Safe ignoring of `accTitle:`, `accDescr:`, and `accDescr { ... }`. Empty graphs, duplicate/blank names or IDs, unknown branches/commits, self-merges, and cycles or out-of-bounds `NodeId` parents in directly constructed `GitGraph` values fail with `Error.Syntax`.
 - Deterministic lane layout for `LR`, `TB`/`TD`, and `BT` ordered by `(order, declaration_index)` (defaulting unordered `main` to `0`), with shared palette lane colors, branch pills, dashed lane guides, straight same-lane edges (cut around intermediate dots), smooth quadratic cross-lane curves, distinct commit glyphs (circle, crossed circle, filled diamond), commit labels, and tag badges; works with `to_svg`, `to_svg_bare`, and `to_text`.
 - Enforces `Limits` (`max_input_bytes`, `max_nodes` for commits, `max_edges` for parent edges, `max_subgraphs` for branches), label byte/line caps, and `MAX_CANVAS_DIM`.
