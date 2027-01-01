@@ -106,10 +106,17 @@ priv enum ElfAuxTag {
 }
 
 /// Domain-separated SHA-256 stored in ELF `.AuxFile` `content_sha256` for
-/// confined thin-archive members and real-path-only confined thin archives,
-/// without bumping `linker.incr.STATE_VERSION`.
-priv fn elf_aux_in_sysroot_hash() -> [u8; 32] {
-    std.crypto.sha256(b"bld.incr.elf-aux-sysroot-in.v1")
+/// confined thin-archive members and real-path-only confined thin archives.
+/// Binds resolved `sr_real` so symlinked `--sysroot` repoints that alter
+/// `resolve_thin_member_lex` invalidate warm probes without bumping
+/// `linker.incr.STATE_VERSION`.
+priv fn elf_aux_in_sysroot_hash(sr_real: str) -> [u8; 32] {
+    let rb = std.bytes.of_str(sr_real)
+    let buf: Vec<u8> = Vec.with_capacity(30 + 8 + rb.len())
+    buf.push_bytes(b"bld.incr.elf-aux-sysroot-in.v1")
+    buf.push_u64_le(rb.len())
+    buf.push_bytes(rb.view_of())
+    std.crypto.sha256(buf.view_of())
 }
 
 /// Domain-separated SHA-256 stored in ELF `.AuxFile` `content_sha256` for
@@ -119,28 +126,28 @@ priv fn elf_aux_outside_sysroot_hash() -> [u8; 32] {
     std.crypto.sha256(b"bld.incr.elf-aux-sysroot-out.v1")
 }
 
-priv fn elf_aux_tag_hash(tag: ElfAuxTag) -> [u8; 32] {
+priv fn elf_aux_tag_hash(tag: ElfAuxTag, sr_real: str) -> [u8; 32] {
     match tag {
         .Plain => zero_sha(),
-        .InSysroot => elf_aux_in_sysroot_hash(),
+        .InSysroot => elf_aux_in_sysroot_hash(sr_real),
         .OutsideSysroot => elf_aux_outside_sysroot_hash(),
     }
 }
 
-/// Select the `.AuxFile` confinement tag for a thin archive itself. Lexically
-/// contained archives stay `.Plain` because path, `--sysroot`, and `cwd` are
-/// already pinned by the sidecar; real-path-only and outside archives must be
-/// revalidated against the resolved sysroot on warm probes.
-priv fn thin_archive_aux_tag(sysroot: str, cwd_opt: Option<str>, tm: ThinArMeta) -> ElfAuxTag {
-    if sysroot.is_empty() {
-        return .Plain
-    }
-    if !tm.sysroot_norm.is_empty() {
-        if tm.ar_lex_in_sr { .Plain } else { .InSysroot }
-    } else if abs_lex_path(sysroot, cwd_opt) != "/" {
-        .OutsideSysroot
+priv fn decode_elf_aux_tag(
+    dig: [u8; 32],
+    zero: [u8; 32],
+    in_tag: [u8; 32],
+    out_tag: [u8; 32],
+) -> Option<ElfAuxTag> {
+    if std.bytes.eq(dig[0..32], zero[0..32]) {
+        .Some(.Plain)
+    } else if std.bytes.eq(dig[0..32], in_tag[0..32]) {
+        .Some(.InSysroot)
+    } else if std.bytes.eq(dig[0..32], out_tag[0..32]) {
+        .Some(.OutsideSysroot)
     } else {
-        .Plain
+        .None
     }
 }
 
@@ -185,10 +192,6 @@ priv fn join_thin_rel(dir: str, rel: str) -> str {
     }
 }
 
-priv fn join_cwd_if_rel(cwd: str, p: str) -> str {
-    if p.starts_with("/") { p.clone() } else { join_thin_rel(cwd, p) }
-}
-
 priv fn make_thin_ar_meta(
     path: str,
     raw: [u8],
@@ -196,7 +199,7 @@ priv fn make_thin_ar_meta(
     sysroot: str,
     cwd_opt: Option<str>,
     mut total_bytes: u64,
-) -> ThinArMeta needs { std.sys.Fs } fails { CliError } {
+) -> (ThinArMeta, ElfAuxTag) needs { std.sys.Fs } fails { CliError } {
     let n = index.members.len()
     let names_buf: Vec<u8> = []
     let spans: Vec<(u32, u32)> = Vec.with_capacity(n)
@@ -230,6 +233,10 @@ priv fn make_thin_ar_meta(
     let sr_real: str = ""
     let ar_abs_dir: str = ""
     let ar_lex_in_sr = false
+    // Lexically contained archives stay `.Plain` (path, `--sysroot`, and `cwd`
+    // are pinned by the sidecar); real-path-only and outside archives are
+    // revalidated against the resolved sysroot on warm probes.
+    let aux_tag: ElfAuxTag = .Plain
     if !sysroot.is_empty() {
         let abs_sr = abs_lex_path(sysroot, cwd_opt)
         if abs_sr != "/" {
@@ -252,17 +259,20 @@ priv fn make_thin_ar_meta(
                 sr_real = r_sr
                 ar_abs_dir = path_dirname(abs_ar)
                 ar_lex_in_sr = lex_in
+                aux_tag = if lex_in { .Plain } else { .InSysroot }
+            } else {
+                aux_tag = .OutsideSysroot
             }
         }
     }
-    ThinArMeta {
+    (ThinArMeta {
         names_buf,
         spans,
         sysroot_norm: sr_norm,
         sysroot_real: sr_real,
         ar_abs_dir,
         ar_lex_in_sr,
-    }
+    }, aux_tag)
 }
 
 /// Pure lexical resolution of one GNU thin-archive member path. Relative paths
@@ -324,8 +334,14 @@ priv fn push_elf_thin_archive(
     let index = linker.ar.parse_thin(data.view_of()) catch {
         e => fail CliError { msg: "MalformedArchive: $path: ${e.message()}", code: 1 }
     }
-    let tm = make_thin_ar_meta(path, data.view_of(), index, sysroot, cwd_opt, mut sink.total_bytes)?
-    let ar_aux_tag = thin_archive_aux_tag(sysroot, cwd_opt, tm)
+    let (tm, ar_aux_tag) = make_thin_ar_meta(
+        path, data.view_of(), index, sysroot, cwd_opt, mut sink.total_bytes,
+    )?
+    let aux_dig = if spec.mode.incr_active {
+        elf_aux_tag_hash(ar_aux_tag, tm.sysroot_real)
+    } else {
+        zero_sha()
+    }
     let handle = lazy_ars.len().to_u32()
     lazy_ars.push(LazyArMeta {
         path: path.clone(),
@@ -361,7 +377,6 @@ priv fn push_elf_thin_archive(
         })
     }
     if spec.mode.incr_active {
-        let aux_dig = elf_aux_tag_hash(ar_aux_tag)
         if spec.depth == 0 {
             let dig = archive_mode_hash(whole_archive, sysroot)
             sink.top_stamps.push(
@@ -511,8 +526,8 @@ priv fn fetch_thin_members(
     mut fetched: Vec<linker.driver.MemberData>,
 ) -> () needs { std.sys.Fs } fails { CliError } {
     let nv = tm.names_buf.view_of()
-    let aux_sha = if record_stamps && !tm.sysroot_norm.is_empty() {
-        elf_aux_in_sysroot_hash()
+    let aux_sha = if record_stamps && !tm.sysroot_norm.is_empty() && !tm.sysroot_real.is_empty() {
+        elf_aux_in_sysroot_hash(tm.sysroot_real)
     } else {
         zero_sha()
     }
