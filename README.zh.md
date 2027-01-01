@@ -18,7 +18,7 @@ https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
 
 > [!WARNING]
 > **Blood 目前处于早期 pre-alpha 阶段，后续会有大量变动，在 1.0 之前不保证向后兼容。**
-> 所有权检查器仍有[已知缺口](.github/SECURITY.md#what-blood-does-and-doesnt-protect)。密码学与 TLS 实现尚未经过审计。**请勿用于生产环境。**
+> 密码学与 TLS 实现尚未经过审计。**请勿用于生产环境。**
 
 Blood 是一门通用编程语言，可编译为原生代码和 WebAssembly。
 
@@ -168,7 +168,7 @@ blood run ui.checklist.main
 struct Order { customer: str, total: i64 }
 
 test "find orders over 100" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         sql.exec_script("CREATE TABLE orders(customer TEXT, total INTEGER)")?
         let _ = sql.exec(
             "INSERT INTO orders(customer, total) VALUES(?, ?), (?, ?)",

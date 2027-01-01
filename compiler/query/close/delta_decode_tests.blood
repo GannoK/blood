@@ -8,35 +8,38 @@ priv fn sample_bucket_frame(
 ) -> CloseBucketDecodeJob fails { NotFound } {
     let h = blood.Hash { a: bucket + 1u64, b: unit_index + 1u64, c: 3u64, d: 4u64 }
     let body = Vec.filled<u8>(body_len, (bucket & 255u64).to_u8())
-    let item = CloseBucketItem {
-        unit_index,
-        unit: FinalUnitWire {
-            id: blood.link.unit_id_content(h),
-            content: h,
-            content_digest: h,
+    let fu = FinalUnit {
+        id: blood.link.unit_id_content(h),
+        content: h,
+        content_digest: h,
+        unit: blood.link.LinkUnit {
+            id: h,
             unit: blood.Unit {
                 hash: h, strings: [], types: [], refs: [], body: move body, type_args: [],
             },
             refs: [],
-            symbol: .None,
-            origin: .Plain,
         },
     }
-    let items: Vec<CloseBucketItem> = [move item]
-    let raw = blood_core.packed(items)
-    let (framed, digest) = close_frame_encode(.Bucket, raw.view_of()) ?? fail NotFound {}
-    CloseBucketDecodeJob { bucket, expected: digest, raw: move framed, count: 1u32 }
+    let (framed, digest, hdr_len) = close_encode_bucket([fu], [0u64]) ?? fail NotFound {}
+    let file_len = framed.len().to_u32()
+    CloseBucketDecodeJob { bucket, expected: digest, raw: move framed, count: 1u32, hdr_len, file_len }
 }
 
-priv fn pack_decoded_buckets(rows: [Option<(u64, u64, Vec<CloseBucketItem>)>]) -> Vec<u8> {
+priv fn pack_decoded_buckets(rows: [Option<(u64, u64, CloseDecodedBucket)>]) -> Vec<u8> {
     let out: Vec<u8> = []
     for row in rows {
         match row {
-            .Some((b, plain_len, items)) => {
+            .Some((b, plain_len, .Full(items))) => {
                 out.push(1u8)
                 bind.Pack.pack(b, mut out.items)
                 bind.Pack.pack(plain_len, mut out.items)
                 bind.Pack.pack(items, mut out.items)
+            }
+            .Some((b, plain_len, .Heads(hdr))) => {
+                out.push(2u8)
+                bind.Pack.pack(b, mut out.items)
+                bind.Pack.pack(plain_len, mut out.items)
+                bind.Pack.pack(hdr, mut out.items)
             }
             .None => out.push(0u8)
         }
@@ -177,7 +180,8 @@ test "close decode: overlapped tail and bucket decoding matches serial across wi
     // A valid-trailer corrupt-zstd bucket reaches inflation, yields `.None`, and leaves bucket 4
     // decodable on the reused scratch.
     let (cz_b, cz_bd) = cdl_ref_frame(.Bucket, 1u8, 64u64, [0xffu8, 0xffu8])
-    jobs[3] = CloseBucketDecodeJob { bucket: 3u64, expected: cz_bd, raw: move cz_b, count: 1u32 }
+    let cz_len = cz_b.len().to_u32()
+    jobs[3] = CloseBucketDecodeJob { bucket: 3u64, expected: cz_bd, raw: move cz_b, count: 1u32, hdr_len: cz_len, file_len: cz_len }
     for w in [1u64, 4u64] {
         let (cz_tail, cz_rows) = close_decode_all(tail_f.view_of(), tail_end, jobs.view_of(), w)
         assert cz_tail.body is .Some(_) && cz_rows[3] is .None && cz_rows[4] is .Some(_)
@@ -492,7 +496,11 @@ test "close delta keeps hit when lifted closure re-keys across buckets and rejec
             std.sys.Fs.make_dir_all("/cache")?
             let cuts = blood.store_v2.Cuts {}
             blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
-            let src0 = rekey_closure_program(0u64, 1u64, "")
+            let pad_defs = "fn p20(x: u64) -> u64 { x + 20u64 }\n"
+            for i in 0u64..20u64 {
+                pad_defs.push("fn p$i(x: u64) -> u64 { p${i + 1u64}(x) + ${i}u64 }\n")
+            }
+            let src0 = "${rekey_closure_program(0u64, 1u64, " + p0(y)")}${pad_defs}"
             let o0 = real_owner(src0)?
             let main_id = cdl_find_id(mut o0, "main")?
             let root = member_product(main_id, .Link)
@@ -508,17 +516,15 @@ test "close delta keeps hit when lifted closure re-keys across buckets and rejec
             let prev_cl = find_lifted_meta(prev_metas.view_of(), "run") ?? fail NotFound {}
             let zero_d = blood_core.ContentDigest.zero()
 
-            // Enclosing edit (outer_add 0 -> 1) and inside-closure edits (inner_add 2..=6) all
-            // stay on the delta route and match a cold close, including emptying a prior bucket.
+            // Enclosing edit (outer_add 0 -> 1) and inside-closure edits stay on the delta route
+            // and match a cold close, covering both emptying a bucket and entering an occupied one.
             let saw_rekey = false
             let saw_emptied = false
+            let saw_occupied = false
             let last_src = src0
-            let edits: Vec<(u64, u64)> = [
-                (1u64, 1u64), (1u64, 2u64), (1u64, 3u64), (1u64, 4u64), (1u64, 5u64), (1u64, 6u64),
-            ]
-            for (outer_v, inner_v) in edits {
-                if inner_v > 2u64 && saw_emptied { break }
-                let src = rekey_closure_program(outer_v, inner_v, "")
+            for inner_v in 1u64..32u64 {
+                if inner_v > 2u64 && saw_emptied && saw_occupied { break }
+                let src = "${rekey_closure_program(1u64, inner_v, " + p0(y)")}${pad_defs}"
                 let cs = real_check(src, req)?
                 let got = cs.closed(root)?
                 let .Some(cp) = cs.ledger().close else { fail NotFound {} }
@@ -549,13 +555,27 @@ test "close delta keeps hit when lifted closure re-keys across buckets and rejec
                         assert (try std.sys.Fs.lstat(old_n)).is_err()
                         saw_emptied = true
                     }
+                    if !saw_occupied && old_b != new_b && prev_m.buckets[new_b].count > 0u32 {
+                        assert cur_m.buckets[new_b].count == prev_m.buckets[new_b].count + 1u32
+                        assert cur_m.buckets[old_b].count == prev_m.buckets[old_b].count - 1u32
+                        let cs_occ = real_check(src, req)?
+                        let ready_occ = cs_occ.selected_link(root)?
+                        let saw_occ = false
+                        let .Some((got_occ, pend_occ)) = cdl_try_delta_full(
+                            mut cs_occ, root, ready_occ, true, mut saw_occ,
+                        ) else { fail NotFound {} }
+                        assert !saw_occ && pend_occ is .None
+                        cdl_assert_bundle_eq(got_occ, got)
+                        cs_occ.close()
+                        saw_occupied = true
+                    }
                 }
                 prev_m = move cur_m
                 prev_metas = move cur_metas
                 prev_cl = move cur_cl
                 last_src = move src
             }
-            assert saw_rekey && saw_emptied
+            assert saw_rekey && saw_emptied && saw_occupied
 
             // Exact-seal replay after cross-bucket re-key hits cleanly with no pending write.
             let cs_eq = real_check(last_src, req)?
@@ -607,7 +627,8 @@ test "close delta keeps hit when lifted closure re-keys across buckets and rejec
 
             // Adding a call to already-live `helper` inside the closure keeps unit count equal
             // and must miss with CallsChanged, leaving `prior_units` unmutated.
-            let src_extra = rekey_closure_program(1u64, 99u64, " + helper(y)")
+            let extra_base = rekey_closure_program(1u64, 99u64, " + p0(y) + helper(y)")
+            let src_extra = "${extra_base}${pad_defs}"
             let cs_ex = real_check(src_extra, req)?
             let ready_ex = cs_ex.selected_link(root)?
             assert ready_ex.units.len() == prev_metas.len()
