@@ -301,6 +301,23 @@ test "bb: digest resolution and stage execution fail closed on incompatible mode
         assert (try emit_cc_digest_with_knobs(pinned_cc, target, .Release, .Executable, plain)) is .Err(.BodyGap)
         blood.drive_core.host_unsetenv("BLOOD_PGO_USE")
 
+        // --tune-cpu, --target-features, and non-default --frame-pointer fail closed;
+        // explicit --frame-pointer non-leaf matches the default bb identity.
+        let tune_k = blood.drive_core.BuildKnobs { tune_cpu: .Some("znver4") }
+        let feat_k = blood.drive_core.BuildKnobs { target_features: .Some("+avx512f") }
+        let fp_omit = blood.drive_core.BuildKnobs { frame_pointer: .Some(.Omit) }
+        let fp_all = blood.drive_core.BuildKnobs { frame_pointer: .Some(.All) }
+        let fp_nl = blood.drive_core.BuildKnobs { frame_pointer: .Some(.NonLeaf) }
+        assert (try emit_cc_digest_with_knobs(pinned_cc, target, .Release, .Executable, tune_k)) is .Err(.BodyGap { item: "--tune-cpu", .. })
+        assert (try emit_cc_digest_with_knobs(pinned_cc, target, .Release, .Executable, feat_k)) is .Err(.BodyGap { item: "--target-features", .. })
+        assert (try emit_cc_digest_with_knobs(pinned_cc, target, .Release, .Executable, fp_omit)) is .Err(.BodyGap { item: "--frame-pointer", .. })
+        assert (try emit_cc_digest_with_knobs(pinned_cc, target, .Release, .Executable, fp_all)) is .Err(.BodyGap { item: "--frame-pointer", .. })
+        let d_fp_nl = emit_cc_digest_with_knobs(pinned_cc, target, .Release, .Executable, fp_nl)?
+        assert d_fp_nl.digest == d2.digest
+        // Invalid knob syntax is still rejected by cc_validate_build_knobs first.
+        let bad_tune = blood.drive_core.BuildKnobs { tune_cpu: .Some("native") }
+        assert (try emit_cc_digest_with_knobs(pinned_cc, target, .Release, .Executable, bad_tune)) is .Err(.BodyGap { item: "--tune-cpu", reason }) && reason.contains("invalid")
+
         // Sanitizers fail closed.
         for san in [compiler.Sanitizer.Address, compiler.Sanitizer.Thread, compiler.Sanitizer.Undefined] {
             assert (try emit_cc_digest_for_build(pinned_cc, target, .Release, .Executable, san, plain)) is .Err(.BodyGap)
@@ -482,5 +499,117 @@ test "bb: digest resolution and stage execution fail closed on incompatible mode
         let fail_cfg = bb_test_rel_cfg(pinned_cc, cc_identity_from_digest(d_fail), d_fail.bb_pin)?
         let fail_res = try compile_objects_keeping(plan, fail_cfg, fail_objs, false)
         assert fail_res is .Err(.CcFailed { exit: 7u32, .. })
+    }
+}
+
+test "bb: snapshot stages outside stage_dir, skips unusable/noexec dirs, and cleans up" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc } {
+        let env = [
+            "TMPDIR", "XDG_RUNTIME_DIR", "BLOOD_BB", "BLOOD_RELEASE_CC", "BLOOD_CACHE_DIR",
+            "BLOOD_CPU", "BLOOD_LTO", "BLOOD_NO_LTO", "BLOOD_PGO_GENERATE", "BLOOD_PGO_USE",
+        ]
+        let saved = [(n.clone(), provide { std.sys.SystemEnv } { std.sys.Env.var(n) }) for n in env]
+        defer { cc_test_restore_env_entries(saved) }
+        let dir = blood.drive_core.scratch_work_dir("bb-snap-stage")?
+        defer { std.os.remove_all(dir) ?? () }
+        for n in env { blood.drive_core.host_unsetenv(n) }
+        let exec_tmp = "$dir/exec-tmp"
+        let xdg_tmp = "$dir/xdg-tmp"
+        let obj_stage = "$dir/obj-stage"
+        let cache = "$dir/cache"
+        std.os.mkdir_all(exec_tmp)?
+        std.os.mkdir_all(xdg_tmp)?
+        std.os.mkdir_all(obj_stage)?
+        std.os.mkdir_all(cache)?
+
+        // Candidate filtering drops empty, relative, control-byte, and duplicate entries.
+        assert bb_snapshot_parents("", "rel/dir").is_empty()
+        assert bb_snapshot_parents("/tmp/bad\ndir", "/tmp/ok") == ["/tmp/ok"]
+        assert bb_snapshot_parents("/tmp/same", "/tmp/same") == ["/tmp/same"]
+        assert bb_snapshot_parents("/tmp/same/", " /tmp/same ") == ["/tmp/same"]
+        assert bb_snapshot_parents("///", "/") == ["/"]
+        assert bb_snapshot_parents("/tmp/a", "/tmp/b") == ["/tmp/a", "/tmp/b"]
+
+        // Distinct TMPDIR stages the snapshot in a fresh private dir outside stage_dir.
+        let mock_bb = "$dir/mock-bb"
+        bb_test_write_exec(mock_bb, "#!/bin/sh\nexit 0\n")
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache)
+        blood.drive_core.host_setenv("BLOOD_BB", mock_bb)
+        blood.drive_core.host_setenv("BLOOD_RELEASE_CC", "bb")
+        blood.drive_core.host_setenv("TMPDIR", exec_tmp)
+        let info = emit_cc_digest_with_knobs(
+            "/nonexistent/clang", "x86_64-unknown-linux-gnu", .Release, .Executable,
+            blood.drive_core.BuildKnobs {},
+        )?
+        let snap = bb_stage_snapshot(info.bb_pin, obj_stage, .Release, .ReadWrite)?
+        assert snap.dir != "" && snap.dir.starts_with("$exec_tmp/")
+        assert snap.path == "${snap.dir}/.bb-pinned"
+        assert std.os.exists(snap.path)? && !std.os.exists("$obj_stage/.bb-pinned")?
+        bb_remove_snapshot(snap)
+        assert !std.os.exists(snap.path)? && !std.os.exists(snap.dir)?
+
+        // Unusable parents fall through to the next parent, then to stage_dir, then fail closed.
+        let not_dir = "$dir/not-a-dir"
+        bb_test_write_exec(not_dir, "x")
+        let missing = "$dir/no-such-parent"
+        let (slot_xdg, dfd_xdg) = bb_pick_snapshot_slot([missing.clone(), not_dir.clone(), xdg_tmp.clone()], obj_stage, "BLOOD_DEV_CC")?
+        std.os.DirFd.close_quiet(move dfd_xdg)
+        assert slot_xdg.dir.starts_with("$xdg_tmp/")
+        bb_remove_snapshot(slot_xdg)
+        assert !std.os.exists(slot_xdg.dir)?
+
+        let (slot_fb, dfd_fb) = bb_pick_snapshot_slot([missing.clone(), not_dir.clone()], obj_stage, "BLOOD_DEV_CC")?
+        std.os.DirFd.close_quiet(move dfd_fb)
+        assert slot_fb.dir == "" && slot_fb.path == "$obj_stage/.bb-pinned"
+
+        match (try bb_pick_snapshot_slot([missing.clone()], "$dir/missing-stage", "BLOOD_DEV_CC")) {
+            .Ok((_, dfd)) => {
+                std.os.DirFd.close_quiet(move dfd)
+                assert false
+            }
+            .Err(.BodyGap { reason, .. }) => assert reason.contains("TMPDIR") && reason.contains("absolute")
+            .Err(_) => assert false
+        }
+
+        // Pre-existing `$obj_stage/.bb-pinned` must not be unlinked when `O_CREAT | O_EXCL` fails.
+        blood.drive_core.host_setenv("TMPDIR", missing)
+        blood.drive_core.host_setenv("XDG_RUNTIME_DIR", "")
+        let existing = "$obj_stage/.bb-pinned"
+        bb_test_write_exec(existing, "keep")
+        let clash_res = try bb_stage_snapshot(info.bb_pin, obj_stage, .Release, .ReadWrite)
+        assert clash_res is .Err(.BodyGap { .. })
+        assert provide { std.sys.SystemFs } { std.sys.Fs.read_text(existing)? } == "keep"
+        std.os.unlink_quiet(existing)
+
+        // Verify noexec detection and fallback when a known host noexec mount is present.
+        let nx_cands: Vec<str> = if std.os.linux() { ["/proc", "/run/lock", "/dev/mqueue"] } else { ["/System/Volumes/VM"] }
+        let nx_found: Option<str> = for cand in nx_cands {
+            let nx_opt: Option<std.os.DirFd> = (try std.os.DirFd.open_dir_nofollow(cand)).ok()
+            let is_nx: bool = if move nx_opt is .Some(nx_fd) {
+                let v = nx_fd.is_noexec()
+                std.os.DirFd.close_quiet(move nx_fd)
+                v
+            } else { false }
+            if is_nx { break .Some(cand.clone()) }
+        } else { .None }
+        if nx_found is .Some(nx_dir) {
+            match (try bb_pick_snapshot_slot([nx_dir.clone()], nx_dir, "BLOOD_DEV_CC")) {
+                .Ok((_, dfd)) => {
+                    std.os.DirFd.close_quiet(move dfd)
+                    assert false
+                }
+                .Err(.BodyGap { reason, .. }) => assert reason.contains("noexec") && reason.contains("TMPDIR")
+                .Err(_) => assert false
+            }
+            let stage_fd = std.os.DirFd.open_dir_nofollow(obj_stage)?
+            let stage_noexec = stage_fd.is_noexec()
+            std.os.DirFd.close_quiet(move stage_fd)
+            if !stage_noexec {
+                let (nx_fb, nx_fb_fd) = bb_pick_snapshot_slot([nx_dir], obj_stage, "BLOOD_DEV_CC")?
+                std.os.DirFd.close_quiet(move nx_fb_fd)
+                assert nx_fb.dir == "" && nx_fb.path == "$obj_stage/.bb-pinned"
+            }
+        }
     }
 }
