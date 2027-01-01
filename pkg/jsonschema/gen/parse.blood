@@ -168,22 +168,64 @@ priv fn named_ref_key(
     }
 }
 
-/// Maximum additional depth and `$ref` hops used below a merged `allOf` target.
-@derive(Copy, Eq)
-priv struct SeenMerge {
-    priv extra_depth: u64
-    priv extra_hops: u64
-}
-
 priv fn record_peak(mut a: SchemaSet, depth: u64, ref_hops: u64) {
     a.peak_depth = std.num.max<u64>(a.peak_depth, depth)
     a.peak_hops = std.num.max<u64>(a.peak_hops, ref_hops)
 }
 
+priv fn begin_cost(mut a: SchemaSet, depth: u64, ref_hops: u64) -> (u64, u64) {
+    let saved = (a.peak_depth, a.peak_hops)
+    a.peak_depth = depth
+    a.peak_hops = ref_hops
+    saved
+}
+
+priv fn end_cost(mut a: SchemaSet, saved: (u64, u64), depth: u64, ref_hops: u64) -> RefCost {
+    let cost = RefCost {
+        extra_depth: a.peak_depth.saturating_sub(depth),
+        extra_hops: a.peak_hops.saturating_sub(ref_hops),
+    }
+    record_peak(mut a, saved.0, saved.1)
+    cost
+}
+
+priv fn check_and_record_cost(
+    mut a: SchemaSet,
+    cost: RefCost,
+    depth: u64,
+    ref_hops: u64,
+    ptr_id: u32,
+) fails { Error } {
+    let depth_cap = std.num.min<u64>(a.options.max_depth, MAX_LOWER_DEPTH)
+    if depth > depth_cap || cost.extra_depth > depth_cap - depth {
+        fail gerr(a, .LimitExceeded, ptr_id, "schema nesting exceeds limit ${depth_cap}")
+    }
+    let hop_cap = std.num.min<u64>(a.options.max_ref_hops, MAX_REF_HOPS)
+    if ref_hops > hop_cap || cost.extra_hops > hop_cap - ref_hops {
+        fail gerr(a, .LimitExceeded, ptr_id, "$$ref chain exceeds limit ${hop_cap}")
+    }
+    record_peak(mut a, depth + cost.extra_depth, ref_hops + cost.extra_hops)
+}
+
+priv fn lower_and_cache(
+    mut a: SchemaSet,
+    root: std.json.Value,
+    val: std.json.Value,
+    ptr_id: u32,
+    depth: u64,
+    ref_hops: u64,
+) -> TypeId fails { Error } {
+    let saved = begin_cost(mut a, depth, ref_hops)
+    let id = lower_schema(mut a, root, val, ptr_id, depth, ref_hops)?
+    let cost = end_cost(mut a, saved, depth, ref_hops)
+    a.ref_cache.insert(ptr_id, CachedRef { id, cost })
+    id
+}
+
 priv struct AllOfAcc {
     priv merged: std.BTreeMap<str, Property>
     priv req: std.BTreeSet<str>
-    priv seen_refs: std.BTreeMap<u32, SeenMerge>
+    priv seen_refs: std.BTreeMap<u32, RefCost>
     priv additional: Option<TypeId>
     priv closed: bool
     priv bytes: u64
@@ -193,7 +235,7 @@ priv fn empty_all_of_acc() -> AllOfAcc {
     AllOfAcc {
         merged: std.BTreeMap.new<str, Property>(),
         req: std.BTreeSet.new<str>(),
-        seen_refs: std.BTreeMap.new<u32, SeenMerge>(),
+        seen_refs: std.BTreeMap.new<u32, RefCost>(),
         additional: .None,
         closed: false,
         bytes: 0,
@@ -263,60 +305,41 @@ priv fn walk_ref_at(
             },
         }
     }
+    let next_depth = ctx.depth + 1
+    let next_hops = ctx.ref_hops + 1
     match ctx.action {
         .Lower => {
-            a.peak_hops = std.num.max<u64>(a.peak_hops, ctx.ref_hops + 1)
             if a.ref_cache.get_cloned(cur_ptr) is .Some(cached) {
                 charge(mut a, ctx.err_ptr, 1)?
-                return .Some(cached)
+                check_and_record_cost(mut a, cached.cost, next_depth, next_hops, cur_ptr)?
+                return .Some(cached.id)
             }
             if !a.active_refs.insert(cur_ptr) {
+                record_peak(mut a, ctx.depth, next_hops)
                 return .Some(a.any_id)
             }
-            let id = lower_schema(mut a, root, cur, cur_ptr, ctx.depth + 1, ctx.ref_hops + 1)?
+            let id = lower_and_cache(mut a, root, cur, cur_ptr, next_depth, next_hops)?
             let _ = a.active_refs.remove(cur_ptr)
-            a.ref_cache.insert(cur_ptr, id)
             .Some(id)
         },
         .MergeAllOf => {
-            let next_depth = ctx.depth + 1
-            let next_hops = ctx.ref_hops + 1
-            if acc.seen_refs.get_cloned(cur_ptr) is .Some(seen) {
+            if acc.seen_refs.get_cloned(cur_ptr) is .Some(cost) {
                 charge(mut a, ctx.err_ptr, 1)?
-                let depth_cap = std.num.min<u64>(a.options.max_depth, MAX_LOWER_DEPTH)
-                if next_depth > depth_cap || seen.extra_depth > depth_cap - next_depth {
-                    fail gerr(
-                        a, .LimitExceeded, cur_ptr, "schema nesting exceeds limit ${depth_cap}",
-                    )
-                }
-                let hop_cap = std.num.min<u64>(a.options.max_ref_hops, MAX_REF_HOPS)
-                if next_hops > hop_cap || seen.extra_hops > hop_cap - next_hops {
-                    fail gerr(a, .LimitExceeded, cur_ptr, "$$ref chain exceeds limit ${hop_cap}")
-                }
-                record_peak(
-                    mut a, next_depth + seen.extra_depth, next_hops + seen.extra_hops,
-                )
+                check_and_record_cost(mut a, cost, next_depth, next_hops, cur_ptr)?
                 return .Some(a.any_id)
             }
             if !a.active_refs.insert(cur_ptr) {
                 record_peak(mut a, next_depth, next_hops)
                 return .None
             }
-            let saved_depth = a.peak_depth
-            let saved_hops = a.peak_hops
-            a.peak_depth = next_depth
-            a.peak_hops = next_hops
+            let saved = begin_cost(mut a, next_depth, next_hops)
             let ok = merge_all_of_branch(
                 mut a, root, cur, cur_ptr, next_depth, next_hops, mut acc,
             )?
-            let seen = SeenMerge {
-                extra_depth: a.peak_depth - next_depth,
-                extra_hops: a.peak_hops - next_hops,
-            }
-            record_peak(mut a, saved_depth, saved_hops)
+            let cost = end_cost(mut a, saved, next_depth, next_hops)
             let _ = a.active_refs.remove(cur_ptr)
             if ok {
-                acc.seen_refs.insert(cur_ptr, seen)
+                acc.seen_refs.insert(cur_ptr, cost)
                 .Some(a.any_id)
             } else {
                 .None
@@ -961,16 +984,15 @@ priv fn merge_all_of_branch(
     if depth >= depth_cap {
         fail gerr(a, .LimitExceeded, ptr_id, "schema nesting exceeds limit ${depth_cap}")
     }
+    let entry_depth = depth + 1
     let sid = if a.ref_cache.get_cloned(ptr_id) is .Some(cached) {
         charge(mut a, ptr_id, 1)?
-        record_peak(mut a, depth + 1, ref_hops)
-        cached
+        check_and_record_cost(mut a, cached.cost, entry_depth, ref_hops, ptr_id)?
+        cached.id
+    } else if a.active_refs.contains(ptr_id) {
+        lower_and_cache(mut a, root, val, ptr_id, entry_depth, ref_hops)?
     } else {
-        let id = lower_schema(mut a, root, val, ptr_id, depth + 1, ref_hops)?
-        if a.active_refs.contains(ptr_id) {
-            a.ref_cache.insert(ptr_id, id)
-        }
-        id
+        lower_schema(mut a, root, val, ptr_id, entry_depth, ref_hops)?
     }
     merge_lowered_object(mut a, sid, ptr_id, mut acc)?
 }
