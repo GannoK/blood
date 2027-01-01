@@ -140,7 +140,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
     let router = Notes.Http.router()?
     provide { std.sys.Host, Notes.Memory } {
         std.sys.Stdio.eprintln("http://localhost:8080/notes")
-        http.server.serve(8080, { mut req =>
+        http.server.serve(8080, router, { mut req =>
             Notes.Http.answer(router, mut req) ?? http.Response.status(404)
         })?
     }
@@ -158,7 +158,7 @@ test "a new note can be read back" {
 
 - **Errors:** For derived handlers, typed `fails` errors stay scoped to the request: `std.NotFound` answers 404, `std.Malformed` and `std.Overflow` answer 400, `std.sys.IoError` answers 500, and a body that isn't the expected JSON answers 422. For your own error type, write an `impl http.Status`. Runtime traps are not caught; see [Traps and recoverable failures](#traps-and-recoverable-failures).
 - **Tests:** `http.Loopback.Memory` with `Notes.Http.Loopback` hands the client's requests straight to the service, without a socket. `http.call(.Get, "/notes", { mut req => ... })` does the same for a raw request.
-- **Address:** `http.server.serve` listens on `127.0.0.1` only. To listen on every IPv4 address of the machine, pass `http.server.ServeOptions { addr: http.ANY_ADDR }`, or call `http.server.serve_with(8080, http.server.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue }, { mut req => ... })?` to stop once `on_tick` returns `.Stop`. `blood show http.server.ServeOptions` says how often.
+- **Address:** `http.server.serve` listens on `127.0.0.1` only. To listen on every IPv4 address of the machine, pass a router (or `http.Router.empty()` when unrouted) and `http.server.ServeOptions { addr: http.ANY_ADDR }`, e.g. `http.server.serve(8080, http.Router.empty(), http.server.ServeOptions { addr: http.ANY_ADDR }, { mut req => ... })?`, or call `http.server.serve_with(8080, router, http.server.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue }, { mut req => ... })?` to stop once `on_tick` returns `.Stop`. `blood show http.server.ServeOptions` says how often.
 
 To stop cleanly on Ctrl-C or when a container is stopped, let `main` watch for the signals. Open requests then get up to 5 seconds to finish (`drain_ms` in `ServeOptions`). When the task scope around a server is cancelled, for example by `with_timeout`, the server ends at once. `http.server.listen` takes connections from this machine only, so in a container write `http.server.listen_on(http.ANY_ADDR, 8080)?`:
 
@@ -173,6 +173,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
         http.server.serve_on_signals(
             listener,
             signals,
+            router,
             http.server.ServeOptions {},
             { _ => .Continue },
             { mut req => Notes.Http.answer(router, mut req) ?? http.Response.status(404) },

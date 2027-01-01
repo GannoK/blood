@@ -184,10 +184,16 @@ pub layer http.Loopback.Memory: Loopback {
     }
 }
 
+/// Internal in-flight connection and wire framing snapshot for [[http.internal.LoopbackStep]].
+pub struct http.internal.LoopbackPending {
+    priv conn: Conn,
+    priv frame: ReplyFrame,
+}
+
 /// Internal step returned by [[http.internal.loopback_begin]] for generated `{T}.Http.Loopback`.
 pub enum http.internal.LoopbackStep {
     Done { opened: OpenedResponse },
-    Dispatch { router: Router, req: Request },
+    Dispatch { router: Router, req: Request, pending: http.internal.LoopbackPending },
 }
 
 priv fn loopback_resolve_router<R: ApiTable>(
@@ -279,10 +285,31 @@ priv fn loopback_open_reply(
     }
 }
 
+priv fn loopback_read_conn(
+    move conn: Conn,
+    req: ClientRequest,
+) -> OpenedResponse needs { Loopback } fails { ClientError } {
+    defer conn.rx.zeroize()
+    defer conn.tx.zeroize()
+    let server_closed: bool = is_conn_closed(conn, false)
+    let pending: u64 = if conn.tx.len() > conn.sent { conn.tx.len() - conn.sent } else { 0u64 }
+    let reply: Reply = try {
+        let tx_view: [u8] = conn.tx.view_range(conn.sent, conn.sent + pending)
+        let closed_after: bool = server_closed || pending > 0u64
+        loopback_parse_tx(tx_view, closed_after, req.method, req.url, req.max_response_bytes)?
+    } catch {
+        err => {
+            client_fetch_check_cancel(req.method, req.url)?
+            fail err
+        },
+    }
+    loopback_open_reply(req, move reply)?
+}
+
 /// Internal `@derive(http.Api)` helper: validates `req`, resolves/caches `R`'s compiled [[Router]],
-/// and runs HTTP/1.1 head/body framing via [[received_closing]]. Returns `.Done` for early
-/// framing replies (such as `400`, `413`, `501`, or `OPTIONS *`) and `.Dispatch` when the handler
-/// should answer the parsed [[Request]].
+/// and runs HTTP/1.1 head/body framing up to handler dispatch. Returns `.Done` for early framing
+/// replies (such as `400`, `413`, `501`, or `OPTIONS *`) and `.Dispatch` with the original wire
+/// framing snapshot when the handler should answer the parsed [[Request]].
 pub fn http.internal.loopback_begin<R: ApiTable>(
     req: ClientRequest,
 ) -> http.internal.LoopbackStep needs { Loopback } fails { ClientError } {
@@ -320,70 +347,49 @@ pub fn http.internal.loopback_begin<R: ApiTable>(
     let cfg: Config = Config {}
     let now: Now = testkit_now()
     let conn: Conn = Conn.open(cfg, now.ms)
-    defer conn.rx.zeroize()
-    defer conn.tx.zeroize()
+    mark_wipe_rx(mut conn)
     conn.rx.reserve(wire_head.len + body_len)
     conn.rx.push_str(wire_head)
     loopback_push_body(mut conn.rx, req.body)
-    let captured: Option<Request> = .None
-    received_closing(mut conn, router, cfg, now, { mut app_req =>
-        let stub: Request = Request {
-            head: app_req.head,
-            body_span: EMPTY_APP_SPAN,
-            rx: std.bytes.Bytes.new(),
-        }
-        captured = .Some(std.mem.replace<Request>(mut app_req, move stub))
-        Response.status(204u16)
-    })
-    if captured is .Some(app_req) {
-        return .Dispatch { router: move router, req: move app_req }
+    let step: ReadyStep = provide { http.internal.ReplyDispatchOps } {
+        pull_ready_request(mut conn, router, NO_CONN_ID, cfg, now, .Close)
     }
-    let server_closed: bool = is_conn_closed(conn, false)
-    let pending: u64 = if conn.tx.len() > conn.sent { conn.tx.len() - conn.sent } else { 0u64 }
-    let reply: Reply = try {
-        let tx_view: [u8] = conn.tx.view_range(conn.sent, conn.sent + pending)
-        let closed_after: bool = server_closed || pending > 0u64
-        loopback_parse_tx(tx_view, closed_after, req.method, req.url, req.max_response_bytes)?
-    } catch {
-        err => {
-            client_fetch_check_cancel(req.method, req.url)?
-            fail err
+    match move step {
+        .Ready { wire, .. } => {
+            let (app_req, frame) = take_ready_request(mut conn, wire, .Close)
+            .Dispatch {
+                router: move router,
+                req: move app_req,
+                pending: http.internal.LoopbackPending { conn: move conn, frame: move frame },
+            }
+        },
+        .Done { close } => {
+            finish_reading(mut conn, close, cfg, now.ms)
+            let opened: OpenedResponse = loopback_read_conn(move conn, req)?
+            .Done { opened: move opened }
         },
     }
-    let opened: OpenedResponse = loopback_open_reply(req, move reply)?
-    .Done { opened: move opened }
 }
 
-/// Internal `@derive(http.Api)` helper: serializes `answer` (defaulting `.None` to `404`) through
-/// the HTTP/1.1 response writer and [[Reader]], zeroes `app_req.rx`, and stores the body in
-/// [[Loopback]].
+/// Internal `@derive(http.Api)` helper: completes `pending` with `answer` (defaulting `.None` to
+/// `404`) using the shared buffered-reply driver and original wire framing metadata, parses the
+/// response via [[Reader]], zeroes connection buffers, and stores the body in [[Loopback]].
 pub fn http.internal.loopback_finish(
     req: ClientRequest,
+    move pending: http.internal.LoopbackPending,
     move app_req: Request,
     move answer: Option<Response>,
 ) -> OpenedResponse needs { Loopback } fails { ClientError } {
-    defer app_req.rx.zeroize()
+    let http.internal.LoopbackPending { conn, frame } = move pending
     let answered: Response = match move answer {
         .Some(r) => r,
         .None => Response.status(404u16),
     }
+    let cfg: Config = Config {}
     let now: Now = testkit_now()
-    let mode: BodyMode = if app_req.head.method is Method.Head { BodyMode.HeadOnly } else { BodyMode.Full }
-    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
-    defer tx.zeroize()
-    let _ = write_dispatched_response(mut tx, move answered, app_req.head.minor, now.date, true, mode)
-    if answer_is_101(tx, 0u64) {
-        tx.truncate(0u64)
-    }
-    let reply: Reply = try {
-        loopback_parse_tx(tx.view_of(), true, req.method, req.url, req.max_response_bytes)?
-    } catch {
-        err => {
-            client_fetch_check_cancel(req.method, req.url)?
-            fail err
-        },
-    }
-    loopback_open_reply(req, move reply)?
+    let close: bool = finish_buffered_reply(mut conn, move frame, move app_req, move answered, now.date)
+    finish_reading(mut conn, close, cfg, now.ms)
+    loopback_read_conn(move conn, req)?
 }
 
 priv fn loopback_read_body_inner(

@@ -46,9 +46,9 @@ workers), `http.files` (static files, `caps: [.Fs]`), `http.h3` (HTTP/3 over `pk
 - `http.Routes<R>`: `.get/.post/.put/.patch/.delete/.head/.options/.route/.map/.mount`,
   `.compile() -> Routes.Compiled<R>` (`fails { RouteConflict }`), `.dispatch(mut req, handle)`,
   `.router()`; `dispatch(router, mut req, handle)` runs one request.
-- `http.server` (need `std.sys.{Net, Poll, Clock}`, scoped `handle`): `serve(port, opts, handle)`,
-  `serve_routes(port, move routes, opts, handle)`, `serve_with`, `serve_on`, `serve_on_signals`
-  (also needs
+- `http.server` (`std.sys.{Net, Poll, Clock}`): `serve(port, router, options, handle)`,
+  `serve_routes(port, move routes, options, handle)`, `serve_with`, `serve_on`,
+  `serve_on_signals` (take `router`; last needs
   `std.sys.Signals`). Lower-level `serve_exchange` and
   `BoundServer.bind(move config: Config) -> (BoundServer, Handle)` run over `Exchange`, `Ticker`,
   `SseHub`, `WorkerLane`, and `PipeLane` (`.run`, `.run_on_signals`, `.run_unix`, `.run_tls`;

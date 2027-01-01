@@ -497,32 +497,47 @@ priv fn apply_head_verdict_tx(mut tx: std.bytes.Bytes, head_only: bool, date: [u
     }
 }
 
-// Mirrors `drive_with_action` in `h1/conn.blood` because `drive_with_action`'s non-inlined closure
-// parameter cannot forward ambient service `needs`, keeping this module additive without widening
-// `h1/conn.blood`. Shared by closure handlers (ungated/gated), `StreamApp`, and `Exchange`.
-priv fn received_dispatch_mode(
+@derive(Copy)
+priv enum CloseMode {
+    Keep,
+    Close,
+}
+
+priv enum ReadyStep {
+    Done { close: bool },
+    Ready { wire: WireRequest, head: RequestHead, body_plan: BodyPlan },
+}
+
+priv struct ReplyFrame {
+    priv wire: WireRequest,
+    priv start: u64,
+    priv rx_len_before: u64,
+    priv close_now: bool,
+    priv minor: u8,
+    priv mode: BodyMode,
+}
+
+priv fn pull_ready_request(
     mut c: Conn,
     router: Router,
     id: ConnId,
     cfg: Config,
     now: Now,
-    force_close: bool,
-    handle: (mut Request) -> Response,
-) -> http.internal.DriveResult needs { http.internal.ServiceDispatchOps } {
-    if c.state.mode != PHASE_READING { recv_non_reading(mut c, cfg); return http.internal.DriveResult.Stay }
-    let outcome: http.internal.DriveResult = http.internal.DriveResult.Stay
-    let close: bool = loop {
+    close_mode: CloseMode,
+) -> ReadyStep needs { http.internal.ServiceDispatchOps } {
+    let force_close: bool = close_mode is .Close
+    loop {
         skip_leading_crlf(mut c)
-        if !c.owed() || c.tx.len() >= PIPE_CAP { compact(mut c); break false }
+        if !c.owed() || c.tx.len() >= PIPE_CAP { compact(mut c); return .Done { close: false } }
         let active: u8 = c.req_state.chunk_meta
         let scan: u64 = if active == 0 { c.scan } else { 0 }
         let parsed = next_head(c.rx.view_range(c.at, c.rx.len()), mut scan, c.limits())
         if active == 0 { c.scan = scan }
         let (head, end) = match parsed {
-            .More => { compact(mut c); break false },
+            .More => { compact(mut c); return .Done { close: false } },
             .Refused { status, .. } => {
                 refuse_request(mut c, status, now.date)
-                break true
+                return .Done { close: true }
             },
             .Whole { head, end } => (head, end),
         }
@@ -530,7 +545,7 @@ priv fn received_dispatch_mode(
         // refuse with 501 and close before invoking check_head or handle.
         if head.method is Method.Connect {
             refuse_request(mut c, 501, now.date)
-            break true
+            return .Done { close: true }
         }
         let (target_outcome, route_max_body, route_body_plan) = match_head_target(router, c.rx.view_range(c.at, c.rx.len()), head, Option<u64>.Some(cfg.max_body))
         match target_outcome {
@@ -547,12 +562,12 @@ priv fn received_dispatch_mode(
                     body: std.bytes.Span { off: end.to_u32(), len: 0u32 },
                     trailers: EMPTY_APP_SPAN,
                 }
-                if advance_after(mut c, wire, close_now) { break true }
+                if advance_after(mut c, wire, close_now) { return .Done { close: true } }
                 continue
             },
             TargetOutcome.BadTarget => {
                 refuse_request(mut c, 400, now.date)
-                break true
+                return .Done { close: true }
             },
             TargetOutcome.Continue => (),
         }
@@ -560,7 +575,7 @@ priv fn received_dispatch_mode(
         if first && route_max_body is .Some(limit) {
             if !head.chunked && head.content_length > effective_route_body_limit(c, limit) {
                 refuse_request(mut c, 413, now.date)
-                break true
+                return .Done { close: true }
             }
         }
         let send_continue: bool = true
@@ -573,7 +588,7 @@ priv fn received_dispatch_mode(
                 .Some(allow_100) => { send_continue = allow_100 },
                 .None => {
                     drop_rx(mut c)
-                    break true
+                    return .Done { close: true }
                 },
             }
         }
@@ -585,113 +600,169 @@ priv fn received_dispatch_mode(
                     c.tx.push_str("\r\n")
                 }
                 compact(mut c)
-                break false
+                return .Done { close: false }
             }
             .Refused(status) => {
                 refuse_request(mut c, status, now.date)
+                return .Done { close: true }
+            }
+            .Ready(wire) => return .Ready { wire, head, body_plan: route_body_plan },
+        }
+    }
+}
+
+priv fn take_ready_request(mut c: Conn, wire: WireRequest, close_mode: CloseMode) -> (Request, ReplyFrame) {
+    let close_now: bool = close_mode is .Close
+    let start: u64 = c.tx.len()
+    compact_if_over_u32(mut c)
+    let r2: WireRequest = if c.at > 0u64 { shift_wire_request(wire, c.at.to_u32()) } else { wire }
+    if close_now { r2.head.keep_alive = false }
+    let rx_len_before: u64 = c.rx.len()
+    let mode: BodyMode = if wire.head.method is Method.Head { BodyMode.HeadOnly } else { BodyMode.Full }
+    let frame: ReplyFrame = ReplyFrame {
+        wire,
+        start,
+        rx_len_before,
+        close_now,
+        minor: wire.head.minor,
+        mode,
+    }
+    let taken_rx: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.rx, std.bytes.Bytes.new())
+    (Request.from_wire(r2, move taken_rx), move frame)
+}
+
+priv fn finish_buffered_reply(
+    mut c: Conn,
+    move frame: ReplyFrame,
+    move app_req: Request,
+    move answered: Response,
+    date: [u8],
+) -> bool {
+    let svc_close: bool = write_dispatched_response(mut c.tx, move answered, frame.minor, date, frame.close_now, frame.mode)
+    c.rx = app_req.into_rx()
+    let rx_mutated: bool = c.rx.len() != frame.rx_len_before
+    if answer_is_101(c.tx, frame.start) {
+        c.tx.truncate(frame.start)
+        drop_rx(mut c)
+        return true
+    }
+    advance_after(mut c, frame.wire, frame.close_now || rx_mutated || svc_close)
+}
+
+// Mirrors `drive_with_action` in `h1/conn.blood` because `drive_with_action`'s non-inlined closure
+// parameter cannot forward ambient service `needs`, keeping this module additive without widening
+// `h1/conn.blood`. Shared by closure handlers (ungated/gated), `StreamApp`, and `Exchange`.
+priv fn received_dispatch_mode(
+    mut c: Conn,
+    router: Router,
+    id: ConnId,
+    cfg: Config,
+    now: Now,
+    force_close: bool,
+    handle: (mut Request) -> Response,
+) -> http.internal.DriveResult needs { http.internal.ServiceDispatchOps } {
+    if c.state.mode != PHASE_READING { recv_non_reading(mut c, cfg); return http.internal.DriveResult.Stay }
+    let outcome: http.internal.DriveResult = http.internal.DriveResult.Stay
+    let close_mode: CloseMode = if force_close { .Close } else { .Keep }
+    let close: bool = loop {
+        let (req, head, route_body_plan) = match pull_ready_request(mut c, router, id, cfg, now, close_mode) {
+            .Done { close: done_close } => break done_close,
+            .Ready { wire, head, body_plan } => (wire, head, body_plan),
+        }
+        let n: u64 = c.req_state.count.to_u64()
+        let close_now: bool = force_close || !head.keep_alive || (cfg.max_requests > 0 && n + 1 >= cfg.max_requests)
+        let req_close_mode: CloseMode = if close_now { .Close } else { .Keep }
+        if !http.internal.ServiceDispatchOps.is_stream() {
+            let (app_req, frame) = take_ready_request(mut c, req, req_close_mode)
+            let answered: Response = dispatch(router, mut app_req, handle)
+            if finish_buffered_reply(mut c, move frame, move app_req, move answered, now.date) { break true }
+            continue
+        }
+        let start: u64 = c.tx.len()
+        compact_if_over_u32(mut c)
+        let r2: WireRequest = if c.at > 0u64 { shift_wire_request(req, c.at.to_u32()) } else { req }
+        if close_now { r2.head.keep_alive = false }
+        let rx_len_before: u64 = c.rx.len()
+        let worker_route = http.internal.ServiceDispatchOps.offloads(route_body_plan)
+        let offloads: bool = !close_now && worker_route
+        let next_at: u64 = c.at + req.wire_len()
+        let pipelined: std.bytes.Bytes = std.bytes.Bytes.new()
+        defer { if pipelined.cap() > 0 { pipelined.zeroize() } }
+        if offloads && next_at < rx_len_before {
+            // The worker takes all of `rx`, so keep a copy of what follows its request.
+            pipelined.push_bytes(c.rx.view_range(next_at, rx_len_before))
+        }
+        let taken_rx: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.rx, std.bytes.Bytes.new())
+        let app_req: Request = Request.from_wire(r2, move taken_rx)
+        let action: StreamAction = http.internal.ServiceDispatchOps.answer_stream(id, router, mut app_req, now.date, close_now, now.ms, route_body_plan, mut c.tx)
+        c.rx = app_req.into_rx()
+        let rx_mutated: bool = c.rx.len() != rx_len_before
+        let head_only: bool = head.method is Method.Head
+        if action is StreamAction.StartSse { config: scfg } {
+            let deferred: bool = http.internal.ServiceDispatchOps.is_deferred_stream(id)
+            let peer_read: http.internal.PeerRead = if deferred && worker_route { .AllowEof } else { .Open }
+            if deferred && (offloads || (!close_now && !rx_mutated && head.minor >= 1)) {
+                if offloads {
+                    c.rx = std.mem.replace<std.bytes.Bytes>(
+                        mut pipelined,
+                        std.bytes.Bytes.new(),
+                    )
+                    c.at = 0
+                } else {
+                    c.at = std.num.min(next_at, c.rx.len())
+                }
+                count_answered(mut c)
+                if !offloads {
+                    if c.owed() { mark_wipe_rx(mut c) }
+                    shrink_oversized_rx(mut c)
+                }
+                c.enter_upgraded()
+                outcome = .StartSse {
+                    config: scfg,
+                    rejected_head: false,
+                    pause_reads: true,
+                    peer_read,
+                }
+                break false
+            }
+            if !deferred && c.tx.len() == start { http.begin_event_stream(mut c.tx, 200, now.date) }
+            drop_rx(mut c)
+            if !deferred && answer_is_101(c.tx, start) {
+                c.tx.truncate(start)
+                outcome = http.internal.DriveResult.StartSse { config: scfg, rejected_head: true }
                 break true
             }
-            .Ready(req) => {
-                let n: u64 = c.req_state.count.to_u64()
-                let close_now: bool = force_close || !head.keep_alive || (cfg.max_requests > 0 && n + 1 >= cfg.max_requests)
-                let start: u64 = c.tx.len()
-                compact_if_over_u32(mut c)
-                let r2: WireRequest = if c.at > 0u64 { shift_wire_request(req, c.at.to_u32()) } else { req }
-                if close_now { r2.head.keep_alive = false }
-                let rx_len_before: u64 = c.rx.len()
-                let worker_route = http.internal.ServiceDispatchOps.offloads(route_body_plan)
-                let offloads: bool = !close_now && worker_route
-                let next_at: u64 = c.at + req.wire_len()
-                let pipelined: std.bytes.Bytes = std.bytes.Bytes.new()
-                defer { if pipelined.cap() > 0 { pipelined.zeroize() } }
-                if offloads && next_at < rx_len_before {
-                    // The worker takes all of `rx`, so keep a copy of what follows its request.
-                    pipelined.push_bytes(c.rx.view_range(next_at, rx_len_before))
-                }
-                let taken_rx: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.rx, std.bytes.Bytes.new())
-                let app_req: Request = Request.from_wire(r2, move taken_rx)
-                let streaming: bool = http.internal.ServiceDispatchOps.is_stream()
-                let svc_close: bool = false
-                let action: StreamAction = if streaming {
-                    http.internal.ServiceDispatchOps.answer_stream(id, router, mut app_req, now.date, close_now, now.ms, route_body_plan, mut c.tx)
-                } else {
-                    let req_close: bool = !app_req.head.keep_alive
-                    let mode: BodyMode = if app_req.head.method is Method.Head { BodyMode.HeadOnly } else { BodyMode.Full }
-                    svc_close = response_dispatch(router, mut app_req, now.date, req_close, mode, mut c.tx, handle)
-                    StreamAction.Respond
-                }
-                c.rx = app_req.into_rx()
-                let rx_mutated: bool = c.rx.len() != rx_len_before
-                let head_only: bool = head.method is Method.Head
-                if action is StreamAction.StartSse { config: scfg } {
-                    let deferred: bool = http.internal.ServiceDispatchOps.is_deferred_stream(id)
-                    let peer_read: http.internal.PeerRead = if deferred && worker_route { .AllowEof } else { .Open }
-                    if deferred && (offloads || (!close_now && !rx_mutated && head.minor >= 1)) {
-                        if offloads {
-                            c.rx = std.mem.replace<std.bytes.Bytes>(
-                                mut pipelined,
-                                std.bytes.Bytes.new(),
-                            )
-                            c.at = 0
-                        } else {
-                            c.at = std.num.min(next_at, c.rx.len())
-                        }
-                        count_answered(mut c)
-                        if !offloads {
-                            if c.owed() { mark_wipe_rx(mut c) }
-                            shrink_oversized_rx(mut c)
-                        }
-                        c.enter_upgraded()
-                        outcome = .StartSse {
-                            config: scfg,
-                            rejected_head: false,
-                            pause_reads: true,
-                            peer_read,
-                        }
-                        break false
-                    }
-                    if !deferred && c.tx.len() == start { http.begin_event_stream(mut c.tx, 200, now.date) }
-                    drop_rx(mut c)
-                    if !deferred && answer_is_101(c.tx, start) {
-                        c.tx.truncate(start)
-                        outcome = http.internal.DriveResult.StartSse { config: scfg, rejected_head: true }
-                        break true
-                    }
-                    if !deferred && head_only {
-                        omit_body(mut c.tx, start)
-                        outcome = http.internal.DriveResult.StartSse { config: scfg, rejected_head: true }
-                        break true
-                    }
-                    c.enter_upgraded()
-                    outcome = .StartSse { config: scfg, rejected_head: false, peer_read }
-                    break false
-                }
-                if action is StreamAction.UpgradeDetach {
-                    if !rx_mutated && head.is_upgrade() && answer_upgrades(c.rx.view_range(c.at, c.rx.len()), head.headers, c.tx, start) {
-                        c.at += req.wire_len()
-                        if c.at > c.rx.len() { c.at = c.rx.len() }
-                        c.enter_upgraded()
-                        outcome = http.internal.DriveResult.UpgradeDetach
-                        break false
-                    }
-                    if c.tx.len() > start && !answer_valid_closing(c.tx, start, head_only) {
-                        c.tx.truncate(start)
-                    }
-                    drop_rx(mut c)
-                    break true
-                }
-                if answer_is_101(c.tx, start) {
-                    c.tx.truncate(start)
-                    drop_rx(mut c)
-                    break true
-                }
-                if streaming {
-                    if head_only { omit_body(mut c.tx, start) }
-                    if !close_now && answer_closes(c.tx, start, head_only, head.minor) { close_now = true }
-                }
-                if advance_after(mut c, req, close_now || rx_mutated || svc_close) { break true }
+            if !deferred && head_only {
+                omit_body(mut c.tx, start)
+                outcome = http.internal.DriveResult.StartSse { config: scfg, rejected_head: true }
+                break true
             }
+            c.enter_upgraded()
+            outcome = .StartSse { config: scfg, rejected_head: false, peer_read }
+            break false
         }
+        if action is StreamAction.UpgradeDetach {
+            if !rx_mutated && head.is_upgrade() && answer_upgrades(c.rx.view_range(c.at, c.rx.len()), head.headers, c.tx, start) {
+                c.at += req.wire_len()
+                if c.at > c.rx.len() { c.at = c.rx.len() }
+                c.enter_upgraded()
+                outcome = http.internal.DriveResult.UpgradeDetach
+                break false
+            }
+            if c.tx.len() > start && !answer_valid_closing(c.tx, start, head_only) {
+                c.tx.truncate(start)
+            }
+            drop_rx(mut c)
+            break true
+        }
+        if answer_is_101(c.tx, start) {
+            c.tx.truncate(start)
+            drop_rx(mut c)
+            break true
+        }
+        if head_only { omit_body(mut c.tx, start) }
+        if !close_now && answer_closes(c.tx, start, head_only, head.minor) { close_now = true }
+        if advance_after(mut c, req, close_now || rx_mutated) { break true }
     }
     if c.state.mode != PHASE_UPGRADED { finish_reading(mut c, close, cfg, now.ms) }
     outcome
