@@ -1,0 +1,382 @@
+/// Multi-threaded stress tests for `std/rt/sched/timer.blood`: concurrent arm/cancel/park/drain
+/// with an external deadline mirror and post-join `refs == 1` verification, 8-thread concurrent
+/// growth checking `is_earliest` and monotonic mirror consistency, and a synchronized Dekker
+/// leader-wake handshake test.
+namespace std.rt
+
+priv const TIMER_WORKER_BYTES: u64 = 64
+priv const TIMER_WORKER_ROLE: u64 = 0
+priv const TIMER_WORKER_ID: u64 = 8
+priv const TIMER_WORKER_CTX: u64 = 16
+priv const TIMER_WORKER_N: u64 = 24
+
+@overflow(wrap) priv fn timer_stress_barrier(bar: u64, total: u32) {
+    let g = atomic_load_at<u32>(bar + 4, .Acquire)
+    if atomic_fetch_add_at<u32>(bar, 1, .AcqRel) + 1 == total {
+        atomic_store_at<u32>(bar, 0, .Relaxed)
+        atomic_store_at<u32>(bar + 4, g + 1, .Release)
+        wake_all_u32_raw(bar + 4)
+        return
+    }
+    while atomic_load_at<u32>(bar + 4, .Acquire) == g {
+        park_u32_raw(bar + 4, g)
+    }
+}
+
+@overflow(wrap) priv fn timer_stress_owner(id: u64, ctx: u64, n: u64) {
+    // ctx: +0 np, +8 now, +16 stop, +24 errs, +32 bar(16B), +48 total, +56 pub_a,
+    // +64 reads, +72 ready[4], +104 ts[4].
+    let np = rt_load_u64(ctx, 0)
+    let now_a = ctx + 8
+    let err_a = ctx + 24
+    let bar = ctx + 32
+    let total = rt_load_u64(ctx, 48).to_u32()
+    let per: u64 = 32
+    let ts = timer_test_zero(per * 8)
+    let ready = timer_test_zero(per * 8)
+    for i in 0..per {
+        let t = timer_test_new_running()
+        rt_store_u64(t, TASK_OFF_JOB_CELL, ready + (i << 3))
+        rt_store_u64(ts, i << 3, t)
+    }
+    timer_stress_barrier(bar, total)
+    let seed = 0xCAFE_BABE_0000_0001 + id * 97
+    for r in 0..n {
+        let slot = r % per
+        let t = rt_load_u64(ts, slot << 3)
+        let ra = ready + (slot << 3)
+        let g = task_arm_wait(t)
+        let base = atomic_load_at<u64>(now_a, .Acquire)
+        let kind = timer_test_rng(mut seed) & 7
+        let due = if kind == 0 {
+            0
+        } else if kind == 1 {
+            std.u64.MAX
+        } else if kind == 2 {
+            base
+        } else {
+            base + (timer_test_rng(mut seed) % 64)
+        }
+        let _ = timer_arm(np, t, g, due)
+        if (timer_test_rng(mut seed) & 1) == 0 && kind != 1 {
+            let eff = task_commit_park_with(t, PARK_PARK)
+            if eff is .Parked && (timer_test_rng(mut seed) & 1) == 0 {
+                timer_cancel(np, t)
+                if task_wake(t, g, WAIT_WON_SIGNAL) is .WonEnqueue {
+                    task_enqueue_resume_hook(t)
+                }
+            }
+            while atomic_load_at<u32>(ra, .Acquire) == 0 {
+                if atomic_load_at<u64>(now_a, .Acquire) <= due + 64 {
+                    let _ = atomic_fetch_add_at<u64>(now_a, 16, .AcqRel)
+                }
+                pool_yield()
+            }
+            atomic_store_at<u32>(ra, 0, .Relaxed)
+            task_mount_state(t)
+        }
+        timer_cancel(np, t)
+        let won = task_disarm_wait(t, g)
+        if timer_test_heap_idx(t) != TASK_TIMER_UNARMED || timer_test_has_timer(t) {
+            let _ = atomic_fetch_add_at<u64>(err_a, 1, .Relaxed)
+        }
+        if won != WAIT_IDLE && won != WAIT_WON_TIMEOUT && won != WAIT_WON_SIGNAL {
+            let _ = atomic_fetch_add_at<u64>(err_a, 10, .Relaxed)
+        }
+    }
+    // Hand task arrays back so the main thread asserts refs == 1 after joining drainers.
+    rt_store_u64(ctx, 72 + (id << 3), ready)
+    rt_store_u64(ctx, 104 + (id << 3), ts)
+}
+
+@overflow(wrap) priv fn timer_stress_reader(ctx: u64) {
+    let np = rt_load_u64(ctx, 0)
+    let now_a = ctx + 8
+    let stop_a = ctx + 16
+    let err_a = ctx + 24
+    let pub_a = rt_load_u64(ctx, 56)
+    timer_stress_barrier(ctx + 32, rt_load_u64(ctx, 48).to_u32())
+    let reads: u64 = 0
+    while atomic_load_at<u32>(stop_a, .Acquire) == 0 {
+        let d = timer_next_due(np)
+        let m = atomic_load_at<u64>(pub_a, .SeqCst)
+        let l = timer_len(np)
+        let now_after = atomic_load_at<u64>(now_a, .Acquire)
+        if l > 128 {
+            let _ = atomic_fetch_add_at<u64>(err_a, 100, .Relaxed)
+        }
+        if d != std.u64.MAX && d > now_after + 64 {
+            let _ = atomic_fetch_add_at<u64>(err_a, 1000, .Relaxed)
+        }
+        if m != std.u64.MAX && m > now_after + 64 {
+            let _ = atomic_fetch_add_at<u64>(err_a, 10000, .Relaxed)
+        }
+        reads += 1
+        spin_loop_hint()
+    }
+    atomic_store_at<u64>(ctx + 64, reads, .Release)
+}
+
+@overflow(wrap) priv fn timer_stress_grow(id: u64, ctx: u64, n: u64) {
+    // gctx: +0 np, +8 arr, +16 bar(16B), +32 total, +40 pub_a, +48 errs,
+    // +56 earliest_cnt, +64 min_seen[8], +128 min_earliest[8].
+    let np = rt_load_u64(ctx, 0)
+    let arr = rt_load_u64(ctx, 8)
+    let pub_a = rt_load_u64(ctx, 40)
+    let err_a = ctx + 48
+    timer_stress_barrier(ctx + 16, rt_load_u64(ctx, 32).to_u32())
+    let base = id * n
+    let seed = 0x55AA_55AA_0000_0001 + id * 31
+    let local_min: u64 = std.u64.MAX
+    let local_earliest_min: u64 = std.u64.MAX
+    let prev_m: u64 = std.u64.MAX
+    let prev_d: u64 = std.u64.MAX
+    let e_cnt: u64 = 0
+    for i in 0..n {
+        let t = rt_load_u64(arr, (base + i) << 3)
+        let d = 1 + (timer_test_rng(mut seed) % 10_000)
+        let earliest = timer_arm(np, t, 1, d)
+        // Arm-only phase: next_due is stored before pub_a and both are non-increasing.
+        let m = atomic_load_at<u64>(pub_a, .SeqCst)
+        let nd = timer_next_due(np)
+        if m > d || nd > d || nd > m || m > prev_m || nd > prev_d {
+            let _ = atomic_fetch_add_at<u64>(err_a, 1, .Relaxed)
+        }
+        prev_m = m
+        prev_d = nd
+        if earliest {
+            if d >= local_min {
+                let _ = atomic_fetch_add_at<u64>(err_a, 10, .Relaxed)
+            }
+            if d < local_earliest_min { local_earliest_min = d }
+            e_cnt += 1
+        }
+        if d < local_min { local_min = d }
+    }
+    let _ = atomic_fetch_add_at<u64>(ctx + 56, e_cnt, .Relaxed)
+    rt_store_u64(ctx, 64 + (id << 3), local_min)
+    rt_store_u64(ctx, 128 + (id << 3), local_earliest_min)
+}
+
+@overflow(wrap) priv fn timer_stress_handshake(id: u64, ctx: u64, rounds: u64) {
+    // hctx: +0 np, +8 pub_a, +16 task, +24 bar(16B), +40 sleeping(u32), +44 woken(u32),
+    // +48 seen_pub, +56 seen_nd, +64 errs.
+    let np = rt_load_u64(ctx, 0)
+    let pub_a = rt_load_u64(ctx, 8)
+    let t = rt_load_u64(ctx, 16)
+    let bar = ctx + 24
+    for r in 0..rounds {
+        let due = 1000 + r
+        if id == 0 {
+            atomic_store_at<u32>(ctx + 40, 0, .Relaxed)
+            atomic_store_at<u32>(ctx + 44, 0, .Relaxed)
+            rt_store_u64(ctx, 48, std.u64.MAX)
+            rt_store_u64(ctx, 56, std.u64.MAX)
+        }
+        timer_stress_barrier(bar, 2)
+        if id == 0 {
+            let earliest = timer_arm(np, t, r + 1, due)
+            if earliest && atomic_load_at<u32>(ctx + 40, .SeqCst) == 1 {
+                atomic_store_at<u32>(ctx + 44, 1, .Release)
+            }
+        } else {
+            atomic_store_at<u32>(ctx + 40, 1, .SeqCst)
+            rt_store_u64(ctx, 48, atomic_load_at<u64>(pub_a, .SeqCst))
+            rt_store_u64(ctx, 56, timer_next_due(np))
+        }
+        timer_stress_barrier(bar, 2)
+        if id == 0 {
+            let woken = atomic_load_at<u32>(ctx + 44, .Acquire) == 1
+            if (rt_load_u64(ctx, 48) != due && !woken) || (rt_load_u64(ctx, 56) != due && !woken) {
+                let _ = atomic_fetch_add_at<u64>(ctx + 64, 1, .Relaxed)
+            }
+            timer_cancel(np, t)
+        }
+    }
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service TimerStressThreadSym {
+    @c_symbol("timer_stress_pthread_entry") fn entry() -> std.ffi.CFn<u64>
+}
+
+@target(os: "linux", os: "macos")
+@c_fn("timer_stress_pthread_entry")
+@overflow(wrap)
+priv fn timer_stress_pthread_entry(arg: u64) -> u64 {
+    let role = rt_load_u64(arg, TIMER_WORKER_ROLE)
+    let id = rt_load_u64(arg, TIMER_WORKER_ID)
+    let ctx = rt_load_u64(arg, TIMER_WORKER_CTX)
+    let n = rt_load_u64(arg, TIMER_WORKER_N)
+    if role == 1 {
+        timer_stress_owner(id, ctx, n)
+    } else if role == 2 {
+        let np = rt_load_u64(ctx, 0)
+        timer_stress_barrier(ctx + 32, rt_load_u64(ctx, 48).to_u32())
+        while atomic_load_at<u32>(ctx + 16, .Acquire) == 0 {
+            let now = atomic_fetch_add_at<u64>(ctx + 8, 1, .AcqRel) + 1
+            let _ = timer_drain_due(np, now, 32)
+            spin_loop_hint()
+        }
+    } else if role == 3 {
+        timer_stress_reader(ctx)
+    } else if role == 4 {
+        timer_stress_grow(id, ctx, n)
+    } else if role == 5 {
+        timer_stress_handshake(id, ctx, n)
+    }
+    frame_cache_flush()
+    buf_flush()
+    0
+}
+
+priv fn timer_stress_spawn(arg: u64) -> u64 {
+    if false { let _ = timer_stress_pthread_entry(0) }
+    let entry = std.ffi.CFn.raw(provide { TimerStressThreadSym } { TimerStressThreadSym.entry() })
+    let tid: u64 = 0
+    let rc = provide { ThreadSys } {
+        ThreadSys.create(mut tid, std.Option.None, thread_ptr(entry), thread_ptr(arg))
+    }
+    assert rc == 0
+    tid
+}
+
+priv fn timer_stress_join(tid: u64) {
+    let rc = provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) }
+    assert rc == 0
+}
+
+priv fn timer_stress_set_arg(args: u64, slot: u64, role: u64, id: u64, ctx: u64, n: u64) -> u64 {
+    let a = args + slot * TIMER_WORKER_BYTES
+    rt_store_u64(a, TIMER_WORKER_ROLE, role)
+    rt_store_u64(a, TIMER_WORKER_ID, id)
+    rt_store_u64(a, TIMER_WORKER_CTX, ctx)
+    rt_store_u64(a, TIMER_WORKER_N, n)
+    a
+}
+
+test "timer_mt_stress: arm/cancel/drain, mirror, post-join refs, growth, and wake handshake" {
+    if std.perf.steps() != 0 || std.os.target_os() >= 2 { return }
+    frame_cache_flush()
+    let out_before = timer_test_task_outstanding()
+    let parked_before = sched_parked_count()
+    let pub_a = timer_test_zero(8)
+    let (np, np_raw) = timer_test_alloc_header(pub_a)
+    let sc = timer_test_zero(TIMER_LOG_BYTES)
+    let ctx = timer_test_zero(160)
+    let args = timer_test_zero(8 * TIMER_WORKER_BYTES)
+    rt_store_u64(sc, TIMER_LOG_MODE, 4)
+    timer_test_set_scratch(sc)
+    task_set_reg_hooks(TaskRegHooks { enqueue_resume: task_hook_code(timer_test_hook_enq) })
+    defer {
+        timer_test_reset_hooks()
+        rt_free_host(args)
+        rt_free_host(ctx)
+        rt_free_host(sc)
+        rt_free_host(np_raw)
+        rt_free_host(pub_a)
+        frame_cache_flush()
+    }
+
+    // Part 1: 4 owners, 2 drainers, 1 validating reader with external deadline mirror.
+    rt_store_u64(ctx, 0, np)
+    rt_store_u64(ctx, 48, 7)
+    rt_store_u64(ctx, 56, pub_a)
+    let tids: [u64; 7] = [0; 7]
+    for i in 0..4 { tids[i] = timer_stress_spawn(timer_stress_set_arg(args, i, 1, i, ctx, 2500)) }
+    tids[4] = timer_stress_spawn(timer_stress_set_arg(args, 4, 2, 0, ctx, 0))
+    tids[5] = timer_stress_spawn(timer_stress_set_arg(args, 5, 2, 1, ctx, 0))
+    tids[6] = timer_stress_spawn(timer_stress_set_arg(args, 6, 3, 0, ctx, 0))
+
+    for i in 0..4 { timer_stress_join(tids[i]) }
+    atomic_store_at<u32>(ctx + 16, 1, .Release)
+    timer_stress_join(tids[4])
+    timer_stress_join(tids[5])
+    timer_stress_join(tids[6])
+
+    for i in 0..4 {
+        let ts = rt_load_u64(ctx, 104 + (i << 3))
+        for k in 0..32 {
+            let t = rt_load_u64(ts, k << 3)
+            assert timer_test_refs(t) == 1
+            assert timer_test_heap_idx(t) == TASK_TIMER_UNARMED && !timer_test_has_timer(t)
+            task_finish(t)
+        }
+        rt_free_host(ts)
+        rt_free_host(rt_load_u64(ctx, 72 + (i << 3)))
+    }
+    assert atomic_load_at<u64>(ctx + 24, .Acquire) == 0
+    assert atomic_load_at<u64>(ctx + 64, .Acquire) > 0
+    assert atomic_load_at<u64>(sc + TIMER_LOG_ERR, .Acquire) == 0
+    assert timer_len(np) == 0 && timer_next_due(np) == std.u64.MAX
+    assert atomic_load_at<u64>(pub_a, .Acquire) == std.u64.MAX
+    assert sched_parked_count() == parked_before
+    assert timer_teardown(np)
+
+    // Part 2: 8 threads racing growth from empty heap (8,000 timers) with mirror/earliest checks.
+    let g_threads: u64 = 8
+    let g_per: u64 = 1000
+    let g_total = g_threads * g_per
+    let arr = timer_test_zero(g_total * 8)
+    for i in 0..g_total {
+        let (t, _) = timer_test_new_parked()
+        rt_store_u64(arr, i << 3, t)
+    }
+    let gctx = timer_test_zero(192)
+    rt_store_u64(gctx, 0, np)
+    rt_store_u64(gctx, 8, arr)
+    rt_store_u64(gctx, 32, g_threads)
+    rt_store_u64(gctx, 40, pub_a)
+    let gtids: [u64; 8] = [0; 8]
+    for i in 0..g_threads {
+        gtids[i] = timer_stress_spawn(timer_stress_set_arg(args, i, 4, i, gctx, g_per))
+    }
+    for i in 0..g_threads { timer_stress_join(gtids[i]) }
+    let global_min: u64 = std.u64.MAX
+    let earliest_min: u64 = std.u64.MAX
+    for i in 0..g_threads {
+        let lm = rt_load_u64(gctx, 64 + (i << 3))
+        let em = rt_load_u64(gctx, 128 + (i << 3))
+        if lm < global_min { global_min = lm }
+        if em < earliest_min { earliest_min = em }
+    }
+    assert atomic_load_at<u64>(gctx + 48, .Acquire) == 0
+    assert atomic_load_at<u64>(gctx + 56, .Acquire) >= 1
+    assert earliest_min == global_min
+    assert timer_len(np) == g_total
+    assert timer_next_due(np) == global_min
+    assert atomic_load_at<u64>(pub_a, .Acquire) == global_min
+    timer_test_verify_heap(np)
+    for i in 0..g_total {
+        let t = rt_load_u64(arr, i << 3)
+        timer_cancel(np, t)
+        assert timer_test_refs(t) == 1
+        let _ = task_wake(t, 1, WAIT_WON_SIGNAL)
+        task_mount_state(t)
+        assert task_disarm_wait(t, 1) == WAIT_WON_SIGNAL
+        task_finish(t)
+    }
+    assert timer_len(np) == 0 && atomic_load_at<u64>(pub_a, .Acquire) == std.u64.MAX
+    assert timer_teardown(np)
+    rt_free_host(gctx)
+    rt_free_host(arr)
+
+    // Part 3: synchronized 2-thread Dekker leader-wake handshake (2,000 rounds, zero lost wakes).
+    let ht = timer_test_new_running()
+    let hctx = timer_test_zero(80)
+    rt_store_u64(hctx, 0, np)
+    rt_store_u64(hctx, 8, pub_a)
+    rt_store_u64(hctx, 16, ht)
+    let h0 = timer_stress_spawn(timer_stress_set_arg(args, 0, 5, 0, hctx, 2000))
+    let h1 = timer_stress_spawn(timer_stress_set_arg(args, 1, 5, 1, hctx, 2000))
+    timer_stress_join(h0)
+    timer_stress_join(h1)
+    assert atomic_load_at<u64>(hctx + 64, .Acquire) == 0
+    assert timer_test_refs(ht) == 1 && timer_len(np) == 0
+    task_finish(ht)
+    rt_free_host(hctx)
+    assert timer_teardown(np)
+
+    frame_cache_flush()
+    assert timer_test_task_outstanding() == out_before
+}

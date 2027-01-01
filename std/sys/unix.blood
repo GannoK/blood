@@ -56,6 +56,109 @@ priv fn unix_connect_sliced(path: str) -> std.os.Fd needs { std.os.Libc } fails 
     }
 }
 
+priv const UNIX_CONNECT_BACKOFF_INIT_NS: u64 = 250_000u64
+priv const UNIX_CONNECT_BACKOFF_MAX_NS: u64 = 5_000_000u64
+
+/// Clears `O_NONBLOCK` on a connected `AF_UNIX` descriptor, closing it on failure.
+priv fn unix_connect_finish_blocking(
+    move fd: std.os.Fd,
+) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let clr: Result<(), std.os.Errno> = try std.os.fcntl_nonblocking(fd.borrow().raw_fd(), false)
+    if clr is .Err(e) {
+        std.os.close_quiet(move fd)
+        fail e
+    }
+    move fd
+}
+
+/// Completes a pending `EINPROGRESS` `AF_UNIX` dial on the same descriptor (never closing and
+/// redialing) by waiting for writability in cancellable slices and checking `SO_ERROR`.
+@cold
+priv fn unix_connect_finish_pending(
+    move fd: std.os.Fd,
+) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let raw: i32 = fd.borrow().raw_fd()
+    let wait_res: Result<(), std.os.Errno> = {
+        let tok = std.rt.enter_blocking(std.rt.BlockKind.Syscall)
+        defer std.rt.exit_blocking(tok)
+        let began = Option.Some(std.rt.monotonic_ns())
+        try {
+            let _ = net_poll_wait_sliced_noalloc(raw, std.os.POLLOUT, .None, began)?
+            let so: i32 = std.os.get_option(fd, std.os.SOL_SOCKET, std.os.SO_ERROR)?
+            if so != 0 { fail std.os.Errno { code: so } }
+        }
+    }
+    if wait_res is .Err(e) {
+        std.os.close_quiet(move fd)
+        fail e
+    }
+    unix_connect_finish_blocking(move fd)?
+}
+
+/// Cooperative fast path for [[std.sys.Unix.Live.connect]] on a parkable stackless task. Always
+/// dials first (delivering ready work even in an already-cancelled scope, and never returning
+/// `ECANCELED` on macOS before dialing) and clears `O_NONBLOCK` on success. On `EINPROGRESS`,
+/// preserves and completes the same descriptor via [[unix_connect_finish_pending]]. Linux reports a
+/// full `AF_UNIX` listen backlog with `EAGAIN` (no `epoll`/`poll` readiness event exists for an
+/// unconnected `AF_UNIX` client), so retries wait cooperatively with bounded cancellable timer
+/// backoff using one authoritative [[std.rt.sched_now_ns]] sample; an already-cancelled scope
+/// honours the [[NET_WAIT_SLICE_MIN_NS]] (20 ms) throttle before failing `ECANCELED`. Returns
+/// `.None` to fall back to the `enter_blocking` path when unparkable or on a zero native clock.
+priv fn unix_connect_parkable(
+    path: str,
+) -> Option<std.os.Fd> needs { std.os.Libc } fails { std.os.Errno } {
+    loop (
+        delay_ns: u64 = UNIX_CONNECT_BACKOFF_INIT_NS,
+        began_ns: u64 = 0u64,
+        pre_cancelled: bool = false,
+        throttled_ns: u64 = 0u64,
+    ) {
+        let dialed: Result<UnixConnectStart, std.os.Errno> = try unix_connect_start(path)
+        match move dialed {
+            .Ok(.Connected { fd }) => return .Some(unix_connect_finish_blocking(move fd)?),
+            .Ok(.InProgress { fd }) => return .Some(unix_connect_finish_pending(move fd)?),
+            .Err(e) => {
+                if e.code == std.os.EINTR {
+                    continue(delay_ns, began_ns, pre_cancelled, throttled_ns)
+                }
+                if !(std.os.target() is .Linux) || e.code != std.os.EAGAIN { fail e }
+                if !std.rt.task_can_park() { return .None }
+                let now0: u64 = std.rt.sched_now_ns()
+                if now0 == 0u64 { return .None }
+                let cancelled: bool =
+                    std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED
+                let first: bool = began_ns == 0u64
+                let start_ns: u64 = if first { now0 } else { began_ns }
+                let was_cancelled: bool = if first { cancelled } else { pre_cancelled }
+                let next: u64 = if delay_ns >= UNIX_CONNECT_BACKOFF_MAX_NS / 2u64 {
+                    UNIX_CONNECT_BACKOFF_MAX_NS
+                } else {
+                    delay_ns * 2u64
+                }
+                if cancelled {
+                    if !was_cancelled { fail std.os.Errno { code: std.os.ECANCELED } }
+                    let waited: u64 = if now0 > start_ns { now0 - start_ns } else { 0u64 }
+                    let spent: u64 = if waited > throttled_ns { waited } else { throttled_ns }
+                    if spent >= NET_WAIT_SLICE_MIN_NS {
+                        fail std.os.Errno { code: std.os.ECANCELED }
+                    }
+                    let rem: u64 = NET_WAIT_SLICE_MIN_NS - spent
+                    let slice: u64 = if delay_ns < rem { delay_ns } else { rem }
+                    std.rt.task_sleep_until(std.rt.sched_deadline_from(now0, slice))
+                    continue(next, start_ns, true, throttled_ns + slice)
+                }
+                let due: u64 = std.rt.sched_deadline_from(now0, delay_ns)
+                if std.rt.task_sleep_cancel_until(due)
+                    || std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED
+                {
+                    fail std.os.Errno { code: std.os.ECANCELED }
+                }
+                continue(next, start_ns, false, throttled_ns)
+            }
+        }
+    }
+}
+
 /// The machine's Unix-domain sockets, through `std.os.Libc`; every call retries `EINTR`. A
 /// `connect` or `accept` that may wait gives its pool slot to another task meanwhile, and stops
 /// waiting with `Other { code: std.os.ECANCELED }` when its task's scope is cancelled, as calls on
@@ -77,11 +180,25 @@ pub layer std.sys.Unix.Live: std.sys.Unix {
         }
     }
     fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        if (std.os.target() is .Linux | .MacOs) && std.perf.steps() == 0
+            && std.rt.task_can_park()
+        {
+            let res: Option<std.os.Fd> = try {
+                provide { std.os.Libc } { unix_connect_parkable(path)? }
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+            if move res is .Some(fd) { return move fd }
+        }
         let tok = std.rt.enter_blocking(std.rt.BlockKind.Syscall)
         defer std.rt.exit_blocking(tok)
         try {
             provide { std.os.Libc } {
-                if std.os.target() is .Linux && net_wait_is_sliced() { unix_connect_sliced(path)? } else { std.os.unix_connect(path)? }
+                if std.os.target() is .Linux && net_wait_is_sliced() {
+                    unix_connect_sliced(path)?
+                } else {
+                    std.os.unix_connect(path)?
+                }
             }
         } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, path),
@@ -91,7 +208,7 @@ pub layer std.sys.Unix.Live: std.sys.Unix {
         try {
             provide { std.os.Libc } {
                 if std.os.target() is .Linux | .MacOs {
-                    net_wait_then_accept(listener) { try std.os.unix_accept(listener) }?
+                    wait_then_accept_posix(listener, false)?
                 } else {
                     std.os.unix_accept(listener)?
                 }

@@ -2582,6 +2582,9 @@ priv fn net_accept_nonblocking_waiter(listener_raw: i32, ready: std.sync.WaitFla
             slot_a.store(0xFFFF_FFFF_FFFF_FFFFu64, std.sync.Ordering.Release)
         }
     }
+    let prev_pin = std.rt.task_pin_save()
+    std.rt.task_pin_enter()
+    defer std.rt.task_pin_restore(prev_pin)
     try {
         std.sync.WaitFlag.notify_all(ready)
         let b = net_probe_block_token();
@@ -2654,6 +2657,9 @@ priv fn net_blocking_recv_reader(s_raw: i32, slot_a: std.sync.Atomic<u64>, gen_a
             slot_a.store(0xFFFF_FFFF_FFFF_FFFFu64, std.sync.Ordering.Release)
         }
     }
+    let prev_pin = std.rt.task_pin_save()
+    std.rt.task_pin_enter()
+    defer std.rt.task_pin_restore(prev_pin)
     try {
         let rx: std.bytes.Bytes = std.bytes.Bytes.new();
         let b = net_probe_block_token();
@@ -2774,11 +2780,6 @@ test "Net.Live accept_nonblocking on blocking listener and blocking recv_upto en
     }
 }
 
-priv shareable extern service NetTestSockOptSys {
-    @target(os: "linux", os: "macos")
-    fn setsockopt(fd: i32, level: i32, name: i32, val: std.os.SockValue, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
-}
-
 test "Net.Live net_sock_timeout_end_ns parses SO_RCVTIMEO and net_poll_wait_sliced expires without hanging" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { std.sys.Net.Live } {
@@ -2828,11 +2829,7 @@ test "Net.Live net_sock_timeout_end_ns parses SO_RCVTIMEO and net_poll_wait_slic
                 .None => (),
             }
 
-            let val: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] };
-            std.os.SockValue.put_u32_le(mut val, 8u64, 50_000u32);
-            let _ = provide { NetTestSockOptSys } {
-                NetTestSockOptSys.setsockopt(raw, std.os.SOL_SOCKET, NET_SO_RCVTIMEO, val, 16u32)?
-            };
+            std.os.set_recv_timeout(listener, .Some(std.os.Timespec { sec: 0, nsec: 50_000_000 }))?
             let before: u64 = std.rt.monotonic_ns();
             let end_opt = net_sock_timeout_end_ns(raw, NET_SO_RCVTIMEO)?
             let end_ns: u64 = match end_opt {
@@ -2845,10 +2842,7 @@ test "Net.Live net_sock_timeout_end_ns parses SO_RCVTIMEO and net_poll_wait_slic
             defer std.rt.exit_blocking(tok);
             assert !net_poll_wait_sliced(raw, std.os.POLLIN, .Some(end_ns), .Some(before))?
 
-            let zero: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] };
-            let _ = provide { NetTestSockOptSys } {
-                NetTestSockOptSys.setsockopt(raw, std.os.SOL_SOCKET, NET_SO_RCVTIMEO, zero, 16u32)?
-            };
+            std.os.set_recv_timeout(listener, .None)?
             assert net_sock_timeout_end_ns(raw, NET_SO_RCVTIMEO)? is .None
         }
         assert WIN_SLICED_SEND_CAP == 65536u64
@@ -2979,15 +2973,18 @@ priv fn net_wait_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { 
 /// `SO_RCVLOWAT` (`18` Linux, `0x1004` Darwin).
 priv const NET_TEST_SO_RCVLOWAT: i32 = if std.os.linux() { 18 } else { 0x1004 }
 
-/// Sets the receive timeout of `fd` to `ms`.
-priv fn net_wait_set_rcvtimeo(fd: std.os.Fd, ms: u64) fails { std.os.Errno } {
+/// Sets the receive timeout of `fd` to `ms` (`0` clears it).
+priv fn net_wait_set_rcvtimeo(fd: std.os.Fd, ms: u64) needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Windows | .Wasm { fail std.os.Errno { code: std.os.ENOSYS } }
-    let val: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
-    std.os.SockValue.put_u32_le(mut val, 0, (ms / 1_000).to_u32())
-    std.os.SockValue.put_u32_le(mut val, 8, (ms % 1_000 * 1_000).to_u32())
-    let _ = provide { NetTestSockOptSys } {
-        NetTestSockOptSys.setsockopt(fd.borrow().raw_fd(), std.os.SOL_SOCKET, NET_SO_RCVTIMEO, val, 16)?
+    let to: Option<std.os.Timespec> = if ms == 0 {
+        .None
+    } else {
+        .Some(std.os.Timespec {
+            sec: (ms / 1_000).to_i64(),
+            nsec: ((ms % 1_000) * 1_000_000).to_i64(),
+        })
     }
+    std.os.set_recv_timeout(fd, to)?
 }
 
 /// Waits for `begun`, and then long enough for the call that follows it to be waiting in the kernel.
@@ -3214,7 +3211,7 @@ test "Net.Live: a cancelled task still takes what is there, and waits a moment b
 @timeout(ms: 5000)
 test "Net.Live: the shorter of SO_RCVTIMEO and the task's timeout ends a recv" {
     if std.os.target() is .Windows || !net_wait_testable() { return }
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.os.Libc } {
         let (client, server) = net_wait_pair()?
         defer std.sys.Net.close_quiet(move client)
         defer std.sys.Net.close_quiet(move server)
@@ -3256,7 +3253,7 @@ test "Net.Live: a recv in a scope takes the byte it asked for although SO_RCVLOW
 @timeout(ms: 5000)
 test "Net.Live: an accept in a scope keeps to the listener's SO_RCVTIMEO, except on macOS" {
     if std.os.target() is .Windows || !net_wait_testable() { return }
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.os.Libc } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         net_wait_set_rcvtimeo(listener, 60)?
@@ -3523,7 +3520,7 @@ priv fn net_wait_receive_all(fd: std.os.Fd, want: i32, sends: u64) -> u64 needs 
 @timeout(ms: 5000)
 test "Net.Live: tasks receiving from one datagram socket each keep its receive timeout, and each take a message" {
     if std.os.target() is .Windows || !net_wait_testable() { return }
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.os.Libc } {
         let udp: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close_quiet(move udp)
         net_wait_set_rcvtimeo(udp, 500)?
@@ -3845,5 +3842,1301 @@ test "Net.Live: thread-local cancel wake cell caches, drains, re-arms, and clear
             std.rt.buf_flush()
             assert net_wake_tls_get() == 0
         }
+    }
+}
+
+namespace std.rt;
+
+priv fn std.socket_test_inflight(fd: i32) -> u32 {
+    let slot = fd_slot_lookup(netpoll_get(), fd)
+    if slot == 0 { return 0 }
+    (atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire) & FD_INFLIGHT_MASK) >> FD_INFLIGHT_SHIFT
+}
+
+priv fn std.socket_test_slot_gen(fd: i32) -> u64 {
+    let slot = fd_slot_lookup(netpoll_get(), fd)
+    if slot == 0 { return 0 }
+    atomic_load_at<u64>(slot + FD_OFF_GEN, .Acquire)
+}
+
+priv fn std.socket_test_slot_closing(fd: i32) -> bool {
+    let slot = fd_slot_lookup(netpoll_get(), fd)
+    slot != 0 && (atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire) & FD_CLOSING) != 0
+}
+
+priv fn std.socket_test_bump_seq(fd: i32, dir: u32) {
+    let slot = fd_slot_lookup(netpoll_get(), fd)
+    assert slot != 0
+    let off = if dir == NETPOLL_READ { FD_OFF_R_SEQ } else { FD_OFF_W_SEQ }
+    let _ = atomic_fetch_add_at<u64>(slot + off, 1, .AcqRel)
+}
+
+priv fn std.socket_test_mount_task() -> (u64, u64) {
+    let t = task_alloc()
+    atomic_store_at<u32>(t + TASK_OFF_STATE, TASK_STATE_RUNNING, .Relaxed)
+    atomic_store_at<u32>(t + TASK_OFF_REFS, 1, .Relaxed)
+    atomic_store_at<u32>(t + TASK_OFF_T_HEAP_IDX, TASK_TIMER_UNARMED, .Relaxed)
+    let prev = tls_get(TLS_CUR_TASK)
+    tls_set(TLS_CUR_TASK, t)
+    (t, prev)
+}
+
+priv fn std.socket_test_unmount_task(t: u64, prev: u64) {
+    tls_set(TLS_CUR_TASK, prev)
+    task_finish(t)
+}
+
+priv fn std.socket_test_arm_read_waiter(fd: i32) -> (u64, u64, bool) {
+    let np = netpoll_ensure()
+    assert netpoll_os_ensure(np, true)
+    let t = task_alloc()
+    atomic_store_at<u32>(t + TASK_OFF_STATE, TASK_STATE_RUNNING, .Relaxed)
+    atomic_store_at<u32>(t + TASK_OFF_REFS, 1, .Relaxed)
+    atomic_store_at<u32>(t + TASK_OFF_T_HEAP_IDX, TASK_TIMER_UNARMED, .Relaxed)
+    let gen = task_arm_wait(t)
+    let .Ok(lease) = netpoll_lease_begin(fd, NETPOLL_READ) else {
+        task_finish(t)
+        return (0, 0, false)
+    }
+    let slot = fd_slot_lookup(np, fd)
+    let armed = netpoll_wait_arm(np, slot, lease, t, gen, std.u64.MAX)
+    if !armed.armed {
+        if (armed.ev & NETPOLL_IO_UNSUPPORTED) != 0 {
+            netpoll_lease_end(lease)
+        }
+        task_finish(t)
+        return (0, 0, false)
+    }
+    (t, gen, true)
+}
+
+priv fn std.socket_test_waiter_linked(t: u64) -> bool {
+    (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_W_LINKED) != 0
+}
+
+priv fn std.socket_test_high_unused_fd() -> i32 {
+    NETPOLL_FD_LIMIT - 1
+}
+
+/// Registers `FD_IN_KERN_W` on `fd` without suspending (requires a mounted task in TLS).
+priv fn std.socket_test_register_write(fd: i32) {
+    let .Ok(lease) = netpoll_lease_begin(fd, NETPOLL_WRITE) else {
+        assert false
+        return
+    }
+    let slot = fd_slot_lookup(netpoll_get(), fd)
+    assert slot != 0
+    let _ = atomic_fetch_add_at<u64>(slot + FD_OFF_W_SEQ, 1, .AcqRel)
+    let ev = netpoll_wait(lease, std.u64.MAX)
+    if (ev & NETPOLL_IO_UNSUPPORTED) != 0 {
+        netpoll_lease_end(lease)
+    }
+    assert (ev & NETPOLL_IO_W) != 0
+}
+
+priv fn std.socket_test_finish_closed_waiter(t: u64, gen: u64) -> u32 {
+    let ev = netpoll_decode_wait_tag(task_disarm_wait(t, gen))
+    task_finish(t)
+    ev
+}
+
+namespace std.os;
+
+priv fn std.socket_test_wait_connect(
+    lease: std.rt.NetpollLease,
+    deadline_ns: u64,
+    mono_end_ns: Option<u64>,
+    timeout_errno: i32,
+) -> () needs { std.os.Libc } fails { std.os.Errno } {
+    match netpoll_wait_connect(lease, deadline_ns, mono_end_ns, timeout_errno) {
+        .Connected => (),
+        .Closed => fail std.os.Errno { code: std.os.EBADF },
+        .Failed { code } => fail std.os.Errno { code },
+    }
+}
+
+priv fn std.socket_test_restore_managed(raw: i32, gen: u64) -> u8 {
+    match restore_managed_blocking(raw, gen) {
+        .Ok => 0u8,
+        .Closed => 1u8,
+        .Failed => 2u8,
+    }
+}
+
+priv fn std.socket_test_connect_stream_gen(
+    raw: i32,
+    gen: u64,
+    addr: std.sys.SocketAddr,
+) -> () needs { std.os.Libc } fails { std.os.Errno } {
+    let (sin, namelen) = std.os.sockaddr_encode(addr)
+    connect_stream_leased(
+        raw, gen, sin, namelen, 0, .Some(0), std.os.ETIMEDOUT, false, false,
+    )?
+}
+
+priv fn std.socket_test_connect_unmanaged(
+    raw: i32,
+    addr: std.sys.SocketAddr,
+    mono_end_ns: Option<u64>,
+    timeout_errno: i32,
+    allow_raw_nb: bool,
+) -> () needs { std.os.Libc } fails { std.os.Errno } {
+    let (sin, namelen) = std.os.sockaddr_encode(addr)
+    connect_unmanaged_sa(raw, sin, namelen, mono_end_ns, timeout_errno, allow_raw_nb, false)?
+}
+
+priv fn std.socket_test_reset_fresh_slot(raw: i32) {
+    reset_fresh_socket_slot(raw)
+}
+
+priv fn std.socket_test_user_nb_connect_errno(code: i32) -> i32 {
+    user_nonblocking_connect_errno(code)
+}
+
+namespace std;
+
+priv fn socket_test_is_nonblock(raw: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    (fcntl_retry(raw, std.os.F_GETFL, 0)? & std.os.O_NONBLOCK) != 0
+}
+
+priv fn socket_test_wait_readable(raw: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let end = std.rt.add_sat_u64(std.rt.monotonic_ns(), 4_000_000_000)
+    assert net_poll_wait_sliced(raw, std.os.POLLIN, .Some(end), .None)?
+}
+
+test "netpoll: raw Fd is pure, detach/adopt manage FFI transfer, close pairs and wakes" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let _ = std.rt.netpoll_ensure()
+    provide { std.os.Libc, std.sys.Net.Live } {
+        // Fresh sockets from Net.Live are exclusive (not marked SHARED_OFD).
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let lraw = listener.borrow().raw_fd()
+        assert !std.rt.netpoll_is_shared_ofd(lraw)
+        let port = std.sys.Net.local_port(listener)?
+        let dialed = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move dialed)
+        assert !std.rt.netpoll_is_shared_ofd(dialed.borrow().raw_fd())
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        assert !std.rt.netpoll_is_shared_ofd(peer.borrow().raw_fd())
+
+        let sock = std.sys.Net.socket(.V4, .Stream)?
+        let raw = sock.borrow().raw_fd()
+        assert !std.rt.netpoll_is_shared_ofd(raw)
+        let nb0 = (try socket_test_is_nonblock(raw)) is .Ok(true)
+        assert !nb0
+
+        // from_raw/into_raw are pure and never clobber MANAGED_NB, gen, or SHARED_OFD on a real
+        // socket sharing a virtual FD number or undergoing a 1-op lexical borrow.
+        assert std.rt.netpoll_set_managed_nb(raw, true)
+        assert std.rt.netpoll_is_managed_nb(raw)
+        assert (try socket_test_is_nonblock(raw)) is .Ok(true)
+        let gen_live = socket_test_slot_gen(raw)
+        let virt = std.os.from_raw(raw)
+        assert std.os.into_raw(move virt) == raw
+        assert std.rt.netpoll_is_managed_nb(raw)
+        assert !std.rt.netpoll_is_shared_ofd(raw)
+        assert (try socket_test_is_nonblock(raw)) is .Ok(true)
+        assert socket_test_slot_gen(raw) == gen_live
+
+        // detach_raw explicitly detaches and restores blocking O_NONBLOCK before foreign transfer.
+        assert (try std.os.detach_raw(sock)) is .Ok(())
+        assert !std.rt.netpoll_is_managed_nb(raw)
+        assert (try socket_test_is_nonblock(raw)) is .Ok(false)
+        assert socket_test_slot_gen(raw) != gen_live
+        let out_raw = std.os.into_raw(move sock)
+        assert out_raw == raw
+
+        // Fresh AF_UNIX socketpair descriptors are also exclusive (not SHARED_OFD).
+        let (ua, ub) = std.os.unix_pair()?
+        assert !std.rt.netpoll_is_shared_ofd(ua.borrow().raw_fd())
+        assert !std.rt.netpoll_is_shared_ofd(ub.borrow().raw_fd())
+        std.os.close_quiet(move ua)
+        std.os.close_quiet(move ub)
+
+        // adopt_shared_raw rejects negative FDs and marks unknown-provenance OFDs shared.
+        match (try std.os.adopt_shared_raw(-1)) {
+            .Ok(stray) => {
+                let _ = std.os.into_raw(move stray)
+                assert false
+            },
+            .Err(std.os.Errno { code }) => assert code == std.os.EBADF,
+        }
+        let adopted = std.os.adopt_shared_raw(out_raw)?
+        assert std.rt.netpoll_is_shared_ofd(raw)
+        assert !std.rt.netpoll_set_managed_nb(raw, true)
+
+        // Fresh-socket slot reset clears stale SHARED_OFD left by a foreign close(2).
+        let gen_shared = socket_test_slot_gen(raw)
+        socket_test_reset_fresh_slot(raw)
+        assert !std.rt.netpoll_is_shared_ofd(raw)
+        assert !socket_test_slot_closing(raw)
+        assert socket_test_slot_gen(raw) != gen_shared
+
+        let gen_before = socket_test_slot_gen(raw)
+        std.os.close(move adopted)?
+        let gen_after = socket_test_slot_gen(raw)
+        assert gen_after != gen_before
+        assert !socket_test_slot_closing(raw)
+        assert !std.rt.netpoll_is_shared_ofd(raw)
+
+        // Failed POSIX close (EBADF) on a high in-range unused FD (never allocated by concurrent
+        // lowest-free-FD open/socket) still pairs netpoll_close_end and clears FD_CLOSING.
+        let high_fd = socket_test_high_unused_fd()
+        let high_before = socket_test_slot_gen(high_fd)
+        let bad_res = try std.os.close(std.os.from_raw(high_fd))
+        assert bad_res is .Err(std.os.Errno { code }) && code == std.os.EBADF
+        assert !socket_test_slot_closing(high_fd)
+        assert socket_test_slot_gen(high_fd) != high_before
+
+        // Negative FD close returns EBADF without an unpaired netpoll_close_end trap.
+        let neg_res = try std.os.close(std.os.from_raw(-1))
+        assert neg_res is .Err(std.os.Errno { code }) && code == std.os.EBADF
+
+        // A 1-op from_raw/into_raw borrow does not wake an armed waiter; std.os.close does.
+        let (a, b) = net_wait_pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let araw = a.borrow().raw_fd()
+        let (wt, wgen, armed) = socket_test_arm_read_waiter(araw)
+        assert armed
+        let borrow_tmp = std.os.from_raw(araw)
+        let _ = std.os.into_raw(move borrow_tmp)
+        assert socket_test_waiter_linked(wt)
+        std.os.close(move a)?
+        assert socket_test_finish_closed_waiter(wt, wgen) == std.rt.NETPOLL_IO_CLOSED
+        assert !socket_test_slot_closing(araw)
+    }
+}
+
+test "netpoll: set_nonblocking overrides managed O_NONBLOCK and pinned sees Blocking" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let _ = std.rt.netpoll_ensure()
+    provide { std.os.Libc, std.sys.Net.Live } {
+        let (client, server) = net_wait_pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        let craw = client.borrow().raw_fd()
+
+        assert std.rt.netpoll_set_managed_nb(craw, true)
+        assert std.rt.netpoll_is_managed_nb(craw)
+        let (st_managed, _) = net_fd_block_state(craw)
+        assert st_managed is .Blocking
+
+        // Explicit user set_nonblocking(true) clears MANAGED_NB and returns WouldBlock immediately.
+        std.sys.Net.set_nonblocking(client, true)?
+        assert !std.rt.netpoll_is_managed_nb(craw)
+        assert socket_test_is_nonblock(craw)?
+        let (st_nb, _) = net_fd_block_state(craw)
+        assert st_nb is .NonBlocking
+        let buf = std.bytes.Bytes.new()
+        let r = try std.sys.Net.recv(client, mut buf)
+        assert r is .Err(e) && e.kind is .WouldBlock
+
+        // Explicit user set_nonblocking(false) clears O_NONBLOCK and MANAGED_NB.
+        std.sys.Net.set_nonblocking(client, false)?
+        assert !socket_test_is_nonblock(craw)?
+        assert std.rt.netpoll_set_managed_nb(craw, true)
+        std.sys.Net.set_nonblocking(client, false)?
+        assert !std.rt.netpoll_is_managed_nb(craw)
+        assert !socket_test_is_nonblock(craw)?
+    }
+}
+
+test "netpoll: leased try_then_wait holds lease before syscall, falls back, and decodes events" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let _ = std.rt.netpoll_ensure()
+    assert netpoll_event_errno(std.rt.NETPOLL_IO_CLOSED, std.os.EAGAIN) is .Some(c)
+        && c == std.os.EBADF
+    assert netpoll_event_errno(std.rt.NETPOLL_IO_CANCEL, std.os.EAGAIN) is .Some(c)
+        && c == std.os.ECANCELED
+    assert netpoll_event_errno(std.rt.NETPOLL_IO_TIMEOUT, std.os.ETIMEDOUT) is .Some(c)
+        && c == std.os.ETIMEDOUT
+    assert netpoll_event_errno(std.rt.NETPOLL_IO_R | std.rt.NETPOLL_IO_W, std.os.EAGAIN) is .None
+
+    provide { std.os.Libc, std.sys.Net.Live } {
+        let (client, server) = net_wait_pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        let craw = client.borrow().raw_fd()
+
+        // Lease is held strictly before the first attempt and released on return; OFD untouched.
+        let got: i32 = netpoll_try_then_wait(client, std.os.POLLIN, 0) { flags =>
+            assert (flags & NET_MSG_DONTWAIT) != 0
+            assert socket_test_inflight(craw) == 1
+            .Ok(11)
+        }?
+        assert got == 11
+        assert socket_test_inflight(craw) == 0
+        assert !socket_test_is_nonblock(craw)?
+
+        // EINVAL, EOPNOTSUPP, and (on macOS) EPERM fall back to attempt(0) with lease retained.
+        let fb_inval: i32 = netpoll_try_then_wait(client, std.os.POLLOUT, 0) { flags =>
+            assert socket_test_inflight(craw) == 1
+            if flags != 0 { .Err(std.os.Errno { code: std.os.EINVAL }) } else { .Ok(12) }
+        }?
+        assert fb_inval == 12 && socket_test_inflight(craw) == 0
+        let fb_notsupp: i32 = netpoll_try_then_wait(client, std.os.POLLIN, 0) { flags =>
+            assert socket_test_inflight(craw) == 1
+            if flags != 0 { .Err(std.os.Errno { code: std.rt.TH_EOPNOTSUPP }) } else { .Ok(13) }
+        }?
+        assert fb_notsupp == 13 && socket_test_inflight(craw) == 0
+        if std.os.target() is .MacOs {
+            let fb_perm: i32 = netpoll_try_then_wait(client, std.os.POLLOUT, 0) { flags =>
+                assert socket_test_inflight(craw) == 1
+                if (flags & NET_DARWIN_MSG_NBIO) != 0 {
+                    .Err(std.os.Errno { code: std.os.EPERM })
+                } else {
+                    .Ok(14)
+                }
+            }?
+            assert fb_perm == 14 && socket_test_inflight(craw) == 0
+        }
+
+        // Explicit user-nonblocking fails EAGAIN immediately without parking.
+        std.sys.Net.set_nonblocking(client, true)?
+        let nb_res: Result<i32, std.os.Errno> = try netpoll_try_then_wait(
+            client, std.os.POLLIN, 0,
+        ) { _flags =>
+            .Err(std.os.Errno { code: std.os.EAGAIN })
+        }
+        assert nb_res is .Err(std.os.Errno { code }) && code == std.os.EAGAIN
+        assert socket_test_inflight(craw) == 0
+        std.sys.Net.set_nonblocking(client, false)?
+
+        // Out-of-range descriptor (-1) falls back cleanly.
+        let neg = std.os.from_raw(-1)
+        defer { let _ = std.os.into_raw(move neg) }
+        let neg_got: i32 = netpoll_try_then_wait(neg, std.os.POLLIN, 0) { _flags => .Ok(15) }?
+        assert neg_got == 15
+
+        // Stale generation (CLOSED) and pre-bumped seq (ready + reacquire) in netpoll_wait_slow.
+        let (task, prev_task) = socket_test_mount_task()
+        defer socket_test_unmount_task(task, prev_task)
+
+        let .Ok(l1) = std.rt.netpoll_lease_begin(craw, std.rt.NETPOLL_READ) else {
+            assert false
+            return
+        }
+        let stale = std.rt.NetpollLease {
+            fd: craw, dir: std.rt.NETPOLL_READ, gen: l1.gen + 7, seq: l1.seq,
+        }
+        let closed_res: Result<i32, std.os.Errno> = try netpoll_wait_slow(
+            stale, craw, std.os.POLLIN, NET_MSG_DONTWAIT, false, 0,
+        ) { _flags => .Ok(99) }
+        assert closed_res is .Err(std.os.Errno { code }) && code == std.os.EBADF
+        assert socket_test_inflight(craw) == 0
+
+        let .Ok(l2) = std.rt.netpoll_lease_begin(craw, std.rt.NETPOLL_READ) else {
+            assert false
+            return
+        }
+        socket_test_bump_seq(craw, std.rt.NETPOLL_READ)
+        let ready_got: i32 = netpoll_wait_slow(
+            l2, craw, std.os.POLLIN, NET_MSG_DONTWAIT, false, 0,
+        ) { _flags =>
+            assert socket_test_inflight(craw) == 1
+            .Ok(42)
+        }?
+        assert ready_got == 42
+        assert socket_test_inflight(craw) == 0
+    }
+}
+
+@timeout(ms: 5000)
+test "netpoll: leased and pinned accept on MANAGED_NB clear child O_NONBLOCK and honor SHARED_OFD" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let _ = std.rt.netpoll_ensure()
+    provide { std.os.Libc, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let lraw = listener.borrow().raw_fd()
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+
+        // Transient accept error on a real listener keeps MANAGED_NB sticky for peer acceptors.
+        let abort_res: Result<std.os.Fd, std.os.Errno> = try netpoll_accept_leased(listener) {
+            .Err(std.os.Errno { code: std.os.ECONNABORTED })
+        }
+        match abort_res {
+            .Ok(stray) => {
+                std.sys.Net.close_quiet(move stray)
+                assert false
+            },
+            .Err(std.os.Errno { code }) => assert code == std.os.ECONNABORTED,
+        }
+        assert std.rt.netpoll_is_managed_nb(lraw)
+        assert socket_test_inflight(lraw) == 0
+
+        // Ready blocking accept releases the listener lease before finish_accepted_child runs,
+        // keeps MANAGED_NB on listener, and clears O_NONBLOCK on child.
+        let c1 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        socket_test_wait_readable(lraw)?
+        let raw_s1 = netpoll_accept_leased(listener) {
+            assert socket_test_inflight(lraw) == 1
+            try accept_raw_posix(listener, false)
+        }?
+        assert socket_test_inflight(lraw) == 0
+        let s1 = finish_accepted_child(raw_s1, false)?
+        defer std.sys.Net.close_quiet(move s1)
+        assert std.rt.netpoll_is_managed_nb(lraw)
+        assert socket_test_inflight(lraw) == 0
+        assert !socket_test_is_nonblock(s1.borrow().raw_fd())?
+
+        // Child setup failure (TCP_NODELAY on a UDP socket) runs errdefer close_quiet with the
+        // listener lease already released.
+        let bad_udp = std.sys.Net.socket(.V4, .Datagram)?
+        let bad_raw = std.os.into_raw(move bad_udp)
+        let bad_child = netpoll_accept_leased(listener) {
+            assert socket_test_inflight(lraw) == 1
+            .Ok(RawAcceptedChild {
+                raw: bad_raw,
+                cloexec: true,
+                nonblock: false,
+                tcp: true,
+                darwin_clear_nb: false,
+            })
+        }?
+        assert socket_test_inflight(lraw) == 0
+        match (try finish_accepted_child(bad_child, false)) {
+            .Ok(stray) => {
+                std.sys.Net.close_quiet(move stray)
+                assert false
+            },
+            .Err(_) => (),
+        }
+        assert socket_test_inflight(lraw) == 0
+
+        // Ready accept_nonblocking returns a non-blocking child after dropping listener lease.
+        let c2 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        socket_test_wait_readable(lraw)?
+        let raw_s2 = netpoll_accept_leased(listener) {
+            try accept_raw_posix(listener, true)
+        }?
+        assert socket_test_inflight(lraw) == 0
+        let s2 = finish_accepted_child(raw_s2, true)?
+        defer std.sys.Net.close_quiet(move s2)
+        assert socket_test_inflight(lraw) == 0
+        assert socket_test_is_nonblock(s2.borrow().raw_fd())?
+
+        // Pinned accept on a MANAGED_NB listener waits through EAGAIN instead of failing.
+        if net_wait_testable() {
+            let saw_eagain = std.sync.WaitFlag.new()
+            defer saw_eagain.close()
+            let tries = std.sync.Atomic.new<u64>(0)
+            let s3_nb = scope {
+                let dialer = fork {
+                    let _ = saw_eagain.wait_timeout(4_000_000_000)
+                    if (try std.sys.Net.connect(addr, .None)) is .Ok(c3) {
+                        std.sys.Net.close_quiet(move c3)
+                    }
+                }
+                let s3_res = try blocking_wait_then_accept(listener) {
+                    let n = tries.fetch_add(1, .AcqRel)
+                    let r = try accept_raw_posix(listener, false)
+                    if n == 0 {
+                        saw_eagain.notify_all()
+                    }
+                    r
+                }
+                saw_eagain.notify_all()
+                let _ = dialer.join()
+                let raw_s3 = s3_res?
+                assert socket_test_inflight(lraw) == 0
+                let s3 = finish_accepted_child(raw_s3, false)?
+                defer std.sys.Net.close_quiet(move s3)
+                socket_test_is_nonblock(s3.borrow().raw_fd())?
+            }
+            assert std.sync.Atomic.into_inner<u64>(move tries) >= 2
+            assert !s3_nb
+        }
+
+        // Explicit user-nonblocking listener fails EAGAIN immediately without MANAGED_NB.
+        std.sys.Net.set_nonblocking(listener, true)?
+        match (try netpoll_accept_leased(listener) { try accept_raw_posix(listener, false) }) {
+            .Ok(raw_stray) => {
+                assert socket_test_inflight(lraw) == 0
+                if (try finish_accepted_child(raw_stray, false)) is .Ok(stray) {
+                    std.sys.Net.close_quiet(move stray)
+                }
+                assert false
+            },
+            .Err(std.os.Errno { code }) => assert code == std.os.EAGAIN,
+        }
+        assert !std.rt.netpoll_is_managed_nb(lraw)
+        assert socket_test_inflight(lraw) == 0
+
+        // SHARED_OFD listener never gets MANAGED_NB or O_NONBLOCK mutated.
+        std.sys.Net.set_nonblocking(listener, false)?
+        assert std.rt.netpoll_mark_shared_ofd(lraw)
+        let c4 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c4)
+        socket_test_wait_readable(lraw)?
+        let raw_s4 = netpoll_accept_leased(listener) { try accept_raw_posix(listener, false) }?
+        assert socket_test_inflight(lraw) == 0
+        let s4 = finish_accepted_child(raw_s4, false)?
+        defer std.sys.Net.close_quiet(move s4)
+        assert !std.rt.netpoll_is_managed_nb(lraw)
+        assert !socket_test_is_nonblock(lraw)?
+        assert socket_test_inflight(lraw) == 0
+
+        // Non-listening socket fails and restores blocking mode without leaving MANAGED_NB set.
+        let plain = std.sys.Net.socket(.V4, .Stream)?
+        defer std.sys.Net.close_quiet(move plain)
+        let praw = plain.borrow().raw_fd()
+        match (try netpoll_accept_leased(plain) { try accept_raw_posix(plain, false) }) {
+            .Ok(raw_stray) => {
+                assert socket_test_inflight(praw) == 0
+                if (try finish_accepted_child(raw_stray, false)) is .Ok(stray) {
+                    std.sys.Net.close_quiet(move stray)
+                }
+                assert false
+            },
+            .Err(_) => (),
+        }
+        assert !std.rt.netpoll_is_managed_nb(praw)
+        assert !socket_test_is_nonblock(praw)?
+        assert socket_test_inflight(praw) == 0
+    }
+}
+
+@timeout(ms: 5000)
+test "netpoll: pinned accept keeps generation across mode loss and honors expired deadline" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let _ = std.rt.netpoll_ensure()
+    provide { std.os.Libc, std.sys.Net.Live, std.tasks.PoolTasks, std.r#test.TrapChild } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let lraw = listener.borrow().raw_fd()
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+
+        // Mode loss on the same generation returns the observed seed without calling take.
+        let .Ok(lp) = std.rt.netpoll_lease_begin(lraw, std.rt.NETPOLL_READ) else {
+            assert false
+            return
+        }
+        let g1 = lp.gen
+        std.rt.netpoll_lease_end(lp)
+        assert std.rt.netpoll_set_managed_nb_gen(lraw, true, g1)
+        assert std.rt.netpoll_set_managed_nb_gen(lraw, false, g1)
+        let called = false
+        let (lost, saved_seed): (Option<i32>, Option<std.rt.NetpollLease>) =
+            blocking_accept_managed_in_bracket(lraw, .Some(0), .None, false, .None) {
+                called = true
+                .Ok(1i32)
+            }?
+        assert !called && (lost is .None)
+        let .Some(seed) = saved_seed else {
+            assert false
+            return
+        }
+        assert seed.gen == g1
+        assert socket_test_inflight(lraw) == 0
+
+        // After detach_raw bumps the generation, reacquiring the retained seed fails EBADF.
+        std.os.detach_raw(listener)?
+        let stale_res: Result<(Option<i32>, Option<std.rt.NetpollLease>), std.os.Errno> =
+            try blocking_accept_managed_in_bracket(lraw, .Some(0), .None, false, .Some(seed)) {
+                called = true
+                .Ok(2i32)
+            }
+        assert !called
+        assert stale_res is .Err(std.os.Errno { code }) && code == std.os.EBADF
+        assert socket_test_inflight(lraw) == 0
+
+        // End-to-end: detach_raw clearing MANAGED_NB and bumping gen after EAGAIN fails EBADF
+        // instead of accepting on the replacement generation.
+        if net_wait_testable() {
+            assert std.rt.netpoll_set_managed_nb(lraw, true)
+            let entered = std.sync.WaitFlag.new()
+            defer entered.close()
+            let tries = std.sync.Atomic.new<u64>(0)
+            let end_ns = std.rt.add_sat_u64(std.rt.monotonic_ns(), 2_000_000_000)
+            let res: Result<i32, std.os.Errno> = scope {
+                let detacher = fork {
+                    let _ = entered.wait_timeout(2_000_000_000)
+                    let _ = std.rt.netpoll_detach_raw(lraw)
+                    if (try std.sys.Net.connect(addr, .None)) is .Ok(conn) {
+                        std.sys.Net.close_quiet(move conn)
+                    }
+                }
+                let got: Result<i32, std.os.Errno> = try blocking_wait_then_accept_until(
+                    listener, .Some(.Some(end_ns)), false,
+                ) {
+                    let n = tries.fetch_add(1, .AcqRel)
+                    if n == 0 {
+                        entered.notify_all()
+                        .Err(std.os.Errno { code: std.os.EAGAIN })
+                    } else {
+                        .Ok(9i32)
+                    }
+                }
+                entered.notify_all()
+                let _ = detacher.join()
+                got
+            }
+            assert std.sync.Atomic.into_inner<u64>(move tries) == 1
+            assert res is .Err(std.os.Errno { code }) && code == std.os.EBADF
+            assert socket_test_inflight(lraw) == 0
+        }
+
+        // Expired cur_end fails EAGAIN without calling take on both watched and unwatched threads.
+        let idle = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move idle)
+        let iraw = idle.borrow().raw_fd()
+        let watched_called = false
+        let watched_res: Result<i32, std.os.Errno> = try blocking_wait_then_accept_until(
+            idle, .Some(.Some(0)), false,
+        ) {
+            watched_called = true
+            .Ok(3i32)
+        }
+        assert !watched_called
+        assert watched_res is .Err(std.os.Errno { code }) && code == std.os.EAGAIN
+
+        let (status, msg) = std.r#test.child_report(|| {
+            std.rt.atomic_store_at<u64>(
+                std.rt.root_at(std.rt.ROOT_POOL_PAGE), 0u64, std.sync.Ordering.Release,
+            )
+            assert !net_wait_is_watched()
+            let (blk, bstate, _) = net_enter_blocking_fd_state(iraw)
+            assert (blk is .None) && (bstate is .Unknown)
+            let child_fd = std.os.from_raw(iraw)
+            let child_called = false
+            let child_res: Result<i32, std.os.Errno> = provide { std.os.Libc } {
+                try blocking_wait_then_accept_until(child_fd, .Some(.Some(0)), false) {
+                    child_called = true
+                    .Ok(4i32)
+                }
+            }
+            let _ = std.os.into_raw(move child_fd)
+            assert !child_called
+            assert child_res is .Err(std.os.Errno { code }) && code == std.os.EAGAIN
+        })?
+        std.r#test.assert_msg(status == 0, "status=${status} msg=${msg}")
+    }
+}
+
+test "netpoll: leased connect handles UDP, SHARED_OFD, user-nonblocking, timeout, and SO_ERROR" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let _ = std.rt.netpoll_ensure()
+    provide { std.os.Libc, std.sys.Net.Live } {
+        {
+            let listener = std.sys.Net.listen(
+                std.sys.SocketAddr.localhost(0),
+                std.sys.ListenOptions {},
+            )?
+            defer std.sys.Net.close_quiet(move listener)
+            let target = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+
+            // UDP connect_fd_parkable completes without toggling MANAGED_NB.
+            let udp = std.sys.Net.socket(.V4, .Datagram)?
+            defer std.sys.Net.close_quiet(move udp)
+            connect_fd_parkable(udp, target)?
+            assert !std.rt.netpoll_is_managed_nb(udp.borrow().raw_fd())
+            assert socket_test_inflight(udp.borrow().raw_fd()) == 0
+
+            // SHARED_OFD TCP connect_fd_parkable succeeds without setting MANAGED_NB.
+            let shared = std.sys.Net.socket(.V4, .Stream)?
+            defer std.sys.Net.close_quiet(move shared)
+            let sraw = shared.borrow().raw_fd()
+            assert std.rt.netpoll_mark_shared_ofd(sraw)
+            connect_fd_parkable(shared, target)?
+            assert !std.rt.netpoll_is_managed_nb(sraw)
+            assert !socket_test_is_nonblock(sraw)?
+            assert socket_test_inflight(sraw) == 0
+
+            // User-nonblocking TCP connect_fd_parkable preserves O_NONBLOCK and skips MANAGED_NB.
+            let nb = std.sys.Net.socket(.V4, .Stream)?
+            defer std.sys.Net.close_quiet(move nb)
+            let nraw = nb.borrow().raw_fd()
+            std.sys.Net.set_nonblocking(nb, true)?
+            let nb_res = try connect_fd_parkable(nb, target)
+            match nb_res {
+                .Ok(()) => (),
+                .Err(std.os.Errno { code }) => assert code == std.os.EINPROGRESS,
+            }
+            assert !std.rt.netpoll_is_managed_nb(nraw)
+            assert socket_test_is_nonblock(nraw)?
+            assert socket_test_inflight(nraw) == 0
+
+            // User-nonblocking connect maps EINTR to EINPROGRESS without polling.
+            assert socket_test_user_nb_connect_errno(std.os.EINTR) == std.os.EINPROGRESS
+            assert socket_test_user_nb_connect_errno(std.os.EINPROGRESS) == std.os.EINPROGRESS
+            assert socket_test_user_nb_connect_errno(std.os.ECONNREFUSED) == std.os.ECONNREFUSED
+            assert socket_test_user_nb_connect_errno(std.os.EAGAIN) == std.os.EAGAIN
+            let nb_unm = std.sys.Net.socket(.V4, .Stream)?
+            defer std.sys.Net.close_quiet(move nb_unm)
+            let nb_unm_raw = nb_unm.borrow().raw_fd()
+            std.sys.Net.set_nonblocking(nb_unm, true)?
+            match (try socket_test_connect_unmanaged(
+                nb_unm_raw, target, .None, std.os.ETIMEDOUT, false,
+            )) {
+                .Ok(()) => (),
+                .Err(std.os.Errno { code }) => assert code == std.os.EINPROGRESS,
+            }
+            assert socket_test_inflight(nb_unm_raw) == 0
+        }
+
+        // Linux sends RST to a bound, non-listening TCP socket, keeping the port reserved against
+        // parallel listeners. Darwin/XNU silently drops SYNs to a bound non-listening TCP socket,
+        // so fall back to open_and_close_tcp_port there (matching the connect_start test above).
+        let (refuser, addr): (Option<std.os.Fd>, std.sys.SocketAddr) =
+            if std.os.target() is .Linux {
+            let sock = std.sys.Net.socket(.V4, .Stream)?
+            let port = match (try {
+                std.sys.Net.bind(sock, std.sys.SocketAddr.localhost(0))?
+                std.sys.Net.local_port(sock)?
+            }) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    std.sys.Net.close_quiet(move sock)
+                    fail e
+                },
+            }
+            (.Some(move sock), std.sys.SocketAddr.localhost(port))
+        } else {
+            (.None, std.sys.SocketAddr.localhost(std.sys.net_tests.open_and_close_tcp_port()?))
+        }
+        defer {
+            if move refuser is .Some(sock) {
+                std.sys.Net.close_quiet(move sock)
+            }
+        }
+
+        let (task, prev_task) = socket_test_mount_task()
+        defer socket_test_unmount_task(task, prev_task)
+
+        // Zero-timeout connect_addr_parkable returns ETIMEDOUT or ECONNREFUSED cleanly.
+        let zero_res = try connect_addr_parkable(
+            addr,
+            .Some(std.os.Timespec { sec: 0, nsec: 0 }),
+        )
+        match zero_res {
+            .Ok(fd) => std.sys.Net.close_quiet(move fd),
+            .Err(std.os.Errno { code }) => {
+                assert code == std.os.ETIMEDOUT || code == std.os.ECONNREFUSED
+            },
+        }
+
+        // netpoll_wait_connect reports TIMEOUT, CLOSED, and SO_ERROR (ECONNREFUSED) cleanly.
+        let probe = std.sys.Net.socket(.V4, .Stream)?
+        defer std.sys.Net.close_quiet(move probe)
+        let praw = probe.borrow().raw_fd()
+        let .Ok(lt) = std.rt.netpoll_lease_begin(praw, std.rt.NETPOLL_WRITE) else {
+            assert false
+            return
+        }
+        let tmo = try socket_test_wait_connect(lt, 0, .Some(0), std.os.ETIMEDOUT)
+        assert tmo is .Err(std.os.Errno { code }) && code == std.os.ETIMEDOUT
+        assert socket_test_inflight(praw) == 0
+
+        let .Ok(lc) = std.rt.netpoll_lease_begin(praw, std.rt.NETPOLL_WRITE) else {
+            assert false
+            return
+        }
+        let stale = std.rt.NetpollLease {
+            fd: praw, dir: std.rt.NETPOLL_WRITE, gen: lc.gen + 5, seq: lc.seq,
+        }
+        let cls = try socket_test_wait_connect(stale, std.u64.MAX, .None, std.os.ETIMEDOUT)
+        assert cls is .Err(std.os.Errno { code }) && code == std.os.EBADF
+        assert socket_test_inflight(praw) == 0
+
+        match (try std.os.tcp_connect_start(addr)) {
+            .Err(std.os.Errno { code }) => assert code == std.os.ECONNREFUSED,
+            .Ok(.Connected { fd }) => std.sys.Net.close_quiet(move fd),
+            .Ok(.InProgress { fd }) => {
+                defer std.sys.Net.close_quiet(move fd)
+                let fraw = fd.borrow().raw_fd()
+                let poll_end = std.rt.add_sat_u64(std.rt.monotonic_ns(), 4_000_000_000)
+                assert net_poll_wait_sliced(fraw, std.os.POLLOUT, .Some(poll_end), .None)?
+                let .Ok(lw) = std.rt.netpoll_lease_begin(fraw, std.rt.NETPOLL_WRITE) else {
+                    assert false
+                    return
+                }
+                socket_test_bump_seq(fraw, std.rt.NETPOLL_WRITE)
+                let so = try socket_test_wait_connect(lw, std.u64.MAX, .None, std.os.ETIMEDOUT)
+                assert so is .Err(std.os.Errno { code }) && code == std.os.ECONNREFUSED
+                assert socket_test_inflight(fraw) == 0
+            },
+        }
+    }
+}
+
+test "netpoll: unsupported fd retains lease, gen-pinned mode and send reject stale gen" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let _ = std.rt.netpoll_ensure()
+    provide { std.os.Libc, std.sys.Net.Live } {
+        let (task, prev_task) = socket_test_mount_task()
+        defer socket_test_unmount_task(task, prev_task)
+
+        // Linux epoll rejects /dev/null with EPERM -> NETPOLL_IO_UNSUPPORTED retains in_flight.
+        if std.os.target() is .Linux {
+            let devnull = std.os.open("/dev/null", std.os.O_RDONLY, 0)?
+            defer std.os.close_quiet(move devnull)
+            let nraw = devnull.borrow().raw_fd()
+            let (_, _, armed) = socket_test_arm_read_waiter(nraw)
+            assert !armed
+            assert socket_test_inflight(nraw) == 0
+
+            let calls: u32 = 0
+            let got: i32 = netpoll_try_then_wait(devnull, std.os.POLLIN, 0) { _flags =>
+                assert socket_test_inflight(nraw) == 1
+                calls += 1
+                if calls == 1 {
+                    .Err(std.os.Errno { code: std.os.EAGAIN })
+                } else {
+                    .Ok(77)
+                }
+            }?
+            assert got == 77 && calls == 2
+            assert socket_test_inflight(nraw) == 0
+
+            // ENOTSOCK fallback keeps the lease held and allocates zero bytes after pre-reserve.
+            let nbuf = std.bytes.Bytes.new()
+            reserve_recv_upto(mut nbuf, 16)?
+            let a0 = std.perf.heap_allocs()
+            let nres: ReceiveAttempt = netpoll_try_then_wait(devnull, std.os.POLLIN, 0) { flags =>
+                assert socket_test_inflight(nraw) == 1
+                match (try receive_upto_reserved(devnull, mut nbuf, 16, flags)) {
+                    .Ok(n) => .Ok(.Read { n }),
+                    .Err(e) if e.code == std.os.ENOTSOCK => {
+                        let out = receive_nonsocket_fallback(devnull, mut nbuf, 16)
+                        assert socket_test_inflight(nraw) == 1
+                        .Ok(out)
+                    },
+                    .Err(e) => .Err(e),
+                }
+            }?
+            assert std.perf.heap_allocs() == a0
+            assert nres is .Read { n } && n == 0
+            assert socket_test_inflight(nraw) == 0
+        }
+
+        // Generation-pinned MANAGED_NB never enables or clears a replacement generation.
+        let sock = std.sys.Net.socket(.V4, .Stream)?
+        defer std.sys.Net.close_quiet(move sock)
+        let raw = sock.borrow().raw_fd()
+        let .Ok(lp) = std.rt.netpoll_lease_begin(raw, std.rt.NETPOLL_WRITE) else {
+            assert false
+            return
+        }
+        let g1 = lp.gen
+        std.rt.netpoll_lease_end(lp)
+
+        assert !std.rt.netpoll_set_managed_nb_gen(raw, true, g1 + 99)
+        assert !std.rt.netpoll_is_managed_nb(raw)
+        assert !socket_test_is_nonblock(raw)?
+
+        assert std.rt.netpoll_set_managed_nb_gen(raw, true, g1)
+        assert std.rt.netpoll_is_managed_nb(raw)
+        assert !std.rt.netpoll_set_managed_nb_gen(raw, false, g1 + 99)
+        assert socket_test_restore_managed(raw, g1 + 99) == 1u8
+        let stale_conn = try socket_test_connect_stream_gen(
+            raw, g1 + 99, std.sys.SocketAddr.localhost(1),
+        )
+        assert stale_conn is .Err(std.os.Errno { code }) && code == std.os.EBADF
+        assert std.rt.netpoll_is_managed_nb(raw)
+        assert socket_test_is_nonblock(raw)?
+        assert socket_test_inflight(raw) == 0
+
+        // Explicit user set_nonblocking(true) wins over a subsequent managed restore.
+        std.sys.Net.set_nonblocking(sock, true)?
+        assert !std.rt.netpoll_is_managed_nb(raw)
+        assert socket_test_restore_managed(raw, g1) == 0u8
+        assert socket_test_is_nonblock(raw)?
+        std.sys.Net.set_nonblocking(sock, false)?
+
+        // After a generation bump (detach_raw), old g1 cannot clear the new generation's mode.
+        std.os.detach_raw(sock)?
+        let g2 = socket_test_slot_gen(raw)
+        assert g2 != g1
+        assert std.rt.netpoll_set_managed_nb_gen(raw, true, g2)
+        assert socket_test_restore_managed(raw, g1) == 1u8
+        assert std.rt.netpoll_is_managed_nb(raw)
+        assert socket_test_restore_managed(raw, g2) == 0u8
+        assert !std.rt.netpoll_is_managed_nb(raw)
+        assert !socket_test_is_nonblock(raw)?
+
+        // Partial send generation pinning rejects a stale generation without calling attempt.
+        let (c1, sg): (i32, u64) = netpoll_try_then_wait_gen(
+            sock, std.os.POLLOUT, 0, 0,
+        ) { _flags => .Ok(3) }?
+        assert c1 == 3 && sg == g2
+        let (c2, sg2): (i32, u64) = netpoll_try_then_wait_gen(
+            sock, std.os.POLLOUT, 0, sg,
+        ) { _flags => .Ok(4) }?
+        assert c2 == 4 && sg2 == g2
+        let invoked = false
+        let stale_send: Result<(i32, u64), std.os.Errno> = try netpoll_try_then_wait_gen(
+            sock, std.os.POLLOUT, 0, g1,
+        ) { _flags =>
+            invoked = true
+            .Ok(5)
+        }
+        assert !invoked
+        assert stale_send is .Err(std.os.Errno { code }) && code == std.os.EBADF
+        assert socket_test_inflight(raw) == 0
+
+        // Pinned EAGAIN race: if MANAGED_NB flips on during attempt(0), loop into poll wait.
+        let (pa, pb) = net_wait_pair()?
+        defer std.sys.Net.close_quiet(move pa)
+        defer std.sys.Net.close_quiet(move pb)
+        let paraw = pa.borrow().raw_fd()
+        let race_calls: u32 = 0
+        let race_val: i32 = blocking_wait_after_eagain(
+            paraw, std.os.POLLOUT, NET_SEND_DONTWAIT, 0, .None, false, false,
+        ) { _flags =>
+            race_calls += 1
+            if race_calls == 1 {
+                assert std.rt.netpoll_set_managed_nb(paraw, true)
+                .Err(std.os.Errno { code: std.os.EAGAIN })
+            } else {
+                .Ok(88)
+            }
+        }?
+        assert race_val == 88 && race_calls == 2
+
+        // Expired known mono_end_ns fails EAGAIN without calling plain attempt(0); with
+        // lowat_slice = true it performs one final non-blocking attempt(now) reprobe only.
+        let pbraw = pb.borrow().raw_fd()
+        assert !std.rt.netpoll_is_managed_nb(pbraw)
+        let exp_calls: u32 = 0
+        let exp_res: Result<i32, std.os.Errno> = try blocking_wait_after_eagain(
+            pbraw, std.os.POLLIN, NET_MSG_DONTWAIT, 0, .Some(.Some(0)), false, true,
+        ) { _flags =>
+            exp_calls += 1
+            .Ok(1)
+        }
+        assert exp_calls == 0
+        assert exp_res is .Err(std.os.Errno { code }) && code == std.os.EAGAIN
+
+        let lowat_calls: u32 = 0
+        let lowat_flag: i32 = -1
+        let lowat_res: Result<i32, std.os.Errno> = try blocking_wait_after_eagain(
+            pbraw, std.os.POLLIN, NET_MSG_DONTWAIT, 0, .Some(.Some(0)), true, true,
+        ) { flags =>
+            lowat_calls += 1
+            lowat_flag = flags
+            .Err(std.os.Errno { code: std.os.EAGAIN })
+        }
+        assert lowat_calls == 1 && lowat_flag == NET_MSG_DONTWAIT
+        assert lowat_res is .Err(std.os.Errno { code }) && code == std.os.EAGAIN
+    }
+}
+
+@timeout(ms: 5000)
+test "netpoll: unmanaged connect deadline, spurious wake, SO_RCVLOWAT, and pre-reserved recv" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let _ = std.rt.netpoll_ensure()
+    provide { std.os.Libc, std.sys.Net.Live } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+
+        // Unmanaged connect honors zero/expired deadline immediately and rejects unenforceable
+        // future deadlines on shared blocking OFDs instead of blocking unboundedly.
+        let sh = std.sys.Net.socket(.V4, .Stream)?
+        defer std.sys.Net.close_quiet(move sh)
+        let shraw = sh.borrow().raw_fd()
+        assert std.rt.netpoll_mark_shared_ofd(shraw)
+        let z0 = try socket_test_connect_unmanaged(shraw, addr, .Some(0), std.os.ETIMEDOUT, false)
+        assert z0 is .Err(std.os.Errno { code }) && code == std.os.ETIMEDOUT
+        assert !socket_test_is_nonblock(shraw)?
+        let future = std.rt.add_sat_u64(std.rt.monotonic_ns(), 2_000_000_000)
+        let unsup = try socket_test_connect_unmanaged(
+            shraw, addr, .Some(future), std.os.ETIMEDOUT, false,
+        )
+        assert unsup is .Err(std.os.Errno { code }) && code == std.os.ENOTSUP
+        assert !socket_test_is_nonblock(shraw)?
+
+        let fresh = std.sys.Net.socket(.V4, .Stream)?
+        defer std.sys.Net.close_quiet(move fresh)
+        let fraw = fresh.borrow().raw_fd()
+        let z1 = try socket_test_connect_unmanaged(fraw, addr, .Some(0), std.os.ETIMEDOUT, true)
+        assert z1 is .Err(std.os.Errno { code }) && code == std.os.ETIMEDOUT
+        socket_test_connect_unmanaged(fraw, addr, .Some(future), std.os.ETIMEDOUT, true)?
+        assert !socket_test_is_nonblock(fraw)?
+        socket_test_wait_readable(listener.borrow().raw_fd())?
+        let fpeer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fpeer)
+
+        let (task, prev_task) = socket_test_mount_task()
+        defer socket_test_unmount_task(task, prev_task)
+
+        // Spurious writable wake (SO_ERROR == 0, getpeername == ENOTCONN) re-arms with the same
+        // deadline instead of falsely reporting Connected; a connected socket returns Ok.
+        let unconn = std.sys.Net.socket(.V4, .Stream)?
+        defer std.sys.Net.close_quiet(move unconn)
+        let uraw = unconn.borrow().raw_fd()
+        socket_test_register_write(uraw)
+        let .Ok(lu) = std.rt.netpoll_lease_begin(uraw, std.rt.NETPOLL_WRITE) else {
+            assert false
+            return
+        }
+        socket_test_bump_seq(uraw, std.rt.NETPOLL_WRITE)
+        let spur = try socket_test_wait_connect(lu, 0, .Some(0), std.os.ETIMEDOUT)
+        assert spur is .Err(std.os.Errno { code }) && code == std.os.ETIMEDOUT
+        assert socket_test_inflight(uraw) == 0
+
+        socket_test_register_write(fraw)
+        let .Ok(lf) = std.rt.netpoll_lease_begin(fraw, std.rt.NETPOLL_WRITE) else {
+            assert false
+            return
+        }
+        socket_test_bump_seq(fraw, std.rt.NETPOLL_WRITE)
+        socket_test_wait_connect(lf, 0, .Some(0), std.os.ETIMEDOUT)?
+        assert socket_test_inflight(fraw) == 0
+
+        // SO_RCVLOWAT slicing: default == 1 never slices or reprobes; > 1 slices within deadline
+        // and reprobes once on the final timeout slice.
+        assert socket_recv_lowat_above_one(fraw) == .Some(false)
+        let (d0, fin0) = socket_lowat_step_deadline(100, 100, std.u64.MAX)
+        assert d0 == 100 + NET_WAIT_SLICE_MIN_NS && !fin0
+        let (d1, fin1) = socket_lowat_step_deadline(10_000_000_000, 0, std.u64.MAX)
+        assert d1 == 10_000_000_000 + NET_WAIT_SLICE_MAX_NS && !fin1
+        let (d2, fin2) = socket_lowat_step_deadline(100, 100, 5_000_100)
+        assert d2 == 5_000_100 && fin2
+        let (d3, fin3) = socket_lowat_step_deadline(200, 100, 150)
+        assert d3 == 150 && fin3
+
+        let .Ok(lr0) = std.rt.netpoll_lease_begin(fraw, std.rt.NETPOLL_READ) else {
+            assert false
+            return
+        }
+        let probes0: u32 = 0
+        let r0: Result<u64, std.os.Errno> = try netpoll_wait_loop(
+            lr0, fraw, std.os.POLLIN, NET_MSG_DONTWAIT, 0, 0, .Some(0), false,
+        ) { _flags =>
+            probes0 += 1
+            .Ok(1u64)
+        }
+        assert r0 is .Err(std.os.Errno { code }) && code == std.os.EAGAIN
+        assert probes0 == 0 && socket_test_inflight(fraw) == 0
+
+        std.os.set_option(fresh, std.os.SOL_SOCKET, NET_TEST_SO_RCVLOWAT, 8)?
+        assert socket_recv_lowat_above_one(fraw) == .Some(true)
+
+        let .Ok(lr1) = std.rt.netpoll_lease_begin(fraw, std.rt.NETPOLL_READ) else {
+            assert false
+            return
+        }
+        let probes1: u32 = 0
+        let r1: Result<u64, std.os.Errno> = try netpoll_wait_loop(
+            lr1, fraw, std.os.POLLIN, NET_MSG_DONTWAIT, 0, 0, .Some(0), true,
+        ) { _flags =>
+            probes1 += 1
+            .Err(std.os.Errno { code: std.os.EAGAIN })
+        }
+        assert r1 is .Err(std.os.Errno { code }) && code == std.os.EAGAIN
+        assert probes1 == 1 && socket_test_inflight(fraw) == 0
+
+        // Unreserved receive_upto_reserved fails ENOMEM with zero heap allocations.
+        let rx = std.bytes.Bytes.new()
+        let before_unres = std.perf.heap_allocs()
+        let unres = try receive_upto_reserved(fresh, mut rx, 16, NET_MSG_DONTWAIT)
+        assert std.perf.heap_allocs() == before_unres
+        assert unres is .Err(std.os.Errno { code }) && code == std.os.ENOMEM
+
+        // Send 1 byte, wait for kernel delivery at SO_RCVLOWAT=1 (no sleep), then raise
+        // SO_RCVLOWAT=8 and verify final-slice reprobe reads it with zero allocs inside the lease.
+        std.os.set_option(fresh, std.os.SOL_SOCKET, NET_TEST_SO_RCVLOWAT, 1)?
+        std.sys.Net.send(fpeer, b"z")?
+        socket_test_wait_readable(fraw)?
+        std.os.set_option(fresh, std.os.SOL_SOCKET, NET_TEST_SO_RCVLOWAT, 8)?
+        assert socket_recv_lowat_above_one(fraw) == .Some(true)
+        reserve_recv_upto(mut rx, 16)?
+        let .Ok(lr2) = std.rt.netpoll_lease_begin(fraw, std.rt.NETPOLL_READ) else {
+            assert false
+            return
+        }
+        let before_rx = std.perf.heap_allocs()
+        let got_n: u64 = netpoll_wait_loop(
+            lr2, fraw, std.os.POLLIN, NET_MSG_DONTWAIT, 0, 0, .Some(0), true,
+        ) { flags =>
+            assert socket_test_inflight(fraw) == 1
+            try receive_upto_reserved(fresh, mut rx, 1, flags)
+        }?
+        assert std.perf.heap_allocs() == before_rx
+        assert got_n == 1 && rx.view_of() == b"z"
+        assert socket_test_inflight(fraw) == 0
+
+        // Datagram receive_from_reserved likewise refuses unreserved buffers and allocates 0 bytes
+        // inside the lease once reserve_recv_from ran beforehand.
+        let udp = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move udp)
+        std.sys.Net.bind(udp, std.sys.SocketAddr.localhost(0))?
+        let uaddr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(udp)?)
+        let _ = std.sys.Net.send_to(udp, uaddr, b"hi")?
+        let udp_raw = udp.borrow().raw_fd()
+        socket_test_wait_readable(udp_raw)?
+        let urx = std.bytes.Bytes.new()
+        let before_u0 = std.perf.heap_allocs()
+        let u_unres = try receive_from_reserved(udp, mut urx, 16, NET_MSG_DONTWAIT)
+        assert std.perf.heap_allocs() == before_u0
+        assert u_unres is .Err(std.os.Errno { code }) && code == std.os.ENOMEM
+        reserve_recv_from(mut urx, 16)?
+        let before_u1 = std.perf.heap_allocs()
+        let info = netpoll_try_then_wait(udp, std.os.POLLIN, 0) { flags =>
+            assert socket_test_inflight(udp_raw) == 1
+            try receive_from_reserved(udp, mut urx, 16, flags)
+        }?
+        assert std.perf.heap_allocs() == before_u1
+        assert info.len == 2 && urx.view_of() == b"hi"
+        assert socket_test_inflight(udp_raw) == 0
+    }
+}
+
+@timeout(ms: 5000)
+test "std.os.set_{recv,send}_timeout validation, cache invalidation, and lowat probe failure" {
+    if std.os.target() is .Windows || !net_wait_testable() || std.perf.steps() != 0 { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let (client, server) = net_wait_pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        let craw = client.borrow().raw_fd()
+
+        // Invalid Timespec values fail EINVAL (including Some(0), which must not mean infinite).
+        let bad = [
+            std.os.Timespec { sec: 0, nsec: 0 },
+            std.os.Timespec { sec: -1, nsec: 0 },
+            std.os.Timespec { sec: 0, nsec: -1 },
+            std.os.Timespec { sec: 0, nsec: 1_000_000_000 },
+            std.os.Timespec { sec: std.i64.MAX, nsec: 999_999_001 },
+        ]
+        for i in 0..5u64 {
+            let rr = try std.os.set_recv_timeout(client, .Some(bad[i]))
+            assert rr is .Err(std.os.Errno { code }) && code == std.os.EINVAL
+            let sr = try std.os.set_send_timeout(client, .Some(bad[i]))
+            assert sr is .Err(std.os.Errno { code }) && code == std.os.EINVAL
+        }
+
+        // Sub-microsecond positive timeout rounds up to >= 1 us (never 0/infinite); None clears.
+        std.os.set_recv_timeout(client, .Some(std.os.Timespec { sec: 0, nsec: 1 }))?
+        assert socket_timeout_dur_ns(craw, NET_SO_RCVTIMEO)? is .Duration { ns: d } && d >= 1_000
+        std.os.set_recv_timeout(client, .None)?
+        assert socket_timeout_dur_ns(craw, NET_SO_RCVTIMEO)? is .Unset
+
+        std.os.set_send_timeout(client, .Some(std.os.Timespec { sec: 0, nsec: 999_999_001 }))?
+        let sp = socket_timeout_dur_ns(craw, NET_SO_SNDTIMEO)?
+        assert sp is .Duration { ns: sd } && sd >= 1_000_000_000
+        std.os.set_send_timeout(client, .None)?
+        assert socket_timeout_dur_ns(craw, NET_SO_SNDTIMEO)? is .Unset
+
+        // Negative fd and non-socket (ENOTSOCK) yield .Unknown, never a cacheable .Unset.
+        assert socket_timeout_dur_ns(-1, NET_SO_RCVTIMEO)? is .Unknown
+        let pfds = std.sys.PipePair { read: -1, write: -1 }
+        let _ = provide { NetTestPipeSys } { NetTestPipeSys.pipe(mut pfds)? }
+        let pr = std.os.from_raw(pfds.read)
+        defer std.os.close_quiet(move pr)
+        let pw = std.os.from_raw(pfds.write)
+        defer std.os.close_quiet(move pw)
+        assert socket_timeout_dur_ns(pr.borrow().raw_fd(), NET_SO_RCVTIMEO)? is .Unknown
+
+        // Populate all read/write cache bits (as after a first slow wait), then verify each setter
+        // invalidates its bit and a subsequent recv honors the newly set SO_RCVTIMEO.
+        let .Ok(l0) = std.rt.netpoll_lease_begin(craw, std.rt.NETPOLL_READ) else {
+            assert false
+            return
+        }
+        let gen = l0.gen
+        std.rt.netpoll_opt_cache_set(craw, gen, std.rt.FD_OPT_CACHE_MASK)
+        std.rt.netpoll_lease_end(l0)
+        assert std.rt.netpoll_opt_cache_get(craw, gen) == std.rt.FD_OPT_CACHE_MASK
+
+        std.os.set_recv_timeout(client, .Some(std.os.Timespec { sec: 0, nsec: 50_000_000 }))?
+        assert (std.rt.netpoll_opt_cache_get(craw, gen) & std.rt.FD_NO_RCVTIMEO) == 0
+        let code: Option<i32> = try {
+            .Some(with_timeout(std.time.seconds(3)) { net_wait_call(.Recv, client, 0) })
+        } catch { std.tasks.Timeout {} => .None }
+        assert code == .Some(std.os.EAGAIN)
+
+        std.os.set_send_timeout(client, .Some(std.os.Timespec { sec: 0, nsec: 50_000_000 }))?
+        assert (std.rt.netpoll_opt_cache_get(craw, gen) & std.rt.FD_NO_SNDTIMEO) == 0
+
+        std.os.set_option(client, std.os.SOL_SOCKET, NET_TEST_SO_RCVLOWAT, 4)?
+        assert (std.rt.netpoll_opt_cache_get(craw, gen) & std.rt.FD_RCVLOWAT_LE1) == 0
+
+        std.os.set_nonblocking(client)?
+        assert (std.rt.netpoll_opt_cache_get(craw, gen) & std.rt.FD_CACHED_BLOCKING) == 0
+
+        // Failed SO_RCVLOWAT probe returns .None (never .Some(false)) on invalid/unused fds.
+        assert socket_recv_lowat_above_one(-1) is .None
+        assert socket_recv_lowat_above_one(socket_test_high_unused_fd()) is .None
+    }
+}
+
+@timeout(ms: 5000)
+test "netpoll: opt_cache_clear keeps sticky MANAGED_NB on listener, fcntl and detach clear it" {
+    if !(std.os.target() is .Linux | .MacOs) || std.perf.steps() != 0 { return }
+    let _ = std.rt.netpoll_ensure()
+    provide { std.os.Libc, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let lraw = listener.borrow().raw_fd()
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+
+        // Enable sticky FD_MANAGED_NB via leased accept, then populate all cached option bits.
+        let r0: Result<std.os.Fd, std.os.Errno> = try netpoll_accept_leased(listener) {
+            .Err(std.os.Errno { code: std.os.ECONNABORTED })
+        }
+        match r0 {
+            .Ok(stray) => {
+                std.sys.Net.close_quiet(move stray)
+                assert false
+            },
+            .Err(std.os.Errno { code }) => assert code == std.os.ECONNABORTED,
+        }
+        assert std.rt.netpoll_is_managed_nb(lraw) && socket_test_is_nonblock(lraw)?
+        let .Ok(ll) = std.rt.netpoll_lease_begin(lraw, std.rt.NETPOLL_READ) else {
+            assert false
+            return
+        }
+        let lgen = ll.gen
+        std.rt.netpoll_opt_cache_set(lraw, lgen, std.rt.FD_OPT_CACHE_MASK)
+        std.rt.netpoll_lease_end(ll)
+        assert std.rt.netpoll_opt_cache_get(lraw, lgen) == std.rt.FD_OPT_CACHE_MASK
+
+        // Clearing FD_OPT_CACHE_MASK drops cached options only; FD_MANAGED_NB remains set.
+        std.rt.netpoll_opt_cache_clear(lraw, std.rt.FD_OPT_CACHE_MASK)
+        assert std.rt.netpoll_opt_cache_get(lraw, lgen) == 0
+        assert std.rt.netpoll_is_managed_nb(lraw) && socket_test_is_nonblock(lraw)?
+
+        // std.os.fcntl_nonblocking clears FD_MANAGED_NB and restores blocking O_NONBLOCK; a
+        // subsequent leased accept re-establishes managed mode and accepts cleanly.
+        std.os.fcntl_nonblocking(lraw, false)?
+        assert !std.rt.netpoll_is_managed_nb(lraw) && !socket_test_is_nonblock(lraw)?
+        let c1 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        socket_test_wait_readable(lraw)?
+        let raw_s1 = netpoll_accept_leased(listener) {
+            try accept_raw_posix(listener, false)
+        }?
+        let s1 = finish_accepted_child(raw_s1, false)?
+        defer std.sys.Net.close_quiet(move s1)
+        assert std.rt.netpoll_is_managed_nb(lraw) && !socket_test_is_nonblock(s1.borrow().raw_fd())?
+
+        // std.os.detach_raw also clears FD_MANAGED_NB and restores blocking O_NONBLOCK.
+        std.os.detach_raw(listener)?
+        assert !std.rt.netpoll_is_managed_nb(lraw) && !socket_test_is_nonblock(lraw)?
     }
 }

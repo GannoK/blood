@@ -1,0 +1,1345 @@
+/// Tests for `std/rt/sched/frame_slab.blood`: 16 header-aware size classes, 64 B-aligned chunk
+/// headers and slot origins, 4 disjoint typed allocators, immutable alloc-policy bits across
+/// mid-run `CACHE_NOCACHE_ON` flips, `CapNode` `(node_addr, val_addr)` ABI and `CAP_INIT` drop
+/// gating, super-chunk growth, TLS cache spill/flush, `CACHE_SCRUB_ON` poisoning and trap checks,
+/// and multi-threaded cross-carrier alloc/free stress under `PoolTasks`.
+namespace std.rt
+
+/// Returns `(chunk_count, free_count, bump_rem, total_slots)` for global `bin`, or all zeros when
+/// `ROOT_FRAME_SLAB` is not yet initialized.
+priv fn fst_bin_snapshot(bin: u64) -> (u64, u64, u64, u64) {
+    let root = std.rt.atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    if root == 0 { return (0, 0, 0, 0) }
+    let cls = fs_bin_cls(bin)
+    let cls_bytes = FS_CLASS_BYTES[cls]
+    let chunk_bytes = fs_chunk_bytes_for(cls)
+    let slots_per_chunk = (chunk_bytes - FS_CHUNK_HDR_BYTES) / cls_bytes
+    let ba = fs_bin_addr(root, bin)
+    let lock_at = ba + FS_BIN_LOCK
+    fs_lock(lock_at)
+    let ccnt = cell_load_at<u32>(ba + FS_BIN_CHUNK_COUNT).to_u64()
+    let fcnt = rt_load_u64(ba, FS_BIN_FREE_COUNT)
+    let bcur = rt_load_u64(ba, FS_BIN_BUMP_CUR)
+    let bend = rt_load_u64(ba, FS_BIN_BUMP_END)
+    fs_unlock(lock_at)
+    let brem = if bend > bcur { (bend - bcur) / cls_bytes } else { 0 }
+    (ccnt, fcnt, brem, ccnt * slots_per_chunk)
+}
+
+/// Counts how many slots of `bin` are currently outside the global bin (live or in a TLS cache).
+priv fn fst_bin_outstanding(bin: u64) -> u64 {
+    let (_, fcnt, brem, total) = fst_bin_snapshot(bin)
+    assert fcnt + brem <= total
+    total - (fcnt + brem)
+}
+
+@overflow(wrap)
+priv fn fst_fill_pattern(addr: u64, from: u64, to: u64, seed: u64) {
+    let i = from
+    while i + 8 <= to {
+        rt_store_u64(addr, i, seed ^ (i * 0x9E37_79B9_7F4A_7C15))
+        i += 8
+    }
+    while i < to {
+        rt_store_u8(addr, i, ((seed + i) & 0xFF).to_u8())
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn fst_check_pattern(addr: u64, from: u64, to: u64, seed: u64) -> bool {
+    let i = from
+    while i + 8 <= to {
+        if rt_load_u64(addr, i) != (seed ^ (i * 0x9E37_79B9_7F4A_7C15)) { return false }
+        i += 8
+    }
+    while i < to {
+        if rt_load_u8(addr, i) != ((seed + i) & 0xFF).to_u8() { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn fst_set_tls_nocache(on: bool) -> u64 {
+    let prev = rt_sanitize_flags()
+    let next = if on {
+        prev | CACHE_NOCACHE_ON
+    } else {
+        prev & (CACHE_NOCACHE_ON ^ FS_U64_MAX)
+    }
+    tls_set(TLS_FLAGS, next)
+    prev
+}
+
+test "frame_slab: class table geometry, chunk slots, and super-chunk growth schedule" {
+    let want_bytes: [u64; 16] = [
+        48, 64, 96, 128, 192, 256, 320, 384, 512, 576, 768, 1088, 1536, 2112, 3072, 4160,
+    ]
+    let want_slots: [u64; 16] = [
+        1364, 1023, 682, 511, 341, 255, 204, 170, 127, 113, 85, 60, 42, 62, 42, 31,
+    ]
+    let want_align: [u64; 16] = [
+        16, 64, 32, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    ]
+    let bins_end = FS_ROOT_HDR_BYTES + FS_NUM_BINS * FS_BIN_STRIDE
+    assert bins_end == 2240
+    assert FRAME_SLAB_ROOT_TAIL_OFF >= bins_end && FRAME_SLAB_ROOT_TAIL_OFF < FS_ROOT_BYTES
+    for c in 0..FS_NUM_CLASSES {
+        let b = FS_CLASS_BYTES[c]
+        assert b == want_bytes[c]
+        assert (b & (want_align[c] - 1)) == 0
+        let cb = fs_chunk_bytes_for(c)
+        assert cb == (if c <= 12 { 65536 } else { 131072 })
+        assert (cb - FS_CHUNK_HDR_BYTES) / b == want_slots[c]
+        assert fs_select_class(b, 1) == c
+        assert fs_select_class(b, 8) == c
+        assert fs_select_class(b, 16) == c
+    }
+    // 4 KiB + 32 B FrameHdr (4128 B) lands in class 15 (4160 B), not direct.
+    assert fs_select_class(4128, 16) == 15
+    assert fs_select_class(4128, 64) == 15
+    assert fs_select_class(4160, 64) == 15
+    assert fs_select_class(4161, 8) == FS_NUM_CLASSES
+    // Native align 32 skips class 0; align 64 skips classes 0 and 2; align 128 goes direct.
+    assert fs_select_class(32, 16) == 0
+    assert fs_select_class(48, 32) == 1
+    assert fs_select_class(48, 64) == 1
+    assert fs_select_class(96, 32) == 2
+    assert fs_select_class(96, 64) == 3
+    assert fs_select_class(128, 64) == 3
+    assert fs_select_class(64, 128) == FS_NUM_CLASSES
+
+    // Super-chunk doubling after > 4 live chunks, capped at 2 MiB.
+    assert fs_next_map_bytes(65536, 0) == 65536
+    assert fs_next_map_bytes(65536, 4) == 65536
+    assert fs_next_map_bytes(65536, 5) == 131072
+    assert fs_next_map_bytes(65536, 7) == 262144
+    assert fs_next_map_bytes(65536, 11) == 524288
+    assert fs_next_map_bytes(65536, 19) == 1048576
+    assert fs_next_map_bytes(65536, 35) == 2097152
+    assert fs_next_map_bytes(65536, 1000) == 2097152
+    assert fs_next_map_bytes(131072, 4) == 131072
+    assert fs_next_map_bytes(131072, 5) == 262144
+    assert fs_next_map_bytes(131072, 19) == 2097152
+}
+
+test "frame_slab: all 16 size classes, alignments 8/16/32/64/128, 4128 B, and direct > 4160 B" {
+    let nocache = fs_use_direct(rt_sanitize_flags())
+    let aligns: [u64; 4] = [8, 16, 32, 64]
+    for c in 0..FS_NUM_CLASSES {
+        let sz = FS_CLASS_BYTES[c]
+        for al in aligns {
+            let eff_al = if al < 16 { 16 } else { al }
+            let a = frame_alloc(sz, al)
+            let b = frame_alloc(sz, al)
+            assert a != 0 && b != 0 && a != b
+            assert (a & (eff_al - 1)) == 0 && (b & (eff_al - 1)) == 0
+            // FrameHdr prefix is zeroed on alloc.
+            assert rt_load_u64(a, 0) == 0 && rt_load_u64(a, 8) == 0 && rt_load_u64(a, 16) == 0
+            assert cell_load_at<u32>(a + 24) == 0
+            let cls_tag = cell_load_at<u16>(a + 28)
+            let flags = cell_load_at<u16>(a + 30)
+            if nocache {
+                assert cls_tag == FRAME_CLS_DIRECT
+                assert (flags & FRAME_HAS_RAW_BASE) != 0
+            } else {
+                let want_cls = fs_select_class(sz, al)
+                assert cls_tag.to_u64() == want_cls
+                assert flags == 0
+            }
+            fst_fill_pattern(a, FRAME_HDR_BYTES, sz, 0x1100 + c * 17 + al)
+            fst_fill_pattern(b, FRAME_HDR_BYTES, sz, 0x2200 + c * 31 + al)
+            assert fst_check_pattern(a, FRAME_HDR_BYTES, sz, 0x1100 + c * 17 + al)
+            assert fst_check_pattern(b, FRAME_HDR_BYTES, sz, 0x2200 + c * 31 + al)
+            frame_free(a)
+            frame_free(b)
+        }
+    }
+
+    // 4128 B (4 KiB + 32 B FrameHdr) lands in class 15 (4160 B) when caching is enabled.
+    let f4k = frame_alloc(4128, 64)
+    assert (f4k & 63) == 0
+    if !nocache {
+        assert cell_load_at<u16>(f4k + 28) == 15
+        assert cell_load_at<u16>(f4k + 30) == 0
+    }
+    fst_fill_pattern(f4k, FRAME_HDR_BYTES, 4128, 0x4128)
+    assert fst_check_pattern(f4k, FRAME_HDR_BYTES, 4128, 0x4128)
+    frame_free(f4k)
+
+    // Sub-header request (size < 32) still reserves the full 32 B FrameHdr.
+    let tiny = frame_alloc(0, 8)
+    assert tiny != 0 && (tiny & 15) == 0
+    frame_free(tiny)
+
+    // Direct path: > 4160 B and over-aligned (128, 256) allocate exact size + max(16, align) + 16.
+    let direct_cases: [(u64, u64); 4] = [(4161, 8), (5000, 64), (16384, 32), (128, 128)]
+    for pair in direct_cases {
+        let (sz, al) = pair
+        let eff_al = if al < 16 { 16 } else { al }
+        let p = frame_alloc(sz, al)
+        assert p != 0 && (p & (eff_al - 1)) == 0
+        assert cell_load_at<u16>(p + 28) == FRAME_CLS_DIRECT
+        assert (cell_load_at<u16>(p + 30) & FRAME_HAS_RAW_BASE) != 0
+        let total = rt_load_u64(p - 16, 0)
+        let raw = rt_load_u64(p - 8, 0)
+        assert total == sz + eff_al + 16
+        assert raw != 0 && raw + 16 <= p && p + sz <= raw + total
+        fst_fill_pattern(p, FRAME_HDR_BYTES, sz, 0xD000 + sz)
+        assert fst_check_pattern(p, FRAME_HDR_BYTES, sz, 0xD000 + sz)
+        frame_free(p)
+    }
+
+    // Null frees are no-ops.
+    frame_free(0)
+    task_free(0)
+    ext_free(0)
+    cap_free(0)
+    frame_cap_mark_init(0)
+    frame_cap_drain(0)
+    assert frame_cap_drain_abort(0) == 0
+    frame_cache_flush()
+}
+
+test "frame_slab: Task and TaskExt are 128 B zeroed, 64 B-aligned, and in disjoint bins" {
+    let nocache = fs_use_direct(rt_sanitize_flags())
+    let tasks: Vec<u64> = []
+    let exts: Vec<u64> = []
+    for i in 0u64..16 {
+        let t = task_alloc()
+        let e = ext_alloc()
+        assert t != 0 && (t & 63) == 0
+        assert e != 0 && (e & 63) == 0
+        assert t != e
+        // Verify zero-init apart from immutable alloc-policy bits.
+        for off in 0u64..16 {
+            let boff = off * 8
+            if boff == 16 {
+                let fl = std.rt.atomic_load_at<u32>(t + 16, .Relaxed)
+                assert (fl & FS_ALLOC_DIRECT != 0) == nocache
+                assert cell_load_at<u32>(t + 20) == 0
+            } else {
+                assert rt_load_u64(t, boff) == 0
+            }
+            if boff == 0 {
+                let efl = cell_load_at<u32>(e)
+                assert (efl & FS_ALLOC_DIRECT != 0) == nocache
+                assert cell_load_at<u32>(e + 4) == 0
+            } else {
+                assert rt_load_u64(e, boff) == 0
+            }
+        }
+        // Set non-policy Task.flags bits (2..27, incl. SCOPE_TRACKED=26, SCOPE_ABORTING=27) and
+        // write Task.leaf (+24..32), overlapping FrameHdr.size_cls/flags; task_free ignores them.
+        let cur_fl = std.rt.atomic_load_at<u32>(t + 16, .Relaxed)
+        let extra_fl: u32 = (1 << 2) | (7 << 12) | (1 << 26) | (1 << 27)
+        std.rt.atomic_store_at<u32>(t + 16, cur_fl | extra_fl, .Relaxed)
+        rt_store_u64(t, 24, 0xFFFF_FFFF_FFFF_FFFF)
+        rt_store_u64(e, 24, 0xDEAD_BEEF_CAFE_0000 + i)
+        tasks.push(t)
+        exts.push(e)
+    }
+    if !nocache {
+        let root = std.rt.atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+        assert root != 0
+        // Dedicated chunk kinds are disjoint across Task, TaskExt, and Frame.
+        assert fs_find_chunk_slot(root, FS_BIN_TASK, tasks[0], FS_CLS_128, FS_KIND_TASK, 128).0 != 0
+        assert fs_find_chunk_slot(root, FS_BIN_EXT, tasks[0], FS_CLS_128, FS_KIND_EXT, 128).0 == 0
+        assert fs_find_chunk_slot(root, FS_CLS_128, tasks[0], FS_CLS_128, FS_KIND_FRAME, 128).0 == 0
+        assert fs_find_chunk_slot(root, FS_BIN_EXT, exts[0], FS_CLS_128, FS_KIND_EXT, 128).0 != 0
+        assert fs_find_chunk_slot(root, FS_BIN_TASK, exts[0], FS_CLS_128, FS_KIND_TASK, 128).0 == 0
+        // Zero-cost invariant: SCRUB live bitmap is never allocated when CACHE_SCRUB_ON is off.
+        let (tch0, _) = fs_find_chunk_slot(
+            root, FS_BIN_TASK, tasks[0], FS_CLS_128, FS_KIND_TASK, 128,
+        )
+        let lmap = std.rt.atomic_load_at<u64>(tch0 + FS_CHUNK_LIVE_MAP, .Acquire)
+        if (rt_sanitize_flags() & CACHE_SCRUB_ON) == 0 {
+            assert lmap == 0
+        } else {
+            assert lmap != 0
+        }
+        // Chunk header and slot_0 are 64 B-aligned; root + 0 (WasmSched*) stays untouched (0).
+        assert rt_load_u64(root, 0) == 0
+        let tch = std.rt.atomic_load_at<u64>(
+            fs_bin_addr(root, FS_BIN_TASK) + FS_BIN_CHUNKS_HEAD, .Acquire,
+        )
+        assert tch != 0 && (tch & 63) == 0 && ((tch + FS_CHUNK_HDR_BYTES) & 63) == 0
+    }
+    for t in tasks { task_free(t) }
+    for e in exts { ext_free(e) }
+    frame_cache_flush()
+}
+
+test "frame_slab: flipping CACHE_NOCACHE_ON mid-run frees to original allocator" {
+    if std.os.target_os() == 3 { return }
+    let orig = rt_sanitize_flags()
+    if (orig & CACHE_GUARD_ON) != 0 { return }
+    defer {
+        tls_set(TLS_FLAGS, orig)
+        frame_cache_flush()
+    }
+
+    // Allocate one of each kind from the slab (NOCACHE=0).
+    let _ = fst_set_tls_nocache(false)
+    let f_slab = frame_alloc(96, 16)
+    let t_slab = task_alloc()
+    let e_slab = ext_alloc()
+    let (c_slab, cv_slab) = frame_cap_push(0, 24, 8, 0)
+    assert cell_load_at<u16>(f_slab + 28) == 2
+    assert (std.rt.atomic_load_at<u32>(t_slab + 16, .Relaxed) & FS_ALLOC_DIRECT) == 0
+    assert (cell_load_at<u32>(e_slab) & FS_ALLOC_DIRECT) == 0
+    assert (cell_load_at<u32>(c_slab + 16) & CAP_DIRECT) == 0
+    assert cv_slab == c_slab + 32
+
+    // Flip NOCACHE=1: allocate one of each kind directly, and free the slab blocks while NOCACHE=1.
+    let _ = fst_set_tls_nocache(true)
+    let f_dir = frame_alloc(96, 16)
+    let t_dir = task_alloc()
+    let e_dir = ext_alloc()
+    let (c_dir, cv_dir) = frame_cap_push(0, 24, 8, 0)
+    assert cell_load_at<u16>(f_dir + 28) == FRAME_CLS_DIRECT
+    assert (std.rt.atomic_load_at<u32>(t_dir + 16, .Relaxed) & FS_ALLOC_DIRECT) != 0
+    assert (cell_load_at<u32>(e_dir) & FS_ALLOC_DIRECT) != 0
+    assert (cell_load_at<u32>(c_dir + 16) & CAP_DIRECT) != 0
+    assert cv_dir == c_dir + 32
+
+    let before_f = fst_bin_snapshot(2).1
+    let before_t = fst_bin_snapshot(FS_BIN_TASK).1
+    let before_e = fst_bin_snapshot(FS_BIN_EXT).1
+    let c_cls = (cell_load_at<u32>(c_slab + 16) & CAP_CLS_MASK).to_u64()
+    let before_c = fst_bin_snapshot(FS_BIN_CAP_BASE + c_cls).1
+
+    frame_free(f_slab)
+    task_free(t_slab)
+    ext_free(e_slab)
+    cap_free(c_slab)
+    // With NOCACHE=1, slab-origin blocks bypassed TLS and returned straight to their global bins.
+    assert fst_bin_snapshot(2).1 == before_f + 1
+    assert fst_bin_snapshot(FS_BIN_TASK).1 == before_t + 1
+    assert fst_bin_snapshot(FS_BIN_EXT).1 == before_e + 1
+    assert fst_bin_snapshot(FS_BIN_CAP_BASE + c_cls).1 == before_c + 1
+
+    // Flip back to NOCACHE=0 and free the direct-origin blocks: global slab counts must not move.
+    let _ = fst_set_tls_nocache(false)
+    frame_cache_flush()
+    let snap_f = fst_bin_snapshot(2).1
+    let snap_t = fst_bin_snapshot(FS_BIN_TASK).1
+    let snap_e = fst_bin_snapshot(FS_BIN_EXT).1
+    let snap_c = fst_bin_snapshot(FS_BIN_CAP_BASE + c_cls).1
+    frame_free(f_dir)
+    task_free(t_dir)
+    ext_free(e_dir)
+    cap_free(c_dir)
+    frame_cache_flush()
+    assert fst_bin_snapshot(2).1 == snap_f
+    assert fst_bin_snapshot(FS_BIN_TASK).1 == snap_t
+    assert fst_bin_snapshot(FS_BIN_EXT).1 == snap_e
+    assert fst_bin_snapshot(FS_BIN_CAP_BASE + c_cls).1 == snap_c
+}
+
+test "frame_slab: CapNode (node, val) ABI, @align(32/64/128), and CAP_INIT skip-drop" {
+    let head_cell = rt_alloc_host(16)
+    assert head_cell != 0
+    defer rt_free_host(head_cell)
+    rt_store_u64(head_cell, 0, 0)
+    let counter_cell = head_cell + 8
+    rt_store_u64(counter_cell, 0, 0)
+
+    // Closure capturing one `u64` (the counter pointer) at env offset 0; `frame_cap_drain` passes
+    // `val_addr` directly as `env`, so storing `counter_cell` at `val_addr` increments it on drop.
+    let probe: u64 = counter_cell
+    let (dcode, _denv, dpay) = rt_job_parts_fn(|| -> () {
+        let _ = std.rt.atomic_fetch_add_at<u64>(probe, 1, .Relaxed)
+    })
+    assert dcode != 0 && dpay == 8
+
+    let nocache = fs_use_direct(rt_sanitize_flags())
+    let aligns: [u64; 5] = [8, 16, 32, 64, 128]
+    for al in aligns {
+        let (node, val) = frame_cap_push(head_cell, 24, al, dcode)
+        let want_off = fs_align_up(32, al)
+        assert val == node + want_off
+        assert (val & (al - 1)) == 0
+        assert cell_load_at<u32>(node + 20).to_u64() == want_off
+        assert rt_load_u64(node, 24) == 24
+        let af = cell_load_at<u32>(node + 16)
+        assert (af & CAP_INIT) == 0
+        if !nocache && al <= 64 {
+            assert (af & CAP_DIRECT) == 0
+        } else {
+            assert (af & CAP_DIRECT) != 0
+        }
+        rt_store_u64(val, 0, counter_cell)
+        rt_store_u64(val, 8, 0xABCD_0000 + al)
+        frame_cap_mark_init(node)
+        assert (cell_load_at<u32>(node + 16) & CAP_INIT) != 0
+    }
+
+    // Push two uninitialized nodes (CAP_INIT == 0) with a poisoned drop_code: must NOT be called!
+    let (u1, uv1) = frame_cap_push(head_cell, 64, 64, 0xDEAD_BEEF_0001)
+    let (u2, uv2) = frame_cap_push(head_cell, 16, 128, 0xDEAD_BEEF_0002)
+    assert (uv1 & 63) == 0 && uv1 == u1 + 64
+    assert (uv2 & 127) == 0 && uv2 == u2 + 128
+    // Push one initialized node with drop_code == 0 (trivial payload): must not call null.
+    let (z1, zv1) = frame_cap_push(head_cell, 32, 32, 0)
+    assert (zv1 & 31) == 0
+    frame_cap_mark_init(z1)
+
+    frame_cap_drain(head_cell)
+    assert rt_load_u64(head_cell, 0) == 0
+    assert std.rt.atomic_load_at<u64>(counter_cell, .Relaxed) == 5
+
+    // Draining an already-empty list is a no-op.
+    frame_cap_drain(head_cell)
+    assert std.rt.atomic_load_at<u64>(counter_cell, .Relaxed) == 5
+    frame_cache_flush()
+}
+
+test "frame_slab: TLS batch spill, flush, super-chunk carving, and zero-leak accounting" {
+    if fs_use_direct(rt_sanitize_flags()) { return }
+    frame_cache_flush()
+    let base_out = fst_bin_outstanding(0)
+    assert base_out == 0
+
+    // Allocate 160 class-0 frames (> 64 high-water), free all, and verify batch spill + flush.
+    let ptrs: Vec<u64> = []
+    for i in 0u64..160 {
+        let p = frame_alloc(48, 16)
+        assert (p & 15) == 0
+        rt_store_u64(p, 32, i)
+        ptrs.push(p)
+    }
+    for i in 0u64..160 {
+        assert rt_load_u64(ptrs[i], 32) == i
+        frame_free(ptrs[i])
+    }
+    let cache = tls_get(TLS_FRAME_CACHE)
+    assert cache != 0
+    assert rt_load_u64(cache, 8) <= FS_TLS_HIGH_WATER
+    frame_cache_flush()
+    assert tls_get(TLS_FRAME_CACHE) == 0
+    assert fst_bin_outstanding(0) == 0
+
+    // Class 15 has 31 slots per 128 KiB chunk: 160 live frames forces 6 chunks (> 4), exercising
+    // super-chunk doubling (256 KiB reservation) and lazy spare-chunk carving.
+    let big: Vec<u64> = []
+    for i in 0u64..160 {
+        let p = frame_alloc(4128, 64)
+        assert (p & 63) == 0
+        assert cell_load_at<u16>(p + 28) == 15
+        rt_store_u64(p, 32, 0xBEEF_0000 + i)
+        big.push(p)
+    }
+    let (ccnt, _, _, _) = fst_bin_snapshot(15)
+    assert ccnt >= 6
+    let root = std.rt.atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    let saw_super = false
+    let ch = std.rt.atomic_load_at<u64>(fs_bin_addr(root, 15) + FS_BIN_CHUNKS_HEAD, .Acquire)
+    while ch != 0 {
+        assert (ch & 63) == 0
+        if rt_load_u64(ch, FS_CHUNK_MAP_BYTES) >= 262144 { saw_super = true }
+        ch = rt_load_u64(ch, FS_CHUNK_NEXT)
+    }
+    assert saw_super
+    for i in 0u64..160 {
+        assert rt_load_u64(big[i], 32) == 0xBEEF_0000 + i
+        frame_free(big[i])
+    }
+    frame_cache_flush()
+    assert fst_bin_outstanding(15) == 0
+}
+
+test "frame_slab: SCRUB=1 fills 0xDD and traps on UAF corruption, wrong-kind free, and bad align" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.test.TrapChild } {
+        // Invalid alignments and size overflows trap regardless of SCRUB/NOCACHE.
+        std.test.expect_trap_msg("requires_violation", || -> () {
+            let _ = frame_alloc(64, 0)
+        })
+        std.test.expect_trap_msg("requires_violation", || -> () {
+            let _ = frame_alloc(64, 24)
+        })
+        std.test.expect_trap_msg("requires_violation", || -> () {
+            let _ = frame_cap_push(0, 16, 12, 0)
+        })
+        std.test.expect_trap_msg("arena_out_of_memory", || -> () {
+            let _ = frame_alloc(FS_U64_MAX - 8, 16)
+        })
+        std.test.expect_trap_msg("arena_out_of_memory", || -> () {
+            let _ = frame_cap_push(0, FS_U64_MAX - 16, 64, 0)
+        })
+
+        let san = rt_sanitize_flags()
+        if (san & CACHE_SCRUB_ON) != 0 && !fs_use_direct(san) {
+            // Verify 0xDD poisoning in +8..cls_bytes while sitting on the TLS freelist.
+            let p = frame_alloc(64, 16)
+            rt_store_u64(p, 32, 0x1234_5678_9ABC_DEF0)
+            frame_free(p)
+            assert scrub_intact(p, 8, 64)
+            let p2 = frame_alloc(64, 16)
+            assert p2 == p
+            frame_free(p2)
+
+            // Corrupting a freed slab block triggers use_after_free on pop.
+            std.test.expect_trap_msg("use_after_free", || -> () {
+                let q = frame_alloc(64, 16)
+                frame_free(q)
+                rt_store_u64(q, 24, 0xBAD)
+                let _ = frame_alloc(64, 16)
+            })
+            // Passing a Task to frame_free or ext_free traps on chunk.kind mismatch.
+            std.test.expect_trap_msg("use_after_free", || -> () {
+                let t = task_alloc()
+                frame_free(t)
+            })
+            std.test.expect_trap_msg("use_after_free", || -> () {
+                let t = task_alloc()
+                ext_free(t)
+            })
+            // Passing a CapNode to frame_free traps on chunk.kind mismatch.
+            std.test.expect_trap_msg("use_after_free", || -> () {
+                let (cn, _) = frame_cap_push(0, 16, 8, 0)
+                cell_store_at<u16>(cn + 28, 0)
+                cell_store_at<u16>(cn + 30, 0)
+                frame_free(cn)
+            })
+            // Task.flags bits 26 (SCOPE_TRACKED) and 27 (SCOPE_ABORTING) are valid under SCRUB;
+            // reserved bit 28 still traps double_free.
+            let t26 = task_alloc()
+            std.rt.atomic_store_at<u32>(t26 + 16, 1u32 << 26, .Relaxed)
+            task_free(t26)
+            let t27 = task_alloc()
+            std.rt.atomic_store_at<u32>(t27 + 16, 1u32 << 27, .Relaxed)
+            task_free(t27)
+            let t267 = task_alloc()
+            std.rt.atomic_store_at<u32>(t267 + 16, (1u32 << 26) | (1u32 << 27), .Relaxed)
+            task_free(t267)
+            std.test.expect_trap_msg("double_free", || -> () {
+                let t28 = task_alloc()
+                std.rt.atomic_store_at<u32>(t28 + 16, 1u32 << 28, .Relaxed)
+                task_free(t28)
+            })
+            // Double-freeing a Task traps double_free.
+            std.test.expect_trap_msg("double_free", || -> () {
+                let t = task_alloc()
+                task_free(t)
+                task_free(t)
+            })
+            // Global-list TaskExt double-free with next == 0 (flags word at +0 reads 0).
+            std.test.expect_trap_msg("double_free", || -> () {
+                let e = ext_alloc()
+                frame_cache_flush()
+                let root = std.rt.atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+                let ba = fs_bin_addr(root, FS_BIN_EXT)
+                let held: Vec<u64> = []
+                while rt_load_u64(ba, FS_BIN_FREE_HEAD) != 0 {
+                    held.push(ext_alloc())
+                }
+                let _ = fst_set_tls_nocache(true)
+                ext_free(e)
+                assert cell_load_at<u32>(e) == 0
+                let _ = fst_set_tls_nocache(false)
+                ext_free(e)
+                let _ = held.len()
+            })
+            // Cross-carrier TLS TaskExt double-free: e sits alone in carrier 1's TLS (next == 0),
+            // then carrier 2 (fresh TLS_FRAME_CACHE) attempts to free e again.
+            std.test.expect_trap_msg("double_free", || -> () {
+                let e = ext_alloc()
+                frame_cache_flush()
+                ext_free(e)
+                assert cell_load_at<u32>(e) == 0
+                let c1 = tls_get(TLS_FRAME_CACHE)
+                assert c1 != 0
+                tls_set(TLS_FRAME_CACHE, 0)
+                ext_free(e)
+            })
+            // Corrupted global-bin freelist next pointer traps use_after_free after unlocking.
+            std.test.expect_trap_msg("use_after_free", || -> () {
+                let q = frame_alloc(64, 16)
+                frame_free(q)
+                frame_cache_flush()
+                let root = std.rt.atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+                let ba = fs_bin_addr(root, 1)
+                let hd = rt_load_u64(ba, FS_BIN_FREE_HEAD)
+                assert hd != 0
+                rt_store_u64(hd, 0, hd | 1)
+                let _ = frame_alloc(64, 16)
+            })
+        }
+    }
+    frame_cache_flush()
+}
+
+test "frame_slab: fs_bin_take_locked reports corruption without mutating list or deadlocking" {
+    if fs_use_direct(rt_sanitize_flags()) { return }
+    let a = frame_alloc(192, 16)
+    let b = frame_alloc(192, 16)
+    frame_free(a)
+    frame_free(b)
+    frame_cache_flush()
+
+    let root = std.rt.atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    assert root != 0
+    let ba = fs_bin_addr(root, 4)
+    let lock_at = ba + FS_BIN_LOCK
+    let cbytes = fs_chunk_bytes_for(4)
+
+    fs_lock(lock_at)
+    let hd = rt_load_u64(ba, FS_BIN_FREE_HEAD)
+    let fcnt = rt_load_u64(ba, FS_BIN_FREE_COUNT)
+    assert hd != 0 && fcnt >= 2
+    let orig_next = rt_load_u64(hd, 0)
+    assert orig_next != 0
+
+    // 1. Misaligned first->next.
+    rt_store_u64(hd, 0, hd | 3)
+    let r1 = fs_bin_take_locked(ba, 4, FS_KIND_FRAME, 192, cbytes, FS_TLS_BATCH, true)
+    assert r1.0 == 0 && r1.4
+    assert rt_load_u64(ba, FS_BIN_FREE_HEAD) == hd && rt_load_u64(ba, FS_BIN_FREE_COUNT) == fcnt
+
+    // 2. Self-loop on first->next.
+    rt_store_u64(hd, 0, hd)
+    let r2 = fs_bin_take_locked(ba, 4, FS_KIND_FRAME, 192, cbytes, FS_TLS_BATCH, true)
+    assert r2.0 == 0 && r2.4
+    assert rt_load_u64(ba, FS_BIN_FREE_HEAD) == hd && rt_load_u64(ba, FS_BIN_FREE_COUNT) == fcnt
+
+    // 3. Corruption on second node in batch still leaves list completely untouched.
+    rt_store_u64(hd, 0, orig_next)
+    let orig_next2 = rt_load_u64(orig_next, 0)
+    rt_store_u64(orig_next, 0, orig_next | 1)
+    let r3 = fs_bin_take_locked(ba, 4, FS_KIND_FRAME, 192, cbytes, FS_TLS_BATCH, true)
+    assert r3.0 == 0 && r3.4
+    assert rt_load_u64(ba, FS_BIN_FREE_HEAD) == hd && rt_load_u64(ba, FS_BIN_FREE_COUNT) == fcnt
+    assert rt_load_u64(hd, 0) == orig_next
+
+    // 4. Aligned invalid pointer (0x1000) on head->next is rejected under SCRUB without
+    //    dereferencing; non-SCRUB checks alignment only without walking the chunk list.
+    rt_store_u64(orig_next, 0, orig_next2)
+    rt_store_u64(hd, 0, 0x1000)
+    let r4a = fs_bin_take_locked(ba, 4, FS_KIND_FRAME, 192, cbytes, FS_TLS_BATCH, true)
+    let r4b = fs_bin_take_locked(ba, 4, FS_KIND_FRAME, 192, cbytes, 1, true)
+    let r4c = fs_validate_free_slot(ba, 0x1000, 4, FS_KIND_FRAME, 192, false, 0)
+    let r4d = fs_validate_free_slot(ba, 0x1001, 4, FS_KIND_FRAME, 192, false, 0)
+    let r4e = fs_validate_free_slot(ba, 0x1000, 4, FS_KIND_FRAME, 192, true, 0)
+    assert r4a.0 == 0 && r4a.4 && r4b.0 == 0 && r4b.4
+    assert r4c.2 && !r4d.2 && !r4e.2
+    assert rt_load_u64(ba, FS_BIN_FREE_HEAD) == hd && rt_load_u64(ba, FS_BIN_FREE_COUNT) == fcnt
+
+    // 5. Aligned invalid head (0x1000) and interior (non-slot-boundary) pointer.
+    rt_store_u64(hd, 0, orig_next)
+    rt_store_u64(ba, FS_BIN_FREE_HEAD, 0x1000)
+    let r5a = fs_bin_take_locked(ba, 4, FS_KIND_FRAME, 192, cbytes, FS_TLS_BATCH, true)
+    assert r5a.0 == 0 && r5a.4 && rt_load_u64(ba, FS_BIN_FREE_HEAD) == 0x1000
+    rt_store_u64(ba, FS_BIN_FREE_HEAD, hd)
+    rt_store_u64(hd, 0, hd + 16)
+    let r5b = fs_bin_take_locked(ba, 4, FS_KIND_FRAME, 192, cbytes, FS_TLS_BATCH, true)
+    assert r5b.0 == 0 && r5b.4
+
+    // 6. Two-node cycle A -> B -> A (with inflated count so cycle check itself triggers).
+    rt_store_u64(hd, 0, orig_next)
+    rt_store_u64(orig_next, 0, hd)
+    rt_store_u64(ba, FS_BIN_FREE_COUNT, fcnt + 16)
+    let r6a = fs_bin_take_locked(ba, 4, FS_KIND_FRAME, 192, cbytes, FS_TLS_BATCH, true)
+    let r6b = fs_bin_take_locked(ba, 4, FS_KIND_FRAME, 192, cbytes, 2, true)
+    let r6c = fs_bin_take_locked(ba, 4, FS_KIND_FRAME, 192, cbytes, FS_TLS_BATCH, false)
+    assert r6a.0 == 0 && r6a.4 && r6b.0 == 0 && r6b.4 && r6c.0 == 0 && r6c.4
+    assert rt_load_u64(ba, FS_BIN_FREE_HEAD) == hd
+    assert rt_load_u64(ba, FS_BIN_FREE_COUNT) == fcnt + 16
+    assert rt_load_u64(hd, 0) == orig_next && rt_load_u64(orig_next, 0) == hd
+    rt_store_u64(orig_next, 0, orig_next2)
+    rt_store_u64(ba, FS_BIN_FREE_COUNT, fcnt)
+
+    // 7. Impossible counts: (head != 0, count == 0), (head == 0, count != 0), truncated list.
+    rt_store_u64(ba, FS_BIN_FREE_COUNT, 0)
+    let r7a = fs_bin_take_locked(ba, 4, FS_KIND_FRAME, 192, cbytes, FS_TLS_BATCH, true)
+    assert r7a.0 == 0 && r7a.4 && rt_load_u64(ba, FS_BIN_FREE_HEAD) == hd
+    rt_store_u64(ba, FS_BIN_FREE_HEAD, 0)
+    rt_store_u64(ba, FS_BIN_FREE_COUNT, 1)
+    let r7b = fs_bin_take_locked(ba, 4, FS_KIND_FRAME, 192, cbytes, FS_TLS_BATCH, true)
+    assert r7b.0 == 0 && r7b.4 && rt_load_u64(ba, FS_BIN_FREE_COUNT) == 1
+    rt_store_u64(ba, FS_BIN_FREE_HEAD, hd)
+    rt_store_u64(ba, FS_BIN_FREE_COUNT, fcnt)
+    rt_store_u64(hd, 0, 0)
+    let r7c = fs_bin_take_locked(ba, 4, FS_KIND_FRAME, 192, cbytes, FS_TLS_BATCH, true)
+    assert r7c.0 == 0 && r7c.4 && rt_load_u64(ba, FS_BIN_FREE_COUNT) == fcnt
+    rt_store_u64(hd, 0, orig_next)
+
+    // 8. Under SCRUB, a freelist node in TlsCached or Live state is rejected without mutation.
+    if (rt_sanitize_flags() & CACHE_SCRUB_ON) != 0 {
+        let (ch, idx) = fs_find_chunk_slot(root, 4, orig_next, 4, FS_KIND_FRAME, 192)
+        assert ch != 0
+        let map = std.rt.atomic_load_at<u64>(ch + FS_CHUNK_LIVE_MAP, .Acquire)
+        assert map != 0
+        assert fs_bitmap_cas_state(map, idx, FS_STATE_GLOBAL_FREE, FS_STATE_TLS_CACHED)
+        let r8a = fs_bin_take_locked(ba, 4, FS_KIND_FRAME, 192, cbytes, FS_TLS_BATCH, true)
+        assert r8a.0 == 0 && r8a.4 && rt_load_u64(ba, FS_BIN_FREE_HEAD) == hd
+        assert fs_bitmap_cas_state(map, idx, FS_STATE_TLS_CACHED, FS_STATE_LIVE)
+        let r8b = fs_bin_take_locked(ba, 4, FS_KIND_FRAME, 192, cbytes, FS_TLS_BATCH, true)
+        assert r8b.0 == 0 && r8b.4 && rt_load_u64(ba, FS_BIN_FREE_HEAD) == hd
+        assert fs_bitmap_cas_state(map, idx, FS_STATE_LIVE, FS_STATE_GLOBAL_FREE)
+    }
+
+    // Unlock (matching fs_slab_alloc_slow's unlock-before-trap path).
+    fs_unlock(lock_at)
+    assert std.rt.atomic_load_at<u32>(lock_at, .Acquire) == 0
+
+    // Subsequent allocation on the same bin succeeds without deadlock.
+    let c = frame_alloc(192, 16)
+    assert c != 0
+    frame_free(c)
+    frame_cache_flush()
+    assert fst_bin_outstanding(4) == 0
+}
+
+test "frame_slab: frame_cap_drain and frame_cap_drain_abort trapping and reentrant drops" {
+    let saved_trap = tls_get(TLS_JOB_TRAP_CODE)
+    let saved_pin = tls_get(TLS_PIN_DEPTH)
+    // Shared state: +0 head, +8 log (packed 4-bit ids), +16 count, +24 expect_head,
+    // +32 expect_node, +40 extra_code, +48 base_pin.
+    let st = rt_alloc_host(64)
+    assert st != 0
+    zero_bytes(st, 64)
+    defer {
+        tls_set(TLS_JOB_TRAP_CODE, saved_trap)
+        tls_set(TLS_PIN_DEPTH, saved_pin)
+        rt_free_host(st)
+        frame_cache_flush()
+    }
+    rt_store_u64(st, 48, saved_pin)
+
+    // Each CapNode payload stores a single `u64` pointer to a 32 B descriptor:
+    // +0 st, +8 id, +16 trap_code, +24 mode (0=plain, 1=push C, 2=reentrant drain).
+    let descs = rt_alloc_host(128)
+    assert descs != 0
+    zero_bytes(descs, 128)
+    defer rt_free_host(descs)
+
+    let probe: u64 = descs
+    let (dcode, _denv, dpay) = rt_job_parts_fn(|| -> () {
+        let s = rt_load_u64(probe, 0)
+        let id = rt_load_u64(probe, 8)
+        let tc = rt_load_u64(probe, 16)
+        let mode = rt_load_u64(probe, 24)
+        // Drop runs pinned (+1 over caller's TLS_PIN_DEPTH).
+        assert tls_get(TLS_PIN_DEPTH) >= rt_load_u64(s, 48) + 1
+        let exp_node = rt_load_u64(s, 32)
+        if exp_node != 0 {
+            // Current node was already unlinked and CAP_INIT cleared before drop ran.
+            assert rt_load_u64(s, 0) == rt_load_u64(s, 24)
+            assert (cell_load_at<u32>(exp_node + 16) & CAP_INIT) == 0
+            rt_store_u64(s, 32, 0)
+        }
+        let log = rt_load_u64(s, 8)
+        rt_store_u64(s, 8, (log << 4) | id)
+        rt_store_u64(s, 16, rt_load_u64(s, 16) + 1)
+        if mode == 1 {
+            // Push C (descriptor 2 at probe + 64) onto *head during A's drop.
+            let ec = rt_load_u64(s, 40)
+            let (nc, vc) = frame_cap_push(s, 8, 8, ec)
+            rt_store_u64(vc, 0, probe + 64)
+            frame_cap_mark_init(nc)
+        } else if mode == 2 {
+            frame_cap_drain(s)
+        }
+        if tc != 0 { tls_set(TLS_JOB_TRAP_CODE, tc) }
+    })
+    assert dcode != 0 && dpay == 8
+    rt_store_u64(st, 40, dcode)
+
+    // 1. Abort path: A(trap1) -> B(trap2) -> C(ok). All three run, first trap recorded.
+    let da = descs
+    let db = descs + 32
+    let dc = descs + 64
+    rt_store_u64(da, 0, st); rt_store_u64(da, 8, 1)
+    rt_store_u64(da, 16, TRAP_ASSERTION_FAILED.to_u64()); rt_store_u64(da, 24, 0)
+    rt_store_u64(db, 0, st); rt_store_u64(db, 8, 2)
+    rt_store_u64(db, 16, TRAP_STEP_BUDGET_EXCEEDED.to_u64()); rt_store_u64(db, 24, 0)
+    rt_store_u64(dc, 0, st); rt_store_u64(dc, 8, 3)
+    rt_store_u64(dc, 16, 0); rt_store_u64(dc, 24, 0)
+
+    let (nc1, vc1) = frame_cap_push(st, 8, 8, dcode)
+    rt_store_u64(vc1, 0, dc); frame_cap_mark_init(nc1)
+    let (nb1, vb1) = frame_cap_push(st, 8, 8, dcode)
+    rt_store_u64(vb1, 0, db); frame_cap_mark_init(nb1)
+    let (na1, va1) = frame_cap_push(st, 8, 8, dcode)
+    rt_store_u64(va1, 0, da); frame_cap_mark_init(na1)
+    rt_store_u64(st, 24, nb1)
+    rt_store_u64(st, 32, na1)
+    tls_set(TLS_JOB_TRAP_CODE, 0)
+    let caught1 = frame_cap_drain_abort(st)
+    assert caught1 == TRAP_ASSERTION_FAILED
+    assert rt_load_u64(st, 0) == 0
+    assert rt_load_u64(st, 8) == 0x123 && rt_load_u64(st, 16) == 3
+    // No phantom TLS_JOB_TRAP_CODE leaked onto the carrier; a subsequent rt_try_run returns 0.
+    assert tls_get(TLS_JOB_TRAP_CODE) == 0
+    assert rt_try_run(rt_job_parts_fn(|| -> () {})) == 0
+    assert tls_get(TLS_PIN_DEPTH) == saved_pin
+
+    // 2. Abort path preserves a pre-existing TLS_JOB_TRAP_CODE while returning the drop's trap.
+    rt_store_u64(st, 8, 0); rt_store_u64(st, 16, 0)
+    let (na2, va2) = frame_cap_push(st, 8, 8, dcode)
+    rt_store_u64(va2, 0, da); frame_cap_mark_init(na2)
+    tls_set(TLS_JOB_TRAP_CODE, TRAP_BOUNDS_CHECK.to_u64())
+    let caught2 = frame_cap_drain_abort(st)
+    assert caught2 == TRAP_ASSERTION_FAILED
+    assert rt_load_u64(st, 0) == 0 && rt_load_u64(st, 16) == 1
+    assert tls_get(TLS_JOB_TRAP_CODE) == TRAP_BOUNDS_CHECK.to_u64()
+    tls_set(TLS_JOB_TRAP_CODE, 0)
+
+    // 3. Reentrant push during A's drop: A -> B becomes A, C, B.
+    rt_store_u64(st, 8, 0); rt_store_u64(st, 16, 0)
+    rt_store_u64(da, 16, 0); rt_store_u64(da, 24, 1)
+    rt_store_u64(db, 16, 0); rt_store_u64(db, 24, 0)
+    let (nb3, vb3) = frame_cap_push(st, 8, 8, dcode)
+    rt_store_u64(vb3, 0, db); frame_cap_mark_init(nb3)
+    let (na3, va3) = frame_cap_push(st, 8, 8, dcode)
+    rt_store_u64(va3, 0, da); frame_cap_mark_init(na3)
+    frame_cap_drain(st)
+    assert rt_load_u64(st, 0) == 0
+    assert rt_load_u64(st, 8) == 0x132 && rt_load_u64(st, 16) == 3
+    assert tls_get(TLS_PIN_DEPTH) == saved_pin
+
+    // 4. Reentrant frame_cap_drain(head) inside A's drop: B drops once, no double-free.
+    rt_store_u64(st, 8, 0); rt_store_u64(st, 16, 0)
+    rt_store_u64(da, 24, 2)
+    let (nb4, vb4) = frame_cap_push(st, 8, 8, dcode)
+    rt_store_u64(vb4, 0, db); frame_cap_mark_init(nb4)
+    let (na4, va4) = frame_cap_push(st, 8, 8, dcode)
+    rt_store_u64(va4, 0, da); frame_cap_mark_init(na4)
+    frame_cap_drain(st)
+    assert rt_load_u64(st, 0) == 0
+    assert rt_load_u64(st, 8) == 0x12 && rt_load_u64(st, 16) == 2
+    assert tls_get(TLS_PIN_DEPTH) == saved_pin
+
+    frame_cache_flush()
+    if !fs_use_direct(rt_sanitize_flags()) {
+        assert fst_bin_outstanding(FS_BIN_CAP_BASE) == 0
+    }
+
+    // 5. Normal path propagates A's caught recoverable trap (does not swallow or run B first).
+    if std.os.target_os() < 2 {
+        provide { std.test.TrapChild } {
+            std.test.expect_trap_msg("assertion_failed", || -> () {
+                rt_store_u64(st, 0, 0); rt_store_u64(st, 8, 0); rt_store_u64(st, 16, 0)
+                rt_store_u64(da, 16, TRAP_ASSERTION_FAILED.to_u64()); rt_store_u64(da, 24, 0)
+                rt_store_u64(db, 16, TRAP_BOUNDS_CHECK.to_u64()); rt_store_u64(db, 24, 0)
+                let (nb5, vb5) = frame_cap_push(st, 8, 8, dcode)
+                rt_store_u64(vb5, 0, db); frame_cap_mark_init(nb5)
+                let (na5, va5) = frame_cap_push(st, 8, 8, dcode)
+                rt_store_u64(va5, 0, da); frame_cap_mark_init(na5)
+                rt_store_u64(st, 24, nb5)
+                rt_store_u64(st, 32, na5)
+                frame_cap_drain(st)
+            })
+        }
+    }
+}
+
+priv fn fst_stress_produce(buf: u64, w: u64, per_worker: u64, round: u64) {
+    for j in 0..per_worker {
+        let idx = w * per_worker + j
+        let cls = (idx + round) & 15
+        let sz = FS_CLASS_BYTES[cls]
+        let al: u64 = if (idx & 3) == 0 { 64 } else if (idx & 1) == 0 { 32 } else { 16 }
+        let f = frame_alloc(sz, al)
+        let t = task_alloc()
+        let e = ext_alloc()
+        let (cn, cv) = frame_cap_push(0, 32, al, 0)
+        assert (f & (al - 1)) == 0
+        assert (t & 63) == 0 && (e & 63) == 0
+        assert (cv & (al - 1)) == 0
+        let tag = (round << 32) | (idx + 1)
+        rt_store_u64(f, 32, tag)
+        rt_store_u64(t, 24, tag ^ 0xAAAA)
+        rt_store_u64(e, 8, tag ^ 0x5555)
+        rt_store_u64(cv, 0, tag ^ 0x3333)
+        let slot = buf + idx * 32
+        rt_store_u64(slot, 0, f)
+        rt_store_u64(slot, 8, t)
+        rt_store_u64(slot, 16, e)
+        rt_store_u64(slot, 24, cn)
+    }
+    frame_cache_flush()
+}
+
+priv fn fst_stress_consume(buf: u64, src_w: u64, per_worker: u64, round: u64) {
+    for j in 0..per_worker {
+        let idx = src_w * per_worker + j
+        let slot = buf + idx * 32
+        let f = rt_load_u64(slot, 0)
+        let t = rt_load_u64(slot, 8)
+        let e = rt_load_u64(slot, 16)
+        let cn = rt_load_u64(slot, 24)
+        let voff = cell_load_at<u32>(cn + 20).to_u64()
+        let tag = (round << 32) | (idx + 1)
+        assert rt_load_u64(f, 32) == tag
+        assert rt_load_u64(t, 24) == (tag ^ 0xAAAA)
+        assert rt_load_u64(e, 8) == (tag ^ 0x5555)
+        assert rt_load_u64(cn + voff, 0) == (tag ^ 0x3333)
+        frame_free(f)
+        task_free(t)
+        ext_free(e)
+        cap_free(cn)
+    }
+    frame_cache_flush()
+}
+
+test "frame_slab: multi-threaded cross-carrier alloc/free stress under PoolTasks" {
+    let workers: u64 = 4
+    let per_worker: u64 = 96
+    let total = workers * per_worker
+    // Shared table of (frame, task, ext, cap_node) pointers handed from worker w to worker w+1.
+    let buf = rt_alloc_host(total * 32)
+    assert buf != 0
+    defer rt_free_host(buf)
+    zero_bytes(buf, total * 32)
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for round in 0u64..4 {
+            // Phase 1: four concurrent workers allocate and stamp their slices.
+            scope {
+                let h0 = fork { fst_stress_produce(buf, 0, per_worker, round) }
+                let h1 = fork { fst_stress_produce(buf, 1, per_worker, round) }
+                let h2 = fork { fst_stress_produce(buf, 2, per_worker, round) }
+                let h3 = fork { fst_stress_produce(buf, 3, per_worker, round) }
+                h0.join()
+                h1.join()
+                h2.join()
+                h3.join()
+            }
+            // Phase 2: rotated workers verify and free another worker's allocations.
+            scope {
+                let c0 = fork { fst_stress_consume(buf, (1 + round) % workers, per_worker, round) }
+                let c1 = fork { fst_stress_consume(buf, (2 + round) % workers, per_worker, round) }
+                let c2 = fork { fst_stress_consume(buf, (3 + round) % workers, per_worker, round) }
+                let c3 = fork { fst_stress_consume(buf, (4 + round) % workers, per_worker, round) }
+                c0.join()
+                c1.join()
+                c2.join()
+                c3.join()
+            }
+        }
+    }
+    // Concurrent atomic Live (2) -> TlsCached (1) 2-bit claim race (slot 37 sits in word 1).
+    let bmap = rt_alloc_host(24)
+    assert bmap != 0
+    defer rt_free_host(bmap)
+    rt_store_u64(bmap, 0, 0)
+    rt_store_u64(bmap, 8, FS_STATE_LIVE << ((37u64 & 31) << 1))
+    rt_store_u64(bmap, 16, 0)
+    let wins_at = bmap + 16
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let r0 = fork {
+                if fs_bitmap_cas_state(bmap, 37, FS_STATE_LIVE, FS_STATE_TLS_CACHED) {
+                    let _ = std.rt.atomic_fetch_add_at<u64>(wins_at, 1, .Relaxed)
+                }
+            }
+            let r1 = fork {
+                if fs_bitmap_cas_state(bmap, 37, FS_STATE_LIVE, FS_STATE_TLS_CACHED) {
+                    let _ = std.rt.atomic_fetch_add_at<u64>(wins_at, 1, .Relaxed)
+                }
+            }
+            let r2 = fork {
+                if fs_bitmap_cas_state(bmap, 37, FS_STATE_LIVE, FS_STATE_TLS_CACHED) {
+                    let _ = std.rt.atomic_fetch_add_at<u64>(wins_at, 1, .Relaxed)
+                }
+            }
+            let r3 = fork {
+                if fs_bitmap_cas_state(bmap, 37, FS_STATE_LIVE, FS_STATE_TLS_CACHED) {
+                    let _ = std.rt.atomic_fetch_add_at<u64>(wins_at, 1, .Relaxed)
+                }
+            }
+            r0.join()
+            r1.join()
+            r2.join()
+            r3.join()
+        }
+    }
+    assert std.rt.atomic_load_at<u64>(wins_at, .Acquire) == 1
+    assert fs_bitmap_load_state(bmap, 37) == FS_STATE_TLS_CACHED
+
+    frame_cache_flush()
+    if !fs_use_direct(rt_sanitize_flags()) {
+        for bin in 0..FS_NUM_BINS {
+            assert fst_bin_outstanding(bin) == 0
+        }
+    }
+}
+
+test "frame_slab: SCRUB bitmap OOM and post-pop poison failure preserve slots" {
+    let san = rt_sanitize_flags()
+    if (san & CACHE_SCRUB_ON) == 0 || fs_use_direct(san) { return }
+    let bin: u64 = 5
+    let cls: u64 = 5
+    let cls_bytes = FS_CLASS_BYTES[cls]
+    // Seed bin 5 with a chunk and at least 4 freed slots on the global freelist.
+    let s0 = frame_alloc(cls_bytes, 16)
+    let s1 = frame_alloc(cls_bytes, 16)
+    let s2 = frame_alloc(cls_bytes, 16)
+    let s3 = frame_alloc(cls_bytes, 16)
+    frame_free(s0); frame_free(s1); frame_free(s2); frame_free(s3)
+    frame_cache_flush()
+    assert fst_bin_outstanding(bin) == 0
+
+    let root = std.rt.atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    let ba = fs_bin_addr(root, bin)
+    let saved_maps: Vec<(u64, u64)> = []
+    let ch = std.rt.atomic_load_at<u64>(ba + FS_BIN_CHUNKS_HEAD, .Acquire)
+    while ch != 0 {
+        let m = std.rt.atomic_swap_at<u64>(ch + FS_CHUNK_LIVE_MAP, 0, .AcqRel)
+        saved_maps.push((ch, m))
+        ch = rt_load_u64(ch, FS_CHUNK_NEXT)
+    }
+    // 1. Slow-path (global freelist) bitmap OOM restores first + all detached siblings.
+    let (p_oom1, tc1) = fs_slab_alloc_try(bin, cls, FS_KIND_FRAME, san, true)
+    assert p_oom1 == 0 && tc1 == TRAP_ARENA_OUT_OF_MEMORY
+    assert std.rt.atomic_load_at<u32>(ba + FS_BIN_LOCK, .Acquire) == 0
+    frame_cache_flush()
+    assert fst_bin_outstanding(bin) == 0
+
+    // 2. Restore published maps: fail_alloc=true still succeeds by reusing the published map.
+    for pair in saved_maps {
+        let (c, m) = pair
+        let prev = std.rt.atomic_swap_at<u64>(c + FS_CHUNK_LIVE_MAP, m, .AcqRel)
+        if prev != 0 { rt_free_host(prev) }
+        if m != 0 { assert fs_chunk_live_map_try(c, cls_bytes, true) == m }
+    }
+    let (p_ok, tc_ok) = fs_slab_alloc_try(bin, cls, FS_KIND_FRAME, san, true)
+    assert p_ok != 0 && tc_ok == 0
+    // Stamp minimal FrameHdr and return to TLS cache so TLS fast path is populated.
+    cell_store_at<u16>(p_ok + 28, cls.to_u16())
+    cell_store_at<u16>(p_ok + 30, 0)
+    frame_free(p_ok)
+
+    // 3. TLS-cache fast-path bitmap OOM leaves TLS head/count untouched and leaks zero slots.
+    let cache = tls_get(TLS_FRAME_CACHE)
+    assert cache != 0
+    let tls_hd = rt_load_u64(cache, bin << 4)
+    let tls_cnt = rt_load_u64(cache, (bin << 4) + 8)
+    assert tls_hd != 0 && tls_cnt >= 1
+    let saved2: Vec<(u64, u64)> = []
+    let ch2 = std.rt.atomic_load_at<u64>(ba + FS_BIN_CHUNKS_HEAD, .Acquire)
+    while ch2 != 0 {
+        let m = std.rt.atomic_swap_at<u64>(ch2 + FS_CHUNK_LIVE_MAP, 0, .AcqRel)
+        saved2.push((ch2, m))
+        ch2 = rt_load_u64(ch2, FS_CHUNK_NEXT)
+    }
+    let (p_oom2, tc2) = fs_slab_alloc_try(bin, cls, FS_KIND_FRAME, san, true)
+    assert p_oom2 == 0 && tc2 == TRAP_ARENA_OUT_OF_MEMORY
+    assert rt_load_u64(cache, bin << 4) == tls_hd
+    assert rt_load_u64(cache, (bin << 4) + 8) == tls_cnt
+    for pair in saved2 {
+        let (c, m) = pair
+        let prev = std.rt.atomic_swap_at<u64>(c + FS_CHUNK_LIVE_MAP, m, .AcqRel)
+        if prev != 0 { rt_free_host(prev) }
+    }
+    frame_cache_flush()
+    assert fst_bin_outstanding(bin) == 0
+
+    // 4. Post-pop 0xDD poison failure restores all detached sibling slots (only bad head withheld).
+    let bad_hd = rt_load_u64(ba, FS_BIN_FREE_HEAD)
+    assert bad_hd != 0 && rt_load_u64(ba, FS_BIN_FREE_COUNT) >= 4
+    rt_store_u64(bad_hd, 24, 0xBAD)
+    let (p_bad, tc_bad) = fs_slab_alloc_try(bin, cls, FS_KIND_FRAME, san, false)
+    assert p_bad == 0 && tc_bad == TRAP_USE_AFTER_FREE
+    assert std.rt.atomic_load_at<u32>(ba + FS_BIN_LOCK, .Acquire) == 0
+    frame_cache_flush()
+    assert fst_bin_outstanding(bin) == 1
+    // Withheld poisoned head must remain TlsCached (1), never GlobalFree (0) or Live (2).
+    let (bch, bidx) = fs_find_chunk_slot(root, bin, bad_hd, cls, FS_KIND_FRAME, cls_bytes)
+    let bmap = std.rt.atomic_load_at<u64>(bch + FS_CHUNK_LIVE_MAP, .Acquire)
+    assert fs_bitmap_load_state(bmap, bidx) == FS_STATE_TLS_CACHED
+    // Repair bad_hd and return it so later tests observe zero outstanding.
+    rt_scrub_range(bad_hd, 8, cls_bytes)
+    rt_store_u64(bad_hd, 0, 0)
+    fs_bin_push_chain(root, bin, bad_hd, bad_hd, 1, true)
+    assert fs_bitmap_load_state(bmap, bidx) == FS_STATE_GLOBAL_FREE
+    assert fst_bin_outstanding(bin) == 0
+
+    // 5. Bump-carved batch bitmap OOM and already-live-bit restore arms (bin 7, 384 B).
+    let bin7: u64 = 7
+    let cb7 = FS_CLASS_BYTES[bin7]
+    let cbytes7 = fs_chunk_bytes_for(bin7)
+    let ba7 = fs_bin_addr(root, bin7)
+    let held7: Vec<u64> = []
+    let seed7 = frame_alloc(cb7, 16)
+    held7.push(seed7)
+    frame_cache_flush()
+    while rt_load_u64(ba7, FS_BIN_FREE_COUNT) > 0 {
+        let n7 = rt_load_u64(ba7, FS_BIN_FREE_COUNT)
+        for _i in 0..n7 {
+            held7.push(frame_alloc(cb7, 16))
+        }
+        frame_cache_flush()
+    }
+    if rt_load_u64(ba7, FS_BIN_BUMP_CUR) + 4 * cb7 > rt_load_u64(ba7, FS_BIN_BUMP_END) {
+        let rem7 = (rt_load_u64(ba7, FS_BIN_BUMP_END) - rt_load_u64(ba7, FS_BIN_BUMP_CUR)) / cb7
+        for _i in 0..(rem7 + 1) {
+            held7.push(frame_alloc(cb7, 16))
+        }
+        frame_cache_flush()
+        let n7b = rt_load_u64(ba7, FS_BIN_FREE_COUNT)
+        for _i in 0..n7b {
+            held7.push(frame_alloc(cb7, 16))
+        }
+        frame_cache_flush()
+    }
+    assert rt_load_u64(ba7, FS_BIN_FREE_COUNT) == 0
+    let bump_before = rt_load_u64(ba7, FS_BIN_BUMP_CUR)
+    let ach7 = std.rt.atomic_load_at<u64>(ba7 + FS_BIN_CHUNKS_HEAD, .Acquire)
+    let saved7 = std.rt.atomic_swap_at<u64>(ach7 + FS_CHUNK_LIVE_MAP, 0, .AcqRel)
+    let (p_boom, tc_boom) = fs_slab_alloc_try(bin7, bin7, FS_KIND_FRAME, san, true)
+    assert p_boom == 0 && tc_boom == TRAP_ARENA_OUT_OF_MEMORY
+    assert std.rt.atomic_load_at<u32>(ba7 + FS_BIN_LOCK, .Acquire) == 0
+    assert rt_load_u64(ba7, FS_BIN_BUMP_CUR) == bump_before
+    assert fst_bin_outstanding(bin7) == held7.len()
+    let prev7 = std.rt.atomic_swap_at<u64>(ach7 + FS_CHUNK_LIVE_MAP, saved7, .AcqRel)
+    if prev7 != 0 { rt_free_host(prev7) }
+
+    // 5b. Bump-carved detached batch hitting OOM in fs_scrub_finish_detach poisons first + rest.
+    fs_lock(ba7 + FS_BIN_LOCK)
+    let (bf, brh, brc, bff, bcor, bneed) =
+        fs_bin_take_locked(ba7, bin7, FS_KIND_FRAME, cb7, cbytes7, 4, true)
+    fs_unlock(ba7 + FS_BIN_LOCK)
+    assert bf != 0 && !bff && !bcor && bneed == 0 && brc == 3
+    let bump_slots: Vec<u64> = [bf]
+    let bc = brh
+    while bc != 0 {
+        bump_slots.push(bc)
+        bc = rt_load_u64(bc, 0)
+    }
+    let saved7b = std.rt.atomic_swap_at<u64>(ach7 + FS_CHUNK_LIVE_MAP, 0, .AcqRel)
+    let tc_fd_oom = fs_scrub_finish_detach(
+        root, bin7, bin7, FS_KIND_FRAME, bf, brh, brc, false, true,
+    )
+    assert tc_fd_oom == TRAP_ARENA_OUT_OF_MEMORY
+    let prev7b = std.rt.atomic_swap_at<u64>(ach7 + FS_CHUNK_LIVE_MAP, saved7b, .AcqRel)
+    if prev7b != 0 { rt_free_host(prev7b) }
+    for sp in bump_slots {
+        assert scrub_intact(sp, 8, cb7)
+        let (sidx, sok) = fs_chunk_slot_index(ach7, sp, bin7, FS_KIND_FRAME, cb7)
+        assert sok && fs_bitmap_cas_state(saved7b, sidx, FS_STATE_TLS_CACHED, FS_STATE_GLOBAL_FREE)
+    }
+    assert fst_bin_outstanding(bin7) == held7.len()
+
+    // 5c. Already-live head in fs_scrub_finish_detach withholds first and restores all siblings.
+    fs_lock(ba7 + FS_BIN_LOCK)
+    let (lf, lrh, lrc, lff, lcor, lneed) =
+        fs_bin_take_locked(ba7, bin7, FS_KIND_FRAME, cb7, cbytes7, 4, true)
+    fs_unlock(ba7 + FS_BIN_LOCK)
+    assert lf != 0 && lff && !lcor && lneed == 0 && lrc == 3
+    let (lidx, lok) = fs_chunk_slot_index(ach7, lf, bin7, FS_KIND_FRAME, cb7)
+    assert lok && fs_bitmap_cas_state(saved7b, lidx, FS_STATE_TLS_CACHED, FS_STATE_LIVE)
+    let tc_fd_live = fs_scrub_finish_detach(
+        root, bin7, bin7, FS_KIND_FRAME, lf, lrh, lrc, true, false,
+    )
+    assert tc_fd_live == TRAP_USE_AFTER_FREE
+    assert fs_bitmap_load_state(saved7b, lidx) == FS_STATE_LIVE
+    assert fst_bin_outstanding(bin7) == held7.len() + 1
+    assert fs_bitmap_cas_state(saved7b, lidx, FS_STATE_LIVE, FS_STATE_TLS_CACHED)
+    rt_store_u64(lf, 0, 0)
+    fs_bin_push_chain(root, bin7, lf, lf, 1, true)
+    for hp in held7 {
+        frame_free(hp)
+    }
+    frame_cache_flush()
+    assert fst_bin_outstanding(bin7) == 0
+}
+
+test "frame_slab: SCRUB=1 rejects cross-batch 33 -> 2 freelist cycle" {
+    let san = rt_sanitize_flags()
+    if (san & CACHE_SCRUB_ON) == 0 || fs_use_direct(san) { return }
+    let bin: u64 = 6
+    let cls: u64 = 6
+    let cls_bytes = FS_CLASS_BYTES[cls]
+    frame_cache_flush()
+    let seed: Vec<u64> = []
+    for _i in 0..64 {
+        seed.push(frame_alloc(cls_bytes, 16))
+    }
+    for p in seed {
+        frame_free(p)
+    }
+    frame_cache_flush()
+    let root = std.rt.atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    let ba = fs_bin_addr(root, bin)
+    let held: Vec<u64> = []
+    let fcnt0 = rt_load_u64(ba, FS_BIN_FREE_COUNT)
+    assert fcnt0 >= 64
+    if fcnt0 > 64 {
+        for _i in 0..(fcnt0 - 64) {
+            held.push(frame_alloc(cls_bytes, 16))
+        }
+        frame_cache_flush()
+    }
+    assert rt_load_u64(ba, FS_BIN_FREE_COUNT) == 64
+
+    // Locate nodes 1, 2, and 33 (1-based) and corrupt node 33's next pointer to node 2.
+    let n1 = rt_load_u64(ba, FS_BIN_FREE_HEAD)
+    let n2 = rt_load_u64(n1, 0)
+    let n33 = n1
+    for _i in 0..32 {
+        n33 = rt_load_u64(n33, 0)
+    }
+    assert n1 != 0 && n2 != 0 && n33 != 0
+    let orig_n33_next = rt_load_u64(n33, 0)
+    rt_store_u64(n33, 0, n2)
+
+    // Refill 1 (carrier 1) takes nodes 1..32, severs node 32, and marks 2..32 TlsCached (1).
+    let (p1, tc1) = fs_slab_alloc_try(bin, cls, FS_KIND_FRAME, san, false)
+    assert p1 == n1 && tc1 == 0
+    assert rt_load_u64(ba, FS_BIN_FREE_HEAD) == n33
+    assert rt_load_u64(ba, FS_BIN_FREE_COUNT) == 32
+    let c1 = tls_get(TLS_FRAME_CACHE)
+    assert c1 != 0
+
+    // Refill 2 (carrier 2) sees 33 -> 2 -> ... -> 32 -> null (32 nodes == FREE_COUNT), but node 2
+    // is TlsCached (1), so refill must reject without mutating, unlock, and trap use_after_free.
+    tls_set(TLS_FRAME_CACHE, 0)
+    let (p2, tc2) = fs_slab_alloc_try(bin, cls, FS_KIND_FRAME, san, false)
+    assert p2 == 0 && tc2 == TRAP_USE_AFTER_FREE
+    assert std.rt.atomic_load_at<u32>(ba + FS_BIN_LOCK, .Acquire) == 0
+    assert rt_load_u64(ba, FS_BIN_FREE_HEAD) == n33
+    assert rt_load_u64(ba, FS_BIN_FREE_COUNT) == 32
+    let c2 = tls_get(TLS_FRAME_CACHE)
+    if c2 != 0 { assert rt_load_u64(c2, bin << 4) == 0 }
+    let (ch2, idx2) = fs_find_chunk_slot(root, bin, n2, cls, FS_KIND_FRAME, cls_bytes)
+    let (ch33, idx33) = fs_find_chunk_slot(root, bin, n33, cls, FS_KIND_FRAME, cls_bytes)
+    let m2 = std.rt.atomic_load_at<u64>(ch2 + FS_CHUNK_LIVE_MAP, .Acquire)
+    let m33 = std.rt.atomic_load_at<u64>(ch33 + FS_CHUNK_LIVE_MAP, .Acquire)
+    assert fs_bitmap_load_state(m2, idx2) == FS_STATE_TLS_CACHED
+    assert fs_bitmap_load_state(m33, idx33) == FS_STATE_GLOBAL_FREE
+    if std.os.target_os() < 2 && std.perf.steps() == 0 {
+        provide { std.test.TrapChild } {
+            std.test.expect_trap_msg("use_after_free", || -> () {
+                let _ = frame_alloc(cls_bytes, 16)
+            })
+        }
+    }
+
+    // Repair node 33 and clean up both carrier caches.
+    rt_store_u64(n33, 0, orig_n33_next)
+    frame_cache_flush()
+    tls_set(TLS_FRAME_CACHE, c1)
+    cell_store_at<u16>(p1 + 28, cls.to_u16())
+    cell_store_at<u16>(p1 + 30, 0)
+    frame_free(p1)
+    for hp in held {
+        frame_free(hp)
+    }
+    frame_cache_flush()
+    assert fst_bin_outstanding(bin) == 0
+}
+
+priv fn fst_barrier2(bar: u64) {
+    if std.rt.atomic_fetch_add_at<u32>(bar, 1u32, .AcqRel) + 1u32 == 2u32 {
+        std.rt.atomic_store_at<u32>(bar + 4u64, 1u32, .Release)
+        std.rt.wake_all_u32_raw(bar + 4u64)
+        return
+    }
+    while std.rt.atomic_load_at<u32>(bar + 4u64, .Acquire) == 0u32 {
+        std.rt.park_u32_raw(bar + 4u64, 0u32)
+    }
+}
+
+priv fn fst_typed_free(kind: u64, ptr: u64) {
+    if kind == 1 { frame_free(ptr) }
+    else if kind == 2 { task_free(ptr) }
+    else if kind == 3 { ext_free(ptr) }
+    else { cap_free(ptr) }
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service FstRaceThreadSym {
+    @c_symbol("fst_race_free_entry") fn entry() -> std.ffi.CFn<u64>;
+}
+
+@target(os: "linux", os: "macos")
+@c_fn("fst_race_free_entry")
+priv fn fst_race_free_entry(arg: u64) -> u64 {
+    let kind = rt_load_u64(arg, 0)
+    let ptr = rt_load_u64(arg, 8)
+    let bar = arg + 16
+    fst_barrier2(bar)
+    fst_typed_free(kind, ptr)
+    frame_cache_flush()
+    buf_flush()
+    0
+}
+
+priv fn fst_run_concurrent_double_free(kind: u64, ptr: u64) {
+    if false { let _ = fst_race_free_entry(0) }
+    let arg = rt_alloc_host(32)
+    assert arg != 0
+    zero_bytes(arg, 32)
+    rt_store_u64(arg, 0, kind)
+    rt_store_u64(arg, 8, ptr)
+    let entry = std.ffi.CFn.raw(provide { FstRaceThreadSym } { FstRaceThreadSym.entry() })
+    let tid: u64 = 0
+    let rc = provide { ThreadSys } {
+        ThreadSys.create(mut tid, std.Option.None, thread_ptr(entry), thread_ptr(arg))
+    }
+    assert rc == 0i32
+    fst_barrier2(arg + 16)
+    fst_typed_free(kind, ptr)
+    let _ = provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) }
+}
+
+test "frame_slab: SCRUB=1 concurrent typed double-free claims bitmap before reading object" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    let san = rt_sanitize_flags()
+    if (san & CACHE_SCRUB_ON) == 0 || fs_use_direct(san) { return }
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("double_free", || -> () {
+            let e = ext_alloc()
+            fst_run_concurrent_double_free(3, e)
+        })
+        std.test.expect_trap_msg("double_free", || -> () {
+            let t = task_alloc()
+            fst_run_concurrent_double_free(2, t)
+        })
+        std.test.expect_trap_msg("double_free", || -> () {
+            let f = frame_alloc(64, 16)
+            fst_run_concurrent_double_free(1, f)
+        })
+        std.test.expect_trap_msg("double_free", || -> () {
+            let (cn, _) = frame_cap_push(0, 16, 8, 0)
+            fst_run_concurrent_double_free(4, cn)
+        })
+        // Deterministic overwrite-to-look-direct double-free for all 4 kinds: pre-read bitmap
+        // claim must trap double_free instead of dispatching to fs_direct_free.
+        std.test.expect_trap_msg("double_free", || -> () {
+            let f = frame_alloc(64, 16)
+            frame_free(f)
+            cell_store_at<u16>(f + 28, FRAME_CLS_DIRECT)
+            cell_store_at<u16>(f + 30, FRAME_HAS_RAW_BASE)
+            frame_free(f)
+        })
+        std.test.expect_trap_msg("double_free", || -> () {
+            let t = task_alloc()
+            task_free(t)
+            std.rt.atomic_store_at<u32>(t + 16, FS_ALLOC_DIRECT, .Relaxed)
+            task_free(t)
+        })
+        std.test.expect_trap_msg("double_free", || -> () {
+            let e = ext_alloc()
+            ext_free(e)
+            cell_store_at<u32>(e, 1)
+            ext_free(e)
+        })
+        std.test.expect_trap_msg("double_free", || -> () {
+            let (cn, _) = frame_cap_push(0, 16, 8, 0)
+            cap_free(cn)
+            cell_store_at<u32>(cn + 16, CAP_DIRECT | CAP_CLS_DIRECT)
+            cap_free(cn)
+        })
+        // Interior pointer inside a slab chunk traps use_after_free (never dispatched to direct).
+        std.test.expect_trap_msg("use_after_free", || -> () {
+            let f = frame_alloc(64, 16)
+            frame_free(f + 16)
+        })
+    }
+    frame_cache_flush()
+}

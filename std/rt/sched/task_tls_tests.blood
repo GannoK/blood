@@ -1,0 +1,673 @@
+/// Tests for task TLS, hooks, and striped parked counter: capability gate, `task_can_park`,
+/// TLS-backed `ready_budget` and `park_reason`, logical owner ID, virtual-clock seam, TLS
+/// mount/unmount isolation (incl. `task_unmount_tls_for_restore` and inline `cancel_hub_cell_off`),
+/// `task_ensure_current` publish-before-hook reentry/trap safety, and coherent atomic hook tables.
+namespace std.rt
+
+// Reentry probe layout (64 B at TASK_TEST_SCRATCH_OFF):
+// +0 seen_cur, +8 reentered_t, +16 err, +24 sim_trap, +32 want_hub, +40 want_live, +48 calls.
+priv fn task_test_hook_hub_reenter(call_a: u64) {
+    let p = task_test_scratch()
+    let hub = rt_load_u64(call_a, 0)
+    let _ = atomic_fetch_add_at<u64>(p + 48, 1, .AcqRel)
+    let cur = task_current_ptr()
+    rt_store_u64(p, 0, cur)
+    if cur == 0 {
+        rt_store_u64(p, 16, 1)
+    } else {
+        let again = task_ensure_current()
+        rt_store_u64(p, 8, again)
+        if again != cur
+            || atomic_load_at<u32>(cur + TASK_OFF_STATE, .Acquire) != TASK_STATE_RUNNING
+            || atomic_load_at<u32>(cur + TASK_OFF_REFS, .Acquire) != 1
+            || atomic_load_at<u32>(cur + TASK_OFF_T_HEAP_IDX, .Acquire) != TASK_TIMER_UNARMED
+            || rt_load_u64(cur, TASK_OFF_SAVED_CANCEL_HUB) != rt_load_u64(p, 32)
+            || rt_load_u64(cur, TASK_OFF_LIVE) != rt_load_u64(p, 40) {
+            rt_store_u64(p, 16, 2)
+        }
+    }
+    if rt_load_u64(p, 24) != 0 {
+        tls_set(TLS_JOB_TRAP_CODE, TRAP_ASSERTION_FAILED.to_u64())
+    }
+    rt_store_u64(call_a, 16, rt_load_u64(hub, 0))
+}
+
+priv fn task_test_hook_scope_track_reenter(t: u64) {
+    let p = task_test_scratch()
+    if task_current_ptr() != t || task_ensure_current() != t {
+        rt_store_u64(p, 16, 3)
+    }
+    rt_store_u64(p, 56, t)
+}
+
+priv fn task_test_hook_scope_untrack_noop(_t: u64) {}
+
+// Mount-hook probe (64 B at TASK_TEST_SCRATCH_OFF):
+// +0 seen_frame, +8 seen_t_leaf, +16 seen_scope, +24 seen_unwind_or, +32 sim_trap, +40 calls,
+// +48 seen_leaf_child_or, +56 seen_cancel_wait.
+priv fn task_test_hook_mount_probe(call_a: u64) {
+    let p = task_test_scratch()
+    let hub = rt_load_u64(call_a, 0)
+    let cur = task_current_ptr()
+    let cw = tls_get(TLS_CANCEL_WAIT)
+    rt_store_u64(p, 0, tls_get(TLS_CONT_FRAME))
+    rt_store_u64(p, 8, if cur != 0 { rt_load_u64(cur, TASK_OFF_LEAF) } else { 0 })
+    rt_store_u64(p, 16, rt_state_get(STATE_ACTIVE_SCOPE))
+    let uw = tls_get(std.sync.TLS_HELD_MUTEX) | cw
+        | tls_get(TLS_UNWIND_BOX_HEAD)
+        | tls_get(TLS_UNWIND_CLEANUP_HEAD)
+    rt_store_u64(p, 24, uw)
+    rt_store_u64(p, 48, tls_get(TLS_CONT_LEAF) | tls_get(TLS_CONT_CHILD))
+    rt_store_u64(p, 56, cw)
+    let _ = atomic_fetch_add_at<u64>(p + 40, 1, .AcqRel)
+    if rt_load_u64(p, 32) != 0 {
+        tls_set(TLS_JOB_TRAP_CODE, TRAP_ASSERTION_FAILED.to_u64())
+    }
+    rt_store_u64(call_a, 16, rt_load_u64(hub, 0))
+}
+
+test "task_cap_and_barriers: fail-closed gate and every task_can_park TLS barrier" {
+    let saved = task_carrier_save()
+    let prev_cap = atomic_load_at<u32>(root_at(ROOT_STACKLESS_CAP), .Acquire)
+    let prev_flags = tls_get(TLS_FLAGS)
+    let prev_ed = tls_get(std.sync.TLS_EXPORT_DEPTH)
+    let prev_ld = tls_get(TLS_LOCKDEP)
+    let fake_ld = task_test_alloc_zero(128)
+    defer {
+        let _ = task_test_set_cap(prev_cap)
+        tls_set(TLS_FLAGS, prev_flags)
+        tls_set(std.sync.TLS_EXPORT_DEPTH, prev_ed)
+        tls_set(TLS_LOCKDEP, prev_ld)
+        task_carrier_restore(saved)
+        rt_free_host(fake_ld)
+    }
+
+    assert stackless_compiler_cap() == 0
+    let _ = task_test_set_cap(0)
+    assert !stackless_active() && !stackless_has_cap(STACKLESS_CAP_LLVM)
+
+    tls_set(TLS_PIN_DEPTH, 0)
+    tls_set(TLS_JOB_BASE_EXPORT_DEPTH, 0)
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 0)
+    tls_set(TLS_LOCKDEP, LOCKDEP_TLS_OFF)
+    tls_set(TLS_FLAGS, prev_flags & (TLS_FLAG_UNWIND_LOCKS_MASK ^ std.u64.MAX))
+    tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+    assert !task_can_park()
+
+    let _ = task_test_set_cap(STACKLESS_CAP_LLVM)
+    assert stackless_active()
+    assert stackless_has_cap(STACKLESS_CAP_LLVM)
+    assert stackless_has_cap(STACKLESS_CAP_LLVM | STACKLESS_CAP_DEVASM)
+    assert !stackless_has_cap(STACKLESS_CAP_CDYLIB)
+    assert task_can_park()
+
+    tls_set(TLS_CUR_TASK, 0)
+    assert !task_can_park()
+    tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+    assert task_can_park()
+
+    let p0 = task_pin_save()
+    assert p0 == 0
+    task_pin_enter()
+    assert !task_can_park() && task_pin_save() == 1
+    task_pin_enter()
+    assert task_pin_save() == 2
+    task_pin_leave()
+    assert !task_can_park() && task_pin_save() == 1
+    task_pin_restore(p0)
+    assert task_can_park()
+
+    let offs: [u64; 7] = [
+        TLS_PENDING_BOX, TLS_PENDING_DROP, TLS_UNWIND_TRAP_CODE, TLS_DET_SCHED,
+        std.hot.TLS_HELD_HOT_LEASE, TLS_STEPS_RESERVE, TLS_CONTRACT_STEPS,
+    ]
+    for off in offs {
+        let old = tls_get(off)
+        tls_set(off, 1)
+        assert !task_can_park()
+        tls_set(off, old)
+        assert task_can_park()
+    }
+
+    let base_f = tls_get(TLS_FLAGS)
+    for sh in 34u64..38u64 {
+        tls_set(TLS_FLAGS, base_f | (1u64 << sh))
+        assert !task_can_park()
+    }
+    tls_set(TLS_FLAGS, base_f)
+    assert task_can_park()
+
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 1)
+    assert !task_can_park()
+    tls_set(std.sync.TLS_EXPORT_DEPTH, CDYLIB_TOP_JOB_DEPTH)
+    tls_set(TLS_JOB_BASE_EXPORT_DEPTH, CDYLIB_TOP_JOB_DEPTH)
+    assert task_can_park()
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 3)
+    assert !task_can_park()
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 0)
+    tls_set(TLS_JOB_BASE_EXPORT_DEPTH, 0)
+
+    tls_set(TLS_LOCKDEP, 0)
+    assert task_can_park()
+    tls_set(TLS_LOCKDEP, fake_ld)
+    assert task_can_park()
+    st_u32(fake_ld, TS_HELD_LEN, 1)
+    assert !task_can_park()
+    st_u32(fake_ld, TS_HELD_LEN, 0)
+    rt_store_u64(fake_ld, TS_IN_LOCKDEP, 1)
+    assert !task_can_park()
+    rt_store_u64(fake_ld, TS_IN_LOCKDEP, 0)
+    assert task_can_park()
+}
+
+test "task_sentinel_budget_reason_owner_clock: TLS-only budget and park_reason, owner, clock" {
+    let saved = task_carrier_save()
+    defer {
+        task_carrier_restore(saved)
+        task_test_reset_all()
+        frame_cache_flush()
+    }
+
+    // State 0: pinned root.
+    tls_set(TLS_CUR_TASK, 0)
+    assert task_current_ptr() == 0
+    for _ in 0..100 { assert !task_ready_budget_consume() }
+    task_ready_budget_refill()
+    let root_owner = current_task_owner_id()
+    assert root_owner == pool_tid() && (root_owner & 1) == 0
+
+    // State 1: TASK_SENTINEL_FRESH (never dereferences address 1).
+    tls_set(TLS_JOB_ID, 0)
+    tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+    tls_set(TLS_CALL_DEPTH, task_fresh_call_depth_word(5) | 17)
+    assert task_current_ptr() == 0
+    assert !task_ready_budget_consume()
+    assert !task_ready_budget_consume()
+    assert (tls_get(TLS_CALL_DEPTH) & TLS_CALL_DEPTH_MASK) == 17
+    assert ((tls_get(TLS_CALL_DEPTH) & TLS_FRESH_BUDGET_MASK) >> 32) == 3
+
+    let oid1 = current_task_owner_id()
+    assert (oid1 & 1) == 1 && oid1 == ((current_job_id() << 1) | 1)
+    assert tls_get(TLS_CUR_TASK) == TASK_SENTINEL_FRESH
+
+    assert !task_ready_budget_consume()
+    assert !task_ready_budget_consume()
+    assert task_ready_budget_consume()
+    assert task_ready_budget_consume()
+    assert (tls_get(TLS_CALL_DEPTH) & TLS_CALL_DEPTH_MASK) == 17
+    task_ready_budget_refill()
+    assert ((tls_get(TLS_CALL_DEPTH) & TLS_FRESH_BUDGET_MASK) >> 32) == 64
+
+    // Consume 61 -> 3 remaining; materialize Task and verify budget STAYS in TLS (0 in Task.flags).
+    for _ in 0..61 { assert !task_ready_budget_consume() }
+    let t = task_ensure_current()
+    assert t > TASK_SENTINEL_FRESH && (t & 63) == 0
+    assert task_current_ptr() == t && task_ensure_current() == t
+    assert (tls_get(TLS_CALL_DEPTH) & TLS_CALL_DEPTH_MASK) == 17
+    assert task_ready_budget_of(t) == 3
+    assert current_task_owner_id() == oid1
+
+    // park_reason lives in TLS_CALL_DEPTH[40..47], preserving depth and budget and leaving flags 0.
+    task_set_park_reason(t, PARK_WAITLINE)
+    assert task_park_reason(t) == PARK_WAITLINE
+    assert (tls_get(TLS_CALL_DEPTH) & TLS_CALL_DEPTH_MASK) == 17
+    assert task_ready_budget_of(t) == 3
+    let f_mid = atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Relaxed)
+    assert (f_mid & (TASK_PARK_REASON_MASK | TASK_READY_BUDGET_MASK)) == 0
+    assert task_take_park_reason(t) == PARK_WAITLINE
+    assert task_park_reason(t) == PARK_NONE
+
+    assert !task_ready_budget_consume()
+    assert !task_ready_budget_consume()
+    assert task_ready_budget_consume()
+    assert task_ready_budget_consume()
+    assert task_ready_budget_of(t) == 0
+    task_ready_budget_refill()
+    assert task_ready_budget_of(t) == 64
+    let f_after = atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Relaxed)
+    assert (f_after & (TASK_PARK_REASON_MASK | TASK_READY_BUDGET_MASK)) == 0
+    task_finish(t)
+    tls_set(TLS_CUR_TASK, 0)
+
+    // Virtual-clock seam.
+    let m0 = sched_now_ns()
+    let m1 = sched_now_ns()
+    assert m1 >= m0
+    let r = fs_root_ensure()
+    atomic_store_at<u64>(r + TASK_TEST_CLOCK_OFF, 123_456_789, .Release)
+    sched_set_clock_hook(task_hook_code(task_test_hook_clock))
+    assert sched_now_ns() == 123_456_789
+    atomic_store_at<u64>(r + TASK_TEST_CLOCK_OFF, 999_000_111, .Release)
+    assert sched_now_ns() == 999_000_111
+    sched_set_clock_hook(0)
+    assert sched_now_ns() >= m1
+}
+
+test "task_tls_isolation_and_inline_hub_offset: 0B TaskExt, 3-task isolation, fast unmount" {
+    let saved = task_carrier_save()
+    let prev_prf = tls_get(TLS_POOL_RUN_HEAD)
+    let log = task_test_alloc_zero(HOOK_LOG_BYTES)
+    let hub_a = task_test_alloc_zero(32)
+    let hub_b = task_test_alloc_zero(32)
+    let fake_page = task_test_alloc_zero(POOL_PAGE_BYTES)
+    let cell_a = hub_a + 8
+    let cell_b = hub_b + 8
+    rt_store_u64(hub_a, 0, cell_a)
+    rt_store_u64(hub_b, 0, cell_b)
+    rt_store_u64(hub_b, 24, cell_b)
+    defer {
+        tls_set(TLS_POOL_RUN_HEAD, prev_prf)
+        task_carrier_restore(saved)
+        task_test_reset_all()
+        rt_free_host(fake_page)
+        rt_free_host(hub_b)
+        rt_free_host(hub_a)
+        rt_free_host(log)
+        frame_cache_flush()
+    }
+    task_test_install_all_hooks(log)
+
+    // Task B: matching cancel_hub/cancel_cell, zero cold words -> 0 B TaskExt before & after arm.
+    tls_set(TLS_POOL_RUN_HEAD, 0)
+    tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+    tls_set(TLS_POOL_ROOT_TAG, 0xBEEF)
+    tls_set(TLS_CANCEL_HUB, hub_b)
+    tls_set(TLS_CANCEL_CELL, cell_b)
+    for p in TASK_COLD_TLS { tls_set(p.0, 0) }
+    rt_state_set(STATE_ACTIVE_SCOPE, 0)
+    let tb = task_ensure_current()
+    assert rt_load_u64(tb, TASK_OFF_SAVED_CANCEL_HUB) == hub_b
+    let fl_tb = atomic_load_at<u32>(tb + TASK_OFF_FLAGS, .Acquire)
+    assert (fl_tb & TASK_FLAG_CANCEL_CELL_FROM_HUB) != 0
+    assert rt_load_u64(tb, TASK_OFF_SAVED_EXT) == 0
+    let gb = task_arm_wait(tb)
+    let (cs, ch) = task_cancel_arm_hook(tb, gb)
+    assert cs == TASK_CANCEL_LINKED && ch == hub_b
+    assert rt_load_u64(tb, TASK_OFF_SAVED_EXT) == 0
+    task_cancel_unreg_hook(tb, hub_b)
+    assert task_disarm_wait(tb, gb) == WAIT_IDLE
+    task_unmount_tls(tb)
+    assert rt_load_u64(tb, TASK_OFF_SAVED_EXT) == 0
+    assert tls_get(TLS_CANCEL_HUB) == 0 && tls_get(TLS_CANCEL_CELL) == 0
+    assert tls_get(TLS_POOL_ROOT_TAG) == 0
+
+    // Task A: full cold TLS + non-matching cancel_cell -> allocates TaskExt.
+    let ta_carrier = task_carrier_save()
+    let ta = task_test_new_running(0)
+    tls_set(TLS_POOL_ROOT_TAG, 0x1111)
+    tls_set(TLS_CANCEL_HUB, hub_a)
+    tls_set(TLS_CANCEL_CELL, 0xDEAD_0001)
+    tls_set(TLS_JOB_ID, 42)
+    tls_set(TLS_MASK_DEPTH, 3)
+    rt_state_set(STATE_ACTIVE_SCOPE, 0xA001)
+    tls_set(std.sync.TLS_HELD_MUTEX, 0xA002)
+    tls_set(TLS_CANCEL_WAIT, 0xA003)
+    tls_set(TLS_UNWIND_BOX_HEAD, 0xA004)
+    tls_set(TLS_UNWIND_CLEANUP_HEAD, 0xA005)
+    // Fast-path unmount skips 10-word zeroing on native (kept on Wasm) while saving into `ta`;
+    // the immediate next TLS action is task_carrier_restore, never a second unmount.
+    task_unmount_tls_for_restore(ta)
+    if std.os.target_os() != 3 {
+        assert tls_get(TLS_POOL_ROOT_TAG) == 0x1111 && tls_get(TLS_JOB_ID) == 42
+        assert rt_state_get(STATE_ACTIVE_SCOPE) == 0xA001
+    } else {
+        assert tls_get(TLS_POOL_ROOT_TAG) == 0 && tls_get(TLS_CANCEL_HUB) == 0
+        assert tls_get(TLS_CANCEL_CELL) == 0 && rt_state_get(STATE_ACTIVE_SCOPE) == 0
+        for p in TASK_COLD_TLS { assert tls_get(p.0) == 0 }
+    }
+    task_carrier_restore(ta_carrier)
+    assert rt_load_u64(ta, TASK_OFF_SAVED_EXT) != 0
+    let fl_ta1 = atomic_load_at<u32>(ta + TASK_OFF_FLAGS, .Acquire)
+    assert (fl_ta1 & TASK_FLAG_CANCEL_CELL_FROM_HUB) == 0
+    assert rt_state_get(STATE_ACTIVE_SCOPE) == 0
+    for p in TASK_COLD_TLS { assert tls_get(p.0) == 0 }
+
+    // Task C: PoolRunFrame metadata pickup (named offsets).
+    let prf = PoolRunFrame {
+        cell: 0xBAD_0001, scope_node: 0, page: fake_page, slot: 7, exec_depth: 0,
+        prev_help: 0, prev_root_tag: 0, live: 0x5555, heap_env: 0,
+    }
+    tls_set(TLS_POOL_RUN_HEAD, run_frame_addr(prf))
+    tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+    let tc = task_ensure_current()
+    tls_set(TLS_POOL_RUN_HEAD, 0)
+    assert rt_load_u64(tc, TASK_OFF_LIVE) == 0x5555
+    // PoolRunFrame.cell (+0) is prev-frame link, NEVER copied into TASK_OFF_JOB_CELL.
+    assert rt_load_u64(tc, TASK_OFF_JOB_CELL) == 0
+    assert cell_load_at<u32>(tc + TASK_OFF_LAST_SLOT) == 7
+    assert rt_load_u64(rt_load_u64(tc, TASK_OFF_SAVED_EXT), TASK_EXT_OFF_PAGE) == fake_page
+    tls_set(TLS_JOB_ID, 99)
+    tls_set(TLS_MASK_DEPTH, 9)
+    rt_state_set(STATE_ACTIVE_SCOPE, 0xC001)
+    task_unmount_tls(tc)
+
+    // Interleave A -> B (0-ext, over dirty TLS) -> C -> A; verify mount refills ready_budget.
+    task_set_ready_budget(ta, 2)
+    task_mount_tls(ta)
+    assert task_ready_budget_of(ta) == TASK_DEFAULT_READY_BUDGET
+    assert tls_get(TLS_POOL_ROOT_TAG) == 0x1111 && tls_get(TLS_CANCEL_CELL) == 0xDEAD_0001
+    assert tls_get(TLS_JOB_ID) == 42 && tls_get(TLS_MASK_DEPTH) == 3
+    assert rt_state_get(STATE_ACTIVE_SCOPE) == 0xA001
+    assert tls_get(std.sync.TLS_HELD_MUTEX) == 0xA002
+    assert tls_get(TLS_CANCEL_WAIT) == 0xA003
+    assert tls_get(TLS_UNWIND_BOX_HEAD) == 0xA004
+    assert tls_get(TLS_UNWIND_CLEANUP_HEAD) == 0xA005
+
+    task_mount_tls(tb)
+    assert tls_get(TLS_POOL_ROOT_TAG) == 0xBEEF
+    assert tls_get(TLS_CANCEL_HUB) == hub_b && tls_get(TLS_CANCEL_CELL) == cell_b
+    assert rt_state_get(STATE_ACTIVE_SCOPE) == 0
+    for p in TASK_COLD_TLS { assert tls_get(p.0) == 0 }
+    task_unmount_tls(tb)
+
+    task_mount_tls(tc)
+    assert tls_get(TLS_JOB_ID) == 99 && tls_get(TLS_MASK_DEPTH) == 9
+    assert rt_state_get(STATE_ACTIVE_SCOPE) == 0xC001
+    assert tls_get(std.sync.TLS_HELD_MUTEX) == 0
+    task_unmount_tls(tc)
+
+    task_mount_tls(ta)
+    tls_set(std.sync.TLS_HELD_MUTEX, 0)
+    tls_set(TLS_CANCEL_CELL, cell_a)
+    task_unmount_tls(ta)
+    let fl_ta2 = atomic_load_at<u32>(ta + TASK_OFF_FLAGS, .Acquire)
+    assert (fl_ta2 & TASK_FLAG_CANCEL_CELL_FROM_HUB) != 0
+    task_mount_tls(ta)
+    assert tls_get(std.sync.TLS_HELD_MUTEX) == 0 && tls_get(TLS_CANCEL_CELL) == cell_a
+    task_unmount_tls(ta)
+
+    // Inline cancel_hub_cell_off = 24: ZERO indirect calls to cancel_hub_cell!
+    rt_store_u64(log, HOOK_LOG_HUB_CELL_CALLS, 0)
+    task_test_replace_reg_hooks(TaskRegHooks {
+        cancel_hub_cell: task_hook_code(task_test_hook_hub_cell),
+        cancel_hub_cell_off: 24,
+    })
+    tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+    tls_set(TLS_CANCEL_HUB, hub_b)
+    tls_set(TLS_CANCEL_CELL, cell_b)
+    let td = task_ensure_current()
+    let fl_td = atomic_load_at<u32>(td + TASK_OFF_FLAGS, .Acquire)
+    assert (fl_td & TASK_FLAG_CANCEL_CELL_FROM_HUB) != 0
+    task_unmount_tls(td)
+    assert rt_load_u64(td, TASK_OFF_SAVED_EXT) == 0
+    task_mount_tls(td)
+    assert tls_get(TLS_CANCEL_CELL) == cell_b
+    task_unmount_tls(td)
+    assert rt_load_u64(log, HOOK_LOG_HUB_CELL_CALLS) == 0
+
+    rt_store_u64(tc, TASK_OFF_LIVE, 0)
+    task_finish(ta)
+    task_finish(tb)
+    task_finish(tc)
+    task_finish(td)
+}
+
+test "task_ensure_current_publish_before_hook: reentry and simulated trap never leak Task" {
+    let saved = task_carrier_save()
+    let prev_prf = tls_get(TLS_POOL_RUN_HEAD)
+    let prev_ed = tls_get(std.sync.TLS_EXPORT_DEPTH)
+    let probe = task_test_alloc_zero(64)
+    let hub = task_test_alloc_zero(16)
+    rt_store_u64(hub, 0, hub + 8)
+    defer {
+        tls_set(std.sync.TLS_EXPORT_DEPTH, prev_ed)
+        tls_set(TLS_POOL_RUN_HEAD, prev_prf)
+        task_carrier_restore(saved)
+        task_test_reset_all()
+        rt_free_host(hub)
+        rt_free_host(probe)
+        frame_cache_flush()
+    }
+    task_test_set_scratch(probe)
+    task_set_reg_hooks(TaskRegHooks {
+        cancel_hub_cell: task_hook_code(task_test_hook_hub_reenter),
+        scope_track: task_hook_code(task_test_hook_scope_track_reenter),
+        scope_untrack: task_hook_code(task_test_hook_scope_untrack_noop),
+    })
+    let prf = PoolRunFrame {
+        cell: 0, scope_node: 0, page: 0, slot: 5, exec_depth: 0,
+        prev_help: 0, prev_root_tag: 0, live: 0x7777, heap_env: 0,
+    }
+    rt_store_u64(probe, 32, hub)
+    rt_store_u64(probe, 40, 0x7777)
+    tls_set(TLS_POOL_RUN_HEAD, run_frame_addr(prf))
+    tls_set(TLS_CANCEL_HUB, hub)
+    tls_set(TLS_CANCEL_CELL, hub + 8)
+    tls_set(std.sync.TLS_EXPORT_DEPTH, CDYLIB_TOP_JOB_DEPTH)
+    tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+
+    let t1 = task_ensure_current()
+    tls_set(std.sync.TLS_EXPORT_DEPTH, prev_ed)
+    assert rt_load_u64(probe, 0) == t1 && rt_load_u64(probe, 8) == t1
+    assert rt_load_u64(probe, 16) == 0 && rt_load_u64(probe, 48) == 1
+    assert rt_load_u64(probe, 56) == t1
+    task_finish(t1)
+
+    // Simulated recoverable trap inside cancel_hub_cell hook: TLS_CUR_TASK already holds `t2`.
+    zero_bytes(probe, 64)
+    rt_store_u64(probe, 24, 1)
+    rt_store_u64(probe, 32, hub)
+    rt_store_u64(probe, 40, 0x7777)
+    tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+    let trap = rt_try_run(rt_job_parts_fn(|| -> () { let _ = task_ensure_current() }))
+    assert trap == TRAP_ASSERTION_FAILED
+    let discovered = task_current_ptr()
+    assert discovered != 0 && discovered == rt_load_u64(probe, 0)
+    assert rt_load_u64(probe, 16) == 0
+    task_finish(discovered)
+    tls_set(TLS_CUR_TASK, 0)
+
+    frame_cache_flush()
+    if !fs_use_direct(rt_sanitize_flags()) {
+        assert task_test_bin_outstanding(FS_BIN_TASK) == 0
+        assert task_test_bin_outstanding(FS_BIN_EXT) == 0
+    }
+}
+
+test "task_hooks_coherent_roundtrip_and_mt: atomic immutable snapshots and one-shot WaitLine" {
+    let prev_cap = atomic_load_at<u32>(root_at(ROOT_STACKLESS_CAP), .Acquire)
+    defer {
+        task_test_reset_all()
+        let _ = task_test_set_cap(prev_cap)
+    }
+    let _ = task_test_set_cap(0)
+    task_set_reg_hooks(TaskRegHooks {
+        enqueue_resume: 11, cancel_arm: 12, cancel_unreg: 13, cancel_hub_cell: 14,
+        abort_futex: 15, abort_io: 16, abort_timer: 17, abort_wasm: 18,
+        scope_track: 19, scope_untrack: 20, unwind_saved_tls: 21, wasm_retire: 22,
+        cancel_hub_cell_off: 24,
+    })
+    let h = task_get_reg_hooks()
+    assert h.enqueue_resume == 11 && h.cancel_arm == 12 && h.cancel_unreg == 13
+    assert h.cancel_hub_cell == 14 && h.abort_futex == 15 && h.abort_io == 16
+    assert h.abort_timer == 17 && h.abort_wasm == 18 && h.scope_track == 19
+    assert h.scope_untrack == 20 && h.unwind_saved_tls == 21 && h.wasm_retire == 22
+    assert h.cancel_hub_cell_off == 24
+    assert !task_waitline_hook_ready()
+
+    // One-shot 0 -> wl_tab is permitted even while ROOT_STACKLESS_CAP != 0.
+    let _ = task_test_set_cap(STACKLESS_CAP_LLVM)
+    task_set_waitline_hooks(501, 502)
+    assert task_waitline_hook_ready()
+    let (wc, wa) = task_wl_hooks_snapshot()
+    assert wc == 501 && wa == 502
+    task_test_reset_all()
+    assert !task_waitline_hook_ready() && task_get_reg_hooks().enqueue_resume == 0
+
+    if std.perf.steps() != 0 || std.os.target_os() >= 2 { return }
+    let ctx = task_test_alloc_zero(64)
+    let args = task_test_alloc_zero(3 * WORKER_ARG_BYTES)
+    let tids = task_test_alloc_zero(3 * 8)
+    defer {
+        rt_free_host(tids)
+        rt_free_host(args)
+        rt_free_host(ctx)
+    }
+    // Phase 1: 3 concurrent readers vs 200 replacements/clears while cap == 0 (zero torn reads).
+    for i in 0u64..3 {
+        rt_store_u64(tids, i << 3, task_test_spawn(task_test_set_arg(args, i, 9, i, ctx, 0)))
+    }
+    task_test_barrier(ctx + 24, 4)
+    for g in 1u64..201 {
+        if (g % 17) == 0 {
+            task_test_replace_reg_hooks(TaskRegHooks {})
+            task_test_replace_waitline_hooks(0, 0)
+        } else {
+            let b = g * 100
+            task_test_replace_reg_hooks(TaskRegHooks {
+                enqueue_resume: b, cancel_arm: b + 1, cancel_unreg: b + 2,
+                cancel_hub_cell: b + 3, abort_futex: b + 4, abort_io: b + 5,
+                abort_timer: b + 6, abort_wasm: b + 7, scope_track: b + 8,
+                scope_untrack: b + 9, unwind_saved_tls: b + 10, wasm_retire: b + 11,
+                cancel_hub_cell_off: b + 12,
+            })
+            task_test_replace_waitline_hooks(b + 50, b + 51)
+        }
+    }
+    atomic_store_at<u32>(ctx, 1, .Release)
+    for i in 0u64..3 { task_test_join(rt_load_u64(tids, i << 3)) }
+    assert atomic_load_at<u64>(ctx + 8, .Acquire) == 0
+    assert atomic_load_at<u64>(ctx + 16, .Acquire) > 0
+    task_test_reset_all()
+
+    // Phase 2: concurrent one-shot 0 -> wl_tab while ROOT_STACKLESS_CAP != 0.
+    zero_bytes(ctx, 64)
+    atomic_store_at<u32>(ctx + 4, 1, .Release)
+    let _ = task_test_set_cap(STACKLESS_CAP_LLVM)
+    for i in 0u64..3 {
+        rt_store_u64(tids, i << 3, task_test_spawn(task_test_set_arg(args, i, 9, i, ctx, 0)))
+    }
+    task_test_barrier(ctx + 24, 4)
+    task_set_waitline_hooks(7700, 7701)
+    for _ in 0..50 { pool_yield() }
+    atomic_store_at<u32>(ctx, 1, .Release)
+    for i in 0u64..3 { task_test_join(rt_load_u64(tids, i << 3)) }
+    assert atomic_load_at<u64>(ctx + 8, .Acquire) == 0
+}
+
+// ---- 4. Striped parked counter across lazy ROOT_POOL_PAGE publication ----
+
+test "task_parked_count_stripes: zero drift on lazy ROOT_POOL_PAGE publish and cross-stripe wake" {
+    let saved = task_carrier_save()
+    let saved_root = atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+    let saved_hint = tls_get(TLS_POOL_SLOT_HINT)
+    let page1 = task_test_alloc_zero(POOL_PAGE_BYTES)
+    let page2 = task_test_alloc_zero(POOL_PAGE_BYTES)
+    let log = task_test_alloc_zero(HOOK_LOG_BYTES)
+    defer {
+        atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), saved_root, .SeqCst)
+        tls_set(TLS_POOL_SLOT_HINT, saved_hint)
+        task_carrier_restore(saved)
+        task_test_reset_all()
+        rt_free_host(log)
+        rt_free_host(page2)
+        rt_free_host(page1)
+        frame_cache_flush()
+    }
+    task_test_install_all_hooks(log)
+    let base = sched_parked_count()
+    let t = task_test_new_running(0)
+    tls_set(TLS_CUR_TASK, t)
+
+    // Park with ROOT_POOL_PAGE == 0 on stripe 0; publish page1; wake on stripe 5 (wraps u64.MAX).
+    atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0, .SeqCst)
+    tls_set(TLS_POOL_SLOT_HINT, 1)
+    let g1 = task_arm_wait(t)
+    task_set_park_reason(t, PARK_PARK)
+    assert task_commit_park(t) is .Parked
+    assert sched_parked_count() == base + 1
+
+    atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page1, .SeqCst)
+    tls_set(TLS_POOL_SLOT_HINT, 6)
+    assert task_wake(t, g1, WAIT_WON_SIGNAL) is .WonEnqueue
+    assert sched_parked_count() == base
+    assert atomic_load_at<u64>(page1 + 47680, .Acquire) == 0
+    let r = fs_root_ensure()
+    let s0 = atomic_load_at<u64>(r + TASK_ROOT_PARKED_BASE, .Acquire)
+    let s5_off = TASK_ROOT_PARKED_BASE + 5 * TASK_PARKED_STRIPE_STRIDE
+    let s5 = atomic_load_at<u64>(r + s5_off, .Acquire)
+    assert s0 != s5
+    task_mount_state(t)
+    assert task_disarm_wait(t, g1) == WAIT_WON_SIGNAL
+
+    // Swap page1 -> page2 mid-park with off-pool hint = 0 -> still zero drift.
+    tls_set(TLS_POOL_SLOT_HINT, 0)
+    let g2 = task_arm_wait(t)
+    task_set_park_reason(t, PARK_PARK)
+    assert task_commit_park(t) is .Parked
+    atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page2, .SeqCst)
+    tls_set(TLS_POOL_SLOT_HINT, 12)
+    assert task_wake(t, g2, WAIT_WON_SIGNAL) is .WonEnqueue
+    assert sched_parked_count() == base
+    assert atomic_load_at<u64>(page2 + 47680, .Acquire) == 0
+    task_mount_state(t)
+    assert task_disarm_wait(t, g2) == WAIT_WON_SIGNAL
+    task_finish(t)
+
+    // Negative signed sum (simulating a concurrent wake observed before its park) clamps to 0.
+    let s0_at = r + TASK_ROOT_PARKED_BASE
+    let _ = atomic_fetch_sub_at<u64>(s0_at, base + 1, .Relaxed)
+    assert sched_parked_count() == 0
+    let _ = atomic_fetch_add_at<u64>(s0_at, base + 1, .Relaxed)
+    assert sched_parked_count() == base
+}
+
+test "task_mount_hook_abort_root: trapping fallback cancel_hub_cell preserves leaf in out.frame" {
+    let saved = task_carrier_save()
+    let probe = task_test_alloc_zero(64)
+    let hub = task_test_alloc_zero(16)
+    rt_store_u64(hub, 0, hub + 8)
+    defer {
+        task_carrier_restore(saved)
+        task_test_reset_all()
+        rt_free_host(hub)
+        rt_free_host(probe)
+        frame_cache_flush()
+    }
+    task_test_set_scratch(probe)
+    task_set_reg_hooks(TaskRegHooks {
+        cancel_hub_cell: task_hook_code(task_test_hook_mount_probe),
+    })
+    let t = task_test_new_running(0)
+    let root_f = frame_alloc(64, 16)
+    let leaf_f = frame_alloc(64, 16)
+    rt_store_u64(root_f, FRAME_OFF_PARENT, 0)
+    rt_store_u64(leaf_f, FRAME_OFF_PARENT, root_f)
+    rt_store_u64(t, TASK_OFF_LEAF, leaf_f)
+    rt_store_u64(t, TASK_OFF_SAVED_CANCEL_HUB, hub)
+    let _ = task_flags_set(t, TASK_FLAG_CANCEL_CELL_FROM_HUB)
+    let ext = task_ensure_ext(t)
+    rt_store_u64(ext, TASK_EXT_OFF_SAVED_ACTIVE_SCOPE, 0x5C01)
+    rt_store_u64(ext, TASK_EXT_OFF_SAVED_HELD_MUTEX, 0x5C02)
+    rt_store_u64(ext, TASK_EXT_OFF_SAVED_CANCEL_WAIT, 0x5C04)
+    rt_store_u64(ext, TASK_EXT_OFF_UNWIND_BOX_HEAD, 0x5C08)
+    rt_store_u64(ext, TASK_EXT_OFF_UNWIND_CLEANUP_HEAD, 0x5C10)
+    // Standalone task_mount_tls leaves TLS_CONT_FRAME alone (task_cont_resume owns it).
+    tls_set(TLS_CUR_TASK, t)
+    task_set_cont_tls(0x777, 0, 0, CONT_STATE_RUNNING)
+    task_mount_tls(t)
+    assert tls_get(TLS_CONT_FRAME) == 0x777
+
+    zero_bytes(probe, 64)
+    rt_store_u64(probe, 32, 1)
+    rt_state_set(STATE_ACTIVE_SCOPE, 0xDEAD_5C00)
+    tls_set(std.sync.TLS_HELD_MUTEX, 0xDEAD_0001)
+    tls_set(TLS_CANCEL_WAIT, 0xDEAD_0004)
+    tls_set(TLS_UNWIND_BOX_HEAD, 0xDEAD_0002)
+    tls_set(TLS_UNWIND_CLEANUP_HEAD, 0xDEAD_0003)
+    task_set_cont_tls(0, 0, 0, CONT_STATE_RUNNING)
+    let trap = rt_try_run(rt_job_parts_fn(|| -> () {
+        task_cont_resume(t)
+        task_mount_tls(t)
+    }))
+    let out = task_capture_slice_out(trap)
+    assert out.trap == TRAP_ASSERTION_FAILED
+    assert out.frame == leaf_f && out.leaf == 0
+    assert rt_load_u64(probe, 0) == leaf_f && rt_load_u64(probe, 8) == leaf_f
+    assert rt_load_u64(probe, 16) == 0x5C01 && rt_load_u64(probe, 24) == 0x5C1E
+    assert rt_load_u64(probe, 56) == 0x5C04 && rt_load_u64(probe, 40) == 1
+    assert rt_load_u64(t, TASK_OFF_LEAF) == leaf_f
+    rt_store_u64(t, TASK_OFF_LEAF, 0)
+    task_abort_frame_chain(out.leaf, out.frame)
+    task_finish(t)
+}

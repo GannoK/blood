@@ -1,0 +1,449 @@
+/// Tests for `netpoll` `dup*` and rescue polling: Linux pre-`dup2` `EPOLL_CTL_DEL` on aliases,
+/// failed `dup3` (`EINVAL`) re-registration (including write-while-detached and `R | W` mask) and
+/// restore-failure spurious wakeup, `lease_begin` arriving mid-successful-`dup2`, non-fatal
+/// `fd_dup_adopt_result` on concurrent `dup2`/`close_begin`, `poll_now_status` pre-claim wake
+/// observation and `BUSY`-retry `RECHECK` preservation, and `task_sleep_ns` guarded clock.
+namespace std.rt
+
+@target(os: "linux")
+priv shareable extern service NetpollDupLinuxSys {
+    fn dup3(oldfd: i32, newfd: i32, flags: i32) -> i32 = "dup3"
+}
+
+priv fn netpoll_test_dup3(oldfd: i32, newfd: i32, flags: i32) -> i32 {
+    if std.os.target_os() != 0 { return -1 }
+    provide { NetpollDupLinuxSys } { NetpollDupLinuxSys.dup3(oldfd, newfd, flags) }
+}
+
+/// Polls the real OS poller directly into `NETPOLL_OFF_KBUF` under `Draining` leadership and
+/// returns `(exact_udata_hits, fd_hits)` excluding `NETPOLL_WAKE_TOKEN`.
+@overflow(wrap)
+priv fn netpoll_test_raw_poll_hits(np: u64, want_udata: u64, want_fd: i32) -> (u64, u64) {
+    let ctl = np + NETPOLL_OFF_CTL
+    let la = ctl + NETPOLL_CTL_LEADER
+    let cur = atomic_load_at<u64>(la, .SeqCst)
+    assert (cur & POLL_ST_MASK) == POLL_ST_IDLE
+    let g = cur >> 2
+    let (_, won) = atomic_cas_at<u64>(la, cur, (g << 2) | POLL_ST_DRAINING, .SeqCst, .SeqCst)
+    assert won
+    let kbuf_a = np + NETPOLL_OFF_KBUF
+    let rc = poller_os_poll(np, 0, kbuf_a)
+    assert rc >= 0
+    let exact: u64 = 0
+    let by_fd: u64 = 0
+    let saw_wake = false
+    for i in 0..rc.to_u64() {
+        let (ud, _) = poller_os_event_at(np, kbuf_a, i)
+        if ud == NETPOLL_WAKE_TOKEN {
+            saw_wake = true
+        } else {
+            if ud == want_udata { exact += 1 }
+            if fd_unpack_udata(ud).0 == want_fd { by_fd += 1 }
+        }
+    }
+    let _ = netpoll_finish_draining(np, ctl, g, saw_wake, false)
+    (exact, by_fd)
+}
+
+/// Exercises plain `dup` reusing `vic` during `close(2)..close_end`, verifying `ctx + 8 == vic`
+/// (with bounded retry/skip if another thread took `vic`) before waiting on `FD_HAS_WAITER`.
+@overflow(wrap)
+priv fn netpoll_test_dup_reuse_window(np: u64, ctx: u64, a1: u64) {
+    for _ in 0..8 {
+        zero_bytes(ctx, 24)
+        let (sr, sw) = netpoll_test_pipe()
+        let s_sr = fd_slot_ensure(np, sr)
+        let td = netpoll_test_spawn(a1, 15, ctx, sr.to_u64(), 0)
+        let vic = provide { NetpollTestSys } { NetpollTestSys.dup(sw) }
+        assert vic >= 0
+        let s_vic = fd_slot_ensure(np, vic)
+        assert netpoll_close_begin(vic)
+        assert netpoll_test_raw_close(vic) == 0
+        netpoll_test_barrier(ctx, 2)
+        netpoll_test_wait_bit_u32(ctx + 12, 1, true)
+        let got = cell_load_at<i32>(ctx + 8)
+        if got == vic {
+            netpoll_test_wait_bit_u32(s_vic + FD_OFF_STATE, FD_HAS_WAITER, true)
+            netpoll_test_sleep_ms(5)
+            assert atomic_load_at<u32>(a1 + NETPOLL_WORKER_DONE, .Acquire) == 0
+            // old_fd was already marked SHARED_OFD and released before waiting on result_fd.
+            assert netpoll_is_shared_ofd(sr) && netpoll_test_inflight(s_sr) == 0
+            netpoll_close_end(vic)
+            netpoll_test_join(td)
+            assert rt_load_u64(a1, NETPOLL_WORKER_OUT) == vic.to_u64()
+            assert netpoll_is_shared_ofd(vic) && !netpoll_set_managed_nb(vic, true)
+            for fd in [vic, sr, sw] { netpoll_test_close(fd) }
+            return
+        }
+        netpoll_close_end(vic)
+        netpoll_test_join(td)
+        if got >= 0 { netpoll_test_close(got) }
+        for fd in [sr, sw] { netpoll_test_close(fd) }
+    }
+}
+
+@overflow(wrap)
+priv fn netpoll_test_hook_has_work_race(pa: u64) {
+    let s = netpoll_test_scratch()
+    if s == 0 {
+        rt_store_u64(pa, 16, 0)
+        return
+    }
+    let _ = atomic_fetch_add_at<u64>(s + NETPOLL_STATE_HW_CALLS, 1, .AcqRel)
+    let mode = atomic_swap_at<u64>(s + NETPOLL_STATE_HW_MODE, 0, .AcqRel)
+    if mode == 3 || mode == 4 {
+        // Simulate a competing zero-wait leader claiming Idle -> Draining before retry pass 1.
+        let la = netpoll_get() + NETPOLL_OFF_CTL + NETPOLL_CTL_LEADER
+        let cur = atomic_load_at<u64>(la, .SeqCst)
+        assert (cur & POLL_ST_MASK) == POLL_ST_IDLE
+        atomic_store_at<u64>(la, cur | POLL_ST_DRAINING, .SeqCst)
+        if mode == 4 {
+            atomic_store_at<u64>(s + NETPOLL_STATE_HAS_WORK, 1, .Release)
+        }
+        rt_store_u64(pa, 16, 0)
+        return
+    }
+    rt_store_u64(pa, 16, atomic_load_at<u64>(s + NETPOLL_STATE_HAS_WORK, .Acquire))
+}
+
+test "netpoll_dup: retained-alias dup2 detaches epoll, failed dup3 restores, restore-fail wakes" {
+    if !poller_os_is_posix() { return }
+    let s = netpoll_test_zero(NETPOLL_STATE_BYTES)
+    let page = netpoll_test_page()
+    let a1 = netpoll_test_zero(NETPOLL_WORKER_BYTES)
+    defer {
+        netpoll_test_reset()
+        for p in [a1, page, s] { rt_free_host(p) }
+    }
+    netpoll_test_install_enq(s)
+    netpoll_bind_page(page)
+    let np = netpoll_ensure()
+    let is_linux = std.os.target_os() == 0
+
+    // 1. Retained-alias dup2(a, b): register (b, B), c = dup(b), dup2(a, b), write to B's peer.
+    //    Raw OS poll must return 0 stale (b, G) events and keep active_fds exact.
+    let (ar, aw) = netpoll_test_pipe()
+    let (br, bw) = netpoll_test_pipe()
+    let s_br = fd_slot_ensure(np, br)
+    let (wt, wg, _, wa) = netpoll_test_park_on_fd(np, br, NETPOLL_READ, std.u64.MAX)
+    assert netpoll_active_fds() == 1
+    let g_old = atomic_load_at<u64>(s_br + FD_OFF_GEN, .Acquire)
+    let stale_ud = fd_pack_udata(g_old, br)
+    let gc = netpoll_dup_begin(br, -1)
+    assert gc.ok
+    let c = provide { NetpollTestSys } { NetpollTestSys.dup(br) }
+    assert c >= 0
+    netpoll_dup_end(gc, c)
+
+    let gd = netpoll_dup_begin(ar, br)
+    assert gd.ok
+    if is_linux {
+        assert gd.target_saved_kern == FD_IN_KERN_R
+        assert (atomic_load_at<u32>(s_br + FD_OFF_STATE, .Acquire) & FD_IN_KERN_MASK) == 0
+        assert netpoll_active_fds() == 0
+    }
+    assert provide { NetpollTestSys } { NetpollTestSys.dup2(ar, br) } == br
+    netpoll_dup_end(gd, br)
+    task_mount_state(wt)
+    assert netpoll_wait_finish(np, wt, wg, wa) == NETPOLL_IO_CLOSED
+    task_finish(wt)
+    assert atomic_load_at<u64>(s_br + FD_OFF_GEN, .Acquire) == g_old + 1
+    assert netpoll_active_fds() == 0
+
+    netpoll_test_write_n(bw, 1, 's')
+    let (exact_hits, fd_hits) = netpoll_test_raw_poll_hits(np, stale_ud, br)
+    assert exact_hits == 0 && fd_hits == 0 && netpoll_active_fds() == 0
+    assert netpoll_test_read_n(c, 1) == 1
+
+    // Re-registering br (now OFD A) at G+1 works and only fires for A's peer.
+    let (wt_a, wg_a, _, wa_a) = netpoll_test_park_on_fd(np, br, NETPOLL_READ, std.u64.MAX)
+    assert netpoll_active_fds() == 1
+    netpoll_test_write_n(bw, 1, 't')
+    let (exact2, fd2) = netpoll_test_raw_poll_hits(np, stale_ud, br)
+    assert exact2 == 0 && fd2 == 0
+    assert netpoll_test_read_n(c, 1) == 1
+    netpoll_test_write_n(aw, 1, 'u')
+    assert netpoll_poll_now(page) == 1
+    task_mount_state(wt_a)
+    assert (netpoll_wait_finish(np, wt_a, wg_a, wa_a) & NETPOLL_IO_R) != 0
+    task_finish(wt_a)
+    assert netpoll_test_read_n(br, 1) == 1
+
+    // 2. Concurrent close_begin(target) arriving after dup_begin (retained alias) must not
+    //    double-decrement active_fds or re-register when dup2 fails.
+    let g_cl = netpoll_dup_begin(ar, br)
+    assert g_cl.ok
+    let tcl = netpoll_test_spawn(a1, 2, br.to_u64(), 0, 0)
+    netpoll_test_wait_bit_u32(s_br + FD_OFF_STATE, FD_CLOSING, true)
+    netpoll_dup_end(g_cl, -1)
+    netpoll_test_join(tcl)
+    assert rt_load_u64(a1, NETPOLL_WORKER_OUT) == 1
+    assert netpoll_test_raw_close(br) == 0
+    netpoll_close_end(br)
+    assert netpoll_active_fds() == 0
+    assert (atomic_load_at<u32>(s_br + FD_OFF_STATE, .Acquire) & FD_IN_KERN_MASK) == 0
+    for fd in [c, bw] { netpoll_test_close(fd) }
+
+    if !is_linux {
+        for fd in [ar, aw] { netpoll_test_close(fd) }
+        return
+    }
+
+    // 3. Linux failed dup3(a, b, 0x7FFF_FFFF) -> EINVAL restores b's epoll registration and wakes
+    //    the still-parked waiter for writes both after dup_end and during the detached window.
+    let (dr, dw) = netpoll_test_pipe()
+    let s_dr = fd_slot_ensure(np, dr)
+    let (wd1, wgd1, _, wad1) = netpoll_test_park_on_fd(np, dr, NETPOLL_READ, std.u64.MAX)
+    let dg0 = atomic_load_at<u64>(s_dr + FD_OFF_GEN, .Acquire)
+    let g3a = netpoll_dup_begin(ar, dr)
+    assert g3a.ok && g3a.target_saved_kern == FD_IN_KERN_R && netpoll_active_fds() == 0
+    let rc3a = netpoll_test_dup3(ar, dr, 0x7FFF_FFFF)
+    assert rc3a < 0 && rt_posix_errno(0) == std.os.EINVAL
+    let ws_a = np + NETPOLL_OFF_CTL + NETPOLL_CTL_WAKE_SEQ
+    let ws0 = atomic_load_at<u64>(ws_a, .SeqCst)
+    netpoll_dup_end(g3a, rc3a)
+    assert netpoll_active_fds() == 1
+    assert atomic_load_at<u64>(ws_a, .SeqCst) == ws0 + 1
+    assert (atomic_load_at<u32>(s_dr + FD_OFF_STATE, .Acquire) & FD_IN_KERN_MASK) == FD_IN_KERN_R
+    assert atomic_load_at<u64>(s_dr + FD_OFF_GEN, .Acquire) == dg0
+    assert atomic_load_at<u32>(wd1 + TASK_OFF_STATE, .Acquire) == TASK_STATE_PARKED
+    netpoll_test_write_n(dw, 1, 'v')
+    assert netpoll_poll_now(page) == 1
+    task_mount_state(wd1)
+    assert (netpoll_wait_finish(np, wd1, wgd1, wad1) & NETPOLL_IO_R) != 0
+    task_finish(wd1)
+    assert netpoll_test_read_n(dr, 1) == 1
+
+    // Write while detached: EPOLLET EPOLL_CTL_ADD reports current readiness (no lost edge).
+    let (wd2, wgd2, _, wad2) = netpoll_test_park_on_fd(np, dr, NETPOLL_READ, std.u64.MAX)
+    let g3b = netpoll_dup_begin(ar, dr)
+    assert g3b.ok && g3b.target_saved_kern == FD_IN_KERN_R
+    netpoll_test_write_n(dw, 1, 'w')
+    let rc3b = netpoll_test_dup3(ar, dr, 0x7FFF_FFFF)
+    assert rc3b < 0 && rt_posix_errno(0) == std.os.EINVAL
+    netpoll_dup_end(g3b, rc3b)
+    assert netpoll_active_fds() == 1 && netpoll_poll_now(page) == 1
+    task_mount_state(wd2)
+    assert (netpoll_wait_finish(np, wd2, wgd2, wad2) & NETPOLL_IO_R) != 0
+    task_finish(wd2)
+    assert netpoll_test_read_n(dr, 1) == 1
+
+    // 4. Full R | W mask restoration on a socketpair after failed dup3.
+    let (sa, sb) = netpoll_test_sockpair()
+    let s_sa = fd_slot_ensure(np, sa)
+    let (wr_t, wr_g, _, wr_a) = netpoll_test_park_on_fd(np, sa, NETPOLL_READ, std.u64.MAX)
+    let (ww_t, ww_g, _, ww_a) = netpoll_test_park_on_fd(np, sa, NETPOLL_WRITE, std.u64.MAX)
+    assert netpoll_active_fds() == 2
+    let g_rw = netpoll_dup_begin(ar, sa)
+    assert g_rw.ok && g_rw.target_saved_kern == FD_IN_KERN_MASK && netpoll_active_fds() == 1
+    let rc_rw = netpoll_test_dup3(ar, sa, 0x7FFF_FFFF)
+    assert rc_rw < 0 && rt_posix_errno(0) == std.os.EINVAL
+    netpoll_dup_end(g_rw, rc_rw)
+    assert netpoll_active_fds() == 2
+    assert (atomic_load_at<u32>(s_sa + FD_OFF_STATE, .Acquire) & FD_IN_KERN_MASK) == FD_IN_KERN_MASK
+    netpoll_test_write_n(sb, 1, 'm')
+    assert netpoll_poll_now(page) == 2
+    task_mount_state(wr_t)
+    assert (netpoll_wait_finish(np, wr_t, wr_g, wr_a) & NETPOLL_IO_R) != 0
+    task_finish(wr_t)
+    task_mount_state(ww_t)
+    assert (netpoll_wait_finish(np, ww_t, ww_g, ww_a) & NETPOLL_IO_W) != 0
+    task_finish(ww_t)
+    for fd in [sa, sb] { netpoll_test_close(fd) }
+
+    // 5. Re-registration failure (EBADF via raw close while detached) wakes parked waiter with
+    //    spurious readiness instead of stranding it, and leaves IN_KERN_MASK == 0.
+    let (wf, wgf, _, waf) = netpoll_test_park_on_fd(np, dr, NETPOLL_READ, std.u64.MAX)
+    let gf = netpoll_dup_begin(ar, dr)
+    assert gf.ok && gf.target_saved_kern == FD_IN_KERN_R && netpoll_active_fds() == 0
+    assert netpoll_test_raw_close(dr) == 0
+    netpoll_dup_end(gf, -1)
+    task_mount_state(wf)
+    assert netpoll_wait_finish(np, wf, wgf, waf) == NETPOLL_IO_R
+    task_finish(wf)
+    let st_f = atomic_load_at<u32>(s_dr + FD_OFF_STATE, .Acquire)
+    assert (st_f & (FD_IN_KERN_MASK | FD_MODE_CHANGING | FD_INFLIGHT_MASK)) == 0
+    assert netpoll_active_fds() == 0
+    assert netpoll_close_begin(dr)
+    netpoll_close_end(dr)
+    for fd in [dw, ar, aw] { netpoll_test_close(fd) }
+    assert netpoll_active_fds() == 0
+}
+
+test "netpoll_dup: lease_begin mid-dup2 succeeds on G+1 and adopt_result survives fd races" {
+    if !poller_os_is_posix() { return }
+    let s = netpoll_test_zero(NETPOLL_STATE_BYTES)
+    let page = netpoll_test_page()
+    let a1 = netpoll_test_zero(NETPOLL_WORKER_BYTES)
+    let a2 = netpoll_test_zero(NETPOLL_WORKER_BYTES)
+    defer {
+        netpoll_test_reset()
+        for p in [a2, a1, page, s] { rt_free_host(p) }
+    }
+    netpoll_test_install_enq(s)
+    netpoll_bind_page(page)
+    let np = netpoll_ensure()
+
+    // 1. Fresh lease_begin(target) arriving mid-successful-dup2 succeeds on G+1;
+    //    pinned lease_reacquire(target, G) strictly rejects.
+    let (ar, aw) = netpoll_test_pipe()
+    let (br, bw) = netpoll_test_pipe()
+    let s_br = fd_slot_ensure(np, br)
+    let g0 = atomic_load_at<u64>(s_br + FD_OFF_GEN, .Acquire)
+    let gd = netpoll_dup_begin(ar, br)
+    assert gd.ok
+    let t_fresh = netpoll_test_spawn(a1, 9, br.to_u64(), 0, 0)
+    let t_pin = netpoll_test_spawn(a2, 9, br.to_u64(), g0, 0)
+    netpoll_test_wait_bit_u32(s_br + FD_OFF_STATE, FD_HAS_WAITER, true)
+    netpoll_test_sleep_ms(10)
+    assert atomic_load_at<u32>(a1 + NETPOLL_WORKER_DONE, .Acquire) == 0
+    assert atomic_load_at<u32>(a2 + NETPOLL_WORKER_DONE, .Acquire) == 0
+    assert provide { NetpollTestSys } { NetpollTestSys.dup2(ar, br) } == br
+    netpoll_dup_end(gd, br)
+    netpoll_test_join(t_fresh)
+    netpoll_test_join(t_pin)
+    assert rt_load_u64(a1, NETPOLL_WORKER_OUT) == g0 + 1
+    assert rt_load_u64(a2, NETPOLL_WORKER_OUT) == 0
+
+    // 2. fd_dup_adopt_result queued behind a successful dup2 target commit does not trap.
+    let gd2 = netpoll_dup_begin(aw, bw)
+    assert gd2.ok
+    let s_bw = fd_slot_ensure(np, bw)
+    let t_ad1 = netpoll_test_spawn(a1, 19, bw.to_u64(), 0, 0)
+    netpoll_test_wait_bit_u32(s_bw + FD_OFF_STATE, FD_HAS_WAITER, true)
+    assert provide { NetpollTestSys } { NetpollTestSys.dup2(aw, bw) } == bw
+    netpoll_dup_end(gd2, bw)
+    netpoll_test_join(t_ad1)
+    assert rt_load_u64(a1, NETPOLL_WORKER_OUT) == 1 && netpoll_is_shared_ofd(bw)
+
+    // 3. fd_dup_adopt_result aborted by concurrent close_begin while draining in_flight returns
+    //    cleanly (no fatal trap) and does not leak SHARED_OFD onto the closed generation.
+    let l_bw = netpoll_test_lease_ok(bw, NETPOLL_WRITE)
+    let t_ad2 = netpoll_test_spawn(a1, 19, bw.to_u64(), 0, 0)
+    netpoll_test_wait_bit_u32(s_bw + FD_OFF_STATE, FD_MODE_CHANGING, true)
+    let t_cl = netpoll_test_spawn(a2, 2, bw.to_u64(), 0, 0)
+    netpoll_test_wait_bit_u32(s_bw + FD_OFF_STATE, FD_CLOSING, true)
+    netpoll_test_join(t_ad2)
+    assert rt_load_u64(a1, NETPOLL_WORKER_OUT) == 1
+    netpoll_lease_end(l_bw)
+    netpoll_test_join(t_cl)
+    assert rt_load_u64(a2, NETPOLL_WORKER_OUT) == 1
+    assert netpoll_test_raw_close(bw) == 0
+    netpoll_close_end(bw)
+    assert !netpoll_is_shared_ofd(bw)
+
+    // 4. fd_dup_adopt_result queued behind MODE_CHANGING while a concurrent close bumps gen and
+    //    finishes must NOT mark the replacement generation SHARED_OFD or alter MANAGED_NB/fcntl.
+    let (cr, cw) = netpoll_test_pipe()
+    let s_cr = fd_slot_ensure(np, cr)
+    let gd4 = netpoll_dup_begin(ar, cr)
+    assert gd4.ok
+    let t_ad3 = netpoll_test_spawn(a1, 19, cr.to_u64(), 0, 0)
+    netpoll_test_wait_bit_u32(s_cr + FD_OFF_STATE, FD_HAS_WAITER, true)
+    let t_cl4 = netpoll_test_spawn(a2, 2, cr.to_u64(), 0, 0)
+    netpoll_test_wait_bit_u32(s_cr + FD_OFF_STATE, FD_CLOSING, true)
+    netpoll_dup_end(gd4, -1)
+    netpoll_test_join(t_cl4)
+    assert rt_load_u64(a2, NETPOLL_WORKER_OUT) == 1
+    assert netpoll_test_raw_close(cr) == 0
+    netpoll_close_end(cr)
+    netpoll_test_join(t_ad3)
+    assert rt_load_u64(a1, NETPOLL_WORKER_OUT) == 1
+    assert !netpoll_is_shared_ofd(cr)
+
+    let s_cw = fd_slot_ensure(np, cw)
+    let g_cw_old = atomic_load_at<u64>(s_cw + FD_OFF_GEN, .Acquire)
+    assert netpoll_detach_raw(cw)
+    assert atomic_load_at<u64>(s_cw + FD_OFF_GEN, .Acquire) == g_cw_old + 1
+    assert netpoll_set_managed_nb(cw, true)
+    let fl_before = poller_os_getfl(cw)
+    assert fl_before >= 0 && (fl_before & std.os.O_NONBLOCK) != 0
+    assert !fd_mark_shared_slot(s_cw, cw, g_cw_old)
+    assert netpoll_is_managed_nb(cw) && !netpoll_is_shared_ofd(cw)
+    assert poller_os_getfl(cw) == fl_before
+    for fd in [ar, aw, br, cw] { netpoll_test_close(fd) }
+}
+
+test "netpoll_dup: poll_now_status pre-claim wake, BUSY preserves RECHECK, guarded task_sleep_ns" {
+    if !poller_os_is_posix() { return }
+    let s = netpoll_test_zero(NETPOLL_STATE_BYTES)
+    let page = netpoll_test_page()
+    let np = netpoll_ensure()
+    let ctl = np + NETPOLL_OFF_CTL
+    let la = ctl + NETPOLL_CTL_LEADER
+    defer {
+        let cur = atomic_load_at<u64>(la, .SeqCst)
+        if (cur & POLL_ST_MASK) != POLL_ST_IDLE {
+            atomic_store_at<u64>(la, ((cur >> 2) + 1) << 2, .SeqCst)
+        }
+        netpoll_test_reset()
+        for p in [page, s] { rt_free_host(p) }
+    }
+    netpoll_test_install_enq(s)
+    netpoll_bind_page(page)
+    netpoll_set_hooks(NetpollHooks {
+        has_work: task_hook_code(netpoll_test_hook_has_work_race),
+        wake_followers: task_hook_code(netpoll_test_hook_wake_fol),
+    })
+
+    // 1. Producer published work and bumped WAKE_SEQ before entry_seq < CAS(Idle->Draining)
+    //    (0 followers, 0 FDs, 0 timers): poll_now_status must report WORK, never bare (0, LED).
+    atomic_store_at<u64>(s + NETPOLL_STATE_HAS_WORK, 1, .Release)
+    let _ = atomic_fetch_add_at<u64>(ctl + NETPOLL_CTL_WAKE_SEQ, 1, .SeqCst)
+    let (w0, f0) = netpoll_poll_now_status(page)
+    assert w0 == 0 && (f0 & NETPOLL_LEAD_LED) != 0 && (f0 & NETPOLL_LEAD_WORK) != 0
+    assert (f0 & NETPOLL_LEAD_RECHECK) == 0
+
+    // Same pre-claim publication with a parked follower hands off immediately.
+    atomic_store_at<u64>(s + NETPOLL_STATE_FOL_RET_CAP, 1, .Release)
+    assert netpoll_follower_enter()
+    let _ = atomic_fetch_add_at<u64>(ctl + NETPOLL_CTL_WAKE_SEQ, 1, .SeqCst)
+    let (wf, ff) = netpoll_poll_now_status(page)
+    netpoll_follower_leave()
+    let want_ff = NETPOLL_LEAD_LED | NETPOLL_LEAD_WORK | NETPOLL_LEAD_HANDOFF
+    assert wf == 0 && (ff & want_ff) == want_ff
+
+    // Idle with no work returns bare (0, LED); tick-61 poll_now keeps skipping has_work.
+    atomic_store_at<u64>(s + NETPOLL_STATE_HAS_WORK, 0, .Release)
+    let (wi, fi) = netpoll_poll_now_status(page)
+    assert wi == 0 && fi == NETPOLL_LEAD_LED
+    let hw_before = atomic_load_at<u64>(s + NETPOLL_STATE_HW_CALLS, .Acquire)
+    assert netpoll_poll_now(page) == 0
+    assert atomic_load_at<u64>(s + NETPOLL_STATE_HW_CALLS, .Acquire) == hw_before
+
+    // 2. BUSY retry preserves residual RECHECK (competing zero-wait leader) and reports WORK when
+    //    has_work becomes true before the BUSY return.
+    sched_set_clock_hook(task_hook_code(netpoll_test_hook_clock_wake))
+    atomic_store_at<u64>(s + NETPOLL_STATE_CLK_WAKES, 1, .Release)
+    atomic_store_at<u64>(s + NETPOLL_STATE_HW_MODE, 3, .Release)
+    let (wb1, fb1) = netpoll_poll_now_status(page)
+    assert wb1 == 0 && fb1 == (NETPOLL_LEAD_LED | NETPOLL_LEAD_RECHECK)
+    let cb1 = atomic_load_at<u64>(la, .SeqCst)
+    atomic_store_at<u64>(la, ((cb1 >> 2) + 1) << 2, .SeqCst)
+
+    atomic_store_at<u64>(s + NETPOLL_STATE_CLK_WAKES, 1, .Release)
+    atomic_store_at<u64>(s + NETPOLL_STATE_HW_MODE, 4, .Release)
+    let (wb2, fb2) = netpoll_poll_now_status(page)
+    assert wb2 == 0 && fb2 == (NETPOLL_LEAD_LED | NETPOLL_LEAD_RECHECK | NETPOLL_LEAD_WORK)
+    let cb2 = atomic_load_at<u64>(la, .SeqCst)
+    // Pass-0 BUSY still returns (0, NETPOLL_LEAD_BUSY).
+    let (wb0, fb0) = netpoll_poll_now_status(page)
+    assert wb0 == 0 && fb0 == NETPOLL_LEAD_BUSY
+    atomic_store_at<u64>(la, ((cb2 >> 2) + 1) << 2, .SeqCst)
+    atomic_store_at<u64>(s + NETPOLL_STATE_HAS_WORK, 0, .Release)
+
+    // 3. task_sleep_ns uses guarded netpoll_now_ns (saturating at u64.MAX and escalating traps).
+    netpoll_test_set_clock(std.u64.MAX)
+    sched_set_clock_hook(task_hook_code(netpoll_test_hook_clock))
+    task_sleep_ns(100)
+    sched_set_clock_hook(0)
+    let oom_cb = task_hook_code(netpoll_test_hook_sim_oom)
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("arena_out_of_memory", || {
+            atomic_store_at<u64>(s + NETPOLL_STATE_OOM_MODE, 1, .Release)
+            sched_set_clock_hook(oom_cb)
+            tls_set(std.sync.TLS_EXPORT_DEPTH, 1)
+            task_sleep_ns(1_000_000)
+        })
+    }
+}

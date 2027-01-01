@@ -1,0 +1,958 @@
+/// Coherent immutable hook-table publication, virtual-clock seam, task TLS mount/unmount, carrier
+/// snapshots, continuation LEAF/CHILD protocol, sole suspend leaf, bounded native-depth bounce,
+/// abort cleanup, single resume-slice entry protocol, and iterative O(1) leaf-resume trampoline.
+namespace std.rt
+
+// ---- FrameHdr (32 B) byte offsets ----
+
+pub const FRAME_OFF_RESUME_FN: u64 = 0
+pub const FRAME_OFF_PARENT: u64 = 8
+pub const FRAME_OFF_RET_SLOT: u64 = 16
+pub const FRAME_OFF_STATE: u64 = 24
+pub const FRAME_OFF_SIZE_CLS: u64 = 28
+pub const FRAME_OFF_FLAGS: u64 = 30
+
+/// Handshake snapshot captured immediately after a job slice returns, before any TLS restore.
+/// When `retired` is `true`, [[task_resume_entry]] already ran [[task_abort_stranded]] (finishing
+/// the task and decrementing `live`), so the carrier MUST NOT call [[task_finish]] or
+/// `pool_done_at_cell`. `park_reason` preserves `TLS_CALL_DEPTH[40..47]` across
+/// [[task_carrier_restore]] for [[task_commit_park_with]]; `ready_budget` preserves
+/// `TLS_CALL_DEPTH[32..39]` across an inline fresh-job `PARK_BOUNCE` handoff.
+@derive(Copy) pub struct TaskSliceOut {
+    pub trap: u8,
+    pub retired: bool,
+    pub bounces: u8,
+    pub ready_budget: u8,
+    pub park_reason: u32,
+    pub state: u64,
+    pub leaf: u64,
+    pub child: u64,
+    pub frame: u64,
+    pub task: u64,
+}
+
+/// Wrappers for loading `{ code, null }` thunks via `cell_load_at` (8 B Wasm32, 16 B 64-bit).
+@repr(C) @derive(Copy) priv struct StepFn { f: fn() -> () }
+
+@repr(C) @derive(Copy) priv struct TaskHookFn { f: fn(u64) -> () }
+
+@repr(C) @interior_mut priv struct TaskFnSlot { w0: u64, w1: u64 }
+
+priv fn task_fn_slot_addr(s: TaskFnSlot) -> u64 = @intrinsic("atomic_addr")
+
+@inline(always) @overflow(wrap) priv fn task_write_fn_slot(a: u64, code: u64) {
+    if std.mem.size_of<StepFn>() == 8 {
+        cell_store_at<u32>(a, code.to_u32())
+        cell_store_at<u32>(a + 4, 0)
+    } else {
+        rt_store_u64(a, 0, code)
+        rt_store_u64(a, 8, 0)
+    }
+}
+
+@inline(always) priv fn task_set_cont_tls(frame: u64, leaf: u64, child: u64, state: u64) {
+    tls_set(TLS_CONT_FRAME, frame)
+    tls_set(TLS_CONT_LEAF, leaf)
+    tls_set(TLS_CONT_CHILD, child)
+    tls_set(TLS_CONT_STATE, state)
+}
+
+// ---- Immutable hook-table node layouts (+0 is next_retired, never read by hook readers) ----
+
+priv const TASK_REG_OFF_ENQUEUE: u64 = 8
+priv const TASK_REG_OFF_CANCEL_ARM: u64 = 16
+priv const TASK_REG_OFF_CANCEL_UNREG: u64 = 24
+priv const TASK_REG_OFF_CANCEL_HUB_CELL: u64 = 32
+priv const TASK_REG_OFF_ABORT_FUTEX: u64 = 40
+priv const TASK_REG_OFF_ABORT_IO: u64 = 48
+priv const TASK_REG_OFF_ABORT_TIMER: u64 = 56
+priv const TASK_REG_OFF_ABORT_WASM: u64 = 64
+priv const TASK_REG_OFF_SCOPE_TRACK: u64 = 72
+priv const TASK_REG_OFF_SCOPE_UNTRACK: u64 = 80
+priv const TASK_REG_OFF_UNWIND_SAVED_TLS: u64 = 88
+priv const TASK_REG_OFF_WASM_RETIRE: u64 = 96
+priv const TASK_REG_OFF_CANCEL_HUB_CELL_OFF: u64 = 104
+priv const TASK_REG_OFF_ENQUEUE_BATCH: u64 = 112
+priv const TASK_REG_NODE_BYTES: u64 = 120
+
+priv const TASK_WL_OFF_COMMIT: u64 = 8
+priv const TASK_WL_OFF_ABORT: u64 = 16
+priv const TASK_WL_NODE_BYTES: u64 = 24
+
+priv const TASK_COLD_TLS: [(u64, u64); 6] = [
+    (TLS_JOB_ID, TASK_EXT_OFF_SAVED_JOB_ID),
+    (TLS_MASK_DEPTH, TASK_EXT_OFF_SAVED_MASK_DEPTH),
+    (std.sync.TLS_HELD_MUTEX, TASK_EXT_OFF_SAVED_HELD_MUTEX),
+    (TLS_CANCEL_WAIT, TASK_EXT_OFF_SAVED_CANCEL_WAIT),
+    (TLS_UNWIND_BOX_HEAD, TASK_EXT_OFF_UNWIND_BOX_HEAD),
+    (TLS_UNWIND_CLEANUP_HEAD, TASK_EXT_OFF_UNWIND_CLEANUP_HEAD),
+]
+
+// ---- Hook and carrier-snapshot types ----
+
+/// Argument/result packet passed by address to multi-argument or returning `fn(u64) -> ()` hooks.
+@repr(C) @interior_mut pub struct TaskHookCall {
+    pub a0: u64,
+    pub a1: u64,
+    pub r0: u64,
+    pub r1: u64,
+}
+
+priv fn task_hook_call_addr(c: TaskHookCall) -> u64 = @intrinsic("atomic_addr")
+
+/// Registry and scheduler hooks (`u64` from [[task_hook_code]], `0` = unset). Void 1-arg hooks
+/// take `t`; `cancel_arm`, `cancel_unreg`, and `cancel_hub_cell` take `TaskHookCall*`. When
+/// `cancel_hub_cell_off != 0` (presence sentinel; field must not live at `+0`), `hub.cancel_at` is
+/// loaded inline via `atomic_load_at<u64>(hub + off, .Relaxed)` with zero indirect hook call;
+/// `cancel_hub_cell` is invoked only when `cancel_hub_cell_off == 0`. `cancel_arm`/`cancel_unreg`
+/// and `scope_track`/`scope_untrack` must each be installed as a complete pair or both `0`.
+@repr(C) pub struct TaskRegHooks {
+    pub enqueue_resume: u64 = 0,
+    pub cancel_arm: u64 = 0,
+    pub cancel_unreg: u64 = 0,
+    pub cancel_hub_cell: u64 = 0,
+    pub abort_futex: u64 = 0,
+    pub abort_io: u64 = 0,
+    pub abort_timer: u64 = 0,
+    pub abort_wasm: u64 = 0,
+    pub scope_track: u64 = 0,
+    pub scope_untrack: u64 = 0,
+    pub unwind_saved_tls: u64 = 0,
+    pub wasm_retire: u64 = 0,
+    pub cancel_hub_cell_off: u64 = 0,
+    pub enqueue_resume_batch: u64 = 0,
+}
+
+/// Enclosing carrier TLS snapshot preserved across fresh, bounced, and resumed slices.
+priv struct CarrierTlsSnap {
+    cur_task: u64,
+    cont_frame: u64,
+    cont_leaf: u64,
+    cont_child: u64,
+    cont_state: u64,
+    pin_depth: u64,
+    base_export_depth: u64,
+    call_depth: u64,
+    root_tag: u64,
+    cancel_cell: u64,
+    cancel_hub: u64,
+    mask_depth: u64,
+    job_id: u64,
+    active_scope: u64,
+    held_mutex: u64,
+    cancel_wait: u64,
+    unwind_box: u64,
+    unwind_cleanup: u64,
+}
+
+// ---- Coherent immutable hook-table publication and virtual-clock seam ----
+
+/// Extracts the code pointer word of a non-capturing `fn(u64) -> ()` for hook installation.
+@overflow(wrap) pub fn task_hook_code(f: fn(u64) -> ()) -> u64 {
+    let slot = TaskFnSlot { w0: 0, w1: 0 }
+    let a = task_fn_slot_addr(slot)
+    cell_store_at<TaskHookFn>(a, TaskHookFn { f })
+    let (code, env) = if std.mem.size_of<TaskHookFn>() == 8 {
+        (cell_load_at<u32>(a).to_u64(), cell_load_at<u32>(a + 4).to_u64())
+    } else {
+        (rt_load_u64(a, 0), rt_load_u64(a, 8))
+    }
+    if env != 0 { task_fatal() }
+    code
+}
+
+@inline(always) @overflow(wrap) priv fn task_root_word_load(off: u64) -> u64 {
+    let r = atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    if r == 0 { 0 } else { atomic_load_at<u64>(r + off, .Acquire) }
+}
+
+@inline(always) priv fn task_reg_hooks_ptr() -> u64 { task_root_word_load(TASK_ROOT_REG_HOOKS_PTR) }
+
+@inline(always) priv fn task_reg_hook_from(tab: u64, field_off: u64) -> u64 {
+    if tab == 0 { 0 } else { rt_load_u64(tab, field_off) }
+}
+
+@inline(always) priv fn task_reg_hook_load(field_off: u64) -> u64 {
+    task_reg_hook_from(task_reg_hooks_ptr(), field_off)
+}
+
+/// Returns a coherent `(commit_fn, abort_fn)` snapshot from a single immutable WaitLine table.
+@inline(always) priv fn task_wl_hooks_snapshot() -> (u64, u64) {
+    let tab = task_root_word_load(TASK_ROOT_WL_HOOKS_PTR)
+    if tab == 0 {
+        (0, 0)
+    } else {
+        (rt_load_u64(tab, TASK_WL_OFF_COMMIT), rt_load_u64(tab, TASK_WL_OFF_ABORT))
+    }
+}
+
+/// Strictly one-shot `0 -> node` publication of an immutable hook-table node. Traps fatally on
+/// empty (`node == 0`) or if a table is already installed, eliminating any replacement/clear race
+/// with `ROOT_STACKLESS_CAP` activation.
+@overflow(wrap) priv fn task_install_hook_node_once(slot_off: u64, node: u64) {
+    if node == 0 { task_fatal() }
+    let r = fs_root_ensure()
+    let (_, won) = atomic_cas_at<u64>(r + slot_off, 0, node, .AcqRel, .Acquire)
+    if !won {
+        rt_free_host(node)
+        task_fatal()
+    }
+}
+
+priv fn task_call_hook(code: u64, arg: u64) {
+    if code == 0 { task_fatal() }
+    let slot = TaskFnSlot { w0: 0, w1: 0 }
+    let a = task_fn_slot_addr(slot)
+    task_write_fn_slot(a, code)
+    let prev_pin = task_pin_save()
+    task_pin_enter()
+    let cb = cell_load_at<TaskHookFn>(a).f
+    cb(arg)
+    task_pin_restore(prev_pin)
+}
+
+priv fn task_call_hook_io(code: u64, a0: u64, a1: u64) -> (u64, u64) {
+    let pkt = TaskHookCall { a0, a1, r0: 0, r1: 0 }
+    let pa = task_hook_call_addr(pkt)
+    task_call_hook(code, pa)
+    (rt_load_u64(pa, 16), rt_load_u64(pa, 24))
+}
+
+@overflow(wrap) priv fn task_alloc_reg_hook_node(h: TaskRegHooks) -> u64 {
+    if (h.cancel_arm == 0) != (h.cancel_unreg == 0) { task_fatal() }
+    if (h.scope_track == 0) != (h.scope_untrack == 0) { task_fatal() }
+    let vals: [u64; 14] = [
+        h.enqueue_resume, h.cancel_arm, h.cancel_unreg, h.cancel_hub_cell, h.abort_futex,
+        h.abort_io, h.abort_timer, h.abort_wasm, h.scope_track, h.scope_untrack,
+        h.unwind_saved_tls, h.wasm_retire, h.cancel_hub_cell_off, h.enqueue_resume_batch,
+    ]
+    let any: u64 = 0
+    for v in vals { any = any | v }
+    if any == 0 { return 0 }
+    let node = rt_alloc_host(TASK_REG_NODE_BYTES)
+    if node == 0 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0) }
+    rt_store_u64(node, 0, 0)
+    for i in 0..14 { rt_store_u64(node, 8 + (i << 3), vals[i]) }
+    node
+}
+
+/// Strictly one-shot (`CAS(0 -> node)`) publication of all registry and scheduler hooks as one
+/// immutable table. Half-installed `cancel_arm`/`cancel_unreg` or `scope_track`/`scope_untrack`
+/// pairs, empty tables, and any second install trap fatally.
+pub fn task_set_reg_hooks(h: TaskRegHooks) {
+    task_install_hook_node_once(TASK_ROOT_REG_HOOKS_PTR, task_alloc_reg_hook_node(h))
+}
+
+/// Returns a coherent, allocation-free snapshot of the currently installed [[TaskRegHooks]].
+@overflow(wrap) pub fn task_get_reg_hooks() -> TaskRegHooks {
+    let tab = task_reg_hooks_ptr()
+    if tab == 0 {
+        return TaskRegHooks {}
+    }
+    TaskRegHooks {
+        enqueue_resume: rt_load_u64(tab, TASK_REG_OFF_ENQUEUE),
+        cancel_arm: rt_load_u64(tab, TASK_REG_OFF_CANCEL_ARM),
+        cancel_unreg: rt_load_u64(tab, TASK_REG_OFF_CANCEL_UNREG),
+        cancel_hub_cell: rt_load_u64(tab, TASK_REG_OFF_CANCEL_HUB_CELL),
+        abort_futex: rt_load_u64(tab, TASK_REG_OFF_ABORT_FUTEX),
+        abort_io: rt_load_u64(tab, TASK_REG_OFF_ABORT_IO),
+        abort_timer: rt_load_u64(tab, TASK_REG_OFF_ABORT_TIMER),
+        abort_wasm: rt_load_u64(tab, TASK_REG_OFF_ABORT_WASM),
+        scope_track: rt_load_u64(tab, TASK_REG_OFF_SCOPE_TRACK),
+        scope_untrack: rt_load_u64(tab, TASK_REG_OFF_SCOPE_UNTRACK),
+        unwind_saved_tls: rt_load_u64(tab, TASK_REG_OFF_UNWIND_SAVED_TLS),
+        wasm_retire: rt_load_u64(tab, TASK_REG_OFF_WASM_RETIRE),
+        cancel_hub_cell_off: rt_load_u64(tab, TASK_REG_OFF_CANCEL_HUB_CELL_OFF),
+        enqueue_resume_batch: rt_load_u64(tab, TASK_REG_OFF_ENQUEUE_BATCH),
+    }
+}
+
+priv fn task_alloc_wl_hook_node(commit_fn: u64, abort_fn: u64) -> u64 {
+    if (commit_fn == 0) != (abort_fn == 0) { task_fatal() }
+    if commit_fn == 0 { return 0 }
+    let node = rt_alloc_host(TASK_WL_NODE_BYTES)
+    if node == 0 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0) }
+    rt_store_u64(node, 0, 0)
+    rt_store_u64(node, TASK_WL_OFF_COMMIT, commit_fn)
+    rt_store_u64(node, TASK_WL_OFF_ABORT, abort_fn)
+    node
+}
+
+/// Strictly one-shot (`CAS(0 -> node)`) publication of the `WaitLine` `(commit_fn, abort_fn)` pair
+/// as one immutable table. Half-installed pairs, `(0, 0)`, and any second install trap fatally.
+pub fn task_set_waitline_hooks(commit_fn: u64, abort_fn: u64) {
+    let node = task_alloc_wl_hook_node(commit_fn, abort_fn)
+    task_install_hook_node_once(TASK_ROOT_WL_HOOKS_PTR, node)
+}
+
+@inline
+pub fn task_waitline_hook_ready() -> bool { task_root_word_load(TASK_ROOT_WL_HOOKS_PTR) != 0 }
+
+/// Arms `t` on the active `CancelHub` for `gen`. Traps if a live cancel token has no hook.
+pub fn task_cancel_arm_hook(t: u64, gen: u64) -> (u8, u64) {
+    task_check_ptr(t)
+    let code = task_reg_hook_load(TASK_REG_OFF_CANCEL_ARM)
+    if code == 0 {
+        if tls_get(TLS_CANCEL_HUB) == 0 && tls_get(TLS_CANCEL_CELL) == 0 {
+            return (TASK_CANCEL_NONE, 0)
+        }
+        task_fatal()
+    }
+    let (r0, r1) = task_call_hook_io(code, t, gen)
+    ((r0 & 0xFF).to_u8(), r1)
+}
+
+pub fn task_cancel_unreg_hook(t: u64, hub_a: u64) {
+    task_check_ptr(t)
+    let _ = task_call_hook_io(task_reg_hook_load(TASK_REG_OFF_CANCEL_UNREG), t, hub_a)
+}
+
+pub fn task_enqueue_resume_hook(t: u64) {
+    task_check_ptr(t)
+    task_call_hook(task_reg_hook_load(TASK_REG_OFF_ENQUEUE), t)
+}
+
+/// Enqueues `cnt` awakened `Runnable` tasks from the `u64` array at `tasks_a` via the optional
+/// `enqueue_resume_batch` hook (`TaskHookCall { a0: tasks_a, a1: cnt }`), falling back to
+/// per-task [[task_enqueue_resume_hook]] when `cnt <= 1` or no batch hook is installed.
+@overflow(wrap) pub fn task_enqueue_resume_batch_hook(tasks_a: u64, cnt: u64) {
+    if cnt == 0 { return }
+    if cnt > 1 {
+        let bh = task_reg_hook_load(TASK_REG_OFF_ENQUEUE_BATCH)
+        if bh != 0 {
+            for i in 0..cnt {
+                task_check_ptr(rt_load_u64(tasks_a, i << 3))
+            }
+            let _ = task_call_hook_io(bh, tasks_a, cnt)
+            return
+        }
+    }
+    let eh = task_reg_hook_load(TASK_REG_OFF_ENQUEUE)
+    for i in 0..cnt {
+        let t = rt_load_u64(tasks_a, i << 3)
+        task_check_ptr(t)
+        task_call_hook(eh, t)
+    }
+}
+
+/// Installs or clears (`0`) the single-word virtual-clock hook (`TaskHookCall`: `-> r0=now_ns`).
+@overflow(wrap) pub fn sched_set_clock_hook(clock_fn: u64) {
+    let r = if clock_fn != 0 {
+        fs_root_ensure()
+    } else {
+        atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    }
+    if r != 0 { atomic_store_at<u64>(r + TASK_ROOT_CLOCK_HOOK, clock_fn, .Release) }
+}
+
+/// Virtual-clock seam: returns the installed clock hook's `now_ns`, else [[monotonic_ns]].
+@inline pub fn sched_now_ns() -> u64 {
+    let c = task_root_word_load(TASK_ROOT_CLOCK_HOOK)
+    if c != 0 { task_call_hook_io(c, 0, 0).0 } else { monotonic_ns() }
+}
+
+@inline @overflow(wrap) priv fn task_cancel_hub_cell_load(hub: u64, required: bool) -> (bool, u64) {
+    let tab = task_reg_hooks_ptr()
+    if tab != 0 {
+        let off = rt_load_u64(tab, TASK_REG_OFF_CANCEL_HUB_CELL_OFF)
+        if off != 0 { return (true, atomic_load_at<u64>(hub + off, .Relaxed)) }
+        let code = rt_load_u64(tab, TASK_REG_OFF_CANCEL_HUB_CELL)
+        if code != 0 { return (true, task_call_hook_io(code, hub, 0).0) }
+    }
+    if required { task_fatal() }
+    (false, 0)
+}
+
+@inline priv fn task_cancel_hub_matches(hub: u64, cell: u64) -> bool {
+    if hub == 0 { return false }
+    let (ok, got) = task_cancel_hub_cell_load(hub, false)
+    ok && got == cell
+}
+
+// ---- TLS mount / unmount and enclosing carrier snapshot ----
+
+@overflow(wrap) priv fn task_mount_tls_with(t: u64, refill_budget: bool) {
+    task_check_ptr(t)
+    let flags = atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire)
+    let hub = rt_load_u64(t, TASK_OFF_SAVED_CANCEL_HUB)
+    let ext = rt_load_u64(t, TASK_OFF_SAVED_EXT)
+    tls_set(TLS_POOL_ROOT_TAG, cell_load_at<u32>(t + TASK_OFF_ROOT_TAG).to_u64())
+    tls_set(TLS_CANCEL_HUB, hub)
+    // Mount cold TLS and active scope before any fallback cancel_hub_cell hook so a recoverable
+    // trap unwinds the task's saved resources (TLS_CONT_FRAME is already published on resume).
+    for p in TASK_COLD_TLS {
+        tls_set(p.0, if ext != 0 { rt_load_u64(ext, p.1) } else { 0 })
+    }
+    let sc = if ext != 0 { rt_load_u64(ext, TASK_EXT_OFF_SAVED_ACTIVE_SCOPE) } else { 0 }
+    rt_state_set(STATE_ACTIVE_SCOPE, sc)
+    let cell = if (flags & TASK_FLAG_CANCEL_CELL_FROM_HUB) != 0 {
+        if hub == 0 { task_fatal() }
+        task_cancel_hub_cell_load(hub, true).1
+    } else if ext != 0 {
+        rt_load_u64(ext, TASK_EXT_OFF_SAVED_CANCEL_CELL)
+    } else {
+        0
+    }
+    tls_set(TLS_CANCEL_CELL, cell)
+    if refill_budget { task_set_ready_budget(t, TASK_DEFAULT_READY_BUDGET) }
+}
+
+/// Mounts `t`'s task-local TLS and `STATE_ACTIVE_SCOPE` (zeroing cold words when `saved_ext == 0`
+/// and restoring them before any fallback `cancel_hub_cell` hook), and refills the slice's live
+/// ready-op budget in `TLS_CALL_DEPTH[32..39]` to `64`.
+pub fn task_mount_tls(t: u64) { task_mount_tls_with(t, true) }
+
+@inline(always) priv fn task_assert_no_transient_tls() {
+    let transient = tls_get(TLS_PENDING_BOX) | tls_get(TLS_PENDING_DROP)
+        | tls_get(TLS_POLL_CANCEL_WAKE)
+    if transient != 0 { task_fatal() }
+}
+
+@inline priv fn task_clear_mounted_tls() {
+    tls_set(TLS_POOL_ROOT_TAG, 0)
+    tls_set(TLS_CANCEL_HUB, 0)
+    tls_set(TLS_CANCEL_CELL, 0)
+    for p in TASK_COLD_TLS { tls_set(p.0, 0) }
+    rt_state_set(STATE_ACTIVE_SCOPE, 0)
+}
+
+@overflow(wrap) priv fn task_unmount_tls_inner(t: u64, clear_tls: bool) {
+    task_check_ptr(t)
+    task_assert_no_transient_tls()
+    let hub = tls_get(TLS_CANCEL_HUB)
+    let cell = tls_get(TLS_CANCEL_CELL)
+    let sc = rt_state_get(STATE_ACTIVE_SCOPE)
+    let tag = (tls_get(TLS_POOL_ROOT_TAG) & 0xFFFF_FFFF).to_u32()
+    cell_store_at<u32>(t + TASK_OFF_ROOT_TAG, tag)
+    rt_store_u64(t, TASK_OFF_SAVED_CANCEL_HUB, hub)
+    let ec = if task_cancel_hub_matches(hub, cell) {
+        task_flags_set_if_clear(t, TASK_FLAG_CANCEL_CELL_FROM_HUB)
+        0
+    } else {
+        let _ = task_flags_replace(t, TASK_FLAG_CANCEL_CELL_FROM_HUB, 0)
+        cell
+    }
+    let any = ec | sc
+    for p in TASK_COLD_TLS { any = any | tls_get(p.0) }
+    let ext = rt_load_u64(t, TASK_OFF_SAVED_EXT)
+    if ext == 0 && any != 0 { ext = task_ensure_ext(t) }
+    if ext != 0 {
+        rt_store_u64(ext, TASK_EXT_OFF_SAVED_CANCEL_CELL, ec)
+        rt_store_u64(ext, TASK_EXT_OFF_SAVED_ACTIVE_SCOPE, sc)
+        for p in TASK_COLD_TLS { rt_store_u64(ext, p.1, tls_get(p.0)) }
+    }
+    let lf = if tls_get(TLS_CONT_STATE) == CONT_STATE_PARKING {
+        let leaf = tls_get(TLS_CONT_LEAF)
+        if leaf == 0 { task_fatal() }
+        leaf
+    } else {
+        0
+    }
+    rt_store_u64(t, TASK_OFF_LEAF, lf)
+    if clear_tls { task_clear_mounted_tls() }
+}
+
+/// Saves task-local TLS and `STATE_ACTIVE_SCOPE` into `t` (0 B `TaskExt` when cold words are 0),
+/// captures `t.leaf` when parking (fatal if `TLS_CONT_LEAF == 0`), asserts transient barriers are
+/// 0, and clears the 10 carrier TLS slots.
+pub fn task_unmount_tls(t: u64) { task_unmount_tls_inner(t, true) }
+
+/// Fast-path unmount: use ONLY when [[task_carrier_restore]] is the immediate next TLS action,
+/// never before another `JobSys.run`. Skips the 10-word TLS zeroing on native targets (kept on
+/// 1T Wasm32).
+@inline
+priv fn task_unmount_tls_for_restore(t: u64) { task_unmount_tls_inner(t, std.os.target_os() == 3) }
+
+priv fn task_carrier_save() -> CarrierTlsSnap {
+    CarrierTlsSnap {
+        cur_task: tls_get(TLS_CUR_TASK),
+        cont_frame: tls_get(TLS_CONT_FRAME),
+        cont_leaf: tls_get(TLS_CONT_LEAF),
+        cont_child: tls_get(TLS_CONT_CHILD),
+        cont_state: tls_get(TLS_CONT_STATE),
+        pin_depth: tls_get(TLS_PIN_DEPTH),
+        base_export_depth: tls_get(TLS_JOB_BASE_EXPORT_DEPTH),
+        call_depth: tls_get(TLS_CALL_DEPTH),
+        root_tag: tls_get(TLS_POOL_ROOT_TAG),
+        cancel_cell: tls_get(TLS_CANCEL_CELL),
+        cancel_hub: tls_get(TLS_CANCEL_HUB),
+        mask_depth: tls_get(TLS_MASK_DEPTH),
+        job_id: tls_get(TLS_JOB_ID),
+        active_scope: rt_state_get(STATE_ACTIVE_SCOPE),
+        held_mutex: tls_get(std.sync.TLS_HELD_MUTEX),
+        cancel_wait: tls_get(TLS_CANCEL_WAIT),
+        unwind_box: tls_get(TLS_UNWIND_BOX_HEAD),
+        unwind_cleanup: tls_get(TLS_UNWIND_CLEANUP_HEAD),
+    }
+}
+
+priv fn task_carrier_restore(s: CarrierTlsSnap) {
+    tls_set(TLS_CUR_TASK, s.cur_task)
+    rt_state_set(STATE_ACTIVE_SCOPE, s.active_scope)
+    task_set_cont_tls(s.cont_frame, s.cont_leaf, s.cont_child, s.cont_state)
+    tls_set(TLS_PIN_DEPTH, s.pin_depth)
+    tls_set(TLS_JOB_BASE_EXPORT_DEPTH, s.base_export_depth)
+    tls_set(TLS_CALL_DEPTH, s.call_depth)
+    tls_set(TLS_POOL_ROOT_TAG, s.root_tag)
+    tls_set(TLS_CANCEL_CELL, s.cancel_cell)
+    tls_set(TLS_CANCEL_HUB, s.cancel_hub)
+    tls_set(TLS_MASK_DEPTH, s.mask_depth)
+    tls_set(TLS_JOB_ID, s.job_id)
+    tls_set(std.sync.TLS_HELD_MUTEX, s.held_mutex)
+    tls_set(TLS_CANCEL_WAIT, s.cancel_wait)
+    tls_set(TLS_UNWIND_BOX_HEAD, s.unwind_box)
+    tls_set(TLS_UNWIND_CLEANUP_HEAD, s.unwind_cleanup)
+}
+
+// ---- Sole suspend leaf, bounce, and LEAF/CHILD continuation protocol ----
+
+/// Sole suspend leaf in the runtime: the ONLY function that writes `CONT_STATE_PARKING`.
+@inline(never) pub fn task_suspend_now() {
+    if tls_get(TLS_CONT_STATE) != CONT_STATE_RUNNING || tls_get(TLS_CONT_LEAF) != 0
+        || tls_get(TLS_CONT_CHILD) != 0 || task_current_ptr() == 0 || !task_can_park() {
+        task_fatal()
+    }
+    tls_set(TLS_CONT_STATE, CONT_STATE_PARKING)
+}
+
+/// Cold bounce point for recursive `MayPark` SCCs. Bounces to an empty stack when `cur_d > 0` and
+/// parkable; at `cur_d == 0` (already on an empty stack) permits a single activation below
+/// `STACKLESS_MAX_PINNED_DEPTH` without re-bouncing; traps `TRAP_HOST_DEPTH_LIMIT` when pinned or
+/// at `cur_d == 0` and `next_depth >= STACKLESS_MAX_PINNED_DEPTH`.
+@cold @overflow(wrap) pub fn task_bounce_now(next_depth: u64) {
+    let cur_d = tls_get(TLS_CALL_DEPTH) & TLS_CALL_DEPTH_MASK
+    if cur_d > 0 && task_can_park() {
+        let t = task_ensure_current()
+        task_set_park_reason(t, PARK_BOUNCE)
+        task_suspend_now()
+    } else if next_depth >= STACKLESS_MAX_PINNED_DEPTH {
+        rt_trap(TRAP_HOST_DEPTH_LIMIT, 0)
+    }
+}
+
+@inline(always) priv fn task_link_child(f: u64, rs: u64) {
+    let c = tls_get(TLS_CONT_CHILD)
+    if c == 0 {
+        tls_set(TLS_CONT_LEAF, f)
+    } else {
+        rt_store_u64(c, FRAME_OFF_PARENT, f)
+        rt_store_u64(c, FRAME_OFF_RET_SLOT, rs)
+    }
+    tls_set(TLS_CONT_CHILD, f)
+}
+
+@overflow(wrap) priv fn task_cont_link_lazy(f: u64, state: u32, child_ret_slot: u64) {
+    if f == 0 || tls_get(TLS_CONT_STATE) != CONT_STATE_PARKING { task_fatal() }
+    rt_store_u64(f, FRAME_OFF_PARENT, tls_get(TLS_CONT_FRAME))
+    rt_store_u64(f, FRAME_OFF_RET_SLOT, 0)
+    cell_store_at<u32>(f + FRAME_OFF_STATE, state)
+    task_link_child(f, child_ret_slot)
+}
+
+@overflow(wrap) priv fn task_cont_link_repark(f: u64, state: u32, child_ret_slot: u64) {
+    if f == 0 || tls_get(TLS_CONT_STATE) != CONT_STATE_PARKING || tls_get(TLS_CONT_FRAME) != f {
+        task_fatal()
+    }
+    cell_store_at<u32>(f + FRAME_OFF_STATE, state)
+    task_link_child(f, child_ret_slot)
+}
+
+priv fn task_cont_link_eager_first(f: u64, prev_frame: u64) {
+    if f == 0
+        || tls_get(TLS_CONT_STATE) != CONT_STATE_PARKING
+        || tls_get(TLS_CONT_CHILD) != f
+        || tls_get(TLS_CONT_FRAME) != f
+        || rt_load_u64(f, FRAME_OFF_PARENT) != prev_frame {
+        task_fatal()
+    }
+    rt_store_u64(f, FRAME_OFF_RET_SLOT, 0)
+    tls_set(TLS_CONT_FRAME, prev_frame)
+}
+
+priv fn task_cont_commit(t: u64) -> TaskEffect {
+    task_check_ptr(t)
+    let leaf = tls_get(TLS_CONT_LEAF)
+    if tls_get(TLS_CONT_STATE) != CONT_STATE_PARKING || leaf == 0 { task_fatal() }
+    rt_store_u64(t, TASK_OFF_LEAF, leaf)
+    task_set_cont_tls(0, 0, 0, CONT_STATE_RUNNING)
+    task_commit_park(t)
+}
+
+@overflow(wrap) priv fn task_cont_resume(t: u64) {
+    task_check_ptr(t)
+    task_require_running(t)
+    let leaf = rt_load_u64(t, TASK_OFF_LEAF)
+    if leaf == 0 { task_fatal() }
+    task_set_cont_tls(leaf, 0, 0, CONT_STATE_RUNNING)
+    // Preserve live ready_budget (bits 32..39); clear call_depth, park_reason, and handshake bits.
+    tls_set(TLS_CALL_DEPTH, tls_get(TLS_CALL_DEPTH) & TLS_FRESH_BUDGET_MASK)
+}
+
+@inline(always) priv fn task_pop_frame(f: u64) {
+    let p = rt_load_u64(f, FRAME_OFF_PARENT)
+    frame_free(f)
+    tls_set(TLS_CONT_FRAME, p)
+}
+
+/// `StepReturnOk`: frees `f` and advances `TLS_CONT_FRAME`, preserving `CONT_STATE_INTERRUPTED`.
+priv fn task_cont_return_ok(f: u64) {
+    if f == 0 || tls_get(TLS_CONT_FRAME) != f || tls_get(TLS_CONT_STATE) == CONT_STATE_PARKING {
+        task_fatal()
+    }
+    task_pop_frame(f)
+}
+
+priv fn task_cont_return_irq(f: u64) {
+    if f == 0 || tls_get(TLS_CONT_FRAME) != f { task_fatal() }
+    task_pop_frame(f)
+    tls_set(TLS_CONT_STATE, CONT_STATE_INTERRUPTED)
+}
+
+@inline(always) priv fn task_cont_take_irq() -> bool {
+    if tls_get(TLS_CONT_STATE) != CONT_STATE_INTERRUPTED { return false }
+    tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING)
+    true
+}
+
+// ---- Abort cleanup (frame chains, registrations, stranded tasks) ----
+
+@cold priv fn task_run_pinned_try(code: u64, env: u64, pay: u64, prev_pin: u64) -> u8 {
+    tls_set(TLS_JOB_TRAP_CODE, 0)
+    task_pin_restore(prev_pin)
+    // `rt_try_run` itself pins `TLS_PIN_DEPTH` (`prev_pin -> prev_pin + 1`) and restores it.
+    let trap = rt_try_run((code, env, pay))
+    task_pin_restore(prev_pin)
+    trap
+}
+
+/// Upper bound on recoverable trapping field drops inside `f`: every owned or linear field (even a
+/// zero-sized type) consumes at least one `init_mask` bit in `f`'s payload and clears that bit
+/// before invoking its drop, while `CapNode` lists are drained internally by
+/// [[frame_cap_drain_abort]] without re-trapping. Thus `payload_bytes * 8` permits arbitrarily
+/// large valid frames (including > 65,536 fields) while still terminating a non-progressing stub.
+@cold @overflow(wrap) priv fn task_frame_abort_retry_limit(f: u64) -> u64 {
+    let cls = cell_load_at<u16>(f + FRAME_OFF_SIZE_CLS)
+    let flags = cell_load_at<u16>(f + FRAME_OFF_FLAGS)
+    let frame_bytes: u64 = if (flags & FRAME_HAS_RAW_BASE) != 0 {
+        if cls != FRAME_CLS_DIRECT || f < FS_DIRECT_HDR_BYTES { task_fatal() }
+        let total = rt_load_u64(f - 16, 0)
+        let raw = rt_load_u64(f - 8, 0)
+        if raw == 0 || raw > f - FS_DIRECT_HDR_BYTES || total < f - raw { task_fatal() }
+        total - (f - raw)
+    } else {
+        let c = cls.to_u64()
+        if c >= FS_NUM_CLASSES { task_fatal() }
+        FS_CLASS_BYTES[c]
+    }
+    let payload = if frame_bytes > FRAME_HDR_BYTES { frame_bytes - FRAME_HDR_BYTES } else { 0 }
+    if payload > std.u64.MAX / 8 { std.u64.MAX } else { payload * 8 }
+}
+
+/// Runs `f`'s `FRAME_STATE_ABORT` cleanup (when `FRAME_HAS_CLEANUP` is set) with `TLS_CONT_FRAME`
+/// set to `f`, retrying after each caught recoverable drop trap up to
+/// [[task_frame_abort_retry_limit]], then restores `TLS_JOB_TRAP_CODE` and continuation TLS and
+/// frees `f` via [[frame_free]].
+///
+/// Precondition: [[rt_try_run]] catches traps only when
+/// `@__blood_in_trap == 0`. In native `RtMode.Library`, callers invoking abort during export unwind
+/// MUST first establish the dedicated recoverable cleanup boundary (saving and clearing
+/// `@__blood_in_trap` around `setjmp` and restoring it on exit), otherwise a trapping drop takes
+/// `unwind_drop` and terminates the process with exit code 101.
+@cold @overflow(wrap) priv fn abort_one_frame(f: u64) {
+    let has_cl = (cell_load_at<u16>(f + FRAME_OFF_FLAGS) & FRAME_HAS_CLEANUP) != 0
+    if has_cl {
+        let code = rt_load_u64(f, FRAME_OFF_RESUME_FN)
+        if code == 0 { task_fatal() }
+        let pf = tls_get(TLS_CONT_FRAME)
+        let pl = tls_get(TLS_CONT_LEAF)
+        let pc = tls_get(TLS_CONT_CHILD)
+        let ps = tls_get(TLS_CONT_STATE)
+        let prev_pin = task_pin_save()
+        let prev_trap = tls_get(TLS_JOB_TRAP_CODE)
+        let max_retries = task_frame_abort_retry_limit(f)
+        rt_store_u64(f, FRAME_OFF_RET_SLOT, cell_load_at<u32>(f + FRAME_OFF_STATE).to_u64())
+        cell_store_at<u32>(f + FRAME_OFF_STATE, FRAME_STATE_ABORT)
+        let tries: u64 = 0
+        loop () {
+            task_set_cont_tls(f, 0, 0, CONT_STATE_RUNNING)
+            if task_run_pinned_try(code, 0, 0, prev_pin) == 0 { break }
+            if tries >= max_retries { task_fatal() }
+            tries += 1
+            continue()
+        }
+        tls_set(TLS_JOB_TRAP_CODE, prev_trap)
+        task_set_cont_tls(pf, pl, pc, ps)
+    }
+    frame_free(f)
+}
+
+@cold priv fn task_abort_walk(start: u64, stop: u64) {
+    let cur = start
+    while cur != 0 && cur != stop {
+        let nxt = rt_load_u64(cur, FRAME_OFF_PARENT)
+        abort_one_frame(cur)
+        cur = nxt
+    }
+}
+
+/// Aborts and frees every frame in `leaf .. frame` and `frame .. 0` exactly once via
+/// [[abort_one_frame]] (same precondition: `@__blood_in_trap == 0`),
+/// then clears continuation TLS.
+@cold pub fn task_abort_frame_chain(leaf: u64, frame: u64) {
+    task_abort_walk(leaf, frame)
+    task_abort_walk(frame, 0)
+    task_set_cont_tls(0, 0, 0, CONT_STATE_RUNNING)
+}
+
+/// Unlinks all active timer, wait, and `CancelHub` registrations on `t` and disarms `wait_state`.
+/// `W_WAITLINE` abort is gated on `TASK_FLAG_W_LINKED` (cleared before calling the hook while
+/// keeping `w_key` readable) so an already-retired round can never be double-retired.
+@cold @overflow(wrap) pub fn task_abort_registrations(t: u64) {
+    task_check_ptr(t)
+    let tab = task_reg_hooks_ptr()
+    let flags = atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire)
+    if (flags & TASK_FLAG_HAS_TIMER) != 0
+        || atomic_load_at<u32>(t + TASK_OFF_T_HEAP_IDX, .Acquire) != TASK_TIMER_UNARMED {
+        task_call_hook(task_reg_hook_from(tab, TASK_REG_OFF_ABORT_TIMER), t)
+    }
+    let wl = (flags & TASK_FLAG_W_LINKED) != 0
+    let wk = (flags & TASK_W_KIND_MASK) >> TASK_W_KIND_SHIFT
+    let saved_key = rt_load_u64(t, TASK_OFF_W_KEY)
+    if wk == W_WAITLINE {
+        if wl {
+            let prev = task_flags_replace(t, TASK_FLAG_W_LINKED, 0)
+            if (prev & TASK_FLAG_W_LINKED) != 0 { task_call_hook(task_wl_hooks_snapshot().1, t) }
+        }
+    } else {
+        let off: u64 = match wk {
+            0 => {
+                if wl { task_fatal() }
+                0
+            }
+            1 | 4 => if wl { TASK_REG_OFF_ABORT_FUTEX } else { 0 }
+            2 => if wl { TASK_REG_OFF_ABORT_IO } else { 0 }
+            5 => if wl { TASK_REG_OFF_ABORT_WASM } else { 0 }
+            _ => {
+                task_fatal()
+                0
+            }
+        }
+        if off != 0 { task_call_hook(task_reg_hook_from(tab, off), t) }
+    }
+    let _ = task_flags_replace(t, TASK_W_KIND_MASK, 0)
+    rt_store_u64(t, TASK_OFF_W_KEY, 0)
+    let f2 = atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire)
+    if (f2 & (TASK_FLAG_C_LINKED | TASK_FLAG_C_FIRING)) != 0 {
+        let hub_a = if (f2 & TASK_FLAG_C_HUB_IN_EXT) != 0 {
+            let ext = rt_load_u64(t, TASK_OFF_SAVED_EXT)
+            if ext == 0 { task_fatal() }
+            rt_load_u64(ext, TASK_EXT_OFF_C_HUB_OVERRIDE)
+        } else {
+            rt_load_u64(t, TASK_OFF_SAVED_CANCEL_HUB)
+        }
+        let _ = task_call_hook_io(task_reg_hook_from(tab, TASK_REG_OFF_CANCEL_UNREG), t, hub_a)
+    }
+    let ws = atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire)
+    if wait_state_tag(ws) != WAIT_IDLE {
+        let won = task_disarm_wait(t, wait_state_gen(ws))
+        if won == WAIT_WON_SIGNAL && saved_key != 0 && (wk == W_FUTEX || wk == W_NONE) {
+            futex_reoffer_signal(saved_key)
+        }
+    }
+}
+
+@cold @overflow(wrap) priv fn task_abort_stranded_inner(t: u64, already_running: bool) {
+    task_check_ptr(t)
+    task_ensure_running_for_abort(t, already_running)
+    let _ = task_flags_set(t, TASK_FLAG_TRAPPED)
+    task_abort_registrations(t)
+    let ext = rt_load_u64(t, TASK_OFF_SAVED_EXT)
+    if ext != 0 {
+        let uw = rt_load_u64(ext, TASK_EXT_OFF_SAVED_ACTIVE_SCOPE)
+            | rt_load_u64(ext, TASK_EXT_OFF_SAVED_HELD_MUTEX)
+            | rt_load_u64(ext, TASK_EXT_OFF_SAVED_CANCEL_WAIT)
+            | rt_load_u64(ext, TASK_EXT_OFF_UNWIND_BOX_HEAD)
+            | rt_load_u64(ext, TASK_EXT_OFF_UNWIND_CLEANUP_HEAD)
+        if uw != 0 { task_call_hook(task_reg_hook_load(TASK_REG_OFF_UNWIND_SAVED_TLS), t) }
+    }
+    let leaf = rt_load_u64(t, TASK_OFF_LEAF)
+    rt_store_u64(t, TASK_OFF_LEAF, 0)
+    if leaf != 0 {
+        let pf = tls_get(TLS_CONT_FRAME)
+        let pl = tls_get(TLS_CONT_LEAF)
+        let pc = tls_get(TLS_CONT_CHILD)
+        let ps = tls_get(TLS_CONT_STATE)
+        task_abort_frame_chain(leaf, 0)
+        task_set_cont_tls(pf, pl, pc, ps)
+    }
+    let pg = task_page_of(t)
+    let lv = rt_load_u64(t, TASK_OFF_LIVE)
+    let jc = atomic_load_at<u64>(t + TASK_OFF_JOB_CELL, .Acquire)
+    task_finish(t)
+    if lv != 0 { pool_done_at_cell(pg, lv, jc) }
+}
+
+/// Aborts a drained/dequeued `Runnable` task (strictly claiming `Runnable -> Running` so a
+/// twice-drained `ResumeTask` traps fatally): unlinks registrations, unwinds saved `TaskExt`
+/// locks/scopes, aborts frames, finishes, and retires `live` using the frozen `TASK_OFF_JOB_CELL`
+/// key (see [[task_bind_job]]).
+@cold pub fn task_abort_stranded(t: u64) { task_abort_stranded_inner(t, false) }
+
+// ---- Single resume-slice entry protocol and O(1) leaf trampoline ----
+
+@inline(always) @overflow(wrap) priv fn task_capture_slice_out(trap: u8) -> TaskSliceOut {
+    let cd = tls_get(TLS_CALL_DEPTH)
+    let retired = (cd & TLS_SLICE_RETIRED_BIT) != 0
+    let bounces = ((cd & TLS_SLICE_BOUNCE_MASK) >> TLS_SLICE_BOUNCE_SHIFT).to_u8()
+    let ready_budget = ((cd & TLS_FRESH_BUDGET_MASK) >> TLS_FRESH_BUDGET_SHIFT).to_u8()
+    let park_reason = ((cd & TLS_PARK_REASON_MASK) >> TLS_PARK_REASON_SHIFT).to_u32()
+    if (cd & TLS_SLICE_META_MASK) != 0 {
+        tls_set(TLS_CALL_DEPTH, cd & (TLS_SLICE_META_MASK ^ std.u64.MAX))
+    }
+    TaskSliceOut {
+        trap,
+        retired,
+        bounces,
+        ready_budget,
+        park_reason,
+        state: tls_get(TLS_CONT_STATE),
+        leaf: tls_get(TLS_CONT_LEAF),
+        child: tls_get(TLS_CONT_CHILD),
+        frame: tls_get(TLS_CONT_FRAME),
+        task: tls_get(TLS_CUR_TASK),
+    }
+}
+
+/// Prepares TLS for a fresh parkable job slice with [[TASK_SENTINEL_FRESH]] and default budget.
+priv fn task_prepare_fresh_slice(base_depth: u64) {
+    tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+    task_set_cont_tls(0, 0, 0, CONT_STATE_RUNNING)
+    tls_set(TLS_CALL_DEPTH, task_fresh_call_depth_word(TASK_DEFAULT_READY_BUDGET))
+    tls_set(TLS_JOB_BASE_EXPORT_DEPTH, base_depth)
+}
+
+@overflow(wrap) priv fn task_run_resume_slice_with(
+    t: u64, base_depth: u64, mounted: bool, init_bounces: u64, budget: u8,
+) -> TaskSliceOut {
+    task_check_ptr(t)
+    let clamped = if init_bounces > TASK_MAX_INLINE_BOUNCES {
+        TASK_MAX_INLINE_BOUNCES
+    } else {
+        init_bounces
+    }
+    let m_bits = if mounted {
+        TLS_SLICE_MOUNTED_BIT | task_fresh_call_depth_word(budget)
+    } else {
+        0
+    }
+    let meta = m_bits | (clamped << TLS_SLICE_BOUNCE_SHIFT)
+    // Clear task-owned unwind heads and cancel wait before JobSys.run so export_enter captures
+    // stop_p = 0 (never a prior/bounced task's scope) and pre-mount traps cannot walk stale
+    // heads; the caller's CarrierTlsSnap restores them on exit.
+    rt_state_set(STATE_ACTIVE_SCOPE, 0)
+    tls_set(std.sync.TLS_HELD_MUTEX, 0)
+    tls_set(TLS_CANCEL_WAIT, 0)
+    tls_set(TLS_UNWIND_BOX_HEAD, 0)
+    tls_set(TLS_UNWIND_CLEANUP_HEAD, 0)
+    tls_set(TLS_CUR_TASK, t)
+    task_set_cont_tls(0, 0, 0, CONT_STATE_RUNNING)
+    tls_set(TLS_CALL_DEPTH, meta)
+    tls_set(TLS_JOB_BASE_EXPORT_DEPTH, base_depth)
+    let code = task_resume_thunk_addr()
+    provide { JobSys } { JobSys.run(code, 0) }
+    task_capture_slice_out(tls_take_job_trap())
+}
+
+/// Single resume-slice entry protocol. When `mounted` is `false` (default, dequeued `ResumeTask`),
+/// strictly requires `Runnable -> Running` and refills `ready_budget` to `64`. Pass
+/// `mounted = true` only for an already-`Running` inline fresh-job `PARK_BOUNCE` handoff
+/// (preserving the remaining `TLS_CALL_DEPTH[32..39]` budget).
+@overflow(wrap)
+priv fn task_run_resume_slice(t: u64, base_depth: u64, mounted: bool = false) -> TaskSliceOut {
+    let b = ((tls_get(TLS_CALL_DEPTH) & TLS_FRESH_BUDGET_MASK) >> TLS_FRESH_BUDGET_SHIFT).to_u8()
+    task_run_resume_slice_with(t, base_depth, mounted, 0, b)
+}
+
+/// Continues an unmounted `PARK_BOUNCE` slice inline under the single shared
+/// `TASK_MAX_INLINE_BOUNCES` (64) budget, carrying `init.ready_budget`: a fresh job's first bounce
+/// counts as bounce 1 and [[task_resume_entry]] absorbs at most 63 more (never `65 * 64`).
+/// Already-exhausted slices (`init.bounces >= 64`) return unchanged for `CommitYield`.
+@overflow(wrap) priv fn task_pump_bounce_slices(init: TaskSliceOut, base: u64) -> TaskSliceOut {
+    if init.trap == 0
+        && !init.retired
+        && init.state == CONT_STATE_PARKING
+        && init.task > TASK_SENTINEL_FRESH
+        && init.park_reason == PARK_BOUNCE
+        && init.bounces.to_u64() < TASK_MAX_INLINE_BOUNCES {
+        let nb = init.bounces.to_u64() + 1
+        return task_run_resume_slice_with(init.task, base, true, nb, init.ready_budget)
+    }
+    init
+}
+
+/// Iterative O(1)-stack leaf-resume trampoline (`is_sched_root = true`). Claims `Runnable ->
+/// Running` unless entered via an already-mounted inline bounce handoff, calls each frame's
+/// `resume_fn` as a fresh `{ code, null }` [[StepFn]] (no inner `export_enter`), shares one
+/// `TASK_MAX_INLINE_BOUNCES` (64) bound, preserves `CONT_STATE_INTERRUPTED`, fails closed on
+/// `PARKING` with `TLS_CONT_LEAF == 0`, and unmounts TLS via [[task_unmount_tls_for_restore]] only
+/// when parking (completion checks transient barriers and clears `t.leaf` without `TaskExt` alloc).
+/// On `SCOPE_ABORTING`, clears `TLS_CUR_TASK = 0`, calls [[task_abort_stranded]], and sets
+/// `TaskSliceOut.retired = true` (via `TLS_SLICE_RETIRED_BIT`) so callers never double-retire.
+@overflow(wrap) pub fn task_resume_entry() {
+    let t = task_current_ptr()
+    if t == 0 { task_fatal() }
+    task_check_ptr(t)
+    let entry_cd = tls_get(TLS_CALL_DEPTH)
+    let mounted = (entry_cd & TLS_SLICE_MOUNTED_BIT) != 0
+    let bounces = (entry_cd & TLS_SLICE_BOUNCE_MASK) >> TLS_SLICE_BOUNCE_SHIFT
+    tls_set(TLS_CALL_DEPTH, entry_cd & (TLS_SLICE_META_MASK ^ std.u64.MAX))
+    if mounted { task_require_running(t) } else { task_mount_state(t) }
+    if (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_SCOPE_ABORTING) != 0 {
+        tls_set(TLS_CUR_TASK, 0)
+        task_abort_stranded_inner(t, true)
+        tls_set(TLS_CALL_DEPTH, tls_get(TLS_CALL_DEPTH) | TLS_SLICE_RETIRED_BIT)
+        return
+    }
+    // Publish T.leaf into TLS_CONT_FRAME before task_mount_tls_with can invoke a fallback hook.
+    task_cont_resume(t)
+    task_mount_tls_with(t, !mounted)
+    let slot = TaskFnSlot { w0: 0, w1: 0 }
+    let slot_a = task_fn_slot_addr(slot)
+    while tls_get(TLS_CONT_FRAME) != 0 {
+        // Reset native call_depth and park_reason while preserving the slice's live ready_budget.
+        tls_set(TLS_CALL_DEPTH, tls_get(TLS_CALL_DEPTH) & TLS_FRESH_BUDGET_MASK)
+        let code = rt_load_u64(tls_get(TLS_CONT_FRAME), FRAME_OFF_RESUME_FN)
+        if code == 0 { task_fatal() }
+        task_write_fn_slot(slot_a, code)
+        let step = cell_load_at<StepFn>(slot_a).f
+        step()
+        if tls_get(TLS_CONT_STATE) == CONT_STATE_PARKING {
+            let nl = tls_get(TLS_CONT_LEAF)
+            if nl == 0 { task_fatal() }
+            if task_park_reason(t) == PARK_BOUNCE && bounces < TASK_MAX_INLINE_BOUNCES {
+                bounces += 1
+                task_set_cont_tls(nl, 0, 0, CONT_STATE_RUNNING)
+                task_set_park_reason(t, PARK_NONE)
+                continue
+            }
+            break
+        }
+    }
+    if tls_get(TLS_CONT_STATE) == CONT_STATE_PARKING {
+        if tls_get(TLS_CONT_LEAF) == 0 { task_fatal() }
+        task_unmount_tls_for_restore(t)
+    } else {
+        // Completion fast path: skip full unmount and any late TaskExt allocation.
+        task_assert_no_transient_tls()
+        rt_store_u64(t, TASK_OFF_LEAF, 0)
+        if std.os.target_os() == 3 { task_clear_mounted_tls() }
+    }
+    let exit_cd = tls_get(TLS_CALL_DEPTH) & (TLS_SLICE_BOUNCE_MASK ^ std.u64.MAX)
+    let report = if bounces > TASK_MAX_INLINE_BOUNCES { TASK_MAX_INLINE_BOUNCES } else { bounces }
+    tls_set(TLS_CALL_DEPTH, exit_cd | (report << TLS_SLICE_BOUNCE_SHIFT))
+}
+
+/// Returns the zero-capture `fastcc i8 (ptr)` thunk code address for [[task_resume_entry]].
+pub fn task_resume_thunk_addr() -> u64 {
+    rt_job_parts_fn(|| -> () { task_resume_entry() }).0
+}

@@ -383,6 +383,9 @@ priv fn posix_join_multicast_v4(raw: i32, mreq: NetIpMreq) fails { std.os.Errno 
 /// Reads the pool page directly so VM and WASM (`ROOT_POOL_PAGE == 0`) never map one.
 @inline
 priv fn net_wait_is_watched() -> bool {
+    if std.rt.task_can_park() {
+        return true
+    }
     let page = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), .Acquire)
     if page == 0 {
         return std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_NONE
@@ -415,7 +418,10 @@ priv fn net_fd_block_state(raw: i32) -> (FdBlockState, i32) {
         provide { std.os.Libc } {
             try {
                 let fl: i32 = fcntl_retry(raw, std.os.F_GETFL, 0)?
-                let state = if (fl & std.os.O_NONBLOCK) != 0i32 {
+                // Managed O_NONBLOCK belongs to netpoll; pinned callers still see Blocking.
+                let state = if (fl & std.os.O_NONBLOCK) != 0i32
+                    && !std.rt.netpoll_is_managed_nb(raw)
+                {
                     FdBlockState.NonBlocking
                 } else {
                     FdBlockState.Blocking
@@ -520,35 +526,405 @@ priv fn net_accept_end_ns(raw: i32, os: std.os.Os) -> Option<u64> needs { std.os
     if os is .MacOs { .None } else { net_sock_timeout_end_ns(raw, NET_SO_RCVTIMEO)? }
 }
 
-/// Runs `take`, which accepts a connection from `listener`, for a call that may have to wait for one.
-/// If the wait [[std.net_wait_is_sliced]], it happens in `poll` on the caller's turn ([[net_turn_take]]), so
-/// no other sliced `accept` gets the connection before `take` does. Otherwise, on a socket that does not
-/// listen, or on a descriptor without a turn, `take` goes straight to the kernel.
-priv fn net_wait_then_accept(listener: std.os.Fd, take: () -> Result<std.os.Fd, std.os.Errno>) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
-    let raw = listener.borrow().raw_fd()
-    let (blk, bstate, _) = net_enter_blocking_fd_state(raw)
-    let tok = net_token_or_none(blk)
-    defer std.rt.exit_blocking(tok)
-    if blk is .Some(_) && bstate is .Blocking && net_wait_is_sliced() {
-        let began_ns = std.rt.monotonic_ns()
-        if std.os.target() is .Windows {
-            win_net_wait_ready_sliced(raw, 0, began_ns)?
-        } else if raw.to_u64() < NET_TURNS && net_posix_is_listening(raw)? {
-            let end_ns = net_accept_end_ns(raw, std.os.target())?
-            let turns = std.rt.map_table_once(std.rt.root_at(std.rt.ROOT_NET_TURNS), NET_TURNS * 4)
-            if turns == 0 { fail std.os.Errno { code: std.os.ENOMEM } }
-            let word = turns + raw.to_u64() * 4
-            return std.rt.mutex_unwind_slot { node_a, depth =>
-                let utok = net_turn_take(word, end_ns, began_ns, node_a, depth)?
-                defer std.rt.mutex_raw_unlock_linked(word, utok)
-                if !net_poll_wait_sliced(raw, std.os.POLLIN, end_ns, .Some(began_ns))? {
-                    fail std.os.Errno { code: std.os.EAGAIN }
-                }
-                take()?
+/// Polls and retries `take` on a POSIX listener that currently carries managed `O_NONBLOCK`.
+/// When `already_leased` is `false`, brackets each `take()` with a short generation-pinned
+/// `NetpollLease` (starting from `initial_seed` when present) and revalidates `MANAGED_NB` before
+/// calling `take()`. Returns `(.None, seed)` if `MANAGED_NB` was cleared so the caller routes back
+/// to the ordinary blocking/turn path with both the existing `end_ns` and the observed generation.
+/// Callers must pass `began_ns = .Some(_)` only inside `enter_blocking`.
+priv fn blocking_accept_managed_in_bracket<T: std.Storable + ?Discard>(
+    raw: i32,
+    end_ns: Option<u64>,
+    began_ns: Option<u64>,
+    already_leased: bool,
+    initial_seed: Option<std.rt.NetpollLease>,
+    take: () -> Result<T, std.os.Errno>,
+) -> (Option<T>, Option<std.rt.NetpollLease>) needs { std.os.Libc } fails { std.os.Errno } {
+    let pinned_seed = initial_seed
+    loop {
+        let held: Option<std.rt.NetpollLease> = if !already_leased {
+            let short = match pinned_seed {
+                .None => match std.rt.netpoll_lease_begin(raw, std.rt.NETPOLL_READ) {
+                    .Closed => fail std.os.Errno { code: std.os.EBADF },
+                    .OutOfRange => return (.None, pinned_seed),
+                    .Ok(l) => l,
+                },
+                .Some(seed) => match std.rt.netpoll_lease_reacquire(seed) {
+                    .None => fail std.os.Errno { code: std.os.EBADF },
+                    .Some(l) => l,
+                },
             }
+            pinned_seed = .Some(short)
+            if !std.rt.netpoll_is_managed_nb(raw) {
+                std.rt.netpoll_lease_end(short)
+                return (.None, pinned_seed)
+            }
+            .Some(short)
+        } else {
+            if !std.rt.netpoll_is_managed_nb(raw) {
+                return (.None, pinned_seed)
+            }
+            .None
+        }
+        let got: Result<T, std.os.Errno> = take()
+        if held is .Some(short) {
+            std.rt.netpoll_lease_end(short)
+        }
+        match got {
+            .Ok(client) => return (.Some(move client), pinned_seed),
+            .Err(e) => {
+                if !net_posix_is_eagain(e.code) {
+                    fail e
+                }
+                if !std.rt.netpoll_is_managed_nb(raw) {
+                    if !already_leased && pinned_seed is .Some(seed) {
+                        let .Some(chk) = std.rt.netpoll_lease_reacquire(seed) else {
+                            fail std.os.Errno { code: std.os.EBADF }
+                        }
+                        let (cur_state, _) = net_fd_block_state(raw)
+                        let still_managed = std.rt.netpoll_is_managed_nb(raw)
+                        std.rt.netpoll_lease_end(chk)
+                        if !still_managed {
+                            if cur_state is .NonBlocking {
+                                fail e
+                            }
+                            return (.None, pinned_seed)
+                        }
+                    } else {
+                        let (cur_state, _) = net_fd_block_state(raw)
+                        if cur_state is .NonBlocking {
+                            fail e
+                        }
+                        return (.None, pinned_seed)
+                    }
+                }
+            },
+        }
+        let ready = if already_leased {
+            net_poll_wait_sliced_noalloc(raw, std.os.POLLIN, end_ns, began_ns)?
+        } else {
+            net_poll_wait_sliced(raw, std.os.POLLIN, end_ns, began_ns)?
+        }
+        if !ready {
+            fail std.os.Errno { code: std.os.EAGAIN }
         }
     }
-    take()?
+}
+
+/// Blocking (OS-thread / pinned / fallback) body of [[net_wait_then_accept]] with an optional
+/// already-computed `SO_RCVTIMEO` deadline so fallbacks never restart a listener's timeout. Never
+/// calls `netpoll_dup_begin` or any `MODE_CHANGING` helper; pass `already_leased = true` when the
+/// caller holds a `NetpollLease` so nested leases and wake-cell allocations are skipped. The only
+/// cold allocation reachable while leased is [[std.rt.map_table_once]], a non-trapping anonymous
+/// `mmap` that returns `0` (`ENOMEM`) and cannot `_longjmp` past lease release.
+priv fn blocking_wait_then_accept_until<T: std.Storable + ?Discard>(
+    listener: std.os.Fd,
+    known_end_ns: Option<Option<u64>>,
+    already_leased: bool,
+    take: () -> Result<T, std.os.Errno>,
+) -> T needs { std.os.Libc } fails { std.os.Errno } {
+    let raw = listener.borrow().raw_fd()
+    let cur_end = known_end_ns
+    let pinned_seed: Option<std.rt.NetpollLease> = .None
+    loop {
+        let loop_lease: Option<std.rt.NetpollLease> = if !already_leased {
+            match pinned_seed {
+                .None => .None,
+                .Some(seed) => {
+                    let .Some(reacq) = std.rt.netpoll_lease_reacquire(seed) else {
+                        fail std.os.Errno { code: std.os.EBADF }
+                    }
+                    .Some(reacq)
+                },
+            }
+        } else {
+            .None
+        }
+        defer {
+            if loop_lease is .Some(l) {
+                std.rt.netpoll_lease_end(l)
+            }
+        }
+        let leased = already_leased || (loop_lease is .Some(_))
+        let (blk, bstate, _) = net_enter_blocking_fd_state(raw)
+        let tok = net_token_or_none(blk)
+        defer std.rt.exit_blocking(tok)
+        if (std.os.target() is .Linux | .MacOs) && std.rt.netpoll_is_managed_nb(raw) {
+            let end_ns = match cur_end {
+                .Some(v) => v,
+                .None => net_accept_end_ns(raw, std.os.target())?,
+            }
+            let began_ns: Option<u64> = if blk is .Some(_) {
+                .Some(std.rt.monotonic_ns())
+            } else {
+                .None
+            }
+            let (managed, next_seed) = blocking_accept_managed_in_bracket(
+                raw, end_ns, began_ns, leased, pinned_seed, { => take() },
+            )?
+            match move managed {
+                .Some(client) => return move client,
+                .None => (),
+            }
+            pinned_seed = next_seed
+            cur_end = .Some(end_ns)
+            continue
+        }
+        let has_known_deadline = cur_end is .Some(.Some(_))
+        let block_state = if has_known_deadline && (blk is .None) && (bstate is .Unknown) {
+            net_fd_block_state(raw).0
+        } else {
+            bstate
+        }
+        let want_wait = (blk is .Some(_) && (block_state is .Blocking) && net_wait_is_sliced())
+            || (has_known_deadline && !(block_state is .NonBlocking))
+        if want_wait {
+            let extra_tok = if blk is .None {
+                std.rt.enter_blocking(std.rt.BlockKind.Syscall)
+            } else {
+                std.rt.block_token_none()
+            }
+            defer std.rt.exit_blocking(extra_tok)
+            let began_ns = std.rt.monotonic_ns()
+            let began_opt: Option<u64> = if blk is .Some(_) { .Some(began_ns) } else { .None }
+            if std.os.target() is .Windows {
+                win_net_wait_ready_sliced(raw, 0, began_ns)?
+            } else if raw >= 0 && raw.to_u64() < NET_TURNS && net_posix_is_listening(raw)? {
+                let end_ns = match cur_end {
+                    .Some(v) => v,
+                    .None => net_accept_end_ns(raw, std.os.target())?,
+                }
+                // map_table_once uses raw anonymous mmap (no heap-budget or trapping allocation);
+                // failure returns 0 -> ENOMEM and cannot _longjmp or leak a held in_flight lease.
+                let turns = std.rt.map_table_once(
+                    std.rt.root_at(std.rt.ROOT_NET_TURNS), NET_TURNS * 4,
+                )
+                if turns == 0 { fail std.os.Errno { code: std.os.ENOMEM } }
+                let word = turns + raw.to_u64() * 4
+                let got: Result<T, std.os.Errno> = std.rt.mutex_unwind_slot { node_a, depth =>
+                    let utok = net_turn_take(word, end_ns, began_ns, node_a, depth)?
+                    defer std.rt.mutex_raw_unlock_linked(word, utok)
+                    let ready = if leased {
+                        net_poll_wait_sliced_noalloc(raw, std.os.POLLIN, end_ns, began_opt)?
+                    } else {
+                        net_poll_wait_sliced(raw, std.os.POLLIN, end_ns, began_opt)?
+                    }
+                    if !ready {
+                        fail std.os.Errno { code: std.os.EAGAIN }
+                    }
+                    take()
+                }
+                match got {
+                    .Ok(client) => return move client,
+                    .Err(e) => {
+                        if net_posix_is_eagain(e.code) && std.rt.netpoll_is_managed_nb(raw) {
+                            cur_end = .Some(end_ns)
+                            continue
+                        }
+                        fail e
+                    },
+                }
+            } else if has_known_deadline {
+                let end_ns: Option<u64> = match cur_end {
+                    .Some(v) => v,
+                    .None => .None,
+                }
+                let ready = if leased {
+                    net_poll_wait_sliced_noalloc(raw, std.os.POLLIN, end_ns, began_opt)?
+                } else {
+                    net_poll_wait_sliced(raw, std.os.POLLIN, end_ns, began_opt)?
+                }
+                if !ready {
+                    fail std.os.Errno { code: std.os.EAGAIN }
+                }
+            }
+        }
+        match take() {
+            .Ok(client) => return move client,
+            .Err(e) => {
+                if (std.os.target() is .Linux | .MacOs)
+                    && net_posix_is_eagain(e.code)
+                    && std.rt.netpoll_is_managed_nb(raw)
+                {
+                    continue
+                }
+                fail e
+            },
+        }
+    }
+}
+
+/// Blocking (OS-thread / pinned / fallback) body of [[net_wait_then_accept]].
+priv fn blocking_wait_then_accept<T: std.Storable + ?Discard>(
+    listener: std.os.Fd,
+    take: () -> Result<T, std.os.Errno>,
+) -> T needs { std.os.Libc } fails { std.os.Errno } {
+    blocking_wait_then_accept_until(listener, .None, false, { => take() })?
+}
+
+/// Runs `take` on POSIX `listener` under a `NetpollLease` acquired strictly before the first
+/// `accept` syscall. `take` must not allocate or call `netpoll_close_begin` (use
+/// [[std.accept_raw_posix]] and call [[std.finish_accepted_child]] after this returns). On the
+/// first accept of a blocking `!SHARED_OFD` listening socket, enables generation-pinned
+/// `MANAGED_NB` (kept sticky on the listener across transient `accept` errors until `close`,
+/// `set_nonblocking`, `detach_raw`, or `dup`). Retains the lease across any
+/// `NETPOLL_IO_UNSUPPORTED` fallback.
+priv fn netpoll_accept_leased<T: std.Storable + ?Discard>(
+    listener: std.os.Fd,
+    take: () -> Result<T, std.os.Errno>,
+) -> T needs { std.os.Libc } fails { std.os.Errno } {
+    let raw = listener.borrow().raw_fd()
+    if raw < 0 {
+        return take()?
+    }
+    let lease = match std.rt.netpoll_lease_begin(raw, std.rt.NETPOLL_READ) {
+        .Closed => fail std.os.Errno { code: std.os.EBADF },
+        .OutOfRange => return blocking_wait_then_accept(listener, { => take() })?,
+        .Ok(l) => l,
+    }
+    if !std.rt.netpoll_is_managed_nb(raw) && !std.rt.netpoll_is_shared_ofd(raw) {
+        let (bstate, _) = net_fd_block_state(raw)
+        if bstate is .NonBlocking {
+            defer std.rt.netpoll_lease_end(lease)
+            return take()?
+        }
+        if !(bstate is .Blocking) {
+            defer std.rt.netpoll_lease_end(lease)
+            return blocking_wait_then_accept_until(listener, .None, true, { => take() })?
+        }
+        // Probe listening state once before enabling sticky MANAGED_NB so non-listening sockets
+        // fail immediately without ever toggling O_NONBLOCK (no racy rollback on accept errors).
+        let listening = match (try net_posix_is_listening(raw)) {
+            .Ok(v) => v,
+            .Err(e) if e.code == std.os.ENOTSOCK
+                || e.code == std.os.EINVAL
+                || e.code == std.rt.TH_EOPNOTSUPP => false,
+            .Err(e) => {
+                std.rt.netpoll_lease_end(lease)
+                fail e
+            },
+        }
+        if !listening {
+            defer std.rt.netpoll_lease_end(lease)
+            return take()?
+        }
+        let gen = lease.gen
+        let seed = lease
+        std.rt.netpoll_lease_end(lease)
+        let _ = std.rt.netpoll_set_managed_nb_gen(raw, true, gen)
+        let .Some(reacq) = std.rt.netpoll_lease_reacquire(seed) else {
+            fail std.os.Errno { code: std.os.EBADF }
+        }
+        lease = reacq
+    }
+    if !std.rt.netpoll_is_managed_nb(raw) || std.rt.netpoll_is_shared_ofd(raw) {
+        defer std.rt.netpoll_lease_end(lease)
+        let (bstate, _) = net_fd_block_state(raw)
+        if bstate is .NonBlocking {
+            return take()?
+        }
+        return blocking_wait_then_accept_until(listener, .None, true, { => take() })?
+    }
+    match take() {
+        .Ok(client) => {
+            std.rt.netpoll_lease_end(lease)
+            return move client
+        },
+        .Err(e) => {
+            if !net_posix_is_eagain(e.code) {
+                std.rt.netpoll_lease_end(lease)
+                fail e
+            }
+        },
+    }
+    let dur_opt: Option<u64> = if std.os.target() is .MacOs {
+        .None
+    } else {
+        match (try socket_timeout_dur_ns(raw, NET_SO_RCVTIMEO)) {
+            .Ok(.Duration { ns }) => .Some(ns),
+            .Ok(.Unset | .Unknown) => .None,
+            .Err(e) => {
+                std.rt.netpoll_lease_end(lease)
+                fail e
+            },
+        }
+    }
+    let (deadline_ns, mono_end_ns) = netpoll_deadlines_from_dur(dur_opt)
+    loop {
+        let ev = std.rt.netpoll_wait(lease, deadline_ns)
+        if (ev & std.rt.NETPOLL_IO_UNSUPPORTED) != 0 {
+            defer std.rt.netpoll_lease_end(lease)
+            let tok = std.rt.enter_blocking(.Syscall)
+            defer std.rt.exit_blocking(tok)
+            let began = Option.Some(std.rt.monotonic_ns())
+            let (managed, _) = blocking_accept_managed_in_bracket(
+                raw, mono_end_ns, began, true, .None, { => take() },
+            )?
+            match move managed {
+                .Some(client) => return move client,
+                .None => (),
+            }
+            return blocking_wait_then_accept_until(
+                listener, .Some(mono_end_ns), true, { => take() },
+            )?
+        }
+        if netpoll_event_errno(ev, std.os.EAGAIN) is .Some(code) {
+            fail std.os.Errno { code }
+        }
+        let .Some(next) = std.rt.netpoll_lease_reacquire(lease) else {
+            fail std.os.Errno { code: std.os.EBADF }
+        }
+        lease = next
+        if !std.rt.netpoll_is_managed_nb(raw) || std.rt.netpoll_is_shared_ofd(raw) {
+            defer std.rt.netpoll_lease_end(lease)
+            let (cur_state, _) = net_fd_block_state(raw)
+            if cur_state is .NonBlocking {
+                return take()?
+            }
+            return blocking_wait_then_accept_until(
+                listener, .Some(mono_end_ns), true, { => take() },
+            )?
+        }
+        match take() {
+            .Ok(client) => {
+                std.rt.netpoll_lease_end(lease)
+                return move client
+            },
+            .Err(e) => {
+                if !net_posix_is_eagain(e.code) {
+                    std.rt.netpoll_lease_end(lease)
+                    fail e
+                }
+            },
+        }
+    }
+}
+
+/// Runs `take`, which accepts a connection from `listener`, for a call that may have to wait for
+/// one. Routes POSIX parkable tasks through [[netpoll_accept_leased]]; otherwise waits in `poll`
+/// on the caller's turn ([[net_turn_take]]) when [[std.net_wait_is_sliced]], or goes straight to
+/// the kernel.
+priv fn net_wait_then_accept<T: std.Storable + ?Discard>(
+    listener: std.os.Fd,
+    take: () -> Result<T, std.os.Errno>,
+) -> T needs { std.os.Libc } fails { std.os.Errno } {
+    if (std.os.target() is .Linux | .MacOs) && std.rt.task_can_park() {
+        return netpoll_accept_leased(listener, { => take() })?
+    }
+    blocking_wait_then_accept(listener, { => take() })?
+}
+
+/// Accepts one connection on POSIX `listener`, running only [[std.accept_raw_posix]] under any
+/// listener `NetpollLease` and finishing child setup (including `errdefer close_quiet`) strictly
+/// after the listener lease is released.
+priv fn wait_then_accept_posix(
+    listener: std.os.Fd,
+    want_nonblock: bool,
+) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let accepted = net_wait_then_accept(listener) {
+        try accept_raw_posix(listener, want_nonblock)
+    }?
+    finish_accepted_child(accepted, want_nonblock)?
 }
 
 /// Loops in bounded wait slices for a blocking Windows socket call when [[std.net_wait_is_sliced]],
@@ -591,48 +967,424 @@ priv fn win_send_vectored2_sliced_once(
 /// POSIX `EAGAIN`/`EWOULDBLOCK` test for a socket syscall's errno.
 priv fn net_posix_is_eagain(code: i32) -> bool { code == std.os.EAGAIN }
 
-/// Runs `attempt` on POSIX socket `fd` for a call that may have to wait for `events`. The first try passes
-/// the flags of a call that does not wait, so one that finds the socket ready costs nothing extra. One that finds a
-/// blocking socket not ready gives its pool slot to another task. If the wait [[std.net_wait_is_sliced]],
-/// it happens in `poll` and keeps to the socket's own timeout (`EAGAIN`). Another such try follows each
-/// slice, the last one too, as the kernel looks once more when its timeout has run out. These tries take
-/// whatever is there, also less than the low-water mark (`SO_RCVLOWAT`) that `poll` waits for. Otherwise,
-/// when the blocking mode is unknown, or if Darwin refuses [[std.NET_DARWIN_MSG_NBIO]], `attempt(0)`
-/// waits in the kernel under the blocking handoff and cannot be cancelled. A non-blocking socket fails
-/// `EAGAIN`.
-///
-/// `began_ns` is when an earlier part of the same call began to wait, or `0`: a cancel then ends a
-/// `send` although its peer keeps reading, which lets each single wait end in time.
-priv fn net_try_then_wait<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64, attempt: i32 -> Result<T, std.os.Errno>) -> T needs { std.os.Libc } fails { std.os.Errno } {
+/// Whether `code` indicates the kernel rejected a per-op `MSG_DONTWAIT` / Darwin `MSG_NBIO` flag,
+/// so the caller should retry a plain `attempt(0)` under `enter_blocking`.
+@inline
+priv fn dontwait_flag_rejected(now: i32, code: i32) -> bool {
+    if code == std.os.EINVAL || code == std.rt.TH_EOPNOTSUPP {
+        return true
+    }
+    now != NET_MSG_DONTWAIT && code == std.os.EPERM
+}
+
+/// Waits in `poll(2)` slices (or calls `attempt(0)` directly when unsliced, not `MANAGED_NB`, with
+/// no known deadline and `!lowat_slice`) after an initial `EAGAIN`, inside an
+/// `enter_blocking(.Syscall)` bracket. Never calls `netpoll_dup_begin` or any `MODE_CHANGING`
+/// helper; pass `leased = true` when holding a `NetpollLease` to use the non-allocating `poll(2)`
+/// slice.
+priv fn blocking_wait_after_eagain<T: std.Copy>(
+    raw: i32,
+    events: i16,
+    now: i32,
+    began_ns: u64,
+    known_end_ns: Option<Option<u64>>,
+    lowat_slice: bool,
+    leased: bool,
+    attempt: i32 -> Result<T, std.os.Errno>,
+) -> T needs { std.os.Libc } fails { std.os.Errno } {
+    let tok = std.rt.enter_blocking(.Syscall)
+    defer std.rt.exit_blocking(tok)
+    let has_known_deadline = known_end_ns is .Some(.Some(_))
+    if !has_known_deadline
+        && !lowat_slice
+        && !std.rt.netpoll_is_managed_nb(raw)
+        && !net_wait_is_sliced()
+    {
+        match attempt(0) {
+            .Ok(done) => return done,
+            .Err(e) if net_posix_is_eagain(e.code) && std.rt.netpoll_is_managed_nb(raw) => (),
+            .Err(e) => fail e,
+        }
+    }
+    let since_ns = if began_ns == 0 { std.rt.monotonic_ns() } else { began_ns }
+    let end_ns = match known_end_ns {
+        .Some(v) => v,
+        .None => {
+            let opt = if events == std.os.POLLOUT { NET_SO_SNDTIMEO } else { NET_SO_RCVTIMEO }
+            net_sock_timeout_end_ns(raw, opt)?
+        },
+    }
+    let lowat_start_ns = if lowat_slice { std.rt.monotonic_ns() } else { 0u64 }
+    let deadline_cap = match end_ns {
+        .Some(end) => end,
+        .None => std.u64.MAX,
+    }
+    loop {
+        let (step_end, is_final) = if lowat_slice {
+            let (step, fin) = socket_lowat_step_deadline(
+                std.rt.monotonic_ns(), lowat_start_ns, deadline_cap,
+            )
+            let step_opt: Option<u64> = if step == std.u64.MAX { .None } else { .Some(step) }
+            (step_opt, fin)
+        } else {
+            (end_ns, true)
+        }
+        let polled = if leased {
+            net_poll_slice_noalloc(raw, events, step_end, .Some(since_ns))?
+        } else {
+            net_poll_slice(raw, events, step_end, .Some(since_ns))?
+        }
+        let timed_out = polled is .Some(false)
+        if timed_out && !lowat_slice {
+            fail std.os.Errno { code: std.os.EAGAIN }
+        }
+        match attempt(now) {
+            .Ok(done) => break done,
+            .Err(e) if net_posix_is_eagain(e.code) => {
+                if timed_out && (is_final
+                    || (end_ns is .Some(end) && std.rt.monotonic_ns() >= end))
+                {
+                    fail std.os.Errno { code: std.os.EAGAIN }
+                }
+            },
+            .Err(e) => fail e,
+        }
+        // A plain call would start the socket's own timeout over or drop low-water reprobes.
+        if end_ns is .None
+            && !lowat_slice
+            && !std.rt.netpoll_is_managed_nb(raw)
+            && !net_wait_is_sliced()
+        {
+            match attempt(0) {
+                .Ok(done) => break done,
+                .Err(e) if net_posix_is_eagain(e.code) && std.rt.netpoll_is_managed_nb(raw) => (),
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+/// Blocking (OS-thread / pinned / out-of-range) body of [[net_try_then_wait]].
+priv fn blocking_try_then_wait<T: std.Copy>(
+    fd: std.os.Fd,
+    events: i16,
+    began_ns: u64,
+    attempt: i32 -> Result<T, std.os.Errno>,
+) -> T needs { std.os.Libc } fails { std.os.Errno } {
     let now = if events == std.os.POLLOUT { NET_SEND_DONTWAIT } else { NET_MSG_DONTWAIT }
     let plain = match attempt(now) {
         .Ok(done) => return done,
         .Err(e) if net_posix_is_eagain(e.code) => false,
-        // A later macOS may refuse the flag it keeps to itself. A plain call then waits under the blocking handoff.
-        .Err(e) if now != NET_MSG_DONTWAIT && (e.code == std.os.EPERM || e.code == std.os.EINVAL) => true,
+        // A later macOS may refuse MSG_NBIO; retry plain under the blocking handoff without adding
+        // an extra syscall on genuine EINVAL for inactive Linux/recv callers.
+        .Err(e) if now != NET_MSG_DONTWAIT
+            && (e.code == std.os.EPERM || e.code == std.os.EINVAL) => true,
         .Err(e) => fail e,
     }
     let raw = fd.borrow().raw_fd()
     let (bstate, _) = net_fd_block_state(raw)
-    if bstate is .NonBlocking {
+    if bstate is .NonBlocking && !std.rt.netpoll_is_managed_nb(raw) {
         if plain { return attempt(0)? }
         fail std.os.Errno { code: std.os.EAGAIN }
     }
-    let tok = std.rt.enter_blocking(.Syscall)
-    defer std.rt.exit_blocking(tok)
-    if plain || !(bstate is .Blocking) || !net_wait_is_sliced() { return attempt(0)? }
-    let since_ns = if began_ns == 0 { std.rt.monotonic_ns() } else { began_ns }
-    let end_ns = net_sock_timeout_end_ns(raw, if events == std.os.POLLOUT { NET_SO_SNDTIMEO } else { NET_SO_RCVTIMEO })?
-    loop {
-        if net_poll_slice(raw, events, end_ns, .Some(since_ns))? is .Some(false) { fail std.os.Errno { code: std.os.EAGAIN } }
-        match attempt(now) {
-            .Ok(done) => break done,
-            .Err(e) if net_posix_is_eagain(e.code) => (),
-            .Err(e) => fail e,
-        }
-        // A plain call would start the socket's own timeout over.
-        if end_ns is .None && !net_wait_is_sliced() { break attempt(0)? }
+    if plain || (bstate is .Unknown) {
+        let tok = std.rt.enter_blocking(.Syscall)
+        defer std.rt.exit_blocking(tok)
+        return attempt(0)?
     }
+    blocking_wait_after_eagain(
+        raw, events, now, began_ns, .None, false, false, { flags => attempt(flags) },
+    )?
+}
+
+/// Wait/retry loop of [[netpoll_wait_slow]]. When `lowat_slice` is `false` (the default
+/// `SO_RCVLOWAT == 1` and all writes), parks straight until `deadline_ns` with zero periodic
+/// wakeups. When `lowat_slice` is `true` (`SO_RCVLOWAT > 1` on `POLLIN`), slices `deadline_ns`
+/// with bounded non-blocking reprobes (including one final reprobe at `deadline_ns`) without ever
+/// extending `deadline_ns`.
+priv fn netpoll_wait_loop<T: std.Copy>(
+    first_lease: std.rt.NetpollLease,
+    raw: i32,
+    events: i16,
+    now: i32,
+    began_ns: u64,
+    deadline_ns: u64,
+    mono_end_ns: Option<u64>,
+    lowat_slice: bool,
+    attempt: i32 -> Result<T, std.os.Errno>,
+) -> T needs { std.os.Libc } fails { std.os.Errno } {
+    let lowat_start_ns = if lowat_slice { std.rt.netpoll_now_ns() } else { 0u64 }
+    let lease = first_lease
+    loop {
+        let (step_deadline, is_final) = if lowat_slice {
+            socket_lowat_step_deadline(std.rt.netpoll_now_ns(), lowat_start_ns, deadline_ns)
+        } else {
+            (deadline_ns, true)
+        }
+        // netpoll_wait drops lease.in_flight on every return EXCEPT NETPOLL_IO_UNSUPPORTED.
+        let ev = std.rt.netpoll_wait(lease, step_deadline)
+        if (ev & std.rt.NETPOLL_IO_UNSUPPORTED) != 0 {
+            defer std.rt.netpoll_lease_end(lease)
+            return blocking_wait_after_eagain(
+                raw, events, now, began_ns, .Some(mono_end_ns), lowat_slice, true,
+                { flags => attempt(flags) },
+            )?
+        }
+        if (ev & std.rt.NETPOLL_IO_CLOSED) != 0 {
+            fail std.os.Errno { code: std.os.EBADF }
+        }
+        if (ev & std.rt.NETPOLL_IO_CANCEL) != 0 {
+            fail std.os.Errno { code: std.os.ECANCELED }
+        }
+        let timed_out = (ev & std.rt.NETPOLL_IO_TIMEOUT) != 0
+        if timed_out && !lowat_slice {
+            fail std.os.Errno { code: std.os.EAGAIN }
+        }
+        let .Some(next) = std.rt.netpoll_lease_reacquire(lease) else {
+            fail std.os.Errno { code: std.os.EBADF }
+        }
+        lease = next
+        match attempt(now) {
+            .Ok(done) => {
+                std.rt.netpoll_lease_end(lease)
+                return done
+            },
+            .Err(e) if net_posix_is_eagain(e.code) => {
+                if timed_out && (is_final
+                    || (deadline_ns != std.u64.MAX && std.rt.netpoll_now_ns() >= deadline_ns))
+                {
+                    std.rt.netpoll_lease_end(lease)
+                    fail std.os.Errno { code: std.os.EAGAIN }
+                }
+                let cached = std.rt.netpoll_opt_cache_get(raw, lease.gen)
+                if (cached & std.rt.FD_CACHED_BLOCKING) == 0 {
+                    let (cur_state, _) = net_fd_block_state(raw)
+                    if cur_state is .NonBlocking {
+                        std.rt.netpoll_lease_end(lease)
+                        fail std.os.Errno { code: std.os.EAGAIN }
+                    }
+                }
+            },
+            .Err(e) if dontwait_flag_rejected(now, e.code) => {
+                if timed_out && is_final {
+                    std.rt.netpoll_lease_end(lease)
+                    fail std.os.Errno { code: std.os.EAGAIN }
+                }
+                defer std.rt.netpoll_lease_end(lease)
+                let tok = std.rt.enter_blocking(.Syscall)
+                defer std.rt.exit_blocking(tok)
+                return attempt(0)?
+            },
+            .Err(e) => {
+                std.rt.netpoll_lease_end(lease)
+                fail e
+            },
+        }
+    }
+}
+
+/// Slow path of [[netpoll_try_then_wait]] after `EAGAIN` or a rejected `MSG_DONTWAIT` flag.
+/// Always consumes/releases `first_lease` before returning, retaining it across any
+/// `NETPOLL_IO_UNSUPPORTED` or `plain` `enter_blocking` fallback.
+priv fn netpoll_wait_slow<T: std.Copy>(
+    first_lease: std.rt.NetpollLease,
+    raw: i32,
+    events: i16,
+    now: i32,
+    plain: bool,
+    began_ns: u64,
+    attempt: i32 -> Result<T, std.os.Errno>,
+) -> T needs { std.os.Libc } fails { std.os.Errno } {
+    let cached = std.rt.netpoll_opt_cache_get(raw, first_lease.gen)
+    let is_out = events == std.os.POLLOUT
+    let to_bit = if is_out { std.rt.FD_NO_SNDTIMEO } else { std.rt.FD_NO_RCVTIMEO }
+    let lowat_bit = if events == std.os.POLLIN { std.rt.FD_RCVLOWAT_LE1 } else { 0u32 }
+    let need_bits = std.rt.FD_CACHED_BLOCKING | (if plain { 0u32 } else { to_bit | lowat_bit })
+    if (cached & need_bits) != need_bits {
+        // Dekker-paired with netpoll_opt_cache_clear's SeqCst fence so first_lease's in_flight
+        // increment is visible before probing any kernel option we may subsequently cache.
+        std.sync.fence(.SeqCst)
+    }
+    let add_cache: u32 = 0
+    if (cached & std.rt.FD_CACHED_BLOCKING) == 0 {
+        let (bstate, _) = net_fd_block_state(raw)
+        if bstate is .NonBlocking {
+            defer std.rt.netpoll_lease_end(first_lease)
+            if plain { return attempt(0)? }
+            fail std.os.Errno { code: std.os.EAGAIN }
+        }
+        if plain || !(bstate is .Blocking) {
+            defer std.rt.netpoll_lease_end(first_lease)
+            let tok = std.rt.enter_blocking(.Syscall)
+            defer std.rt.exit_blocking(tok)
+            return attempt(0)?
+        }
+        add_cache = add_cache | std.rt.FD_CACHED_BLOCKING
+    } else if plain {
+        defer std.rt.netpoll_lease_end(first_lease)
+        let tok = std.rt.enter_blocking(.Syscall)
+        defer std.rt.exit_blocking(tok)
+        return attempt(0)?
+    }
+    let dur_opt: Option<u64> = if (cached & to_bit) != 0 {
+        .None
+    } else {
+        let opt = if is_out { NET_SO_SNDTIMEO } else { NET_SO_RCVTIMEO }
+        match (try socket_timeout_dur_ns(raw, opt)) {
+            .Ok(.Duration { ns }) => .Some(ns),
+            .Ok(.Unset) => {
+                add_cache = add_cache | to_bit
+                .None
+            },
+            .Ok(.Unknown) => .None,
+            .Err(e) => {
+                std.rt.netpoll_lease_end(first_lease)
+                fail e
+            },
+        }
+    }
+    let (deadline_ns, mono_end_ns) = netpoll_deadlines_from_dur(dur_opt)
+    let lowat_slice = if events != std.os.POLLIN || (cached & std.rt.FD_RCVLOWAT_LE1) != 0 {
+        false
+    } else {
+        match socket_recv_lowat_above_one(raw) {
+            .Some(true) => true,
+            .Some(false) => {
+                add_cache = add_cache | std.rt.FD_RCVLOWAT_LE1
+                false
+            },
+            .None => false,
+        }
+    }
+    if add_cache != 0 {
+        std.rt.netpoll_opt_cache_set(raw, first_lease.gen, add_cache)
+    }
+    netpoll_wait_loop(
+        first_lease, raw, events, now, began_ns, deadline_ns, mono_end_ns, lowat_slice,
+        { flags => attempt(flags) },
+    )?
+}
+
+/// Generation-pinned leased stackless body of [[net_try_then_wait]]. When `want_gen == 0`,
+/// acquires a fresh `NetpollLease` strictly before the first syscall; when `want_gen != 0`,
+/// reacquires strictly on `want_gen` (failing `EBADF` if replaced, e.g. between partial `send`
+/// chunks). Returns `(result, observed_gen)` (`0` when out of netpoll range). Callers MUST
+/// perform all fallible/allocating work (such as `Bytes.reserve`) before calling this helper.
+priv fn netpoll_try_then_wait_gen<T: std.Copy>(
+    fd: std.os.Fd,
+    events: i16,
+    began_ns: u64,
+    want_gen: u64,
+    attempt: i32 -> Result<T, std.os.Errno>,
+) -> (T, u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let raw = fd.borrow().raw_fd()
+    let dir = if events == std.os.POLLOUT {
+        std.rt.NETPOLL_WRITE
+    } else {
+        std.rt.NETPOLL_READ
+    }
+    let lease = if want_gen == 0 {
+        match std.rt.netpoll_lease_begin(raw, dir) {
+            .Closed => fail std.os.Errno { code: std.os.EBADF },
+            .OutOfRange => {
+                let v = blocking_try_then_wait(fd, events, began_ns, { flags => attempt(flags) })?
+                return (v, 0)
+            },
+            .Ok(l) => l,
+        }
+    } else {
+        let seed = std.rt.NetpollLease { fd: raw, dir, gen: want_gen, seq: 0 }
+        let .Some(l) = std.rt.netpoll_lease_reacquire(seed) else {
+            fail std.os.Errno { code: std.os.EBADF }
+        }
+        l
+    }
+    let gen = lease.gen
+    let now = if events == std.os.POLLOUT { NET_SEND_DONTWAIT } else { NET_MSG_DONTWAIT }
+    let plain = match attempt(now) {
+        .Ok(done) => {
+            std.rt.netpoll_lease_end(lease)
+            return (done, gen)
+        },
+        .Err(e) if net_posix_is_eagain(e.code) => false,
+        .Err(e) if dontwait_flag_rejected(now, e.code) => true,
+        .Err(e) => {
+            std.rt.netpoll_lease_end(lease)
+            fail e
+        },
+    }
+    let v = netpoll_wait_slow(
+        lease, raw, events, now, plain, began_ns, { flags => attempt(flags) },
+    )?
+    (v, gen)
+}
+
+/// Leased stackless body of [[net_try_then_wait]]: acquires a `NetpollLease` strictly before the
+/// first syscall and uses per-op `MSG_DONTWAIT` (never mutating OFD `O_NONBLOCK`).
+priv fn netpoll_try_then_wait<T: std.Copy>(
+    fd: std.os.Fd,
+    events: i16,
+    began_ns: u64,
+    attempt: i32 -> Result<T, std.os.Errno>,
+) -> T needs { std.os.Libc } fails { std.os.Errno } {
+    netpoll_try_then_wait_gen(fd, events, began_ns, 0, { flags => attempt(flags) })?.0
+}
+
+/// Outcome of one `recv_upto` callback so an `ENOTSOCK` fallback error terminates
+/// [[net_try_then_wait]] immediately (without triggering socket `EAGAIN`/`EINVAL` retries) while
+/// still keeping the caller's `NetpollLease` held across probe, poll, and `read(2)`.
+@derive(Copy)
+priv enum ReceiveAttempt {
+    Read { n: u64 },
+    NonSocketErr { code: i32 },
+}
+
+/// `ENOTSOCK` fallback for `Net.Live.recv_upto`: probes, optionally polls, and reads `fd` into
+/// `into` (which MUST already be reserved via [[std.reserve_recv_upto]] so `read_from_fd_upto`
+/// never allocates under a held `NetpollLease`). Never calls any `MODE_CHANGING` helper.
+priv fn receive_nonsocket_fallback(
+    fd: std.os.Fd,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+) -> ReceiveAttempt needs { std.os.Libc } {
+    let res = try {
+        let raw = fd.borrow().raw_fd()
+        let (blk, bstate, fl) = net_enter_blocking_fd_state(raw)
+        let tok = net_token_or_none(blk)
+        defer std.rt.exit_blocking(tok)
+        if blk is .Some(_)
+            && (bstate is .Blocking)
+            && (fl & 3i32) != std.os.O_WRONLY
+            && net_wait_is_sliced()
+        {
+            let _ = net_poll_wait_sliced_noalloc(
+                raw, std.os.POLLIN, .None, .Some(std.rt.monotonic_ns()),
+            )?
+        }
+        into.read_from_fd_upto(fd, max_bytes)?
+    }
+    match res {
+        .Ok(n) => .Read { n },
+        .Err(e) => .NonSocketErr { code: e.code },
+    }
+}
+
+/// Runs `attempt` on POSIX socket `fd` for a call that may have to wait for `events`. Parkable
+/// stackless tasks route through [[netpoll_try_then_wait]] (acquiring a `NetpollLease` strictly
+/// before the first syscall); pinned and OS-thread callers route through
+/// [[blocking_try_then_wait]]. Both try per-op `MSG_DONTWAIT` first, fall back to `attempt(0)`
+/// under `enter_blocking` if the kernel rejects the flag, and honor explicit `O_NONBLOCK` with
+/// `EAGAIN`. `began_ns` is when an earlier part of the same call began to wait, or `0`.
+priv fn net_try_then_wait<T: std.Copy>(
+    fd: std.os.Fd,
+    events: i16,
+    began_ns: u64,
+    attempt: i32 -> Result<T, std.os.Errno>,
+) -> T needs { std.os.Libc } fails { std.os.Errno } {
+    if std.rt.task_can_park() {
+        return netpoll_try_then_wait(fd, events, began_ns, { flags => attempt(flags) })?
+    }
+    blocking_try_then_wait(fd, events, began_ns, { flags => attempt(flags) })?
 }
 
 /// The machine's sockets, through `std.os.Libc` on POSIX and Winsock2 on Windows; every call
@@ -667,11 +1419,11 @@ pub layer std.sys.Net.Live: std.sys.Net {
         let fd: std.os.Fd = try {
             match std.os.target() {
                 .Wasm => fail std.os.Errno { code: std.os.ENOSYS },
-                .Windows => std.os.from_raw(match family {
+                .Windows => wrap_fd_raw(match family {
                     .V4 => std.rt.win_net_socket_of(ty)?,
                     .V6 => std.rt.win_net_socket_of_v6(ty)?,
                 }),
-                .Linux | .MacOs => std.os.from_raw(provide { std.os.Libc } {
+                .Linux | .MacOs => wrap_fd_raw(provide { std.os.Libc } {
                     match family {
                         .V4 => std.os.socket_of(ty)?,
                         .V6 => std.os.socket_of_v6(ty)?,
@@ -707,20 +1459,39 @@ pub layer std.sys.Net.Live: std.sys.Net {
     }
     fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         try {
-            provide { std.os.Libc } { net_wait_then_accept(listener) { try std.os.accept(listener) }? }
+            provide { std.os.Libc } {
+                if std.os.target() is .Linux | .MacOs {
+                    wait_then_accept_posix(listener, false)?
+                } else {
+                    net_wait_then_accept(listener) { try std.os.accept(listener) }?
+                }
+            }
         } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, ""),
         }
     }
     fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         try {
-            provide { std.os.Libc } { net_wait_then_accept(listener) { try std.os.accept_nonblocking(listener) }? }
+            provide { std.os.Libc } {
+                if std.os.target() is .Linux | .MacOs {
+                    wait_then_accept_posix(listener, true)?
+                } else {
+                    net_wait_then_accept(listener) { try std.os.accept_nonblocking(listener) }?
+                }
+            }
         } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, ""),
         }
     }
     fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
         if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, addr.text()) }
+        if (std.os.target() is .Linux | .MacOs) && std.rt.task_can_park() {
+            return try {
+                provide { std.os.Libc } { connect_addr_parkable(addr, timeout)? }
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, addr.text()),
+            }
+        }
         let end_opt: Option<u64> = match timeout {
             .None => Option.None,
             .Some(ts) => Option.Some(net_deadline_end_ns(ts)),
@@ -778,11 +1549,23 @@ pub layer std.sys.Net.Live: std.sys.Net {
                         let total = bytes.len()
                         let at: u64 = 0
                         let began_ns: u64 = 0
+                        let parkable = std.rt.task_can_park()
+                        let pinned_gen: u64 = 0
                         while at < total {
                             let chunk = bytes[at..std.os.io_end(at, total)]
-                            let n = net_try_then_wait(fd, std.os.POLLOUT, began_ns) { flags =>
-                                try send_with_flags(fd, chunk, std.os.MSG_NOSIGNAL | flags)
-                            }?
+                            let n = if parkable {
+                                let (sent, g) = netpoll_try_then_wait_gen(
+                                    fd, std.os.POLLOUT, began_ns, pinned_gen,
+                                ) { flags =>
+                                    try send_with_flags(fd, chunk, std.os.MSG_NOSIGNAL | flags)
+                                }?
+                                pinned_gen = g
+                                sent
+                            } else {
+                                blocking_try_then_wait(fd, std.os.POLLOUT, began_ns) { flags =>
+                                    try send_with_flags(fd, chunk, std.os.MSG_NOSIGNAL | flags)
+                                }?
+                            }
                             if n == 0 { fail std.os.Errno { code: std.os.EPIPE } }
                             at += n
                             if began_ns == 0 && at < total { began_ns = std.rt.monotonic_ns() }
@@ -897,6 +1680,9 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } {
+        if std.rt.task_can_park() {
+            return Option.None
+        }
         let should_enter = len > 0u64 && offset <= std.sys.MAX_FILE_LEN && !(std.os.target() is .Wasm);
         if should_enter && net_wait_is_sliced() {
             let (bstate, _) = net_fd_block_state(fd.borrow().raw_fd());
@@ -922,30 +1708,24 @@ pub layer std.sys.Net.Live: std.sys.Net {
             try {
                 provide { std.os.Libc } {
                     if net_wait_is_watched() {
-                        match (try net_try_then_wait(fd, std.os.POLLIN, 0) { flags =>
-                            try net_recv_upto_flags(fd, mut into, max_bytes, flags)
-                        }) {
-                            .Ok(n) => n,
-                            .Err(e) if e.code == std.os.ENOTSOCK => {
-                                let raw = fd.borrow().raw_fd()
-                                let (blk, bstate, fl) = net_enter_blocking_fd_state(raw)
-                                let tok = net_token_or_none(blk)
-                                defer std.rt.exit_blocking(tok)
-                                if blk is .Some(_)
-                                    && (bstate is .Blocking)
-                                    && (fl & 3i32) != std.os.O_WRONLY
-                                    && net_wait_is_sliced()
-                                {
-                                    let _ = net_poll_wait_sliced(
-                                        raw,
-                                        std.os.POLLIN,
-                                        .None,
-                                        .Some(std.rt.monotonic_ns()),
-                                    )?
-                                }
-                                into.read_from_fd_upto(fd, max_bytes)?
-                            },
-                            .Err(e) => fail e,
+                        if fd.borrow().raw_fd() < 0i32 {
+                            fail std.os.Errno { code: std.os.EBADF }
+                        }
+                        // Reserve strictly before netpoll_lease_begin so OOM/budget traps cannot
+                        // leak in_flight.
+                        reserve_recv_upto(mut into, max_bytes)?
+                        let got: ReceiveAttempt = net_try_then_wait(fd, std.os.POLLIN, 0) { flags =>
+                            match (try receive_upto_reserved(fd, mut into, max_bytes, flags)) {
+                                .Ok(n) => .Ok(.Read { n }),
+                                .Err(e) if e.code == std.os.ENOTSOCK => {
+                                    .Ok(receive_nonsocket_fallback(fd, mut into, max_bytes))
+                                },
+                                .Err(e) => .Err(e),
+                            }
+                        }?
+                        match got {
+                            .Read { n } => n,
+                            .NonSocketErr { code } => fail std.os.Errno { code },
                         }
                     } else {
                         match (try net_recv_upto_flags(fd, mut into, max_bytes, 0)) {
@@ -1052,8 +1832,11 @@ pub layer std.sys.Net.Live: std.sys.Net {
             try {
                 provide { std.os.Libc } {
                     if net_wait_is_watched() {
+                        // Reserve strictly before netpoll_lease_begin so OOM/budget traps cannot
+                        // leak in_flight.
+                        reserve_recv_from(mut into, max)?
                         net_try_then_wait(fd, std.os.POLLIN, 0) { flags =>
-                            try recv_from_into_flags(fd, mut into, max, flags)
+                            try receive_from_reserved(fd, mut into, max, flags)
                         }?
                     } else {
                         std.os.recv_from_into(fd, mut into, max)?
@@ -1166,6 +1949,22 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn connect_fd(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if (std.os.target() is .Linux | .MacOs) && std.rt.task_can_park() {
+            return try {
+                provide { std.os.Libc } { connect_fd_parkable(fd, addr)? }
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
+        if std.os.target() is .Linux | .MacOs {
+            let watched = net_wait_is_watched()
+            let handled = try {
+                provide { std.os.Libc } { connect_fd_pinned_watched(fd, addr, watched)? }
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+            if handled { return () }
+        }
         let raw = fd.borrow().raw_fd();
         let (blk, bstate, _): (Option<std.rt.BlockToken>, FdBlockState, i32) = net_enter_blocking_fd_state(raw);
         let tok = net_token_or_none(blk);

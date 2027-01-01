@@ -1,0 +1,974 @@
+/// Unit and scale tests for `std/rt/sched/timer.blood`: layouts and field offsets, root-tail
+/// disjointness, earliest-deadline return and external mirror, duplicate deadlines and
+/// `0`/`u64.MAX` boundaries, 4-ary heap sift-up/sift-down invariants on cancel and re-arm,
+/// `sched_now_ns` virtual-clock seam, lock-released firing and re-entrant callbacks, guarded
+/// `TLS_EXPORT_DEPTH` batch dispatch, deterministic stale-generation delayed fire, 100k-timer
+/// scale, fault-injected OOM rollback and reuse, and fatal precondition traps.
+namespace std.rt
+
+priv const TIMER_TEST_SCRATCH_OFF: u64 = 4064
+priv const TIMER_TEST_CLOCK_OFF: u64 = 4072
+
+// Per-test hook state buffer (64 bytes, referenced via ROOT_FRAME_SLAB + TIMER_TEST_SCRATCH_OFF).
+priv const TIMER_LOG_MODE: u64 = 0
+priv const TIMER_LOG_COUNT: u64 = 8
+priv const TIMER_LOG_PTR: u64 = 16
+priv const TIMER_LOG_CAP: u64 = 24
+priv const TIMER_LOG_NP: u64 = 32
+priv const TIMER_LOG_EXTRA: u64 = 40
+priv const TIMER_LOG_ERR: u64 = 48
+priv const TIMER_LOG_BYTES: u64 = 64
+
+priv fn timer_test_header_addr(h: TimerHeader) -> u64 = @intrinsic("atomic_addr")
+priv fn timer_test_entry_addr(e: TimerEntry) -> u64 = @intrinsic("atomic_addr")
+
+priv fn timer_test_zero(bytes: u64) -> u64 {
+    let p = rt_alloc_host(bytes)
+    assert p != 0
+    zero_bytes(p, bytes)
+    p
+}
+
+/// Allocates a 64-byte-aligned, initialized timer heap header, returning `(np, raw)`.
+priv fn timer_test_alloc_header(due_pub_addr: u64) -> (u64, u64) {
+    let raw = rt_alloc_host(TIMER_HEAP_BYTES + 64)
+    assert raw != 0
+    let np = fs_align_up(raw, 64)
+    timer_init(np, due_pub_addr)
+    (np, raw)
+}
+
+priv fn timer_test_set_scratch(ptr: u64) {
+    let r = fs_root_ensure()
+    atomic_store_at<u64>(r + TIMER_TEST_SCRATCH_OFF, ptr, .Release)
+}
+
+priv fn timer_test_scratch() -> u64 {
+    let r = atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    if r == 0 { 0 } else { atomic_load_at<u64>(r + TIMER_TEST_SCRATCH_OFF, .Acquire) }
+}
+
+priv fn timer_test_set_clock(now: u64) {
+    let r = fs_root_ensure()
+    atomic_store_at<u64>(r + TIMER_TEST_CLOCK_OFF, now, .Release)
+}
+
+priv fn timer_test_reset_hooks() {
+    task_test_reset_hooks()
+    let r = atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    if r != 0 {
+        atomic_store_at<u64>(r + TIMER_TEST_SCRATCH_OFF, 0, .Release)
+        atomic_store_at<u64>(r + TIMER_TEST_CLOCK_OFF, 0, .Release)
+    }
+}
+
+priv fn timer_test_new_running() -> u64 {
+    let t = task_alloc()
+    atomic_store_at<u32>(t + TASK_OFF_STATE, TASK_STATE_RUNNING, .Relaxed)
+    atomic_store_at<u32>(t + TASK_OFF_REFS, 1, .Relaxed)
+    atomic_store_at<u32>(t + TASK_OFF_T_HEAP_IDX, TASK_TIMER_UNARMED, .Relaxed)
+    t
+}
+
+priv fn timer_test_new_parked() -> (u64, u64) {
+    let t = timer_test_new_running()
+    let g = task_arm_wait(t)
+    assert task_commit_park_with(t, PARK_PARK) is .Parked
+    (t, g)
+}
+
+priv fn timer_test_refs(t: u64) -> u32 {
+    atomic_load_at<u32>(t + TASK_OFF_REFS, .Acquire)
+}
+
+priv fn timer_test_heap_idx(t: u64) -> u32 {
+    atomic_load_at<u32>(t + TASK_OFF_T_HEAP_IDX, .Acquire)
+}
+
+priv fn timer_test_has_timer(t: u64) -> bool {
+    (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_HAS_TIMER) != 0
+}
+
+priv fn timer_test_pop_one(np: u64, now_ns: u64) -> (bool, u64, u64) {
+    timer_check_header(np)
+    let batch = TimerBatch { tasks: [0; 16], gens: [0; 16] }
+    let ba = timer_batch_addr(batch)
+    let (cnt, _) = timer_pop_batch(np, now_ns, 1, ba, timer_scrub_on())
+    if cnt == 0 { return (false, 0, 0) }
+    (true, rt_load_u64(ba, 0), rt_load_u64(ba, TIMER_BATCH_GENS_OFF))
+}
+
+@overflow(wrap) priv fn timer_test_task_outstanding() -> u64 {
+    let root = atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    if root == 0 { return 0 }
+    let cls = fs_bin_cls(FS_BIN_TASK)
+    let cb = FS_CLASS_BYTES[cls]
+    let spc = (fs_chunk_bytes_for(cls) - FS_CHUNK_HDR_BYTES) / cb
+    let ba = fs_bin_addr(root, FS_BIN_TASK)
+    fs_lock(ba + FS_BIN_LOCK)
+    let ccnt = cell_load_at<u32>(ba + FS_BIN_CHUNK_COUNT).to_u64()
+    let fcnt = rt_load_u64(ba, FS_BIN_FREE_COUNT)
+    let bcur = rt_load_u64(ba, FS_BIN_BUMP_CUR)
+    let bend = rt_load_u64(ba, FS_BIN_BUMP_END)
+    fs_unlock(ba + FS_BIN_LOCK)
+    let brem = if bend > bcur { (bend - bcur) / cb } else { 0 }
+    ccnt * spc - (fcnt + brem)
+}
+
+@overflow(wrap) priv fn timer_test_rng(mut s: u64) -> u64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+@overflow(wrap) priv fn timer_test_verify_heap(np: u64) {
+    fs_lock(np + TIMER_OFF_LOCK)
+    let len = rt_load_u64(np, TIMER_OFF_LEN)
+    let cap = rt_load_u64(np, TIMER_OFF_CAP)
+    let data = rt_load_u64(np, TIMER_OFF_DATA)
+    let next_due = atomic_load_at<u64>(np + TIMER_OFF_NEXT_DUE, .Relaxed)
+    let pub_a = rt_load_u64(np, TIMER_OFF_DUE_PUB)
+    assert len <= cap
+    if len == 0 {
+        assert next_due == std.u64.MAX
+        if pub_a != 0 { assert atomic_load_at<u64>(pub_a, .Acquire) == std.u64.MAX }
+        fs_unlock(np + TIMER_OFF_LOCK)
+        return
+    }
+    assert data != 0
+    let root_due = rt_load_u64(data, TIMER_ENTRY_DUE)
+    assert next_due == root_due
+    if pub_a != 0 { assert atomic_load_at<u64>(pub_a, .Acquire) == root_due }
+    for i in 0..len {
+        let e = timer_entry_at(data, i)
+        let due = rt_load_u64(e, TIMER_ENTRY_DUE)
+        let t = rt_load_u64(e, TIMER_ENTRY_TASK)
+        let gen = rt_load_u64(e, TIMER_ENTRY_GEN)
+        assert t > TASK_SENTINEL_FRESH && (t & 63) == 0
+        assert gen >= 1 && gen <= TASK_WAIT_GEN_MAX
+        assert timer_test_heap_idx(t) == i.to_u32()
+        assert timer_test_has_timer(t)
+        if i > 0 {
+            let pe = timer_entry_at(data, (i - 1) >> 2)
+            let p_due = rt_load_u64(pe, TIMER_ENTRY_DUE)
+            let p_task = rt_load_u64(pe, TIMER_ENTRY_TASK)
+            assert timer_less(p_due, p_task, due, t)
+        }
+    }
+    fs_unlock(np + TIMER_OFF_LOCK)
+}
+
+@overflow(wrap) priv fn timer_test_hook_enq(t: u64) {
+    let sc = timer_test_scratch()
+    let mode = rt_load_u64(sc, TIMER_LOG_MODE)
+    if mode == 1 {
+        let idx = atomic_fetch_add_at<u64>(sc + TIMER_LOG_COUNT, 1, .AcqRel)
+        if idx < rt_load_u64(sc, TIMER_LOG_CAP) {
+            rt_store_u64(rt_load_u64(sc, TIMER_LOG_PTR), idx << 3, t)
+        }
+    } else if mode == 2 {
+        let np = rt_load_u64(sc, TIMER_LOG_NP)
+        let extra = rt_load_u64(sc, TIMER_LOG_EXTRA)
+        if timer_test_refs(t) != 2 {
+            let _ = atomic_fetch_add_at<u64>(sc + TIMER_LOG_ERR, 1, .Relaxed)
+        }
+        if atomic_load_at<u32>(np + TIMER_OFF_LOCK, .Acquire) != 0 {
+            let _ = atomic_fetch_add_at<u64>(sc + TIMER_LOG_ERR, 10, .Relaxed)
+        }
+        let g = atomic_load_at<u64>(sc + TIMER_LOG_CAP, .Acquire)
+        if timer_arm(np, extra, g, 5000) && timer_len(np) == 0 {
+            let _ = atomic_fetch_add_at<u64>(sc + TIMER_LOG_ERR, 100, .Relaxed)
+        }
+        let _ = atomic_fetch_add_at<u64>(sc + TIMER_LOG_COUNT, 1, .AcqRel)
+    } else if mode == 3 {
+        let prev_due = rt_load_u64(sc, TIMER_LOG_PTR)
+        let prev_task = rt_load_u64(sc, TIMER_LOG_CAP)
+        let cur_due = rt_load_u64(t, TASK_OFF_JOB_CELL)
+        let cnt = rt_load_u64(sc, TIMER_LOG_COUNT)
+        if cnt > 0 && timer_less(cur_due, t, prev_due, prev_task) {
+            let _ = atomic_fetch_add_at<u64>(sc + TIMER_LOG_ERR, 1, .Relaxed)
+        }
+        rt_store_u64(sc, TIMER_LOG_PTR, cur_due)
+        rt_store_u64(sc, TIMER_LOG_CAP, t)
+        rt_store_u64(sc, TIMER_LOG_COUNT, cnt + 1)
+    } else if mode == 4 {
+        let ready_a = rt_load_u64(t, TASK_OFF_JOB_CELL)
+        if atomic_swap_at<u32>(ready_a, 1, .Release) != 0 {
+            let _ = atomic_fetch_add_at<u64>(sc + TIMER_LOG_ERR, 1, .Relaxed)
+        }
+        wake_one_u32_raw(ready_a)
+        let _ = atomic_fetch_add_at<u64>(sc + TIMER_LOG_COUNT, 1, .Relaxed)
+    } else if mode == 5 {
+        // Simulate a caught recoverable trap inside rt_try_run (RtMode.Library firewall).
+        let _ = atomic_fetch_add_at<u64>(sc + TIMER_LOG_COUNT, 1, .AcqRel)
+        tls_set(TLS_JOB_TRAP_CODE, TRAP_ARENA_OUT_OF_MEMORY.to_u64())
+    }
+}
+
+priv fn timer_test_hook_abort_timer(t: u64) {
+    timer_cancel(rt_load_u64(timer_test_scratch(), TIMER_LOG_NP), t)
+}
+
+priv fn timer_test_hook_clock(call_a: u64) {
+    let r = atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    rt_store_u64(call_a, 16, atomic_load_at<u64>(r + TIMER_TEST_CLOCK_OFF, .Acquire))
+}
+
+test "timer_layout_and_empty: sizes, field offsets, root-tail bounds, mirror init" {
+    assert std.mem.size_of<TimerEntry>() == TIMER_ENTRY_BYTES
+    assert std.mem.align_of<TimerEntry>() == 8
+    assert std.mem.size_of<TimerHeader>() == TIMER_HEAP_BYTES
+    assert std.mem.align_of<TimerHeader>() == 64
+
+    // Verify struct field offsets match TIMER_ENTRY_* and TIMER_OFF_* constants.
+    let e = TimerEntry { due_ns: 11, task: 22, wait_gen: 33 }
+    let ea = timer_test_entry_addr(e)
+    assert rt_load_u64(ea, TIMER_ENTRY_DUE) == 11
+    assert rt_load_u64(ea, TIMER_ENTRY_TASK) == 22
+    assert rt_load_u64(ea, TIMER_ENTRY_GEN) == 33
+
+    let h = TimerHeader {
+        lock: 1, pad: 2, data: 3, len: 4, cap: 5,
+        buf_bytes: 6, next_due: 7, due_pub_addr: 8, buf_raw: 9,
+    }
+    let ha = timer_test_header_addr(h)
+    assert cell_load_at<u32>(ha + TIMER_OFF_LOCK) == 1
+    assert rt_load_u64(ha, TIMER_OFF_DATA) == 3
+    assert rt_load_u64(ha, TIMER_OFF_LEN) == 4
+    assert rt_load_u64(ha, TIMER_OFF_CAP) == 5
+    assert rt_load_u64(ha, TIMER_OFF_BUF_BYTES) == 6
+    assert rt_load_u64(ha, TIMER_OFF_NEXT_DUE) == 7
+    assert rt_load_u64(ha, TIMER_OFF_DUE_PUB) == 8
+    assert rt_load_u64(ha, TIMER_OFF_BUF_RAW) == 9
+
+    // Scratch 4064..4080 sits inside FRAME_SLAB_ROOT_TAIL_OFF..4080, disjoint from
+    // TASK_ROOT_END (3584) and task_tests.blood scratch (4080..4096).
+    assert TIMER_TEST_SCRATCH_OFF >= FRAME_SLAB_ROOT_TAIL_OFF
+    assert TASK_ROOT_END == 3584
+    assert TASK_ROOT_END <= TIMER_TEST_SCRATCH_OFF
+    assert TIMER_TEST_SCRATCH_OFF == 4064
+    assert TIMER_TEST_CLOCK_OFF == TIMER_TEST_SCRATCH_OFF + 8
+    assert TIMER_TEST_CLOCK_OFF + 8 == 4080
+    assert 4080 + 16 <= FS_ROOT_BYTES
+
+    let (np, np_raw) = timer_test_alloc_header(0)
+    let pub_a = timer_test_zero(8)
+    let t = timer_test_new_running()
+    defer {
+        task_finish(t)
+        rt_free_host(pub_a)
+        rt_free_host(np_raw)
+        frame_cache_flush()
+    }
+
+    assert (np & 63) == 0
+    assert timer_len(np) == 0
+    assert timer_next_due(np) == std.u64.MAX
+    assert timer_drain_due(np, 0, 64) == 0
+    assert timer_drain_due(np, std.u64.MAX, 64) == 0
+    assert timer_drain_due(np, 100, 0) == 0
+    timer_cancel(np, t)
+    assert rt_load_u64(np, TIMER_OFF_DATA) == 0
+    assert timer_test_refs(t) == 1
+    assert !timer_set_due_pub(np, pub_a)
+    assert atomic_load_at<u64>(pub_a, .Acquire) == std.u64.MAX
+    assert !timer_set_due_pub(np, 0)
+    assert timer_teardown(np)
+
+    timer_init(np, pub_a)
+    assert atomic_load_at<u64>(pub_a, .Acquire) == std.u64.MAX
+    timer_test_verify_heap(np)
+    assert timer_teardown(np)
+}
+
+test "timer_arm_earliest_and_due_pub: earliest flag, mirror updates, strict pop order" {
+    let pub_a = timer_test_zero(8)
+    let (np, np_raw) = timer_test_alloc_header(pub_a)
+    let sc = timer_test_zero(TIMER_LOG_BYTES)
+    let log = timer_test_zero(64)
+    rt_store_u64(sc, TIMER_LOG_MODE, 1)
+    rt_store_u64(sc, TIMER_LOG_PTR, log)
+    rt_store_u64(sc, TIMER_LOG_CAP, 8)
+    timer_test_set_scratch(sc)
+    task_set_reg_hooks(TaskRegHooks { enqueue_resume: task_hook_code(timer_test_hook_enq) })
+    let (t1, g1) = timer_test_new_parked()
+    let (t2, g2) = timer_test_new_parked()
+    let (t3, g3) = timer_test_new_parked()
+    let (t4, g4) = timer_test_new_parked()
+    defer {
+        timer_test_reset_hooks()
+        rt_free_host(log)
+        rt_free_host(sc)
+        rt_free_host(np_raw)
+        rt_free_host(pub_a)
+        frame_cache_flush()
+    }
+
+    assert timer_arm(np, t1, g1, 300)
+    assert timer_len(np) == 1 && timer_next_due(np) == 300
+    assert atomic_load_at<u64>(pub_a, .Acquire) == 300
+    assert timer_test_refs(t1) == 2
+
+    assert !timer_arm(np, t2, g2, 500)
+    assert timer_next_due(np) == 300
+    assert timer_arm(np, t3, g3, 100)
+    assert timer_next_due(np) == 100
+    assert atomic_load_at<u64>(pub_a, .Acquire) == 100
+    assert !timer_arm(np, t4, g4, 200)
+    assert timer_len(np) == 4
+    timer_test_verify_heap(np)
+
+    assert timer_drain_due(np, 99, 64) == 0
+    assert timer_drain_due(np, 1000, 0) == 0
+    assert timer_len(np) == 4
+
+    assert timer_drain_due(np, 250, 1) == 1
+    assert timer_len(np) == 3 && timer_next_due(np) == 200
+    assert rt_load_u64(log, 0) == t3
+
+    assert timer_drain_due(np, 1000, 64) == 3
+    assert timer_len(np) == 0 && timer_next_due(np) == std.u64.MAX
+    assert atomic_load_at<u64>(pub_a, .Acquire) == std.u64.MAX
+    assert rt_load_u64(sc, TIMER_LOG_COUNT) == 4
+    assert rt_load_u64(log, 8) == t4
+    assert rt_load_u64(log, 16) == t1
+    assert rt_load_u64(log, 24) == t2
+
+    let ts: [u64; 4] = [t1, t2, t3, t4]
+    let gs: [u64; 4] = [g1, g2, g3, g4]
+    for i in 0..4 {
+        assert timer_test_refs(ts[i]) == 1
+        assert timer_test_heap_idx(ts[i]) == TASK_TIMER_UNARMED
+        assert !timer_test_has_timer(ts[i])
+        task_mount_state(ts[i])
+        assert task_disarm_wait(ts[i], gs[i]) == WAIT_WON_TIMEOUT
+        task_finish(ts[i])
+    }
+    assert timer_teardown(np)
+}
+
+test "timer_duplicate_deadlines_and_boundaries: 0, equal-due tiebreak, u64.MAX" {
+    let (np, np_raw) = timer_test_alloc_header(0)
+    let sc = timer_test_zero(TIMER_LOG_BYTES)
+    let log = timer_test_zero(64)
+    rt_store_u64(sc, TIMER_LOG_MODE, 1)
+    rt_store_u64(sc, TIMER_LOG_PTR, log)
+    rt_store_u64(sc, TIMER_LOG_CAP, 8)
+    timer_test_set_scratch(sc)
+    task_set_reg_hooks(TaskRegHooks { enqueue_resume: task_hook_code(timer_test_hook_enq) })
+    let (ta, ga) = timer_test_new_parked()
+    let (tb, gb) = timer_test_new_parked()
+    let (t_zero, gz) = timer_test_new_parked()
+    let (t_max1, gm1) = timer_test_new_parked()
+    let (t_max2, gm2) = timer_test_new_parked()
+    defer {
+        timer_test_reset_hooks()
+        rt_free_host(log)
+        rt_free_host(sc)
+        rt_free_host(np_raw)
+        frame_cache_flush()
+    }
+
+    let (t_lo, g_lo, t_hi, g_hi) = if ta < tb { (ta, ga, tb, gb) } else { (tb, gb, ta, ga) }
+    assert timer_arm(np, t_hi, g_hi, 500)
+    // Duplicate earliest deadline with smaller address takes root without returning true.
+    assert !timer_arm(np, t_lo, g_lo, 500)
+    assert timer_test_heap_idx(t_lo) == 0
+    assert timer_next_due(np) == 500
+
+    assert timer_arm(np, t_zero, gz, 0)
+    assert timer_next_due(np) == 0
+    assert !timer_arm(np, t_max1, gm1, std.u64.MAX)
+    assert !timer_arm(np, t_max2, gm2, std.u64.MAX)
+    timer_test_verify_heap(np)
+
+    assert timer_drain_due(np, 0, 64) == 1
+    assert rt_load_u64(log, 0) == t_zero
+    assert timer_next_due(np) == 500
+
+    assert timer_drain_due(np, 500, 64) == 2
+    assert rt_load_u64(log, 8) == t_lo
+    assert rt_load_u64(log, 16) == t_hi
+
+    assert timer_len(np) == 2 && timer_next_due(np) == std.u64.MAX
+    assert timer_drain_due(np, std.u64.MAX - 1, 64) == 0
+    assert timer_len(np) == 2
+    assert timer_drain_due(np, std.u64.MAX, 64) == 2
+    let (m_lo, m_hi) = if t_max1 < t_max2 { (t_max1, t_max2) } else { (t_max2, t_max1) }
+    assert rt_load_u64(log, 24) == m_lo
+    assert rt_load_u64(log, 32) == m_hi
+    assert timer_len(np) == 0
+
+    // Arming u64.MAX into an empty heap reports new earliest; a second does not.
+    let (te1, ge1) = timer_test_new_parked()
+    let (te2, ge2) = timer_test_new_parked()
+    assert timer_arm(np, te1, ge1, std.u64.MAX)
+    assert !timer_arm(np, te2, ge2, std.u64.MAX)
+    assert timer_len(np) == 2
+    timer_cancel(np, te1)
+    timer_cancel(np, te2)
+    assert timer_len(np) == 0
+
+    let ts: [u64; 5] = [ta, tb, t_zero, t_max1, t_max2]
+    let gs: [u64; 5] = [ga, gb, gz, gm1, gm2]
+    for i in 0..5 {
+        task_mount_state(ts[i])
+        assert task_disarm_wait(ts[i], gs[i]) == WAIT_WON_TIMEOUT
+        task_finish(ts[i])
+    }
+    let _ = task_wake(te1, ge1, WAIT_WON_SIGNAL)
+    task_mount_state(te1)
+    assert task_disarm_wait(te1, ge1) == WAIT_WON_SIGNAL
+    task_finish(te1)
+    let _ = task_wake(te2, ge2, WAIT_WON_SIGNAL)
+    task_mount_state(te2)
+    assert task_disarm_wait(te2, ge2) == WAIT_WON_SIGNAL
+    task_finish(te2)
+    assert timer_teardown(np)
+}
+
+test "timer_cancel_rearm_sift_and_due_pub: sift-up/down, attach-while-nonempty, teardown" {
+    let pub_a = timer_test_zero(8)
+    let due_pub2 = timer_test_zero(8)
+    let (np, np_raw) = timer_test_alloc_header(pub_a)
+    let n: u64 = 32
+    let arr = timer_test_zero(n * 8)
+    for i in 0..n { rt_store_u64(arr, i << 3, timer_test_new_running()) }
+    defer {
+        for i in 0..n {
+            let t = rt_load_u64(arr, i << 3)
+            timer_cancel(np, t)
+            task_finish(t)
+        }
+        assert !timer_set_due_pub(np, 0)
+        assert timer_teardown(np)
+        rt_free_host(arr)
+        rt_free_host(np_raw)
+        rt_free_host(due_pub2)
+        rt_free_host(pub_a)
+        frame_cache_flush()
+    }
+
+    // root=1, children=[100, 101, 102, 2]; idx=5 has 200, idx=17 (under 2) has 3.
+    let dues: [u64; 18] = [
+        1, 100, 101, 102, 2,
+        200, 201, 202, 203,
+        204, 205, 206, 207,
+        208, 209, 210, 211,
+        3,
+    ]
+    for i in 0..18 { let _ = timer_arm(np, rt_load_u64(arr, i << 3), 1, dues[i]) }
+    timer_test_verify_heap(np)
+    assert !timer_teardown(np)
+    assert timer_len(np) == 18
+
+    // Cancel idx=5 (due=200); last entry is due=3 < parent due=100, so it sifts up to idx=1.
+    let victim = rt_load_u64(timer_entry_at(rt_load_u64(np, TIMER_OFF_DATA), 5), TIMER_ENTRY_TASK)
+    timer_cancel(np, victim)
+    timer_cancel(np, victim)
+    assert timer_test_refs(victim) == 1
+    assert timer_test_heap_idx(victim) == TASK_TIMER_UNARMED
+    assert !timer_test_has_timer(victim)
+    timer_test_verify_heap(np)
+
+    // Re-bind external mirror while non-empty: must return true (caller wakes leader).
+    assert timer_set_due_pub(np, due_pub2)
+    assert atomic_load_at<u64>(due_pub2, .Acquire) == 1
+
+    // Cancel root (due=1 -> next is 2) and cancel last element.
+    let root_t = rt_load_u64(timer_entry_at(rt_load_u64(np, TIMER_OFF_DATA), 0), TIMER_ENTRY_TASK)
+    timer_cancel(np, root_t)
+    assert timer_next_due(np) == 2
+    assert atomic_load_at<u64>(due_pub2, .Acquire) == 2
+    let last_idx = timer_len(np) - 1
+    let last_e = timer_entry_at(rt_load_u64(np, TIMER_OFF_DATA), last_idx)
+    let last_t = rt_load_u64(last_e, TIMER_ENTRY_TASK)
+    timer_cancel(np, last_t)
+    timer_test_verify_heap(np)
+
+    assert timer_arm(np, victim, 2, 0)
+    assert !timer_arm(np, root_t, 2, 500)
+    assert !timer_arm(np, last_t, 2, 50)
+    timer_test_verify_heap(np)
+
+    let seed: u64 = 0x9E37_79B9_7F4A_7C15
+    for step in 0..300 {
+        let t = rt_load_u64(arr, (timer_test_rng(mut seed) % n) << 3)
+        if timer_test_has_timer(t) {
+            timer_cancel(np, t)
+        } else {
+            let _ = timer_arm(np, t, step + 3, timer_test_rng(mut seed) % 1000)
+        }
+        timer_test_verify_heap(np)
+    }
+}
+
+test "timer_virtual_clock_seam: deadline_after saturation and drain at sched_now_ns" {
+    let (np, np_raw) = timer_test_alloc_header(0)
+    let sc = timer_test_zero(TIMER_LOG_BYTES)
+    let log = timer_test_zero(32)
+    rt_store_u64(sc, TIMER_LOG_MODE, 1)
+    rt_store_u64(sc, TIMER_LOG_PTR, log)
+    rt_store_u64(sc, TIMER_LOG_CAP, 4)
+    timer_test_set_scratch(sc)
+    timer_test_set_clock(1000)
+    task_set_reg_hooks(TaskRegHooks { enqueue_resume: task_hook_code(timer_test_hook_enq) })
+    sched_set_clock_hook(task_hook_code(timer_test_hook_clock))
+    let (t1, g1) = timer_test_new_parked()
+    let (t2, g2) = timer_test_new_parked()
+    defer {
+        timer_test_reset_hooks()
+        rt_free_host(log)
+        rt_free_host(sc)
+        rt_free_host(np_raw)
+        frame_cache_flush()
+    }
+
+    assert timer_deadline_after(250) == 1250
+    assert timer_deadline_after(std.u64.MAX) == std.u64.MAX
+    assert timer_deadline_after(std.u64.MAX - 500) == std.u64.MAX
+
+    assert timer_arm(np, t1, g1, timer_deadline_after(250))
+    assert !timer_arm(np, t2, g2, timer_deadline_after(500))
+    assert timer_drain_due(np, sched_now_ns(), 64) == 0
+
+    timer_test_set_clock(1250)
+    assert timer_drain_due(np, sched_now_ns(), 64) == 1
+    assert rt_load_u64(log, 0) == t1
+
+    timer_test_set_clock(9999)
+    assert timer_drain_due(np, sched_now_ns(), 64) == 1
+    assert rt_load_u64(log, 8) == t2
+    assert timer_next_due(np) == std.u64.MAX
+
+    task_mount_state(t1)
+    assert task_disarm_wait(t1, g1) == WAIT_WON_TIMEOUT
+    task_finish(t1)
+    task_mount_state(t2)
+    assert task_disarm_wait(t2, g2) == WAIT_WON_TIMEOUT
+    task_finish(t2)
+    assert timer_teardown(np)
+}
+
+test "timer_wake_states_reentrant_and_abort: WonPending, unlocked hook, guarded, abort_timer" {
+    let (np, np_raw) = timer_test_alloc_header(0)
+    let sc = timer_test_zero(TIMER_LOG_BYTES)
+    let extra = timer_test_new_running()
+    let g_extra = task_arm_wait(extra)
+    rt_store_u64(sc, TIMER_LOG_MODE, 2)
+    rt_store_u64(sc, TIMER_LOG_NP, np)
+    rt_store_u64(sc, TIMER_LOG_EXTRA, extra)
+    rt_store_u64(sc, TIMER_LOG_CAP, g_extra)
+    timer_test_set_scratch(sc)
+    task_set_reg_hooks(TaskRegHooks {
+        enqueue_resume: task_hook_code(timer_test_hook_enq),
+        abort_timer: task_hook_code(timer_test_hook_abort_timer),
+    })
+    defer {
+        timer_test_reset_hooks()
+        rt_free_host(sc)
+        rt_free_host(np_raw)
+        frame_cache_flush()
+    }
+
+    // WonPending: Running task transitions to RunningNotified without calling enqueue hook.
+    let tr = timer_test_new_running()
+    let gr = task_arm_wait(tr)
+    assert timer_arm(np, tr, gr, 50)
+    assert timer_drain_due(np, 50, 64) == 1
+    assert atomic_load_at<u32>(tr + TASK_OFF_STATE, .Acquire) == TASK_STATE_RUNNING_NOTIFIED
+    assert rt_load_u64(sc, TIMER_LOG_COUNT) == 0
+    assert timer_test_refs(tr) == 1
+    assert task_disarm_wait(tr, gr) == WAIT_WON_TIMEOUT
+    task_finish(tr)
+
+    // WonEnqueue: enqueue hook runs with latch unlocked and ref retained, and arms `extra`.
+    let parked_before = sched_parked_count()
+    let (tp, gp) = timer_test_new_parked()
+    assert sched_parked_count() == parked_before + 1
+    assert timer_arm(np, tp, gp, 100)
+    assert timer_drain_due(np, 100, 64) == 1
+    assert rt_load_u64(sc, TIMER_LOG_ERR) == 0
+    assert rt_load_u64(sc, TIMER_LOG_COUNT) == 1
+    assert sched_parked_count() == parked_before
+    assert timer_test_refs(tp) == 1
+    assert timer_len(np) == 1 && timer_next_due(np) == 5000
+    assert timer_test_has_timer(extra)
+
+    // task_abort_registrations invokes abort_timer hook, clearing heap slot and ref.
+    task_abort_registrations(extra)
+    assert timer_len(np) == 0 && !timer_test_has_timer(extra)
+    assert timer_test_heap_idx(extra) == TASK_TIMER_UNARMED
+    assert timer_test_refs(extra) == 1
+    task_finish(extra)
+
+    task_mount_state(tp)
+    assert task_disarm_wait(tp, gp) == WAIT_WON_TIMEOUT
+    task_finish(tp)
+
+    // Guarded dispatch path (TLS_EXPORT_DEPTH != 0) runs cleanly when hook does not trap.
+    rt_store_u64(sc, TIMER_LOG_MODE, 1)
+    rt_store_u64(sc, TIMER_LOG_COUNT, 0)
+    rt_store_u64(sc, TIMER_LOG_CAP, 0)
+    let (tg, gg) = timer_test_new_parked()
+    assert timer_arm(np, tg, gg, 200)
+    let prev_depth = tls_get(std.sync.TLS_EXPORT_DEPTH)
+    tls_set(std.sync.TLS_EXPORT_DEPTH, prev_depth + 1)
+    let got = timer_drain_due(np, 200, 16)
+    tls_set(std.sync.TLS_EXPORT_DEPTH, prev_depth)
+    assert got == 1 && rt_load_u64(sc, TIMER_LOG_COUNT) == 1
+    assert timer_test_refs(tg) == 1
+    task_mount_state(tg)
+    assert task_disarm_wait(tg, gg) == WAIT_WON_TIMEOUT
+    task_finish(tg)
+    assert timer_teardown(np)
+}
+
+test "timer_stale_gen_delayed_fire: popped gen 7 rejected during gen 8 with zero state mutation" {
+    let (np, np_raw) = timer_test_alloc_header(0)
+    let sc = timer_test_zero(TIMER_LOG_BYTES)
+    let log = timer_test_zero(32)
+    rt_store_u64(sc, TIMER_LOG_MODE, 1)
+    rt_store_u64(sc, TIMER_LOG_PTR, log)
+    rt_store_u64(sc, TIMER_LOG_CAP, 4)
+    timer_test_set_scratch(sc)
+    task_set_reg_hooks(TaskRegHooks { enqueue_resume: task_hook_code(timer_test_hook_enq) })
+    defer {
+        timer_test_reset_hooks()
+        rt_free_host(log)
+        rt_free_host(sc)
+        rt_free_host(np_raw)
+        frame_cache_flush()
+    }
+
+    let t = timer_test_new_running()
+    for _ in 0..6 {
+        let g = task_arm_wait(t)
+        assert task_disarm_wait(t, g) == WAIT_IDLE
+    }
+    let g7 = task_arm_wait(t)
+    assert g7 == 7
+    assert timer_arm(np, t, g7, 100)
+    assert task_commit_park_with(t, PARK_PARK) is .Parked
+    assert timer_test_refs(t) == 2
+
+    let (popped, pt, pg) = timer_test_pop_one(np, 100)
+    assert popped && pt == t && pg == 7
+    assert timer_test_heap_idx(t) == TASK_TIMER_UNARMED && !timer_test_has_timer(t)
+    assert timer_test_refs(t) == 2
+
+    assert task_wake(t, g7, WAIT_WON_SIGNAL) is .WonEnqueue
+    timer_cancel(np, t)
+    assert timer_test_refs(t) == 2
+    task_mount_state(t)
+    assert task_disarm_wait(t, g7) == WAIT_WON_SIGNAL
+    let g8 = task_arm_wait(t)
+    assert g8 == 8
+    assert timer_arm(np, t, g8, 9999)
+    assert task_commit_park_with(t, PARK_PARK) is .Parked
+    assert timer_test_refs(t) == 3
+
+    assert timer_fire_entry(pt, pg) is .LostStale
+    assert atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire) == TASK_STATE_PARKED
+    assert atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire) == wait_state_pack(8, WAIT_ARMED)
+    assert timer_test_heap_idx(t) == 0 && timer_test_has_timer(t)
+    assert timer_test_refs(t) == 2
+    assert rt_load_u64(sc, TIMER_LOG_COUNT) == 0
+
+    // Delayed gen 8 fire after Done returns LostAlreadyWon and drops the final 1 -> 0 ref.
+    let (pop8, pt8, pg8) = timer_test_pop_one(np, 9999)
+    assert pop8 && pt8 == t && pg8 == 8
+    assert task_wake(t, g8, WAIT_WON_CANCEL) is .WonEnqueue
+    task_mount_state(t)
+    assert task_disarm_wait(t, g8) == WAIT_WON_CANCEL
+    frame_cache_flush()
+    let out_mid = timer_test_task_outstanding()
+    task_finish(t)
+    assert timer_test_refs(t) == 1
+    assert timer_fire_entry(pt8, pg8) is .LostAlreadyWon
+    frame_cache_flush()
+    if (rt_sanitize_flags() & CACHE_NOCACHE_ON) == 0 {
+        assert timer_test_task_outstanding() + 1 == out_mid
+    }
+
+    // Delayed gen 1 fire while gen 2 is Running must NOT set RunningNotified.
+    let tr = timer_test_new_running()
+    let r1 = task_arm_wait(tr)
+    assert timer_arm(np, tr, r1, 10)
+    let (pr, prt, prg) = timer_test_pop_one(np, 10)
+    assert pr
+    assert task_disarm_wait(tr, r1) == WAIT_IDLE
+    let r2 = task_arm_wait(tr)
+    assert timer_fire_entry(prt, prg) is .LostStale
+    assert atomic_load_at<u32>(tr + TASK_OFF_STATE, .Acquire) == TASK_STATE_RUNNING
+    assert task_disarm_wait(tr, r2) == WAIT_IDLE
+    task_finish(tr)
+    assert timer_teardown(np)
+}
+
+test "timer_100k_scale: arm, cancel, re-arm, bounded-batch ordered drain, zero leaks" {
+    let n: u64 = 100_000
+    let (np, np_raw) = timer_test_alloc_header(0)
+    let sc = timer_test_zero(TIMER_LOG_BYTES)
+    rt_store_u64(sc, TIMER_LOG_MODE, 3)
+    timer_test_set_scratch(sc)
+    task_set_reg_hooks(TaskRegHooks { enqueue_resume: task_hook_code(timer_test_hook_enq) })
+    frame_cache_flush()
+    let out_before = timer_test_task_outstanding()
+    let tasks = timer_test_zero(n * 8)
+    let gens = timer_test_zero(n * 8)
+    defer {
+        timer_test_reset_hooks()
+        rt_free_host(gens)
+        rt_free_host(tasks)
+        rt_free_host(sc)
+        rt_free_host(np_raw)
+        frame_cache_flush()
+    }
+
+    let seed: u64 = 0x1234_5678_9ABC_DEF1
+    for i in 0..n {
+        let (t, g) = timer_test_new_parked()
+        let due = if i % 10000 == 0 {
+            0
+        } else if i % 10000 == 1 {
+            std.u64.MAX
+        } else {
+            timer_test_rng(mut seed) % 50_000
+        }
+        rt_store_u64(t, TASK_OFF_JOB_CELL, due)
+        rt_store_u64(tasks, i << 3, t)
+        rt_store_u64(gens, i << 3, g)
+        let _ = timer_arm(np, t, g, due)
+    }
+    assert timer_len(np) == n
+    timer_test_verify_heap(np)
+
+    // Cancel every 4th timer (25,000), then re-arm multiples of 20 (5,000).
+    let cancelled: u64 = 0
+    for i in 0..n {
+        if (i & 3) == 0 {
+            timer_cancel(np, rt_load_u64(tasks, i << 3))
+            cancelled += 1
+        }
+    }
+    assert cancelled == 25_000 && timer_len(np) == 75_000
+    timer_test_verify_heap(np)
+
+    let rearmed: u64 = 0
+    for i in 0..n {
+        if (i & 3) == 0 && (i % 10 == 0) {
+            let t = rt_load_u64(tasks, i << 3)
+            let g = rt_load_u64(gens, i << 3)
+            let due = timer_test_rng(mut seed) % 50_000
+            rt_store_u64(t, TASK_OFF_JOB_CELL, due)
+            let _ = timer_arm(np, t, g, due)
+            rearmed += 1
+        }
+    }
+    assert rearmed == 5_000
+    let expected = n - cancelled + rearmed
+    assert timer_len(np) == expected
+    timer_test_verify_heap(np)
+
+    // Drain in non-chunk-multiple batches of 257 and verify strict (due_ns, task) ordering.
+    let total_drained: u64 = 0
+    loop () {
+        let got = timer_drain_due(np, std.u64.MAX, 257)
+        if got == 0 { break }
+        assert got <= 257
+        total_drained += got
+        continue()
+    }
+    assert total_drained == expected
+    assert rt_load_u64(sc, TIMER_LOG_COUNT) == expected
+    assert rt_load_u64(sc, TIMER_LOG_ERR) == 0
+    assert timer_len(np) == 0 && timer_next_due(np) == std.u64.MAX
+
+    for i in 0..n {
+        let t = rt_load_u64(tasks, i << 3)
+        let g = rt_load_u64(gens, i << 3)
+        if atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire) == TASK_STATE_PARKED {
+            let _ = task_wake(t, g, WAIT_WON_SIGNAL)
+        }
+        task_mount_state(t)
+        let _ = task_disarm_wait(t, g)
+        assert timer_test_refs(t) == 1
+        task_finish(t)
+    }
+    assert timer_teardown(np)
+    frame_cache_flush()
+    assert timer_test_task_outstanding() == out_before
+}
+
+test "timer_oom_fault_injection: empty and populated growth failure preserve state and reuse" {
+    assert timer_next_cap(0) == TIMER_INIT_CAP
+    assert timer_next_cap(TIMER_INIT_CAP) == TIMER_INIT_CAP * 2
+    assert timer_next_cap(TIMER_MAX_CAP >> 1) == TIMER_MAX_CAP
+    assert timer_next_cap(TIMER_MAX_CAP) == TIMER_MAX_CAP
+    let (b0, r0, s0) = timer_buf_alloc(0)
+    assert b0 == 0 && r0 == 0 && s0 == 0
+    let (b1, r1, s1) = timer_buf_alloc(TIMER_MAX_CAP + 1)
+    assert b1 == 0 && r1 == 0 && s1 == 0
+
+    let n = TIMER_INIT_CAP
+    let pub_a = timer_test_zero(8)
+    let (np, np_raw) = timer_test_alloc_header(pub_a)
+    let tasks = timer_test_zero(n * 8)
+    let snap_idx = timer_test_zero(n * 8)
+    let snap_buf = timer_test_zero(n * TIMER_ENTRY_BYTES)
+    let extra = timer_test_new_running()
+    for i in 0..n { rt_store_u64(tasks, i << 3, timer_test_new_running()) }
+    defer {
+        timer_cancel(np, extra)
+        task_finish(extra)
+        for i in 0..n {
+            let t = rt_load_u64(tasks, i << 3)
+            timer_cancel(np, t)
+            task_finish(t)
+        }
+        assert timer_teardown(np)
+        rt_free_host(snap_buf)
+        rt_free_host(snap_idx)
+        rt_free_host(tasks)
+        rt_free_host(np_raw)
+        rt_free_host(pub_a)
+        frame_cache_flush()
+    }
+
+    // 1. Initial allocation failure on an empty heap.
+    let (e0, tc0) = timer_arm_try(np, extra, 1, 50, true)
+    assert !e0 && tc0 == TRAP_ARENA_OUT_OF_MEMORY
+    assert atomic_load_at<u32>(np + TIMER_OFF_LOCK, .Acquire) == 0
+    assert timer_len(np) == 0 && rt_load_u64(np, TIMER_OFF_DATA) == 0
+    assert timer_next_due(np) == std.u64.MAX
+    assert atomic_load_at<u64>(pub_a, .Acquire) == std.u64.MAX
+    assert timer_test_refs(extra) == 1 && timer_test_heap_idx(extra) == TASK_TIMER_UNARMED
+    assert !timer_test_has_timer(extra)
+
+    // 2. Populate exactly to TIMER_INIT_CAP (min deadline = 100), snapshot every entry and index.
+    for i in 0..n {
+        let due = 100 + ((n - 1 - i) * 7)
+        let _ = timer_arm(np, rt_load_u64(tasks, i << 3), i + 1, due)
+    }
+    assert timer_len(np) == n && rt_load_u64(np, TIMER_OFF_CAP) == n
+    let data_before = rt_load_u64(np, TIMER_OFF_DATA)
+    let raw_before = rt_load_u64(np, TIMER_OFF_BUF_RAW)
+    rt_memcpy(snap_buf, 0, data_before, 0, n * TIMER_ENTRY_BYTES)
+    for i in 0..n {
+        let t = rt_load_u64(tasks, i << 3)
+        rt_store_u64(snap_idx, i << 3, timer_test_heap_idx(t).to_u64())
+    }
+
+    // 3. Inject growth failure with a strictly earlier deadline (0): nothing may change.
+    let (e1, tc1) = timer_arm_try(np, extra, 9, 0, true)
+    assert !e1 && tc1 == TRAP_ARENA_OUT_OF_MEMORY
+    assert atomic_load_at<u32>(np + TIMER_OFF_LOCK, .Acquire) == 0
+    assert timer_len(np) == n && rt_load_u64(np, TIMER_OFF_CAP) == n
+    assert rt_load_u64(np, TIMER_OFF_DATA) == data_before
+    assert rt_load_u64(np, TIMER_OFF_BUF_RAW) == raw_before
+    assert timer_next_due(np) == 100 && atomic_load_at<u64>(pub_a, .Acquire) == 100
+    assert timer_test_refs(extra) == 1 && timer_test_heap_idx(extra) == TASK_TIMER_UNARMED
+    assert !timer_test_has_timer(extra)
+    for i in 0..n {
+        let off = i * TIMER_ENTRY_BYTES
+        assert rt_load_u64(data_before, off) == rt_load_u64(snap_buf, off)
+        assert rt_load_u64(data_before, off + 8) == rt_load_u64(snap_buf, off + 8)
+        assert rt_load_u64(data_before, off + 16) == rt_load_u64(snap_buf, off + 16)
+        let t = rt_load_u64(tasks, i << 3)
+        assert timer_test_heap_idx(t).to_u64() == rt_load_u64(snap_idx, i << 3)
+        assert timer_test_refs(t) == 2 && timer_test_has_timer(t)
+    }
+    timer_test_verify_heap(np)
+
+    // 4. Subsequent reuse succeeds, grows to 2 * TIMER_INIT_CAP, and updates mirror to 0.
+    assert timer_arm(np, extra, 9, 0)
+    assert timer_len(np) == n + 1 && rt_load_u64(np, TIMER_OFF_CAP) == n * 2
+    assert timer_next_due(np) == 0 && atomic_load_at<u64>(pub_a, .Acquire) == 0
+    assert timer_test_refs(extra) == 2 && timer_test_has_timer(extra)
+    timer_test_verify_heap(np)
+
+    // 5. Public timer_arm traps with arena_out_of_memory on TIMER_MAX_CAP and leaves shm clean.
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    let shm = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(
+            0, 4096, std.rt.PROT_READ | std.rt.PROT_WRITE,
+            std.rt.MAP_SHARED | std.rt.MAP_ANON, -1, 0,
+        )
+    }
+    assert shm != 0 && shm != std.rt.MAP_FAILED
+    defer { provide { std.rt.RtSys } { let _ = std.rt.RtSys.munmap(shm, 4096) } }
+    let snp = shm
+    let st = shm + 128
+    timer_init(snp, 0)
+    rt_store_u64(snp, TIMER_OFF_LEN, TIMER_MAX_CAP)
+    rt_store_u64(snp, TIMER_OFF_CAP, TIMER_MAX_CAP)
+    atomic_store_at<u32>(st + TASK_OFF_STATE, TASK_STATE_RUNNING, .Relaxed)
+    atomic_store_at<u32>(st + TASK_OFF_REFS, 1, .Relaxed)
+    atomic_store_at<u32>(st + TASK_OFF_T_HEAP_IDX, TASK_TIMER_UNARMED, .Relaxed)
+    let sg = task_arm_wait(st)
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("arena_out_of_memory", || {
+            let _ = timer_arm(snp, st, sg, 100)
+        })
+    }
+    assert atomic_load_at<u32>(snp + TIMER_OFF_LOCK, .Acquire) == 0
+    assert timer_test_refs(st) == 1 && timer_test_heap_idx(st) == TASK_TIMER_UNARMED
+    assert !timer_test_has_timer(st)
+}
+
+test "timer_traps: alignment, bad gen, double-arm, wrong-heap, detach-nonempty, guarded hook" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("requires_violation", || {
+            let _ = timer_len(0)
+        })
+        std.test.expect_trap_msg("requires_violation", || {
+            let (np, _) = timer_test_alloc_header(0)
+            let _ = timer_next_due(np + 8)
+        })
+        std.test.expect_trap_msg("requires_violation", || {
+            let (np, _) = timer_test_alloc_header(0)
+            let _ = timer_arm(np, timer_test_new_running(), 0, 10)
+        })
+        std.test.expect_trap_msg("requires_violation", || {
+            let (np, _) = timer_test_alloc_header(0)
+            let _ = timer_arm(np, timer_test_new_running(), TASK_WAIT_GEN_MAX + 1, 10)
+        })
+        std.test.expect_trap_msg("requires_violation", || {
+            let (np, _) = timer_test_alloc_header(0)
+            let t = timer_test_new_running()
+            let _ = timer_arm(np, t, 1, 10)
+            let _ = timer_arm(np, t, 2, 20)
+        })
+        std.test.expect_trap_msg("requires_violation", || {
+            let (np1, _) = timer_test_alloc_header(0)
+            let (np2, _) = timer_test_alloc_header(0)
+            let t = timer_test_new_running()
+            let _ = timer_arm(np1, t, 1, 10)
+            timer_cancel(np2, t)
+        })
+        std.test.expect_trap_msg("requires_violation", || {
+            let pub_a = timer_test_zero(8)
+            let (np, _) = timer_test_alloc_header(pub_a)
+            let _ = timer_arm(np, timer_test_new_running(), 1, 10)
+            let _ = timer_set_due_pub(np, 0)
+        })
+        std.test.expect_trap_msg("arena_out_of_memory", || {
+            let (np, _) = timer_test_alloc_header(0)
+            let sc = timer_test_zero(TIMER_LOG_BYTES)
+            rt_store_u64(sc, TIMER_LOG_MODE, 5)
+            timer_test_set_scratch(sc)
+            task_set_reg_hooks(TaskRegHooks {
+                enqueue_resume: task_hook_code(timer_test_hook_enq),
+            })
+            let (t1, g1) = timer_test_new_parked()
+            let (t2, g2) = timer_test_new_parked()
+            let _ = timer_arm(np, t1, g1, 10)
+            let _ = timer_arm(np, t2, g2, 20)
+            tls_set(std.sync.TLS_EXPORT_DEPTH, 1)
+            let _ = timer_drain_due(np, 50, 16)
+        })
+    }
+}

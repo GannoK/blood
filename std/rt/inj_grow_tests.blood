@@ -1,18 +1,25 @@
-/// Focused tests for on-demand power-of-two growth of the global `PoolTasks` injector ring
-/// (`INJ_SLOTS` -> `INJ_MAX_SLOTS` via `INJ_CAP_OFF`).
+/// Tests for the `seg_queue`-backed global `PoolTasks` injector and stackless scheduler wiring:
+/// 100k FIFO, 8-path `PoolJob` codec round-trip, `POOL_RESUME_FALLBACK`, `InjReserve` spill safety,
+/// `P`-before-claim (slot 0 and off-pool `EXT_ACTIVE`), `DQ_RUNNEXT`/`DQ_LIFE` slot init,
+/// `allow_resume` filtering, `TLS_PIN_DEPTH` firewalls, 0-worker root pumping, one-shot hooks,
+/// `CancelHub` task waiters, `POOL_SCOPE_TASKS_HEAD` quiescence, `POOL_HOOK_FUTEX_WAKE_ALL`,
+/// `futex_reoffer_signal`, netpoll follower tracking, and thread-exit `frame_cache_flush`.
 namespace std.rt;
 
-priv fn ig_zero(bytes: u64) -> u64 {
+priv fn wire_test_zero(bytes: u64) -> u64 {
     let p: u64 = rt_alloc_host(bytes)
     assert p != 0
     for i: u64 in 0..(bytes >> 3) { rt_store_u64(p, i << 3, 0) }
     p
 }
 
-/// Isolated non-root pool page with slot 1 marked live so `pool_inject_on` neither spawns nor drains.
-priv fn ig_page() -> u64 {
-    let page: u64 = ig_zero(POOL_PAGE_BYTES)
+/// Isolated non-root pool page with slot 1 marked live so `pool_inject_on` neither spawns nor
+/// drains.
+priv fn wire_test_page() -> u64 {
+    let page: u64 = wire_test_zero(POOL_PAGE_BYTES)
+    std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_RUNNING, .Release)
     pool_st(page + POOL_WIDTH_OFF, 2)
+    pool_st(page + POOL_TARGET_OFF, 2)
     pool_st(page + POOL_TIDS_OFF + 8, 0xBEEF)
     std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 2, .Release)
     std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 3, .SeqCst)
@@ -20,299 +27,2374 @@ priv fn ig_page() -> u64 {
     page
 }
 
-priv fn ig_free_owned_ring(page: u64) {
-    let r: u64 = pool_ld(page + INJ_RING_OFF)
-    let c: u64 = pool_ld(page + INJ_CAP_OFF)
-    if r != 0 && c != 0 { pool_ring_free(r, inj_ring_bytes(c)) }
+priv fn wire_test_new_task(state: u32, live: u64, cell: u64, page: u64) -> u64 {
+    let t = task_alloc()
+    assert t != 0
+    std.rt.atomic_store_at<u32>(t + TASK_OFF_STATE, state, .Relaxed)
+    std.rt.atomic_store_at<u32>(t + TASK_OFF_REFS, 1, .Relaxed)
+    std.rt.atomic_store_at<u32>(t + TASK_OFF_T_HEAP_IDX, TASK_TIMER_UNARMED, .Relaxed)
+    task_bind_job(t, live, cell, 1u32, page)
+    t
 }
 
-priv fn ig_read_cap(page: u64) -> u64 {
-    let lock_a: u64 = page + INJ_LOCK_OFF
-    let owner_a: u64 = page + INJ_OWNER_OFF
-    std.rt.mutex_lock_no_hint_at(lock_a, owner_a)
-    let c: u64 = pool_ld(page + INJ_CAP_OFF)
-    std.rt.mutex_unlock_at(lock_a, owner_a)
-    c
+priv fn wire_test_step_code(f: fn() -> ()) -> u64 {
+    let slot = TaskFnSlot { w0: 0, w1: 0 }
+    let a = task_fn_slot_addr(slot)
+    cell_store_at<StepFn>(a, StepFn { f })
+    let code = rt_load_u64(a, 0)
+    let _ = std.u64.black_box(a)
+    code
 }
 
-test "injector ring: layout, wrapped doubling, stamps, exact take, batch take, and unwind drain" {
-    if std.perf.steps() != 0 { return }
-    assert INJ_CAP_OFF == 17488 && INJ_CAP_OFF >= INJ_DIRTY_OFF + 8
-    assert INJ_CAP_OFF % 8 == 0 && INJ_CAP_OFF + 8 <= BLK_LOCK_OFF
-    assert INJ_MAX_SLOTS == 16_384 && (INJ_MAX_SLOTS & (INJ_MAX_SLOTS - 1)) == 0
-    assert INJ_MAX_SLOTS > INJ_SLOTS && inj_ring_bytes(INJ_MAX_SLOTS) == 1152 * 1024
+/// Minimal `step_uin` frame that increments `*(u64*)(frame + 32)`, pops itself, and returns Ready.
+priv fn wire_test_step_inc() {
+    let f = tls_get(TLS_CONT_FRAME)
+    let counter_a = rt_load_u64(f, 32)
+    if counter_a != 0 {
+        let _ = std.rt.atomic_fetch_add_at<u64>(counter_a, 1, .SeqCst)
+    }
+    let parent = rt_load_u64(f, FRAME_OFF_PARENT)
+    frame_free(f)
+    tls_set(TLS_CONT_FRAME, parent)
+}
 
-    let page: u64 = ig_page()
-    let live_a: u64 = ig_zero(8)
-    let live_b: u64 = ig_zero(8)
-    let env: u64 = ig_zero(64)
-    defer { ig_free_owned_ring(page); rt_free_host(env); rt_free_host(live_b); rt_free_host(live_a); rt_free_host(page) }
+priv fn wire_test_make_inc_frame(counter_a: u64) -> u64 {
+    let f = frame_alloc(64, 16)
+    rt_store_u64(f, FRAME_OFF_RESUME_FN, wire_test_step_code(wire_test_step_inc))
+    rt_store_u64(f, FRAME_OFF_PARENT, 0)
+    rt_store_u64(f, FRAME_OFF_RET_SLOT, 0)
+    cell_store_at<u32>(f + FRAME_OFF_STATE, 1u32)
+    rt_store_u64(f, 32, counter_a)
+    f
+}
 
-    // Seed an owned ring, then wrap `h` across `INJ_SLOTS` (and later across `8192`).
-    assert pool_inject_on(page, live_a, 1, env, 0, 1)
-    let r0: u64 = pool_ld(page + INJ_RING_OFF)
-    assert r0 != 0 && pool_ld(page + INJ_CAP_OFF) == INJ_SLOTS
-    assert pool_inj_stamps(page, r0) == r0 + (INJ_SLOTS << 6)
-    assert pool_inj_take_on(page, 0, 0, 0).code == 1
+/// Minimal `step_uin` frame that sets `*(u32*)(frame + 32) = 1`, wakes it, and pops itself.
+priv fn wire_test_step_signal() {
+    let f = tls_get(TLS_CONT_FRAME)
+    let gate_a = rt_load_u64(f, 32)
+    if gate_a != 0 {
+        std.rt.atomic_store_at<u32>(gate_a, 1u32, .Release)
+        std.rt.wake_all_u32(gate_a)
+    }
+    let parent = rt_load_u64(f, FRAME_OFF_PARENT)
+    frame_free(f)
+    tls_set(TLS_CONT_FRAME, parent)
+}
 
-    let base: u64 = 3000
-    let total: u64 = 9000
-    pool_st(page + INJ_HEAD_OFF, base)
-    pool_st(page + INJ_TAIL_OFF, base)
-    let gen0: u64 = pool_ld(page + INJ_COMPACT_GEN_OFF)
-    let seq_mid: u64 = 0
-    for k: u64 in 0..total {
-        if k == 2000 {
-            rt_store_u64(env, 0, 0xCAFE_0001)
-            assert pool_inject_on(page, live_a, 1000 + k, env, 64, 0)
-        } else {
-            rt_store_u64(env, 0, k)
-            rt_store_u64(env, 8, k ^ 0x55AA)
-            assert pool_inject_on(page, live_a, 1000 + k, env, 16, 0)
+priv fn wire_test_make_signal_frame(gate_a: u64) -> u64 {
+    let f = frame_alloc(64, 16)
+    rt_store_u64(f, FRAME_OFF_RESUME_FN, wire_test_step_code(wire_test_step_signal))
+    rt_store_u64(f, FRAME_OFF_PARENT, 0)
+    rt_store_u64(f, FRAME_OFF_RET_SLOT, 0)
+    cell_store_at<u32>(f + FRAME_OFF_STATE, 1u32)
+    rt_store_u64(f, 32, gate_a)
+    f
+}
+
+/// Cleanup-bearing `FRAME_STATE_ABORT` frame step: appends `tag` (at `+32`) into the nibble log at
+/// `log_a` (at `+40`), and if `probe_a` (at `+48`) is non-zero, snapshots `*(u32*)probe_a` into
+/// `log_a + 8`. Does not free `f` (`abort_one_frame` frees it).
+@overflow(wrap)
+priv fn wire_test_step_abort_log() {
+    let f = tls_get(TLS_CONT_FRAME)
+    assert cell_load_at<u32>(f + FRAME_OFF_STATE) == FRAME_STATE_ABORT
+    let tag = rt_load_u64(f, 32)
+    let log_a = rt_load_u64(f, 40)
+    let probe_a = rt_load_u64(f, 48)
+    let prev = rt_load_u64(log_a, 0)
+    rt_store_u64(log_a, 0, (prev << 4) | (tag & 0xF))
+    if probe_a != 0 {
+        let w = std.rt.atomic_load_at<u32>(probe_a, .SeqCst).to_u64()
+        rt_store_u64(log_a, 8, w)
+    }
+}
+
+priv fn wire_test_make_abort_frame(parent: u64, tag: u64, log_a: u64, probe_a: u64) -> u64 {
+    let f = frame_alloc(64, 16)
+    let code = rt_job_parts_fn(|| -> () { wire_test_step_abort_log() }).0
+    rt_store_u64(f, FRAME_OFF_RESUME_FN, code)
+    rt_store_u64(f, FRAME_OFF_PARENT, parent)
+    rt_store_u64(f, FRAME_OFF_RET_SLOT, 0)
+    cell_store_at<u32>(f + FRAME_OFF_STATE, 1u32)
+    let fl = cell_load_at<u16>(f + FRAME_OFF_FLAGS)
+    cell_store_at<u16>(f + FRAME_OFF_FLAGS, fl | FRAME_HAS_CLEANUP)
+    rt_store_u64(f, 32, tag)
+    rt_store_u64(f, 40, log_a)
+    rt_store_u64(f, 48, probe_a)
+    f
+}
+
+priv fn wire_test_wait_ext_claim(page: u64) -> u64 {
+    let deadline = add_sat_u64(std.rt.monotonic_ns(), 5_000_000_000)
+    loop {
+        let pb = pool_enter_claim_on(page, POOL_MAX_SLOTS, false)
+        if pb != CLAIM_DENIED { return pb }
+        if std.rt.monotonic_ns() >= deadline { return CLAIM_DENIED }
+        pool_yield()
+    }
+}
+
+/// Off-pool worker body for the width-1 `EXT_ACTIVE` `P` regression. Returns `1` on pass, else a
+/// distinct step code (avoids capturing non-`Shareable` `std.test.Asserts` across `Thread.spawn`).
+priv fn wire_test_ext_p_worker(pg: u64) -> u64 {
+    if pool_slot_on(pg) != POOL_MAX_SLOTS { return 10 }
+    let ctx = wire_test_zero(64)
+    defer rt_free_host(ctx)
+    let outer_live = ctx
+    let inner_live = ctx + 8
+    let gate = ctx + 16
+    let gate_live = ctx + 24
+    let wait_live = ctx + 32
+    let other_live = ctx + 40
+    let hits = ctx + 48
+    let err = ctx + 56
+
+    // 1. Nested fork-join while holding the sole P (cap == 0, limit == 1).
+    let pb1 = wire_test_wait_ext_claim(pg)
+    if pb1 != 0 || pool_ld(pg + POOL_P_HELD_CNT) != 1 || pool_p_free(pg) != 0 { return 11 }
+    std.rt.atomic_store_at<u64>(outer_live, 1, .SeqCst)
+    let (oc, oe, op) = rt_job_parts_fn(|| -> () {
+        if tls_get(TLS_EXT_P_PAGE) != pg {
+            std.rt.atomic_store_at<u64>(err, 12, .Release)
+            return
         }
-        if k == 2500 {
-            let st: u64 = pool_inj_stamps(page, pool_ld(page + INJ_RING_OFF))
-            seq_mid = pool_ld(st + (((base + k) & INJ_MASK) << 3))
+        if pool_ld(pg + POOL_P_HELD_CNT) != 1 {
+            std.rt.atomic_store_at<u64>(err, 13, .Release)
+            return
+        }
+        std.rt.atomic_store_at<u64>(inner_live, 1, .SeqCst)
+        let (ic, ie, ip) = rt_job_parts_fn(|| -> () {
+            let _ = std.rt.atomic_fetch_add_at<u64>(hits, 1, .SeqCst)
+        })
+        if !(pool_fork(inner_live, ic, ie, ip) is .Queued) {
+            std.rt.atomic_store_at<u64>(err, 14, .Release)
+            return
+        }
+        pool_wait(inner_live, 0, 1)
+        let _ = std.u64.black_box(ie)
+        let got = provide { std.tasks.PoolTasks } {
+            scope {
+                let t = fork { 42u64 }
+                t.join_ok()
+            }
+        }
+        if got != 42u64 { std.rt.atomic_store_at<u64>(err, 15, .Release) }
+    })
+    if !pool_inject_on(pg, outer_live, oc, oe, op, 0) { return 16 }
+    let _ = pool_inj_run_on(pg, outer_live, 0, 0, POOL_MAX_SLOTS, 0, false)
+    pool_wait(outer_live, 0, 1)
+    let _ = std.u64.black_box(oe)
+    pool_leave_exec_on(pg, POOL_MAX_SLOTS, pb1)
+    let e1 = std.rt.atomic_load_at<u64>(err, .Acquire)
+    if e1 != 0 { return e1 }
+    if std.rt.atomic_load_at<u64>(hits, .Acquire) != 1 { return 17 }
+    if pool_ld(pg + POOL_P_HELD_CNT) != 0 || pool_ld(pg + POOL_EXT_ACTIVE_OFF) != 0 { return 18 }
+    if tls_get(TLS_EXT_P_PAGE) != 0 { return 19 }
+
+    // 2. Surrender on park_point (enter_blocking -> pool_block_hint) wakes slot 1 immediately.
+    let pb2 = wire_test_wait_ext_claim(pg)
+    if pb2 != 0 || pool_p_free(pg) != 0 { return 20 }
+    std.rt.atomic_store_at<u64>(gate_live, 1, .SeqCst)
+    let (gc, ge, gp) = rt_job_parts_fn(|| -> () {
+        std.rt.atomic_store_at<u32>(gate, 1u32, .Release)
+        std.rt.wake_all_u32(gate)
+    })
+    if !(pool_fork(gate_live, gc, ge, gp) is .Queued) { return 21 }
+    park_point(gate, 0u32, .Some(5_000_000_000))
+    if std.rt.atomic_load_at<u32>(gate, .Acquire) != 1u32 { return 22 }
+    if tls_get(TLS_EXT_P_PAGE) != 0 { return 23 }
+    pool_leave_exec_on(pg, POOL_MAX_SLOTS, pb2)
+    pool_wait(gate_live, 0, 1)
+    let _ = std.u64.black_box(ge)
+    if pool_ld(pg + POOL_P_HELD_CNT) != 0 || pool_ld(pg + POOL_EXT_ACTIVE_OFF) != 0 { return 24 }
+
+    // 3. Surrender on pool_park_ext_on lets slot 1 run an unrelated-scope job.
+    let pb3 = wire_test_wait_ext_claim(pg)
+    if pb3 != 0 || pool_p_free(pg) != 0 { return 30 }
+    std.rt.atomic_store_at<u64>(wait_live, 1, .SeqCst)
+    std.rt.atomic_store_at<u64>(other_live, 1, .SeqCst)
+    let (wc, we, wp) = rt_job_parts_fn(|| -> () {
+        pool_done_at(pg, wait_live)
+    })
+    if !(pool_fork(other_live, wc, we, wp) is .Queued) { return 31 }
+    while !pool_waited(wait_live, 0, 1) {
+        let _ = pool_park_ext_on(pg, POOL_MAX_SLOTS, wait_live, 0, 1, .OwnOnly)
+    }
+    pool_leave_exec_on(pg, POOL_MAX_SLOTS, pb3)
+    pool_wait(other_live, 0, 1)
+    let _ = std.u64.black_box(we)
+    if pool_ld(pg + POOL_P_HELD_CNT) != 0 || pool_ld(pg + POOL_EXT_ACTIVE_OFF) != 0 { return 32 }
+    if tls_get(TLS_EXT_P_PAGE) != 0 { return 33 }
+    1u64
+}
+
+/// Thread B body for the vacated-slot-0 `TLS_EXT_P_PAGE` regression. `sync_a` holds:
+/// `+0` `a_ready: u32`, `+4` `b_held: u32`, `+8` `live: u64`, `+16` `hits: u64`.
+priv fn wire_test_ext_p_vacant_slot0(pg: u64, sync_a: u64) -> u64 {
+    let a_ready = sync_a
+    let b_held = sync_a + 4
+    let live = sync_a + 8
+    let hits = sync_a + 16
+    let dl = add_sat_u64(std.rt.monotonic_ns(), 5_000_000_000)
+    while std.rt.atomic_load_at<u32>(a_ready, .Acquire) == 0u32 {
+        if std.rt.monotonic_ns() >= dl { return 40 }
+        pool_yield()
+    }
+    if pool_slot_on(pg) != POOL_MAX_SLOTS { return 41 }
+    let pb = wire_test_wait_ext_claim(pg)
+    if pb != 0 || tls_get(TLS_EXT_P_PAGE) != pg { return 42 }
+    if pool_ld(pg + POOL_P_HELD_CNT) != 1 || pool_p_free(pg) != 0 { return 43 }
+    std.rt.atomic_store_at<u32>(b_held, 1u32, .Release)
+    // Wait until thread A exits and `POOL_HOOK_THREAD_EXIT` scrubs slot 0's tid.
+    while std.rt.atomic_load_at<u64>(pg + POOL_TIDS_OFF, .SeqCst) != 0 {
+        if std.rt.monotonic_ns() >= dl { return 44 }
+        pool_yield()
+    }
+    // Must stay classified as external while holding `TLS_EXT_P_PAGE`.
+    if pool_slot_on(pg) != POOL_MAX_SLOTS { return 45 }
+    if std.rt.atomic_load_at<u64>(pg + POOL_TIDS_OFF, .SeqCst) != 0 { return 46 }
+    std.rt.atomic_store_at<u64>(live, 1, .SeqCst)
+    let (ic, ie, ip) = rt_job_parts_fn(|| -> () {
+        let _ = std.rt.atomic_fetch_add_at<u64>(hits, 1, .SeqCst)
+    })
+    if !(pool_fork(live, ic, ie, ip) is .Queued) { return 47 }
+    pool_wait(live, 0, 1)
+    let _ = std.u64.black_box(ie)
+    if std.rt.atomic_load_at<u64>(hits, .Acquire) != 1 { return 48 }
+    let got = provide { std.tasks.PoolTasks } {
+        scope {
+            let t = fork { 99u64 }
+            t.join_ok()
         }
     }
-    assert pool_ld(page + INJ_CAP_OFF) == 16_384
-    assert pool_ld(page + INJ_COMPACT_GEN_OFF) == gen0
-    assert pool_ld(page + INJ_HEAD_OFF) == base && pool_ld(page + INJ_TAIL_OFF) == base + total
+    if got != 99u64 { return 49 }
+    pool_leave_exec_on(pg, POOL_MAX_SLOTS, pb)
+    if pool_ld(pg + POOL_P_HELD_CNT) != 0 || pool_ld(pg + POOL_EXT_ACTIVE_OFF) != 0 { return 50 }
+    if tls_get(TLS_EXT_P_PAGE) != 0 { return 51 }
+    // Once `TLS_EXT_P_PAGE` is surrendered, vacant slot 0 may be claimed again.
+    if pool_slot_on(pg) != 0 { return 52 }
+    1u64
+}
+
+priv fn wire_test_child_ok(status: i32) -> bool {
+    (status & 127) == 0 && ((status >> 8) & 255) == 0
+}
+
+test "segmented injector: 100k FIFO, spill mirror, batch take, and unwind drain" {
+    if std.perf.steps() != 0 { return }
+    if stackless_compiler_cap() == 0u32 { assert !stackless_active() }
+
+    let page = wire_test_page()
+    let live_a = wire_test_zero(8)
+    let live_b = wire_test_zero(8)
+    let env = wire_test_zero(64)
+    let d1_blk = wire_test_zero(RING_BLOCK_BYTES)
+    defer {
+        assert seg_inj_teardown(page)
+        rt_free_host(d1_blk)
+        rt_free_host(env)
+        rt_free_host(live_b)
+        rt_free_host(live_a)
+        rt_free_host(page)
+    }
+
+    let total: u64 = 100_000
+    for i: u64 in 0..total {
+        assert pool_inject_on(page, live_a, i + 1, env, 0, 1)
+    }
     assert pool_inj_live_count_on(page) == total
-    assert pool_inj_holds_on(page, live_a, 0xCAFE_0001, 0)
-    assert seq_mid != 0
-
-    // Exact take finds the wrapped entry by its original `(idx, gen, seq)` across two doublings.
-    assert pool_inj_take_exact_on(page, live_a, base + 2500, gen0, seq_mid).code == 3500
-    assert pool_inj_take_exact_on(page, live_a, base + 2500, gen0, seq_mid).code == 0
-
-    // Pop remaining entries in strict FIFO order, checking inline and spilled payloads.
-    for k: u64 in 0..total {
-        if k == 2500 { continue }
-        let j: PoolJob = pool_inj_take_on(page, 0, 0, 0)
-        assert j.code == 1000 + k
-        if k == 2000 {
-            assert j.pay == 64 && rt_load_u64(j.e0, 0) == 0xCAFE_0001
-            rt_free(j.e0)
-        } else {
-            assert j.e0 == k && j.e1 == (k ^ 0x55AA)
-        }
+    assert pool_any_work_on(page)
+    for i: u64 in 0..total {
+        let j = pool_inj_take_on(page, 0, 0, 0)
+        assert j.code == i + 1 && (j.kind is .Fresh) && j.tag == 1
     }
-    assert pool_inj_live_count_on(page) == 0
+    assert pool_inj_live_count_on(page) == 0 && !pool_any_work_on(page)
 
-    // Verify `pool_inj_take_batch_on`, `unwind_drain_inj`, and `unwind_inj_quiesced` past index 4096.
-    assert pool_init_slot_on(page, 1)
-    let d1: u64 = page_deque_at(page, 1)
-    defer {
-        let dr: u64 = rt_load_u64(d1, DQ_RING)
-        if dr != 0 { pool_ring_free(dr, RING_BLOCK_BYTES) }
+    // Spill mirror survives pool_inject_on -> pool_inj_holds_on -> pool_inj_take_on.
+    rt_store_u64(env, 0, 0xCAFE_1234_5678_9ABCu64)
+    assert pool_inject_on(page, live_a, 77, env, 64, 3)
+    assert pool_inj_holds_on(page, live_a, 0xCAFE_1234_5678_9ABCu64, 3)
+    let sj = pool_inj_take_on(page, live_a, 0xCAFE_1234_5678_9ABCu64, 3)
+    assert sj.code == 77 && job_is_heap_spill(sj) && sj.e1 == 0xCAFE_1234_5678_9ABCu64
+    rt_free(sj.e0)
+
+    // Batch take migrates same-scope contiguous jobs into slot 1's empty stamped deque.
+    let d1 = page_deque_at(page, 1)
+    rt_store_u64(d1, DQ_RING, d1_blk)
+    rt_store_u64(d1, DQ_STAMPS, d1_blk + (RING_SLOTS << 6))
+    for i: u64 in 0..10 {
+        assert pool_inject_on(page, live_a, 500 + i, env, 0, 0)
     }
-    pool_st(page + INJ_HEAD_OFF, 12_280)
-    pool_st(page + INJ_TAIL_OFF, 12_280)
-    for k: u64 in 0..6 { assert pool_inject_on(page, live_a, 50 + k, env, 0, 0) }
     let (first, pushed) = pool_inj_take_batch_on(page, 0, 1)
-    assert first.code == 50 && pushed == 3
-    std.rt.atomic_store_at<u64>(live_b, 2, .SeqCst)
-    assert pool_inject_on(page, live_b, 77, env, 0, 0)
-    assert pool_inject_on(page, live_b, 78, env, 0, 0)
-    assert pool_inject_on(page, live_a, 56, env, 0, 0)
-    let r_big: u64 = pool_ld(page + INJ_RING_OFF)
-    let seq_56: u64 = pool_ld(pool_inj_stamps(page, r_big) + ((12_288 & 16_383) << 3))
-    let gen_b: u64 = pool_ld(page + INJ_COMPACT_GEN_OFF)
+    assert first.code == 500 && pushed == 5 && pool_ld(d1 + DQ_BOTTOM) == 5
+    rt_store_u64(d1, DQ_BOTTOM, 0)
+    rt_store_u64(d1, DQ_TOP, 0)
+
+    // unwind_drain_inj drains live_a (including a spilled packet) and leaves live_b intact.
+    std.rt.atomic_store_at<u64>(live_a, 5, .SeqCst)
+    std.rt.atomic_store_at<u64>(live_b, 1, .SeqCst)
+    assert pool_inject_on(page, live_a, 900, env, 64, 0)
+    assert pool_inject_on(page, live_b, 901, env, 0, 0)
+    unwind_drain_inj(page, pool_tid(), live_a)
+    assert (std.rt.atomic_load_at<u64>(live_a, .Acquire) & LIVE_COUNT) == 0
+    assert unwind_inj_quiesced(page, pool_tid(), live_a)
     assert !unwind_inj_quiesced(page, pool_tid(), live_b)
-    unwind_drain_inj(page, pool_tid(), live_b)
-    assert unwind_inj_quiesced(page, pool_tid(), live_b)
-    assert (std.rt.atomic_load_at<u64>(live_b, .Acquire) & LIVE_COUNT) == 0
-    assert pool_inj_compact_locked(page, r_big) == 12_287
-    assert pool_inj_take_exact_on(page, live_a, 12_288, gen_b, seq_56).code == 56
-    assert pool_inj_take_on(page, 0, 0, 0).code == 54
-    assert pool_inj_take_on(page, 0, 0, 0).code == 55
-    assert pool_inj_live_count_on(page) == 0
+    assert pool_inj_take_on(page, 0, 0, 0).code == 901
 }
 
-test "injector ring: OOM, losing race, unowned ring, cap, and deque spill" {
+test "PoolJob codec: 8-path round-trip, POOL_RESUME_FALLBACK OOM, and InjReserve spill guard" {
     if std.perf.steps() != 0 { return }
-    let page: u64 = ig_page()
-    let live: u64 = ig_zero(8)
-    let env: u64 = ig_zero(64)
-    let out: u64 = ig_zero(16)
-    let saw_unlocked: u64 = ig_zero(8)
+    let page = wire_test_page()
+    let live = wire_test_zero(8)
+    let live_other = wire_test_zero(8)
+    let d1_blk = wire_test_zero(RING_BLOCK_BYTES)
+    let env = wire_test_zero(64)
+    let slot_buf = wire_test_zero(64)
     defer {
-        ig_free_owned_ring(page)
-        rt_free_host(saw_unlocked); rt_free_host(out); rt_free_host(env); rt_free_host(live); rt_free_host(page)
+        assert seg_inj_teardown(page)
+        rt_free_host(slot_buf)
+        rt_free_host(env)
+        rt_free_host(d1_blk)
+        rt_free_host(live_other)
+        rt_free_host(live)
+        rt_free_host(page)
     }
-    let none: (u64, u64, u64) = (0, 0, 0)
-    for k: u64 in 0..INJ_SLOTS { assert pool_inject_on(page, live, 1 + k, env, 0, 1) }
-    let orig_ring: u64 = pool_ld(page + INJ_RING_OFF)
-    let grown_slots: u64 = INJ_SLOTS << 1
-    let il: u64 = page + INJ_LOCK_OFF
 
-    // 1. OOM during growth leaves ring, live count, and lock intact and frees the spill buffer.
+    let d1 = page_deque_at(page, 1)
+    rt_store_u64(d1, DQ_RING, d1_blk)
+    rt_store_u64(d1, DQ_STAMPS, d1_blk + (RING_SLOTS << 6))
+
+    // 1-3. Pack/unpack, push/pop, steal (pool_steal_take_on), and interior dq_read_stamped.
+    let raw_r = job_pack_pay(.ResumeTask, 16, 0xABCD_1234u32)
+    assert (raw_r & JOB_FLAG_RESUME_TASK) != 0
+    let (rk, rb, rt) = job_unpack_pay(raw_r)
+    assert (rk is .ResumeTask) && rb == 16 && rt == 0xABCD_1234u32
+    assert !job_is_heap_spill_raw(.ResumeTask, 64) && job_is_heap_spill_raw(.Fresh, 64)
+
+    let rj = PoolJob {
+        code: 42, live, pay: 16, tag: 9, kind: .ResumeTask,
+        e0: 0x1000, e1: 0x2222, e2: 0x99, e3: 0x88, e4: 0x77,
+    }
+    sq_append_local_migrated(d1, d1_blk, 0, rj, 0)
+    let spj = PoolJob {
+        code: 43, live, pay: 64, tag: 5, kind: .Fresh,
+        e0: 0xDEAD_BEEF, e1: 0x3333, e2: 0x11, e3: 0x22, e4: 0x33,
+    }
+    sq_append_local_migrated(d1, d1_blk, 1, spj, 0x3333)
+    std.rt.atomic_store_at<u64>(d1 + DQ_BOTTOM, 2, .Release)
+
+    // Interior read & cell match.
+    let (ir, ist, icell) = dq_read_stamped(d1_blk, dq_stamp_addr(d1, 0))
+    assert ist != 0 && (ir.kind is .ResumeTask) && ir.pay == 16 && icell == 0x2222
+    assert ir.e2 == 0 && ir.e3 == 0 && ir.e4 == 0 && job_slot_has_cell(d1_blk, 0x2222)
+    assert !job_slot_has_cell(d1_blk, 0x1000)
+    let (isp, _, scell) = dq_read_stamped(d1_blk + 64, dq_stamp_addr(d1, 1))
+    assert (isp.kind is .Fresh) && isp.e0 == 0xDEAD_BEEF && isp.e1 == 0x3333 && scell == 0x3333
+
+    // Steal both in FIFO order.
+    let st0 = pool_steal_take_on(d1)
+    let st1 = pool_steal_take_on(d1)
+    assert (st0.kind is .ResumeTask) && st0.pay == 16 && st0.e0 == 0x1000 && st0.e1 == 0x2222
+    assert (st1.kind is .Fresh) && st1.pay == 64 && st1.e1 == 0x3333
+
+    // 4-5. seg_queue + spill mirror + allow_resume=false filtering.
+    assert seg_inj_push(page, st0, 1) is .Some(_)
+    assert seg_inj_push(page, st1, 2) is .Some(_)
+    assert !pool_inj_holds_on(page, live, 0x2222, 0, false)
+    assert pool_inj_holds_on(page, live, 0x2222, 0, true)
+    let popped_sp = pool_inj_take_on(page, 0, 0, 0, false)
+    assert popped_sp.code == 43 && popped_sp.e1 == 0x3333
+    assert pool_inj_take_on(page, 0, 0, 0, false).code == 0
+    let popped_r = pool_inj_take_on(page, 0, 0, 0, true)
+    assert popped_r.code == 42 && (popped_r.kind is .ResumeTask) && popped_r.e1 == 0x2222
+
+    // 6. Retire path: ResumeTask calls task_abort_stranded (never rt_free), decrements live.
+    let tr = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0x4444, page)
     std.rt.atomic_store_at<u64>(live, 2, .SeqCst)
-    let null_hook = rt_job_parts_fn(|| -> () {
-        if std.rt.atomic_load_at<u32>(il, .Acquire) == 0 { rt_store_u64(saw_unlocked, 0, 1) }
-        rt_store_u64(out, 0, 0)
-    })
-    assert !pool_inject_with(page, live, 9999, env, 64, 1, none, null_hook, out)
-    let _ = std.u64.black_box(null_hook.1)
-    assert rt_load_u64(saw_unlocked, 0) == 1
-    assert std.rt.atomic_load_at<u64>(live, .Acquire) == 2
-    assert std.rt.atomic_load_at<u32>(il, .Acquire) == 0
-    assert pool_ld(page + INJ_RING_OFF) == orig_ring && pool_ld(page + INJ_CAP_OFF) == INJ_SLOTS
+    rt_store_u64(slot_buf, 0, task_resume_thunk_addr())
+    rt_store_u64(slot_buf, 8, live)
+    rt_store_u64(slot_buf, 16, job_pack_pay(.ResumeTask, 16, 0))
+    rt_store_u64(slot_buf, 24, tr)
+    rt_store_u64(slot_buf, 32, 0)
+    pool_retire_slot_on(page, slot_buf)
+    assert rt_load_u64(slot_buf, 32) == 1
+    assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 1
+    assert live_trap_code(live) == TRAP_ASSERTION_FAILED
 
-    // 2. Unstamped `ring_hook` buffer (even sized for `INJ_SLOTS`, not `grown_slots`) is neither
-    //    zeroed past its end nor installed over a full owned stamped ring.
-    let full_hook = rt_job_parts_fn(|| -> () {
-        rt_store_u64(out, 0, block_fresh(INJ_SLOTS << 6, 64))
-    })
-    assert !pool_inject_with(page, live, 9999, env, 64, 1, none, full_hook, out)
-    let _ = std.u64.black_box(full_hook.1)
-    assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 2
-    assert pool_ld(page + INJ_RING_OFF) == orig_ring && pool_ld(page + INJ_CAP_OFF) == INJ_SLOTS
+    // 7. Unwind paths (local deque + seg_queue) handle ResumeTask without freeing as heap spill.
+    std.rt.atomic_store_at<u64>(live, 2, .SeqCst)
+    rt_store_u64(d1, DQ_TOP, 0)
+    rt_store_u64(d1, DQ_BOTTOM, 0)
+    let tu1 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0x5555, page)
+    let tu2 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0x6666, page)
+    sq_append_local_migrated(d1, d1_blk, 0, job_from_resume_task(tu1, task_resume_thunk_addr()), 0)
+    std.rt.atomic_store_at<u64>(d1 + DQ_BOTTOM, 1, .Release)
+    assert seg_inj_push(page, job_from_resume_task(tu2, task_resume_thunk_addr()), 3) is .Some(_)
+    unwind_drain_own(page, d1, live)
+    assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 1
+    unwind_drain_inj(page, pool_tid(), live)
+    assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
 
-    // 3. Losing race: another thread drains a slot while unlocked; candidate is discarded and push wins.
-    let drain_hook = rt_job_parts_fn(|| -> () {
-        let _ = pool_inj_take_on(page, 0, 0, 0)
-        rt_store_u64(out, 0, block_fresh(grown_slots << 6, 64))
-    })
-    assert pool_inject_with(page, live, 8888, env, 0, 1, none, drain_hook, out)
-    let _ = std.u64.black_box(drain_hook.1)
-    assert pool_ld(page + INJ_RING_OFF) == orig_ring && pool_ld(page + INJ_CAP_OFF) == INJ_SLOTS
-    assert pool_inj_live_count_on(page) == INJ_SLOTS
+    // OOM POOL_RESUME_FALLBACK: force seg_inj_push -> .None via SEG_INJ_NEXT_SEQ = u64.MAX.
+    let saved_seq = pool_ld(page + SEG_INJ_NEXT_SEQ)
+    pool_st(page + SEG_INJ_NEXT_SEQ, std.u64.MAX)
+    let tf1 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0x71, page)
+    let tf2 = wire_test_new_task(TASK_STATE_RUNNABLE, live_other, 0x72, page)
+    let tf3 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0x73, page)
+    std.rt.atomic_store_at<u64>(live, 2, .SeqCst)
+    std.rt.atomic_store_at<u64>(live_other, 1, .SeqCst)
+    pool_enqueue_resume_on(page, tf1)
+    pool_enqueue_resume_on(page, tf2)
+    pool_enqueue_resume_on(page, tf3)
+    assert seg_inj_len(page) == 0 && pool_resume_fallback_nonempty(page) && pool_any_work_on(page)
+    assert !unwind_inj_quiesced(page, pool_tid(), live)
+    assert !unwind_inj_quiesced(page, pool_tid(), live_other)
+    unwind_drain_inj(page, pool_tid(), live)
+    assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
+    assert unwind_inj_quiesced(page, pool_tid(), live)
+    assert !unwind_inj_quiesced(page, pool_tid(), live_other)
+    let popped_fb = pool_resume_fallback_pop_one(page, 0, 0, 0, false)
+    assert popped_fb == tf2 && !pool_resume_fallback_nonempty(page)
+    task_abort_stranded(popped_fb)
+    assert (std.rt.atomic_load_at<u64>(live_other, .Acquire) & LIVE_COUNT) == 0
 
-    // 4. Unowned stamped synthetic ring (`INJ_CAP_OFF == 0`) is never grown or passed to `pool_ring_free`.
-    let syn_page: u64 = ig_page()
-    let syn_ring: u64 = ig_zero(inj_ring_bytes(INJ_SLOTS))
-    defer { rt_free_host(syn_ring); rt_free_host(syn_page) }
-    pool_st(syn_page + INJ_RING_OFF, syn_ring)
-    pool_st(syn_page + INJ_STAMPS_OFF, syn_ring + (INJ_SLOTS << 6))
-    pool_st(syn_page + INJ_TAIL_OFF, INJ_SLOTS)
-    assert !pool_inject_on(syn_page, live, 1, env, 0, 1)
-    assert pool_ld(syn_page + INJ_RING_OFF) == syn_ring
+    // InjReserve guard: pool_spill_and_inject_on MUST NOT destructively claim when reserve fails.
+    rt_store_u64(d1, DQ_TOP, 0)
+    let keep = PoolJob { code: 888, live, pay: 8, tag: 0, e0: 0xAA, e1: 0, e2: 0, e3: 0, e4: 0 }
+    sq_append_local_migrated(d1, d1_blk, 0, keep, 0)
+    let keep_st = std.rt.atomic_load_at<u64>(dq_stamp_addr(d1, 0), .Acquire)
+    std.rt.atomic_store_at<u64>(d1 + DQ_BOTTOM, (RING_SLOTS >> 1) + 1, .Release)
+    assert !pool_spill_and_inject_on(page, d1, live, 999, env, 0, 0)
+    assert std.rt.atomic_load_at<u64>(d1 + DQ_TOP, .Acquire) == 0
+    assert std.rt.atomic_load_at<u64>(dq_stamp_addr(d1, 0), .Acquire) == keep_st
+    // Restore seq -> spill succeeds and preserves both the moved job and the new job.
+    pool_st(page + SEG_INJ_NEXT_SEQ, saved_seq)
+    assert pool_spill_and_inject_on(page, d1, live, 999, env, 0, 0)
+    assert std.rt.atomic_load_at<u64>(d1 + DQ_TOP, .Acquire) == 1
+    assert pool_inj_take_on(page, 0, 0, 0).code == 888
+    assert pool_inj_take_on(page, 0, 0, 0).code == 999
+}
 
-    // 5. Amortized compaction on owned rings: `>= cap / 4` tombstones compacts in place without
-    //    growing, while 1 interior tombstone grows instead of shifting the whole ring.
-    let q_tomb: u64 = INJ_SLOTS >> 2
-    let h_cur: u64 = pool_ld(page + INJ_HEAD_OFF)
-    for k: u64 in 1..(1 + q_tomb) { pool_st(inj_slot(orig_ring, INJ_MASK, h_cur + k) + JOB_CODE, 0) }
-    pool_st(page + INJ_TOMBSTONES_OFF, q_tomb)
-    let gen_c0: u64 = pool_ld(page + INJ_COMPACT_GEN_OFF)
-    assert pool_inject_on(page, live, 7000, env, 0, 1)
-    assert pool_ld(page + INJ_CAP_OFF) == INJ_SLOTS && pool_ld(page + INJ_TOMBSTONES_OFF) == 0
-    assert pool_ld(page + INJ_COMPACT_GEN_OFF) == gen_c0 + 1
-    assert pool_ld(page + INJ_TAIL_OFF) == h_cur + INJ_SLOTS - q_tomb + 1
-    for k: u64 in 0..(q_tomb - 1) { assert pool_inject_on(page, live, 7001 + k, env, 0, 1) }
-    pool_st(inj_slot(orig_ring, INJ_MASK, h_cur + 1) + JOB_CODE, 0)
-    pool_st(page + INJ_TOMBSTONES_OFF, 1)
-    assert pool_inject_on(page, live, 7999, env, 0, 1)
-    assert pool_ld(page + INJ_CAP_OFF) == grown_slots && pool_ld(page + INJ_TOMBSTONES_OFF) == 1
-    assert pool_ld(page + INJ_COMPACT_GEN_OFF) == gen_c0 + 1
-
-    // 6. Hard ceiling `INJ_MAX_SLOTS` rejects without growing or thrashing on 1 tombstone.
-    let cap_page: u64 = ig_page()
-    let max_ring: u64 = pool_ring_alloc(inj_ring_bytes(INJ_MAX_SLOTS))
-    assert max_ring != 0
-    defer { pool_ring_free(max_ring, inj_ring_bytes(INJ_MAX_SLOTS)); rt_free_host(cap_page) }
-    pool_st(cap_page + INJ_RING_OFF, max_ring)
-    pool_st(cap_page + INJ_STAMPS_OFF, max_ring + (INJ_MAX_SLOTS << 6))
-    pool_st(cap_page + INJ_CAP_OFF, INJ_MAX_SLOTS)
-    pool_st(cap_page + INJ_TAIL_OFF, INJ_MAX_SLOTS)
-    assert !pool_inject_on(cap_page, live, 1, env, 0, 1)
-    pool_st(cap_page + INJ_TOMBSTONES_OFF, 1)
-    assert !pool_inject_on(cap_page, live, 1, env, 0, 1)
-    assert pool_ld(cap_page + INJ_COMPACT_GEN_OFF) == 0 && pool_ld(cap_page + INJ_TOMBSTONES_OFF) == 1
-    assert pool_ld(cap_page + INJ_RING_OFF) == max_ring && pool_ld(cap_page + INJ_CAP_OFF) == INJ_MAX_SLOTS
-    assert std.rt.atomic_load_at<u32>(cap_page + INJ_LOCK_OFF, .Acquire) == 0
-
-    // 7. Full-deque `pool_spill_and_inject_on` grows past `RING_SLOTS + INJ_SLOTS` (5,120) and skips
-    //    compaction when `free + tomb < SPILL_BATCH_MAX + 2`.
-    let sp_page: u64 = ig_page()
-    assert pool_init_slot_on(sp_page, 0)
-    let d0: u64 = page_deque_at(sp_page, 0)
-    let d0_ring: u64 = rt_load_u64(d0, DQ_RING)
+test "P-before-claim, pool_init_slot_with RUNNEXT/DQ_LIFE, and TLS_PIN_DEPTH firewalls" {
+    if std.perf.steps() != 0 { return }
+    let page = wire_test_zero(POOL_PAGE_BYTES)
+    let live = wire_test_zero(8)
+    let ring1 = wire_test_zero(RING_BLOCK_BYTES)
     defer {
-        ig_free_owned_ring(sp_page)
-        if d0_ring != 0 { pool_ring_free(d0_ring, RING_BLOCK_BYTES) }
-        rt_free_host(sp_page)
+        assert seg_inj_teardown(page)
+        rt_free_host(ring1)
+        rt_free_host(live)
+        rt_free_host(page)
     }
-    let want: u64 = RING_SLOTS + INJ_SLOTS + 880
-    for k: u64 in 0..want {
-        let b: u64 = pool_ld(d0 + DQ_BOTTOM)
-        let t: u64 = std.rt.atomic_load_at<u64>(d0 + DQ_TOP, .Acquire)
-        if b - t < RING_SLOTS {
-            let s: u64 = d0_ring + ((b & RING_MASK) << 6)
-            pool_st(s + JOB_CODE, 1 + k); pool_st(s + JOB_LIVE, live); pool_st(s + JOB_PAY, job_pack_pay(0, 1))
-            pool_st(dq_stamp_addr(d0, b), dq_next_push_seq(d0))
-            std.rt.atomic_store_at<u64>(d0 + DQ_BOTTOM, b + 1, .Release)
-        } else {
-            assert pool_spill_and_inject_on(sp_page, d0, live, 1 + k, env, 0, 1)
+    std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_RUNNING, .Release)
+    pool_st(page + POOL_WIDTH_OFF, 2)
+    pool_st(page + POOL_TARGET_OFF, 1)
+    std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 2, .Release)
+
+    // Slot 1 holds the sole P -> BOTH me == 0 and off-pool EXT_ACTIVE are denied!
+    std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 2, .SeqCst)
+    assert pool_enter_claim_on(page, 0, false) == CLAIM_DENIED
+    assert pool_ld(page + POOL_SLOT0_ACTIVE_OFF) == 0
+    assert pool_enter_claim_on(page, POOL_MAX_SLOTS, false) == CLAIM_DENIED
+    assert pool_ld(page + POOL_EXT_ACTIVE_OFF) == 0
+    assert pool_ld(page + POOL_P_HELD_CNT) == 0
+
+    // Release slot 1's P -> off-pool helper claims the sole P, re-enters on the same thread, and
+    // blocks slot 0, slot 1, and a distinct off-pool OS thread.
+    assert pool_p_give(page, 1)
+    let pb_ext = pool_enter_claim_on(page, POOL_MAX_SLOTS, false)
+    assert pb_ext == 0 && pool_ld(page + POOL_EXT_ACTIVE_OFF) == 1
+    assert pool_ld(page + POOL_P_HELD_CNT) == 1 && pool_p_free(page) == 0
+    assert tls_get(TLS_EXT_P_PAGE) == page
+    assert pool_enter_claim_on(page, 0, false) == CLAIM_DENIED
+    assert !pool_p_take(page, 1)
+    let pb_ext2 = pool_enter_claim_on(page, POOL_MAX_SLOTS, false)
+    assert pb_ext2 == CLAIM_EXT_REUSED && pool_ld(page + POOL_EXT_ACTIVE_OFF) == 2
+    assert pool_ld(page + POOL_P_HELD_CNT) == 1
+    if std.os.target_os() < 2 {
+        let peer_rc: u64 = provide { std.sys.Threads.Live } {
+            match std.sys.Thread.spawn(page, { move pg =>
+                pool_enter_claim_on(pg, POOL_MAX_SLOTS, false)
+            }) {
+                .Ok(th) => std.sys.Thread.join(move th)
+                .Err(_) => 0u64
+            }
+        }
+        assert peer_rc == CLAIM_DENIED
+    }
+    // Loan sampling includes stalled off-pool P holders (and resets when they complete or release).
+    assert pool_sample_holders(page) == (0, 0)
+    assert pool_lent_due(page, 1, 0, true) == 1
+    pool_stat_completed_inc(page, POOL_MAX_SLOTS)
+    assert pool_sample_holders(page) == (0, 0)
+    // Inner leave keeps the single ext P for the outer owner; outer leave releases it.
+    pool_leave_exec_on(page, POOL_MAX_SLOTS, pb_ext2)
+    assert pool_ld(page + POOL_EXT_ACTIVE_OFF) == 1 && pool_ld(page + POOL_P_HELD_CNT) == 1
+    assert tls_get(TLS_EXT_P_PAGE) == page
+    // Non-root enter_blocking_impl surrenders ext P; outer leave does not double-decrement.
+    let _ = enter_blocking_impl(page, .Readiness)
+    assert pool_ld(page + POOL_P_HELD_CNT) == 0 && tls_get(TLS_EXT_P_PAGE) == 0
+    assert pool_ld(page + POOL_EXT_ACTIVE_OFF) == 1
+    pool_leave_exec_on(page, POOL_MAX_SLOTS, pb_ext)
+    assert pool_ld(page + POOL_EXT_ACTIVE_OFF) == 0 && pool_ld(page + POOL_P_HELD_CNT) == 0
+    assert pool_lent_due(page, 1, 1, true) == 0
+
+    // Now slot 0 acquires P in pool_enter_claim_on.
+    let pb0 = pool_enter_claim_on(page, 0, false)
+    assert pb0 == 0 && pool_slot_holds_p(page, 0)
+    pool_leave_exec_on(page, 0, pb0)
+    let _ = pool_p_give(page, 0)
+
+    // pool_p_release_on skips a slot in DQ_CLAIMING.
+    let d1 = page_deque_at(page, 1)
+    assert pool_p_take(page, 1)
+    std.rt.atomic_store_at<u64>(d1 + DQ_BUSY, DQ_CLAIMING, .SeqCst)
+    assert !pool_p_release_on(page, 1) && pool_slot_holds_p(page, 1)
+    std.rt.atomic_store_at<u64>(d1 + DQ_BUSY, DQ_IDLE, .SeqCst)
+    assert pool_p_release_on(page, 1) && !pool_slot_holds_p(page, 1)
+
+    // pool_init_slot_with resets DQ_RUNNEXT/STREAK, hands off on keep_jobs, bumps DQ_LIFE != 0.
+    rt_store_u64(d1, DQ_RING, ring1)
+    rt_store_u64(d1, DQ_STAMPS, ring1 + (RING_SLOTS << 6))
+    let trn = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0x99, page)
+    std.rt.atomic_store_at<u64>(live, 1, .SeqCst)
+    std.rt.atomic_store_at<u64>(d1 + DQ_RUNNEXT, trn, .Release)
+    rt_store_u64(d1, DQ_RUNNEXT_STREAK, 17)
+    std.rt.atomic_store_at<u64>(d1 + DQ_LIFE, 0xFFFF_FFFFu64 << 32, .SeqCst)
+    assert pool_init_slot_with(page, 1, true)
+    assert std.rt.atomic_load_at<u64>(d1 + DQ_RUNNEXT, .Acquire) == 0
+    assert rt_load_u64(d1, DQ_RUNNEXT_STREAK) == 0
+    let life1 = std.rt.atomic_load_at<u64>(d1 + DQ_LIFE, .Acquire)
+    assert (life1 >> 32) == 1 && (life1 & 0xFF) == DQ_LIFE_ACTIVE
+    let handed = pool_resume_fallback_pop_one(page, 0, 0, 0, false)
+    assert handed == trn
+    task_abort_stranded(handed)
+    assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
+
+    // Non-keep_jobs clears RUNNEXT and increments DQ_LIFE gen 1 -> 2.
+    rt_store_u64(d1, DQ_RUNNEXT_STREAK, 9)
+    assert pool_init_slot_with(page, 1, false)
+    assert (std.rt.atomic_load_at<u64>(d1 + DQ_LIFE, .Acquire) >> 32) == 2
+    assert rt_load_u64(d1, DQ_RUNNEXT_STREAK) == 0
+
+    // TLS_PIN_DEPTH firewalls: rt_try_run*, rt_once_commit_u32 pin; rt_try_run_sched does not.
+    let base_pin = tls_get(TLS_PIN_DEPTH)
+    let seen = wire_test_zero(32)
+    let once_cell = wire_test_zero(8)
+    let once_out = wire_test_zero(32)
+    defer {
+        tls_set(TLS_PIN_DEPTH, base_pin)
+        rt_free_host(once_out)
+        rt_free_host(once_cell)
+        rt_free_host(seen)
+    }
+    let _ = rt_try_run_sched(rt_job_parts_fn(|| -> () {
+        rt_store_u64(seen, 0, tls_get(TLS_PIN_DEPTH))
+    }))
+    assert rt_load_u64(seen, 0) == base_pin
+    let _ = rt_try_run(rt_job_parts_fn(|| -> () {
+        rt_store_u64(seen, 8, tls_get(TLS_PIN_DEPTH))
+        tls_set(TLS_PIN_DEPTH, base_pin + 99)
+    }))
+    assert rt_load_u64(seen, 8) == base_pin + 1 && tls_get(TLS_PIN_DEPTH) == base_pin
+    // Use a low-32-bit sentinel so lexical `task_pin_restore` stays valid after split-pin merge.
+    let low_sentinel: u64 = 0x0000_BEEFu64
+    let mp = rt_job_parts_fn(|| -> () {
+        rt_store_u64(seen, 16, tls_get(TLS_PIN_DEPTH))
+        tls_set(TLS_PIN_DEPTH, (base_pin & 0xFFFF_FFFF_0000_0000u64) | low_sentinel)
+    })
+    rt_try_run_masked(mp.0, mp.1, 0, tls_get(TLS_FLAGS) & TLS_FLAG_UNWIND_LOCKS_MASK)
+    let _ = std.u64.black_box(mp.1)
+    assert rt_load_u64(seen, 16) == base_pin + 1 && tls_get(TLS_PIN_DEPTH) == base_pin
+    let op = rt_job_parts_fn(|| -> () {
+        rt_store_u64(seen, 24, tls_get(TLS_PIN_DEPTH))
+        tls_set(TLS_PIN_DEPTH, (base_pin & 0xFFFF_FFFF_0000_0000u64) | low_sentinel)
+        rt_store_u64(once_out, 0, 2)
+    })
+    let _ = rt_once_commit_u32(
+        once_cell, 0u32, 1u32, 0u32, ONCE_COMMIT_STORE, 0u32, ONCE_CLEAR_NONE, 0, op, once_out,
+    )
+    let _ = std.u64.black_box(op.1)
+    assert rt_load_u64(seen, 24) == base_pin + 1 && tls_get(TLS_PIN_DEPTH) == base_pin
+    std.rt.atomic_store_at<u64>(live, 1, .SeqCst)
+    let (ic, ie, ip) = rt_job_parts_fn(|| -> () {
+        rt_store_u64(seen, 0, tls_get(TLS_PIN_DEPTH))
+        tls_set(TLS_PIN_DEPTH, (base_pin & 0xFFFF_FFFF_0000_0000u64) | low_sentinel)
+    })
+    pool_run_inline(live, ic, ie, ip)
+    let _ = std.u64.black_box(ie)
+    assert rt_load_u64(seen, 0) == base_pin + 1 && tls_get(TLS_PIN_DEPTH) == base_pin
+
+    // pool_run_on_exec restores exact full 64-bit saved.pin_depth via task_carrier_restore.
+    let fancy_pin: u64 = 0x0000_0000_0000_1234u64
+    tls_set(TLS_PIN_DEPTH, fancy_pin)
+    std.rt.atomic_store_at<u64>(live, 1, .SeqCst)
+    let (pc, pe, pp) = rt_job_parts_fn(|| -> () {
+        tls_set(TLS_PIN_DEPTH, (1u64 << 63) | low_sentinel)
+    })
+    let pj = job_from_fresh_packet(live, pc, pe, pp, 0, 0)
+    pool_run_on_exec(page, pj, 1, 0, 0, false, false, 0, false)
+    let _ = std.u64.black_box(pe)
+    assert tls_get(TLS_PIN_DEPTH) == fancy_pin
+    tls_set(TLS_PIN_DEPTH, base_pin)
+
+    // Native inline `std.tasks.fiber_spawn` pins `TLS_PIN_DEPTH` and restores it on return.
+    let _ = std.tasks.fiber_spawn(|| -> () {
+        rt_store_u64(seen, 0, tls_get(TLS_PIN_DEPTH))
+    })
+    assert rt_load_u64(seen, 0) == base_pin + 1 && tls_get(TLS_PIN_DEPTH) == base_pin
+}
+
+test "stackless wiring: hooks, CancelHub, delayed done, scope abort, reoffer, and 0-worker pump" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg) = std.test.child_report({ =>
+            let page = wire_test_zero(POOL_PAGE_BYTES)
+            std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_RUNNING, .SeqCst)
+            // Width 1 / spawned 1 / budget 1 => zero detached workers can start.
+            pool_st(page + POOL_WIDTH_OFF, 1)
+            pool_st(page + POOL_BASE_CAP_OFF, 1)
+            pool_st(page + POOL_TARGET_OFF, 1)
+            pool_st(page + POOL_BASE_TARGET_OFF, 1)
+            pool_st(page + BLK_BUDGET_OFF, 1)
+            std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_HOOK_OFF, pool_hook_addr(), .Release)
+            assert pool_init_slot_on(page, 0)
+            pool_st(page + POOL_TIDS_OFF, pool_tid())
+            let _ = pool_slot_remember(page, 0)
+            std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page, .SeqCst)
+
+            // 1. One-shot hook install with inline cancel_hub_cell_off > 0 (0 indirect calls).
+            pool_install_stackless_hooks_on(page)
+            pool_install_stackless_hooks_on(page) // idempotent when already installed
+            let h = task_get_reg_hooks()
+            assert h.cancel_hub_cell_off > 0 && h.cancel_hub_cell == 0
+            assert h.enqueue_resume != 0 && h.cancel_arm != 0 && h.cancel_unreg != 0
+            assert h.abort_futex != 0 && h.abort_io != 0 && h.abort_timer != 0
+            assert h.scope_track != 0 && h.scope_untrack != 0 && h.unwind_saved_tls != 0
+            assert std.rt.atomic_load_at<u64>(root_at(ROOT_FUTEX_TAB), .Acquire) != 0
+            assert task_waitline_hook_ready()
+
+            // Netpoll follower enter returns true iff Idle; every call MUST pair with leave.
+            let ctl = netpoll_ctl_addr()
+            assert netpoll_follower_enter()
+            assert std.rt.atomic_load_at<u64>(ctl + NETPOLL_CTL_FOLLOWERS, .SeqCst) == 1
+            netpoll_follower_leave()
+            assert std.rt.atomic_load_at<u64>(ctl + NETPOLL_CTL_FOLLOWERS, .SeqCst) == 0
+            std.rt.atomic_store_at<u64>(ctl + NETPOLL_CTL_LEADER, POLL_ST_POLLING, .SeqCst)
+            assert !netpoll_follower_enter()
+            assert std.rt.atomic_load_at<u64>(ctl + NETPOLL_CTL_FOLLOWERS, .SeqCst) == 1
+            netpoll_follower_leave()
+            assert std.rt.atomic_load_at<u64>(ctl + NETPOLL_CTL_FOLLOWERS, .SeqCst) == 0
+            std.rt.atomic_store_at<u64>(ctl + NETPOLL_CTL_LEADER, POLL_ST_IDLE, .SeqCst)
+
+            // Activate CAP_LLVM inside this isolated child process only.
+            std.rt.atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), STACKLESS_CAP_LLVM, .Release)
+            assert stackless_active()
+
+            // 2. allow_resume, is_root_step, and slice_park_mode agree on full 64-bit pin words.
+            assert !pool_allow_resume(0, true, 0)
+            assert !pool_allow_resume(1, false, 0)
+            assert !pool_allow_resume(1, true, 1)
+            assert pool_allow_resume(1, true, 0)
+            assert pool_is_root_step()
+            assert pool_slice_park_mode(1, true, false, 0, 0, 0, 0, 0, 0).0
+            assert pool_slice_park_mode(0, false, false, 0, 0, 0, 0, 0, 0).0
+            task_pin_enter()
+            assert !pool_allow_resume(1, true, 0) && !pool_is_root_step()
+            task_pin_leave()
+            for hi_pin in [1u64 << 32, 1u64 << 63] {
+                tls_set(TLS_PIN_DEPTH, hi_pin)
+                assert !pool_allow_resume(1, true, 0)
+                assert !pool_is_root_step()
+                assert !pool_slice_park_mode(1, true, false, 0, 0, 0, hi_pin, 0, 0).0
+                assert !pool_slice_park_mode(0, false, false, 0, 0, 0, hi_pin, 0, 0).0
+            }
+            tls_set(TLS_PIN_DEPTH, 0)
+
+            // 3. 0-worker fork: pinned gets FORK_ERR_NO_WORKER; root queues without draining,
+            //    and park_point / park_u32 pump the gate-signaling child without stranding!
+            let live = wire_test_zero(8)
+            let gate = wire_test_zero(8)
+            let (gc, ge, gp) = rt_job_parts_fn(|| -> () {
+                std.rt.atomic_store_at<u32>(gate, 1u32, .Release)
+                std.rt.wake_all_u32(gate)
+            })
+            task_pin_enter()
+            let r_pin = pool_fork(live, gc, ge, gp)
+            task_pin_leave()
+            assert r_pin is .Failed { code: ec } && ec == FORK_ERR_NO_WORKER
+
+            std.rt.atomic_store_at<u64>(live, 1, .SeqCst)
+            assert pool_fork(live, gc, ge, gp) is .Queued
+            // Producer drain is disabled when stackless_active(): gate is still 0!
+            assert std.rt.atomic_load_at<u32>(gate, .Acquire) == 0u32
+            park_point(gate, 0u32, .None)
+            assert std.rt.atomic_load_at<u32>(gate, .Acquire) == 1u32
+            assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
+
+            // Also verify injector producer drain disabled + park_u32 pumps it.
+            std.rt.atomic_store_at<u32>(gate, 0u32, .SeqCst)
+            std.rt.atomic_store_at<u64>(live, 1, .SeqCst)
+            assert pool_inject_on(page, live, gc, ge, gp, JOB_ROOT_SLOT0_TAG)
+            assert std.rt.atomic_load_at<u32>(gate, .Acquire) == 0u32
+            std.rt.park_u32(gate, 0u32)
+            let _ = std.u64.black_box(ge)
+            assert std.rt.atomic_load_at<u32>(gate, .Acquire) == 1u32
+            assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
+
+            // CAP=0-only: mocks task_suspend_now() + manual TLS_CONT_* and hand-built frames.
+            if stackless_compiler_cap() == 0u32 {
+                // 4. Path 8 (delayed done): fresh slice parks (live stays 1), then resume
+                //    finishes it!
+                let hit = wire_test_zero(8)
+                let task_box = wire_test_zero(8)
+                std.rt.atomic_store_at<u64>(live, 1, .SeqCst)
+                let (fc, fe, fp) = rt_job_parts_fn(|| -> () {
+                    assert tls_get(TLS_CUR_TASK) == TASK_SENTINEL_FRESH
+                    assert (tls_get(TLS_CALL_DEPTH) >> 32) == 64
+                    let t = task_ensure_current()
+                    rt_store_u64(task_box, 0, t)
+                    let _ = task_arm_wait(t)
+                    task_set_park_reason(t, PARK_PARK)
+                    let fr = wire_test_make_inc_frame(hit)
+                    task_suspend_now()
+                    tls_set(TLS_CONT_LEAF, fr)
+                    tls_set(TLS_CONT_CHILD, fr)
+                })
+                let fj = job_from_fresh_packet(live, fc, fe, fp, 0, 0)
+                pool_run_on_exec(page, fj, 1, 0, 0, false, false, 0, true)
+                let _ = std.u64.black_box(fe)
+                let pt = rt_load_u64(task_box, 0)
+                assert pt > TASK_SENTINEL_FRESH
+                assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 1
+                let pt_st = std.rt.atomic_load_at<u32>(pt + TASK_OFF_STATE, .Acquire)
+                assert pt_st == TASK_STATE_PARKED
+                let pt_cell = std.rt.atomic_load_at<u64>(pt + TASK_OFF_JOB_CELL, .Acquire)
+                assert pt_cell == job_cell_of(fj)
+                assert task_wake_enqueue(pt, 1, WAIT_WON_SIGNAL)
+                assert pool_root_pump_one(page)
+                assert std.rt.atomic_load_at<u64>(hit, .Acquire) == 1
+                assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
+
+                // 5. Early-abort resume slice (out.retired == true) does NOT double-decrement live.
+                std.rt.atomic_store_at<u64>(live, 2, .SeqCst)
+                let ta = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0x77, page)
+                rt_store_u64(ta, TASK_OFF_LEAF, wire_test_make_inc_frame(hit))
+                let _ = task_flags_set(ta, TASK_FLAG_SCOPE_ABORTING)
+                let aj = job_from_resume_task(ta, task_resume_thunk_addr())
+                pool_run_on_exec(page, aj, 1, 0, 0, false, false, 0, true)
+                assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 1
+                assert std.rt.atomic_load_at<u64>(hit, .Acquire) == 1
+
+                // 6. POOL_SCOPE_TASKS_HEAD quiescence aborts a parked tracked child.
+                std.rt.atomic_store_at<u64>(live, 1, .SeqCst)
+                let ts = wire_test_new_task(TASK_STATE_RUNNING, live, 0x88, page)
+                pool_scope_task_track(ts)
+                let _ = task_arm_wait(ts)
+                rt_store_u64(ts, TASK_OFF_LEAF, wire_test_make_inc_frame(hit))
+                assert task_commit_park_with(ts, PARK_PARK) is .Parked
+                assert !unwind_scope_tasks_clear_of(page, live)
+                scope_unwind_wait(page, live, false)
+                assert unwind_scope_tasks_clear_of(page, live)
+                assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
+            }
+
+            // 7. CancelHub: same-hub clears C_HUB_IN_EXT; override-hub sets C_HUB_IN_EXT and fire
+            //    clears C_FIRING | C_HUB_IN_EXT after 3-phase task_wake.
+            let src1 = std.tasks.CancelSource.new()
+            let src2 = std.tasks.CancelSource.new()
+            let prev_tok = std.rt.exchange_scope(.Some(src1.token()))
+            let hub1 = tls_get(TLS_CANCEL_HUB)
+            let cell1 = tls_get(TLS_CANCEL_CELL)
+            assert std.rt.atomic_load_at<u64>(hub1 + h.cancel_hub_cell_off, .Relaxed) == cell1
+            let tc = wire_test_new_task(TASK_STATE_RUNNING, 0, 0, page)
+            rt_store_u64(tc, TASK_OFF_SAVED_CANCEL_HUB, hub1)
+            // Arm on override hub2 -> allocates TaskExt, sets C_LINKED | C_HUB_IN_EXT.
+            let _ = std.rt.exchange_scope(.Some(src2.token()))
+            let g1 = task_arm_wait(tc)
+            let (cs1, ch1) = cancel_task_arm(tc, g1)
+            assert cs1 == TASK_CANCEL_LINKED && ch1 != hub1
+            let fc1 = std.rt.atomic_load_at<u32>(tc + TASK_OFF_FLAGS, .Acquire)
+            assert (fc1 & (TASK_FLAG_C_LINKED | TASK_FLAG_C_HUB_IN_EXT))
+                == (TASK_FLAG_C_LINKED | TASK_FLAG_C_HUB_IN_EXT)
+            // Fire src2 -> wakes tc, clears C_LINKED, C_FIRING, and C_HUB_IN_EXT.
+            src2.cancel()
+            let fc2 = std.rt.atomic_load_at<u32>(tc + TASK_OFF_FLAGS, .Acquire)
+            assert (fc2 & (TASK_FLAG_C_LINKED | TASK_FLAG_C_FIRING | TASK_FLAG_C_HUB_IN_EXT)) == 0
+            assert task_disarm_wait(tc, g1) == WAIT_WON_CANCEL
+            // Even if C_HUB_IN_EXT were stale, arming on saved hub1 clears it explicitly.
+            let _ = task_flags_set(tc, TASK_FLAG_C_HUB_IN_EXT)
+            let _ = std.rt.exchange_scope(.Some(src1.token()))
+            let g2 = task_arm_wait(tc)
+            let (cs2, ch2) = cancel_task_arm(tc, g2)
+            assert cs2 == TASK_CANCEL_LINKED && ch2 == hub1
+            let fc3 = std.rt.atomic_load_at<u32>(tc + TASK_OFF_FLAGS, .Acquire)
+            assert (fc3 & TASK_FLAG_C_LINKED) != 0 && (fc3 & TASK_FLAG_C_HUB_IN_EXT) == 0
+            cancel_task_unregister(tc, ch2)
+            let fc4 = std.rt.atomic_load_at<u32>(tc + TASK_OFF_FLAGS, .Acquire)
+            assert (fc4 & (TASK_FLAG_C_LINKED | TASK_FLAG_C_FIRING | TASK_FLAG_C_HUB_IN_EXT)) == 0
+            let _ = task_disarm_wait(tc, g2)
+            task_finish(tc)
+            let _ = std.rt.exchange_scope(.Some(prev_tok))
+            std.tasks.CancelSource.close(move src2)
+            std.tasks.CancelSource.close(move src1)
+
+            // 8. POOL_HOOK_FUTEX_WAKE_ALL = 4 + futex_reoffer_signal on aborted WAIT_WON_SIGNAL.
+            let word = wire_test_zero(8)
+            let tab = futex_tab_ensure()
+            let b = futex_bucket_at(tab, word)
+            let tw1 = wire_test_new_task(TASK_STATE_RUNNING, 0, 0, page)
+            let tw2 = wire_test_new_task(TASK_STATE_RUNNING, 0, 0, page)
+            let gw1 = task_arm_wait(tw1)
+            let gw2 = task_arm_wait(tw2)
+            fs_lock(b + FUTEX_OFF_LOCK)
+            futex_count_inc(b)
+            futex_link_node_locked(b, tw1, word, W_FUTEX)
+            futex_count_inc(b)
+            futex_link_node_locked(b, tw2, word, W_FUTEX)
+            fs_unlock(b + FUTEX_OFF_LOCK)
+            // wake_one picks tw1 (leaving tw1 with w_kind == W_NONE, w_key == word, WON_SIGNAL).
+            assert !task_futex_wake_one(word)
+            assert task_w_kind(tw1) == W_NONE && rt_load_u64(tw1, TASK_OFF_W_KEY) == word
+            // Aborting tw1 re-offers the signal to tw2!
+            task_abort_registrations(tw1)
+            task_finish(tw1)
+            let _ = gw1
+            assert task_disarm_wait(tw2, gw2) == WAIT_WON_SIGNAL
+            task_finish(tw2)
+
+            let tw3 = wire_test_new_task(TASK_STATE_RUNNING, 0, 0, page)
+            let gw3 = task_arm_wait(tw3)
+            fs_lock(b + FUTEX_OFF_LOCK)
+            futex_count_inc(b)
+            futex_link_node_locked(b, tw3, word, W_FUTEX)
+            fs_unlock(b + FUTEX_OFF_LOCK)
+            let _ = pool_hook_entry(POOL_HOOK_FUTEX_WAKE_ALL, page, word, 0, 0)
+            assert task_disarm_wait(tw3, gw3) == WAIT_WON_SIGNAL
+            task_finish(tw3)
+        })?
+        std.test.assert_msg(wire_test_child_ok(status), "child status=$status msg=$msg")
+    }
+}
+
+test "buf_flush flushes frame_slab TLS cache on real thread exit without manual flush" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    let root = fs_root_ensure()
+    let cls: u64 = 10u64
+    let sz: u64 = FS_CLASS_BYTES[cls]
+    let ba = fs_bin_addr(root, FS_BIN_FRAME_BASE + cls)
+    let nocache = (rt_sanitize_flags() & CACHE_NOCACHE_ON) != 0
+    // Use an otherwise-unused frame size class (global free count starts at 0) and spawn a fresh
+    // thread that leaves its `buf` TLS cache empty and exits without calling `frame_cache_flush`.
+    let before = std.rt.atomic_load_at<u64>(ba + FS_BIN_FREE_COUNT, .Acquire)
+    let had_cache: u64 = provide { std.sys.Threads.Live } {
+        let sp = std.sys.Thread.spawn(sz, { move n =>
+            let f1 = frame_alloc(n, 16)
+            let f2 = frame_alloc(n, 16)
+            frame_free(f1)
+            frame_free(f2)
+            let c = tls_get(TLS_FRAME_CACHE)
+            let ext = tls_get(TLS_BUF_EXT)
+            if c != 0 && ext == 0 { 1u64 } else { 0u64 }
+        })
+        match sp {
+            .Ok(th) => std.sys.Thread.join(move th)
+            .Err(_) => 0u64
         }
     }
-    let dq_rem: u64 = pool_ld(d0 + DQ_BOTTOM) - std.rt.atomic_load_at<u64>(d0 + DQ_TOP, .Acquire)
-    assert pool_ld(sp_page + INJ_CAP_OFF) == 8192
-    assert dq_rem + pool_inj_live_count_on(sp_page) == want
-    assert !pool_spill_and_inject_on(cap_page, d0, live, 1, env, 0, 1)
-    assert pool_ld(cap_page + INJ_COMPACT_GEN_OFF) == 0 && pool_ld(cap_page + INJ_TOMBSTONES_OFF) == 1
+    assert root != 0u64
+    if !nocache {
+        assert had_cache == 1u64
+        let after = std.rt.atomic_load_at<u64>(ba + FS_BIN_FREE_COUNT, .Acquire)
+        assert after >= before + 2u64
+    } else {
+        assert had_cache == 0u64
+    }
+}
+
+test "dq_claim_stamp rejects zero stamp on stamped rings without advancing DQ_TOP" {
+    if std.perf.steps() != 0 { return }
+    let page = wire_test_page()
+    let live = wire_test_zero(8)
+    let d1_blk = wire_test_zero(RING_BLOCK_BYTES)
+    defer {
+        rt_free_host(d1_blk)
+        rt_free_host(live)
+        rt_free_host(page)
+    }
+    assert dq_claim_stamp(0, 0)
+    assert !dq_claim_stamp(0, 7)
+
+    let d1 = page_deque_at(page, 1)
+    rt_store_u64(d1, DQ_RING, d1_blk)
+    rt_store_u64(d1, DQ_STAMPS, d1_blk + (RING_SLOTS << 6))
+    let st_a = dq_stamp_addr(d1, 0)
+    assert st_a != 0
+    pool_st(st_a, 0)
+    assert !dq_claim_stamp(st_a, 0)
+    assert std.rt.atomic_load_at<u64>(st_a, .Acquire) == 0
+
+    pool_st(d1_blk + JOB_CODE, 777)
+    pool_st(d1_blk + JOB_LIVE, live)
+    pool_st(d1_blk + JOB_PAY, job_pack_pay(.Fresh, 0, 0))
+    std.rt.atomic_store_at<u64>(d1 + DQ_TOP, 0, .SeqCst)
+    std.rt.atomic_store_at<u64>(d1 + DQ_BOTTOM, 1, .Release)
+
+    // Both steal paths reject the zero-stamped slot and leave DQ_TOP untouched.
+    assert pool_steal_take_on(d1).code == 0
+    assert std.rt.atomic_load_at<u64>(d1 + DQ_TOP, .Acquire) == 0
+    assert !pool_steal_from_matching_on(page, 0, d1, 0, 0, 0, 0, false)
+    assert std.rt.atomic_load_at<u64>(d1 + DQ_TOP, .Acquire) == 0
+
+    // Once stamped non-zero, pool_steal_take_on claims it and advances DQ_TOP.
+    std.rt.atomic_store_at<u64>(st_a, dq_next_push_seq(d1), .Release)
+    let got = pool_steal_take_on(d1)
+    assert got.code == 777 && std.rt.atomic_load_at<u64>(d1 + DQ_TOP, .Acquire) == 1
+    assert std.rt.atomic_load_at<u64>(st_a, .Acquire) == 0
+
+    // Owner-side pop and unwind drain trap fatally on a zero stamp in a stamped ring.
+    if std.os.target_os() < 2 {
+        provide { std.os.Libc, std.test.TrapChild } {
+            for use_unwind in [false, true] {
+                let (status, msg) = std.test.child_report({ =>
+                    let p2 = wire_test_page()
+                    let lv2 = wire_test_zero(8)
+                    let blk2 = wire_test_zero(RING_BLOCK_BYTES)
+                    let dq = page_deque_at(p2, 1)
+                    rt_store_u64(dq, DQ_RING, blk2)
+                    rt_store_u64(dq, DQ_STAMPS, blk2 + (RING_SLOTS << 6))
+                    std.rt.atomic_store_at<u64>(lv2, 1, .SeqCst)
+                    pool_st(blk2 + JOB_CODE, 777)
+                    pool_st(blk2 + JOB_LIVE, lv2)
+                    pool_st(blk2 + JOB_PAY, job_pack_pay(.Fresh, 0, 0))
+                    pool_st(dq_stamp_addr(dq, 0), 0)
+                    std.rt.atomic_store_at<u64>(dq + DQ_TOP, 0, .SeqCst)
+                    std.rt.atomic_store_at<u64>(dq + DQ_BOTTOM, 1, .Release)
+                    if use_unwind {
+                        unwind_drain_own(p2, dq, lv2)
+                    } else {
+                        let _ = pool_pop_run_on(p2, 1, dq, false, false, false)
+                    }
+                })?
+                std.test.assert_msg(
+                    !wire_test_child_ok(status) && msg.contains("requires_violation"),
+                    "expected fatal requires_violation: status=$status msg=$msg",
+                )
+            }
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "off-pool ext P: width-1 nested fork-join re-entry and surrender on block" {
+    // CAP=0-only: asserts dormant hooks and waits on POOL_PARKED_OFF; under CAP=1 slot 1 leads
+    // netpoll instead of setting POOL_PARKED_OFF.
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 || stackless_compiler_cap() != 0u32 {
+        return
+    }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg) = std.test.child_report({ =>
+            let page = wire_test_zero(POOL_PAGE_BYTES)
+            std.rt.atomic_store_at<u64>(page + POOL_HOOK_OFF, pool_hook_addr(), .Release)
+            std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page, .SeqCst)
+            let none: (u64, u64, u64) = (0, 0, 0)
+            let started = pool_start_commit_with(page, 2, 0, 8, 2, pool_tid(), none, 0)
+            assert started == 1
+            std.rt.atomic_store_at<u64>(page + POOL_TARGET_OFF, 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_BASE_TARGET_OFF, 1, .SeqCst)
+            assert pool_p_limit_on(page) == 1
+            assert pool_ensure_first_worker_on(page)
+            // Wait until the single detached worker finishes booting and parks without P.
+            let dl0 = add_sat_u64(std.rt.monotonic_ns(), 5_000_000_000)
+            while (std.rt.atomic_load_at<u64>(page + POOL_PARKED_OFF, .SeqCst) & 2) == 0 {
+                assert std.rt.monotonic_ns() < dl0
+                pool_yield()
+            }
+            assert !stackless_active() && futex_hooks_dormant()
+
+            let rc: u64 = provide { std.sys.Threads.Live } {
+                match std.sys.Thread.spawn(page, { move pg => wire_test_ext_p_worker(pg) }) {
+                    .Ok(th) => std.sys.Thread.join(move th)
+                    .Err(_) => 0u64
+                }
+            }
+            std.test.assert_msg(rc == 1u64, "ext_p_worker rc=$rc")
+        })?
+        std.test.assert_msg(wire_test_child_ok(status), "child status=$status msg=$msg")
+
+        // Thread A owns slot 0 and exits (scrubbing slot 0's tid) while thread B holds
+        // `TLS_EXT_P_PAGE` at P limit 1 with a constrained budget (no Clotmon).
+        let (st2, msg2) = std.test.child_report({ =>
+            let page = wire_test_zero(POOL_PAGE_BYTES)
+            std.rt.atomic_store_at<u64>(page + POOL_HOOK_OFF, pool_hook_addr(), .Release)
+            std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page, .SeqCst)
+            let none: (u64, u64, u64) = (0, 0, 0)
+            assert pool_start_commit_with(page, 2, 0, 2, 2, pool_tid(), none, 0) == 1
+            std.rt.atomic_store_at<u64>(page + POOL_TARGET_OFF, 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_BASE_TARGET_OFF, 1, .SeqCst)
+            assert pool_p_limit_on(page) == 1
+            assert pool_ensure_first_worker_on(page)
+            let dl0 = add_sat_u64(std.rt.monotonic_ns(), 5_000_000_000)
+            while (std.rt.atomic_load_at<u64>(page + POOL_PARKED_OFF, .SeqCst) & 2) == 0 {
+                assert std.rt.monotonic_ns() < dl0
+                pool_yield()
+            }
+            // Vacate main's slot-0 ownership so dedicated thread A claims it and exits.
+            pool_slot0_release()
+            pool_worker_scrub_tid(page, pool_tid())
+            tls_set(TLS_POOL_SLOT_HINT, 0)
+            tls_set(TLS_POOL_SLOT_PAGE, 0)
+            assert std.rt.atomic_load_at<u64>(page + POOL_TIDS_OFF, .SeqCst) == 0
+            let sync_a = wire_test_zero(32)
+            defer rt_free_host(sync_a)
+            let (rc_a, rc_b) = provide { std.sys.Threads.Live } {
+                let spa = std.sys.Thread.spawn((page, sync_a), { move pair =>
+                    let (pg, sa) = pair
+                    if pool_slot_on(pg) != 0 { return 10u64 }
+                    std.rt.atomic_store_at<u32>(sa, 1u32, .Release)
+                    let dl = add_sat_u64(std.rt.monotonic_ns(), 5_000_000_000)
+                    while std.rt.atomic_load_at<u32>(sa + 4, .Acquire) == 0u32 {
+                        if std.rt.monotonic_ns() >= dl { return 11u64 }
+                        pool_yield()
+                    }
+                    1u64
+                })
+                let spb = std.sys.Thread.spawn((page, sync_a), { move pair =>
+                    wire_test_ext_p_vacant_slot0(pair.0, pair.1)
+                })
+                let ra = match spa {
+                    .Ok(th) => std.sys.Thread.join(move th)
+                    .Err(_) => 0u64
+                }
+                let rb = match spb {
+                    .Ok(th) => std.sys.Thread.join(move th)
+                    .Err(_) => 0u64
+                }
+                (ra, rb)
+            }
+            std.test.assert_msg(rc_a == 1u64 && rc_b == 1u64, "rc_a=$rc_a rc_b=$rc_b")
+            assert pool_ld(page + POOL_P_HELD_CNT) == 0
+            assert !pool_rescue_alive(page)
+        })?
+        std.test.assert_msg(wire_test_child_ok(st2), "vacant slot0 status=$st2 msg=$msg2")
+    }
+}
+
+@timeout(ms: 15000)
+test "0-worker POOL_NONE root pump: delayed foreign wake, slot-0 P release, and deadline" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg) = std.test.child_report({ =>
+            let page = wire_test_zero(POOL_PAGE_BYTES)
+            std.rt.atomic_store_at<u64>(page + POOL_HOOK_OFF, pool_hook_addr(), .Release)
+            std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page, .SeqCst)
+            let none: (u64, u64, u64) = (0, 0, 0)
+            // Real width-1 `POOL_NONE` init (cap == 1, no slot-0 ring, zero detached workers).
+            assert pool_start_commit_with(page, 1, 0, 1, 1, pool_tid(), none, 0) == 1
+            assert std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) == POOL_NONE
+            assert rt_load_u64(page_deque_at(page, 0), DQ_RING) == 0
+            pool_install_stackless_hooks_on(page)
+            std.rt.atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), STACKLESS_CAP_LLVM, .Release)
+            assert stackless_active() && pool_zero_workers_on(page)
+
+            let ctx = wire_test_zero(80)
+            let live = ctx
+            let gate_b = ctx + 16
+            let dummy = ctx + 32
+
+            // 1. Real POOL_NONE fork + task_native_join keeps slot 0 identity and releases sole P.
+            std.rt.atomic_store_at<u64>(live, 1, .SeqCst)
+            let (jc, je, jp) = rt_job_parts_fn(|| -> () {
+                std.rt.atomic_store_at<u32>(gate_b, 1u32, .Release)
+            })
+            assert pool_fork(live, jc, je, jp) is .Queued
+            assert pool_ld(page + POOL_TIDS_OFF) == pool_tid()
+            assert pool_slot_holds_p(page, 0)
+            task_native_join(live | TASK_ID_SCHED_POOL, 0)
+            let _ = std.u64.black_box(je)
+            assert std.rt.atomic_load_at<u32>(gate_b, .Acquire) == 1u32
+            assert !pool_slot_holds_p(page, 0)
+
+            // CAP=0-only: mocks task_suspend_now() + manual TLS_CONT_* writes.
+            if stackless_compiler_cap() == 0u32 {
+                let gate_a = ctx + 8
+                let armed = ctx + 24
+                // 2. Delayed foreign wake: child parks on A, root waits on B (park_u32, park_point,
+                //    and pool_wait), foreign thread wakes A 30 ms after child parks.
+                for mode: u64 in 0..3 {
+                    std.rt.atomic_store_at<u32>(gate_a, 0u32, .SeqCst)
+                    std.rt.atomic_store_at<u32>(gate_b, 0u32, .SeqCst)
+                    std.rt.atomic_store_at<u32>(armed, 0u32, .SeqCst)
+                    std.rt.atomic_store_at<u64>(live, 1, .SeqCst)
+                    let (pc, pe, pp) = rt_job_parts_fn(|| -> () {
+                        let t = task_ensure_current()
+                        let _ = task_arm_wait(t)
+                        let tab = futex_tab_ensure()
+                        let b = futex_bucket_at(tab, gate_a)
+                        fs_lock(b + FUTEX_OFF_LOCK)
+                        futex_count_inc(b)
+                        futex_link_node_locked(b, t, gate_a, W_FUTEX)
+                        fs_unlock(b + FUTEX_OFF_LOCK)
+                        task_set_park_reason(t, PARK_PARK)
+                        let fr = wire_test_make_signal_frame(gate_b)
+                        task_suspend_now()
+                        tls_set(TLS_CONT_LEAF, fr)
+                        tls_set(TLS_CONT_CHILD, fr)
+                        std.rt.atomic_store_at<u32>(armed, 1u32, .Release)
+                    })
+                    assert pool_fork(live, pc, pe, pp) is .Queued
+                    provide { std.sys.Threads.Live } {
+                        let sp = std.sys.Thread.spawn(ctx, { move c =>
+                            let ga = c + 8
+                            let ar = c + 24
+                            let dm = c + 32
+                            let dl = add_sat_u64(std.rt.monotonic_ns(), 5_000_000_000)
+                            while std.rt.atomic_load_at<u32>(ar, .Acquire) == 0u32
+                                || sched_parked_count() == 0
+                            {
+                                if std.rt.monotonic_ns() >= dl { return 2u64 }
+                                park_u32_timeout_raw(dm, 0u32, 1_000_000)
+                            }
+                            // Give the root time to settle into its wait on B before waking A.
+                            park_u32_timeout_raw(dm, 0u32, 30_000_000)
+                            std.rt.atomic_store_at<u32>(ga, 1u32, .Release)
+                            std.rt.wake_one_u32(ga)
+                            1u64
+                        })
+                        let .Ok(th) = sp else {
+                            assert false
+                            return
+                        }
+                        if mode == 0 {
+                            std.rt.park_u32(gate_b, 0u32)
+                        } else if mode == 1 {
+                            park_point(gate_b, 0u32, .None)
+                        } else {
+                            pool_wait(live, 0, 1)
+                        }
+                        assert std.sys.Thread.join(move th) == 1u64
+                    }
+                    let _ = std.u64.black_box(pe)
+                    assert std.rt.atomic_load_at<u32>(gate_b, .Acquire) == 1u32
+                    assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
+                    assert sched_parked_count() == 0
+                    assert !pool_slot_holds_p(page, 0)
+                }
+
+                // 2b. Deterministic wake-to-enqueue window: foreign waker wins `task_wake` (after
+                //     `task_parked_dec()`), root enters `park_u32`, `park_point`, or
+                //     `park_u32_timeout` fresh with `sched_parked_count() == 0` and
+                //     `POOL_SCOPE_TASKS_HEAD == 0`, and waker pauses 250 ms (> old
+                //     ~160 ms grace) before `pool_enqueue_resume_on`.
+                let task_slot = ctx + 40
+                let gen_slot = ctx + 48
+                let won_slot = ctx + 56
+                let ack_slot = ctx + 64
+                for mode: u64 in 0..3 {
+                    std.rt.atomic_store_at<u32>(gate_b, 0u32, .SeqCst)
+                    std.rt.atomic_store_at<u32>(won_slot, 0u32, .SeqCst)
+                    std.rt.atomic_store_at<u32>(ack_slot, 0u32, .SeqCst)
+                    std.rt.atomic_store_at<u64>(task_slot, 0, .SeqCst)
+                    std.rt.atomic_store_at<u64>(gen_slot, 0, .SeqCst)
+                    std.rt.atomic_store_at<u64>(live, 1, .SeqCst)
+                    let (pc, pe, pp) = rt_job_parts_fn(|| -> () {
+                        let t = task_ensure_current()
+                        let gen = task_arm_wait(t)
+                        task_retain_ref(t)
+                        std.rt.atomic_store_at<u64>(task_slot, t, .Release)
+                        std.rt.atomic_store_at<u64>(gen_slot, gen, .Release)
+                        task_set_park_reason(t, PARK_PARK)
+                        let fr = wire_test_make_signal_frame(gate_b)
+                        task_suspend_now()
+                        tls_set(TLS_CONT_LEAF, fr)
+                        tls_set(TLS_CONT_CHILD, fr)
+                    })
+                    assert pool_fork(live, pc, pe, pp) is .Queued
+                    assert pool_root_pump_one(page)
+                    let _ = std.u64.black_box(pe)
+                    assert sched_parked_count() == 1
+                    assert std.rt.atomic_load_at<u64>(page + POOL_SCOPE_TASKS_HEAD, .SeqCst) == 0
+                    provide { std.sys.Threads.Live } {
+                        let sp = std.sys.Thread.spawn((page, ctx), { move pair =>
+                            let (pg, c) = pair
+                            let t = std.rt.atomic_load_at<u64>(c + 40, .Acquire)
+                            let gen = std.rt.atomic_load_at<u64>(c + 48, .Acquire)
+                            if !(task_wake(t, gen, WAIT_WON_SIGNAL) is .WonEnqueue) {
+                                task_drop_ref(t)
+                                return 2u64
+                            }
+                            std.rt.atomic_store_at<u32>(c + 56, 1u32, .Release)
+                            let wdl = add_sat_u64(std.rt.monotonic_ns(), 5_000_000_000)
+                            let wa = pg + POOL_ROOT_WAIT_ADDR
+                            while std.rt.atomic_load_at<u32>(c + 64, .Acquire) == 0u32
+                                || std.rt.atomic_load_at<u64>(wa, .SeqCst) != c + 16
+                            {
+                                if std.rt.monotonic_ns() >= wdl {
+                                    pool_enqueue_resume_on(pg, t)
+                                    task_drop_ref(t)
+                                    return 3u64
+                                }
+                                spin_loop_hint()
+                            }
+                            park_u32_timeout_raw(c + 32, 0u32, 250_000_000)
+                            pool_enqueue_resume_on(pg, t)
+                            task_drop_ref(t)
+                            1u64
+                        })
+                        let .Ok(th) = sp else {
+                            assert false
+                            return
+                        }
+                        let dl = add_sat_u64(std.rt.monotonic_ns(), 5_000_000_000)
+                        while std.rt.atomic_load_at<u32>(won_slot, .Acquire) == 0u32 {
+                            assert std.rt.monotonic_ns() < dl
+                            spin_loop_hint()
+                        }
+                        assert sched_parked_count() == 0 && !pool_any_work_on(page)
+                        let head = std.rt.atomic_load_at<u64>(
+                            page + POOL_SCOPE_TASKS_HEAD, .SeqCst,
+                        )
+                        assert head == 0
+                        std.rt.atomic_store_at<u32>(ack_slot, 1u32, .Release)
+                        if mode == 0 {
+                            std.rt.park_u32(gate_b, 0u32)
+                        } else if mode == 1 {
+                            park_point(gate_b, 0u32, .None)
+                        } else {
+                            park_u32_timeout(gate_b, 0u32, 5_000_000_000)
+                        }
+                        assert std.sys.Thread.join(move th) == 1u64
+                    }
+                    assert std.rt.atomic_load_at<u32>(gate_b, .Acquire) == 1u32
+                    assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
+                    assert std.rt.atomic_load_at<u64>(page + POOL_ROOT_WAIT_ADDR, .SeqCst) == 0
+                    assert !pool_slot_holds_p(page, 0)
+                }
+            }
+
+            // 3. Timed root waits do NOT restart the full timeout after pumping (500 ms pump
+            //    inside a 600 ms wait finishes near 600 ms, well below a restarted 1,100 ms).
+            //    Cases 2 and 3 pass `min_last_now = std.u64.MAX` (pure sleep-only accounting) and
+            //    publish a synthetic live worker after 450 ms of pump wait slices to verify
+            //    remaining-budget carry (well below a restarted 1,050 ms).
+            for case_i: u64 in 0..4 {
+                let use_pp = (case_i & 1) != 0
+                let sleep_only = case_i >= 2
+                std.rt.atomic_store_at<u32>(gate_b, 0u32, .SeqCst)
+                let elapsed: u64 = if !sleep_only {
+                    std.rt.atomic_store_at<u64>(live, 1, .SeqCst)
+                    let (sc, se, sp) = rt_job_parts_fn(|| -> () {
+                        park_u32_timeout_raw(dummy, 0u32, 500_000_000)
+                    })
+                    assert pool_fork(live, sc, se, sp) is .Queued
+                    let t0 = std.rt.monotonic_ns()
+                    if use_pp {
+                        park_point(gate_b, 0u32, .Some(600_000_000), 0u64)
+                    } else {
+                        park_u32_timeout(gate_b, 0u32, 600_000_000, 0u64)
+                    }
+                    let dt = sub_sat_u64(std.rt.monotonic_ns(), t0)
+                    let _ = std.u64.black_box(se)
+                    assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
+                    dt
+                } else {
+                    provide { std.sys.Threads.Live } {
+                        let sp = std.sys.Thread.spawn((page, ctx), { move pair =>
+                            let (pg, c) = pair
+                            let wdl = add_sat_u64(std.rt.monotonic_ns(), 5_000_000_000)
+                            let wa = pg + POOL_ROOT_WAIT_ADDR
+                            while std.rt.atomic_load_at<u64>(wa, .SeqCst) != c + 16 {
+                                if std.rt.monotonic_ns() >= wdl { return 2u64 }
+                                spin_loop_hint()
+                            }
+                            park_u32_timeout_raw(c + 32, 0u32, 450_000_000)
+                            pool_st(pg + POOL_TIDS_OFF + 8, 0xBEEF)
+                            std.rt.atomic_store_at<u64>(pg + POOL_SPAWNED_OFF, 2, .SeqCst)
+                            1u64
+                        })
+                        let .Ok(th) = sp else {
+                            assert false
+                            return
+                        }
+                        let t0 = std.rt.monotonic_ns()
+                        if use_pp {
+                            park_point(gate_b, 0u32, .Some(600_000_000), std.u64.MAX)
+                        } else {
+                            park_u32_timeout(gate_b, 0u32, 600_000_000, std.u64.MAX)
+                        }
+                        let dt = sub_sat_u64(std.rt.monotonic_ns(), t0)
+                        assert std.sys.Thread.join(move th) == 1u64
+                        std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 1, .SeqCst)
+                        pool_st(page + POOL_TIDS_OFF + 8, 0)
+                        dt
+                    }
+                }
+                assert elapsed >= 500_000_000 && elapsed < 1_000_000_000
+                assert !pool_slot_holds_p(page, 0)
+            }
+            rt_free_host(ctx)
+        })?
+        std.test.assert_msg(wire_test_child_ok(status), "child status=$status msg=$msg")
+    }
+}
+
+/// Two-step virtual clock hook for isolated `child_report` tests: returns
+/// `root + TASK_TEST_SCRATCH_OFF` once, then switches to `root + TASK_TEST_CLOCK_OFF`.
+priv fn wire_test_hook_step_clock(call_a: u64) {
+    let r = std.rt.atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    let cur = std.rt.atomic_load_at<u64>(r + TASK_TEST_SCRATCH_OFF, .Acquire)
+    let next = std.rt.atomic_load_at<u64>(r + TASK_TEST_CLOCK_OFF, .Acquire)
+    std.rt.atomic_store_at<u64>(r + TASK_TEST_SCRATCH_OFF, next, .Release)
+    rt_store_u64(call_a, 16, cur)
+}
+
+@timeout(ms: 15000)
+test "0-worker root pump: pending hole-slot reservation and backward-clock watermark" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg) = std.test.child_report({ =>
+            let page = wire_test_zero(POOL_PAGE_BYTES)
+            std.rt.atomic_store_at<u64>(page + POOL_HOOK_OFF, pool_hook_addr(), .Release)
+            std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page, .SeqCst)
+            let none: (u64, u64, u64) = (0, 0, 0)
+            assert pool_start_commit_with(page, 1, 0, 1, 1, pool_tid(), none, 0) == 1
+            pool_install_stackless_hooks_on(page)
+            std.rt.atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), STACKLESS_CAP_LLVM, .Release)
+
+            let ctx = wire_test_zero(64)
+            let rb = wire_test_zero(64)
+            let gate_b = ctx + 16
+
+            // CAP=0-only: mocks task_suspend_now() + manual TLS_CONT_* writes.
+            if stackless_compiler_cap() == 0u32 {
+                let live = ctx
+                let task_slot = ctx + 40
+                let gen_slot = ctx + 48
+                // Prepare a parked child that signals `gate_b` on resume, then win its wake.
+                std.rt.atomic_store_at<u64>(live, 1, .SeqCst)
+                let (pc, pe, pp) = rt_job_parts_fn(|| -> () {
+                    let t = task_ensure_current()
+                    let gen = task_arm_wait(t)
+                    task_retain_ref(t)
+                    std.rt.atomic_store_at<u64>(task_slot, t, .Release)
+                    std.rt.atomic_store_at<u64>(gen_slot, gen, .Release)
+                    task_set_park_reason(t, PARK_PARK)
+                    let fr = wire_test_make_signal_frame(gate_b)
+                    task_suspend_now()
+                    tls_set(TLS_CONT_LEAF, fr)
+                    tls_set(TLS_CONT_CHILD, fr)
+                })
+                assert pool_fork(live, pc, pe, pp) is .Queued
+                assert pool_root_pump_one(page)
+                let _ = std.u64.black_box(pe)
+                let t = std.rt.atomic_load_at<u64>(task_slot, .Acquire)
+                let gen = std.rt.atomic_load_at<u64>(gen_slot, .Acquire)
+                assert task_wake(t, gen, WAIT_WON_SIGNAL) is .WonEnqueue
+            }
+
+            // 1. `spawned == 2`, slot 1 dead: reserve slot 1 via `pool_claim_hole_slot` and pause
+            //    before thread creation. `pool_zero_workers_on` must stay `true` so `park_u32`
+            //    remains in the bounded pump until rollback restores the dead bit and wakes it.
+            std.rt.atomic_store_at<u64>(page + BLK_BUDGET_OFF, 8, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_FAULT_SPAWN_OFF, 16, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_WIDTH_OFF, 2, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_BASE_CAP_OFF, 2, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_DEAD_OFF, 2, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 2, .SeqCst)
+            std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_RUNNING, .SeqCst)
+            assert pool_zero_workers_on(page)
+            // CAP=0-only: depends on the synthetic parked child above.
+            if stackless_compiler_cap() == 0u32 {
+                let live = ctx
+                assert pool_claim_hole_slot(page, 1, rb)
+                assert !pool_slot_dead(page, 1)
+                assert pool_has_live_worker_on(page, 2)
+                let pend0 = std.rt.atomic_load_at<u64>(page + POOL_SPAWN_PENDING, .SeqCst)
+                assert (pend0 & 0xFFFF_FFFF) == 1
+                assert pool_zero_workers_on(page)
+
+                provide { std.sys.Threads.Live } {
+                    let sp = std.sys.Thread.spawn((page, ctx, rb), { move args =>
+                        let (pg, c, rba) = args
+                        let tk = std.rt.atomic_load_at<u64>(c + 40, .Acquire)
+                        let wdl = add_sat_u64(std.rt.monotonic_ns(), 5_000_000_000)
+                        let wa = pg + POOL_ROOT_WAIT_ADDR
+                        while std.rt.atomic_load_at<u64>(wa, .SeqCst) != c + 16 {
+                            if std.rt.monotonic_ns() >= wdl {
+                                std.rt.atomic_store_at<u32>(c + 16, 1u32, .Release)
+                                std.rt.wake_all_u32(c + 16)
+                                task_drop_ref(tk)
+                                return 3u64
+                            }
+                            spin_loop_hint()
+                        }
+                        // Simulate `EAGAIN` rollback: restore dead bit, release pending, wake root.
+                        pool_rollback_hole_body(pg, rba)
+                        let p1 = std.rt.atomic_load_at<u64>(pg + POOL_SPAWN_PENDING, .SeqCst)
+                        if !pool_slot_dead(pg, 1) || (p1 & 0xFFFF_FFFF) != 0
+                            || !pool_zero_workers_on(pg)
+                        {
+                            pool_enqueue_resume_on(pg, tk)
+                            task_drop_ref(tk)
+                            return 4u64
+                        }
+                        pool_enqueue_resume_on(pg, tk)
+                        task_drop_ref(tk)
+                        1u64
+                    })
+                    let .Ok(th) = sp else {
+                        assert false
+                        return
+                    }
+                    std.rt.park_u32(gate_b, 0u32)
+                    assert std.sys.Thread.join(move th) == 1u64
+                }
+                assert std.rt.atomic_load_at<u32>(gate_b, .Acquire) == 1u32
+                assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
+                assert std.rt.atomic_load_at<u64>(page + POOL_ROOT_WAIT_ADDR, .SeqCst) == 0
+            }
+
+            // Commit path: `pool_publish_slot_on` clears the pending reservation and bumps gen.
+            let pend_before = std.rt.atomic_load_at<u64>(page + POOL_SPAWN_PENDING, .SeqCst)
+            assert pool_claim_hole_slot(page, 1, rb)
+            assert pool_zero_workers_on(page)
+            pool_publish_slot_on(page, 1)
+            let pend_after = std.rt.atomic_load_at<u64>(page + POOL_SPAWN_PENDING, .SeqCst)
+            assert (pend_after & 0xFFFF_FFFF) == 0
+            assert (pend_after >> 32) != (pend_before >> 32)
+            assert !pool_zero_workers_on(page)
+
+            // Stale-generation rollback: a trap after restoring `POOL_DEAD_OFF` (before retiring
+            // `POOL_SPAWN_PENDING`) followed by a second takeover advancing `DQ_GEN` must retire
+            // only the first claim's pending count and leave the second takeover's slot intact.
+            let rb2 = wire_test_zero(64)
+            rt_store_u64(rb, 0, 0)
+            rt_store_u64(rb, 8, 0)
+            rt_store_u64(rb, 16, 0)
+            let _ = pool_budget_release_slot(page, 1)
+            let _ = pool_slot_mark_bit(page, POOL_BOOTING_OFF, CH_BOOTING_OFF, 1, false)
+            let _ = pool_slot_mark_bit(page, POOL_DEAD_OFF, CH_DEAD_OFF, 1, true)
+            assert pool_claim_hole_slot(page, 1, rb)
+            let p_init = std.rt.atomic_load_at<u64>(page + POOL_SPAWN_PENDING, .SeqCst)
+            assert (p_init & 0xFFFF_FFFF) == 1
+            // Simulate trap right after restoring `POOL_DEAD_OFF`, before pending release.
+            let _ = pool_budget_release_slot(page, 1)
+            let _ = pool_slot_mark_bit(page, POOL_BOOTING_OFF, CH_BOOTING_OFF, 1, false)
+            let _ = pool_slot_mark_bit(page, POOL_DEAD_OFF, CH_DEAD_OFF, 1, true)
+            // Second takeover reclaims slot 1, advancing `DQ_GEN` and adding its own pending count.
+            assert pool_claim_hole_slot(page, 1, rb2)
+            assert rt_load_u64(rb2, 8) != rt_load_u64(rb, 8)
+            let p_both = std.rt.atomic_load_at<u64>(page + POOL_SPAWN_PENDING, .SeqCst)
+            assert (p_both & 0xFFFF_FFFF) == 2
+            pool_rollback_hole_body(page, rb)
+            assert rt_load_u64(rb, 16) == 0
+            let p_one = std.rt.atomic_load_at<u64>(page + POOL_SPAWN_PENDING, .SeqCst)
+            assert (p_one & 0xFFFF_FFFF) == 1
+            assert (p_one >> 32) != (p_both >> 32)
+            assert !pool_slot_dead(page, 1)
+            assert (std.rt.atomic_load_at<u64>(page + POOL_BOOTING_OFF, .Acquire) & 2) != 0
+            assert (std.rt.atomic_load_at<u64>(page + POOL_BUDGET_HELD_OFF, .Acquire) & 2) != 0
+            assert pool_zero_workers_on(page)
+            // Repeat rollback on the disarmed `rb` is a no-op; publishing `rb2` drops count to 0.
+            pool_rollback_hole_body(page, rb)
+            let p_rep = std.rt.atomic_load_at<u64>(page + POOL_SPAWN_PENDING, .SeqCst)
+            assert (p_rep & 0xFFFF_FFFF) == 1
+            pool_publish_slot_on(page, 1)
+            let p_done = std.rt.atomic_load_at<u64>(page + POOL_SPAWN_PENDING, .SeqCst)
+            assert (p_done & 0xFFFF_FFFF) == 0
+            assert !pool_zero_workers_on(page)
+
+            // 2. Backward-clock watermark (100 ms floor, 10 ms rem, 80 -> 100 ms) and failed
+            //    initial clock (0 -> 100 ms, floor 0) must not expire an unserved wait.
+            std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_WIDTH_OFF, 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_BASE_CAP_OFF, 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_DEAD_OFF, 0, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_BOOTING_OFF, 0, .SeqCst)
+            std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_NONE, .SeqCst)
+            std.rt.atomic_store_at<u32>(gate_b, 0u32, .SeqCst)
+            let fs_r = fs_root_ensure()
+            sched_set_clock_hook(task_hook_code(wire_test_hook_step_clock))
+            defer sched_set_clock_hook(0)
+            for case_i: u64 in 0..4 {
+                let use_pp = (case_i & 1) != 0
+                let failed_base = case_i >= 2
+                let entry_ns: u64 = if failed_base { 0 } else { 80_000_000 }
+                let floor_ns: u64 = if failed_base { 0 } else { 100_000_000 }
+                std.rt.atomic_store_at<u64>(fs_r + TASK_TEST_SCRATCH_OFF, entry_ns, .Release)
+                std.rt.atomic_store_at<u64>(fs_r + TASK_TEST_CLOCK_OFF, 100_000_000, .Release)
+                let t0 = std.rt.monotonic_ns()
+                if use_pp {
+                    park_point(gate_b, 0u32, .Some(10_000_000), floor_ns)
+                } else {
+                    park_u32_timeout(gate_b, 0u32, 10_000_000, floor_ns)
+                }
+                let dt = sub_sat_u64(std.rt.monotonic_ns(), t0)
+                std.test.assert_msg(dt >= 8_000_000, "case=$case_i dt=$dt")
+            }
+            rt_free_host(rb)
+            rt_free_host(ctx)
+        })?
+        std.test.assert_msg(wire_test_child_ok(status), "child status=$status msg=$msg")
+    }
+}
+
+/// Spawns a helper that waits for `gate_a` to register in `POOL_ROOT_WAIT_ADDR`, sleeps
+/// `delay_ns`, and publishes synthetic live worker slot 1 on `page`.
+priv fn wire_test_commit_worker_after(page: u64, gate_a: u64, nap_a: u64, delay_ns: u64) -> u64 {
+    let wdl = add_sat_u64(std.rt.monotonic_ns(), 5_000_000_000)
+    let wa = page + POOL_ROOT_WAIT_ADDR
+    while std.rt.atomic_load_at<u64>(wa, .SeqCst) != gate_a {
+        if std.rt.monotonic_ns() >= wdl { return 2u64 }
+        spin_loop_hint()
+    }
+    park_u32_timeout_raw(nap_a, 0u32, delay_ns)
+    pool_st(page + POOL_TIDS_OFF + 8, 0xBEEF)
+    std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 2, .SeqCst)
+    1u64
+}
+
+@timeout(ms: 15000)
+test "0-worker root pump: stalled-clock netpoll, sustained work, handoff watermark, abort leader" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg) = std.test.child_report({ =>
+            let page = wire_test_zero(POOL_PAGE_BYTES)
+            std.rt.atomic_store_at<u64>(page + POOL_HOOK_OFF, pool_hook_addr(), .Release)
+            std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page, .SeqCst)
+            let none: (u64, u64, u64) = (0, 0, 0)
+            assert pool_start_commit_with(page, 1, 0, 1, 1, pool_tid(), none, 0) == 1
+            pool_install_stackless_hooks_on(page)
+            std.rt.atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), STACKLESS_CAP_LLVM, .Release)
+            std.rt.atomic_store_at<u64>(page + POOL_WIDTH_OFF, 2, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_BASE_CAP_OFF, 2, .SeqCst)
+            assert pool_init_slot_on(page, 1)
+            std.rt.atomic_store_at<u64>(page + POOL_WIDTH_OFF, 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_BASE_CAP_OFF, 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 1, .SeqCst)
+            std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_NONE, .SeqCst)
+
+            let ctx = wire_test_zero(128)
+            let live = ctx
+            let gate = ctx + 16
+            let nap_w = ctx + 24
+            let runs_a = ctx + 32
+            let stop_a = ctx + 40
+            let job_code_a = ctx + 48
+            let job_env_a = ctx + 56
+            let job_pay_a = ctx + 64
+
+            let fs_r = fs_root_ensure()
+            sched_set_clock_hook(task_hook_code(wire_test_hook_step_clock))
+            defer sched_set_clock_hook(0)
+
+            // (a) `NETPOLL_LEAD_LED` on poll error (1 ms backoff) must not charge the full 10 ms
+            //     `poll_w` under a stalled clock, yet a finite sleep-only budget still drains.
+            let _ = netpoll_ctl_addr()
+            let np = netpoll_get()
+            assert np != 0
+            let saved_os = std.rt.atomic_load_at<u32>(np + NETPOLL_OFF_OS_STATE, .Acquire)
+            let saved_pfd = cell_load_at<i32>(np + NETPOLL_OFF_POLL_FD)
+            cell_store_at<i32>(np + NETPOLL_OFF_POLL_FD, -1i32)
+            std.rt.atomic_store_at<u32>(np + NETPOLL_OFF_OS_STATE, 1u32, .SeqCst)
+            std.rt.atomic_store_at<u64>(np + NETPOLL_OFF_ACTIVE_FDS, 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(fs_r + TASK_TEST_SCRATCH_OFF, 100_000_000, .Release)
+            std.rt.atomic_store_at<u64>(fs_r + TASK_TEST_CLOCK_OFF, 100_000_000, .Release)
+            assert pool_root_poll_zero_worker(page, 10_000_000) == NETPOLL_LEAD_LED
+            std.rt.atomic_store_at<u32>(gate, 0u32, .SeqCst)
+            let leader_a = np + NETPOLL_OFF_CTL + NETPOLL_CTL_LEADER
+            let gen0 = std.rt.atomic_load_at<u64>(leader_a, .SeqCst) >> 2
+            provide { std.sys.Threads.Live } {
+                let sp = std.sys.Thread.spawn((gate, nap_w, leader_a, gen0), { move args =>
+                    let (ga, na, la, g0) = args
+                    // Wait until the pump completes at least one netpoll lead before starting the
+                    // delay so a descheduled root cannot exit on iteration 1 before polling.
+                    let wdl = add_sat_u64(std.rt.monotonic_ns(), 5_000_000_000)
+                    while (std.rt.atomic_load_at<u64>(la, .Acquire) >> 2) == g0 {
+                        if std.rt.monotonic_ns() >= wdl {
+                            std.rt.atomic_store_at<u32>(ga, 1u32, .Release)
+                            std.rt.wake_all_u32(ga)
+                            return 2u64
+                        }
+                        spin_loop_hint()
+                    }
+                    park_u32_timeout_raw(na, 0u32, 12_000_000)
+                    std.rt.atomic_store_at<u32>(ga, 1u32, .Release)
+                    std.rt.wake_all_u32(ga)
+                    1u64
+                })
+                let .Ok(th) = sp else {
+                    assert false
+                    return
+                }
+                let (done_a, out_a) = pool_root_pump_u32_rem(gate, 0u32, 10_000_000, 100_000_000)
+                let seen_gate = std.rt.atomic_load_at<u32>(gate, .Acquire)
+                assert std.sys.Thread.join(move th) == 1u64
+                assert (std.rt.atomic_load_at<u64>(leader_a, .Acquire) >> 2) > gen0
+                assert done_a && seen_gate == 1u32
+                let .Some(ba) = out_a else {
+                    assert false
+                    return
+                }
+                std.test.assert_msg(ba.rem > 0, "netpoll LED overcharged rem")
+            }
+            std.rt.atomic_store_at<u32>(gate, 0u32, .SeqCst)
+            let (done_a2, out_a2) = pool_root_pump_u32_rem(gate, 0u32, 200_000, std.u64.MAX)
+            assert done_a2
+            let .Some(ba2) = out_a2 else {
+                assert false
+                return
+            }
+            assert ba2.rem == 0 && ba2.last_now == std.u64.MAX
+            std.rt.atomic_store_at<u64>(np + NETPOLL_OFF_ACTIVE_FDS, 0, .SeqCst)
+            std.rt.atomic_store_at<u32>(np + NETPOLL_OFF_OS_STATE, saved_os, .SeqCst)
+            cell_store_at<i32>(np + NETPOLL_OFF_POLL_FD, saved_pfd)
+
+            // (b) Sustained self-replenishing runnable work still expires a finite sleep-only
+            //     timeout via bounded stalled-clock naps without draining the queue.
+            std.rt.atomic_store_at<u32>(gate, 0u32, .SeqCst)
+            std.rt.atomic_store_at<u64>(runs_a, 0, .SeqCst)
+            std.rt.atomic_store_at<u64>(stop_a, 0, .SeqCst)
+            // Capture only `ctx` so the closure payload stays inline (`<= JOB_INLINE`).
+            rt_store_u64(ctx, 72, page)
+            let (jc, je, jp) = rt_job_parts_fn(|| -> () {
+                let n = std.rt.atomic_fetch_add_at<u64>(ctx + 32, 1, .SeqCst) + 1
+                if std.rt.atomic_load_at<u64>(ctx + 40, .Acquire) == 0 && n < 20_000 {
+                    let _ = std.rt.atomic_fetch_add_at<u64>(ctx, 1, .SeqCst)
+                    let j = job_from_fresh_packet(
+                        ctx,
+                        rt_load_u64(ctx, 48),
+                        rt_load_u64(ctx, 56),
+                        rt_load_u64(ctx, 64),
+                        0,
+                        0,
+                    )
+                    assert seg_inj_push(rt_load_u64(ctx, 72), j, 1) is .Some(_)
+                }
+            })
+            assert jp <= JOB_INLINE
+            rt_store_u64(job_code_a, 0, jc)
+            rt_store_u64(job_env_a, 0, je)
+            rt_store_u64(job_pay_a, 0, jp)
+            std.rt.atomic_store_at<u64>(live, 1, .SeqCst)
+            assert seg_inj_push(page, job_from_fresh_packet(live, jc, je, jp, 0, 0), 1) is .Some(_)
+            let tb0 = std.rt.monotonic_ns()
+            let (done_b, out_b) = pool_root_pump_u32_rem(gate, 0u32, 300_000, std.u64.MAX)
+            let dt_b = sub_sat_u64(std.rt.monotonic_ns(), tb0)
+            let ran_b = std.rt.atomic_load_at<u64>(runs_a, .Acquire)
+            assert done_b && std.rt.atomic_load_at<u32>(gate, .Acquire) == 0u32
+            let .Some(bb) = out_b else {
+                assert false
+                return
+            }
+            assert bb.rem == 0 && bb.last_now == std.u64.MAX
+            std.test.assert_msg(ran_b >= 64 && ran_b < 20_000, "ran_b=$ran_b")
+            std.test.assert_msg(dt_b >= 250_000, "dt_b=$dt_b")
+            assert seg_inj_len(page) > 0
+            std.rt.atomic_store_at<u64>(stop_a, 1, .Release)
+            while pool_root_pump_one(page) {}
+            pool_root_release_slot0_on(page)
+            let _ = std.u64.black_box(je)
+            assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
+
+            // (c) Pump-to-native handoff preserves the advanced watermark and failed-baseline pin.
+            //     Exact 100 ms floor, 14 ms budget, 7 ms served at 80 ms -> 107 ms watermark;
+            //     recovery to 107 ms leaves 7 ms (not 0).
+            std.rt.atomic_store_at<u64>(fs_r + TASK_TEST_SCRATCH_OFF, 80_000_000, .Release)
+            std.rt.atomic_store_at<u64>(fs_r + TASK_TEST_CLOCK_OFF, 80_000_000, .Release)
+            let b_seed = wait_budget_start(14_000_000, 80_000_000, 100_000_000)
+            let b_mid = pool_root_charge_budget(b_seed, 7_000_000)
+            assert b_mid.rem == 7_000_000 && b_mid.last_now == 107_000_000
+            let (b_rec, s_rec) = park_point_next_step(b_mid, 107_000_000, 0, 0)
+            assert b_rec.rem == 7_000_000 && s_rec == 7_000_000
+            let (b_adv, s_adv) = park_point_next_step(b_mid, 109_000_000, 0, 0)
+            assert b_adv.rem == 5_000_000 && s_adv == 5_000_000
+
+            // Live `pool_root_pump_u32_rem` handoff: stalled 80 ms vs 100 ms floor, and failed 0.
+            for failed_i: u64 in 0..2 {
+                let failed = failed_i == 1
+                let clk: u64 = if failed { 0 } else { 80_000_000 }
+                let floor: u64 = if failed { 0 } else { 100_000_000 }
+                std.rt.atomic_store_at<u64>(fs_r + TASK_TEST_SCRATCH_OFF, clk, .Release)
+                std.rt.atomic_store_at<u64>(fs_r + TASK_TEST_CLOCK_OFF, clk, .Release)
+                std.rt.atomic_store_at<u32>(gate, 0u32, .SeqCst)
+                provide { std.sys.Threads.Live } {
+                    let sp = std.sys.Thread.spawn((page, gate, nap_w), { move args =>
+                        wire_test_commit_worker_after(args.0, args.1, args.2, 10_000_000)
+                    })
+                    let .Ok(th) = sp else {
+                        assert false
+                        return
+                    }
+                    let (done_c, out_c) = pool_root_pump_u32_rem(gate, 0u32, 200_000_000, floor)
+                    assert std.sys.Thread.join(move th) == 1u64
+                    assert !done_c
+                    let .Some(bc) = out_c else {
+                        assert false
+                        return
+                    }
+                    let served = sub_sat_u64(200_000_000, bc.rem)
+                    assert served > 0 && bc.rem > 0
+                    if failed {
+                        assert bc.last_now == std.u64.MAX
+                    } else {
+                        assert bc.last_now == 100_000_000 + served
+                        let (br, sr) = park_point_next_step(bc, 100_000_000 + served, 0, 0)
+                        assert br.rem == bc.rem && sr == bc.rem
+                    }
+                }
+                std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 1, .SeqCst)
+                pool_st(page + POOL_TIDS_OFF + 8, 0)
+            }
+
+            // End-to-end `park_point` and `park_u32_timeout` handoff: stalled-then-recovering
+            // clock (real `monotonic_ns()` moves past `floor`) and failed-baseline `u64.MAX` pin.
+            for case_i: u64 in 0..4 {
+                let use_pp = (case_i & 1) != 0
+                let failed = case_i >= 2
+                let base = std.rt.monotonic_ns()
+                let clk: u64 = if failed { 0 } else { sub_sat_u64(base, 20_000_000) }
+                let floor: u64 = if failed { 0 } else { base }
+                std.rt.atomic_store_at<u64>(fs_r + TASK_TEST_SCRATCH_OFF, clk, .Release)
+                std.rt.atomic_store_at<u64>(fs_r + TASK_TEST_CLOCK_OFF, clk, .Release)
+                std.rt.atomic_store_at<u32>(gate, 0u32, .SeqCst)
+                provide { std.sys.Threads.Live } {
+                    let sp = std.sys.Thread.spawn((page, gate, nap_w), { move args =>
+                        wire_test_commit_worker_after(args.0, args.1, args.2, 10_000_000)
+                    })
+                    let .Ok(th) = sp else {
+                        assert false
+                        return
+                    }
+                    let t0 = std.rt.monotonic_ns()
+                    if use_pp {
+                        park_point(gate, 0u32, .Some(60_000_000), floor)
+                    } else {
+                        park_u32_timeout(gate, 0u32, 60_000_000, floor)
+                    }
+                    let dt = sub_sat_u64(std.rt.monotonic_ns(), t0)
+                    assert std.sys.Thread.join(move th) == 1u64
+                    std.test.assert_msg(dt >= 45_000_000, "handoff case=$case_i dt=$dt")
+                }
+                std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 1, .SeqCst)
+                pool_st(page + POOL_TIDS_OFF + 8, 0)
+            }
+
+            // (d) Abort-path `POOL_POLL_LEADER_SLOT` CAS-clear removes only the aborting slot's
+            //     own claim (`slot + 1`) and leaves another slot's claim intact.
+            sched_set_clock_hook(0)
+            std.rt.atomic_store_at<u64>(page + POOL_WIDTH_OFF, 2, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 2, .SeqCst)
+            std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_RUNNING, .SeqCst)
+            let actx = wire_test_zero(160)
+            let noop_wake = rt_job_parts_fn(|| -> () {})
+            let hooks = AbortHooks { wake: noop_wake, rb: none, rb_a: 0 }
+            rt_store_u64(actx, WCTX_PAGE, page)
+            rt_store_u64(actx, WCTX_SLOT, 1)
+            rt_store_u64(actx, WCTX_ME, 0x1111)
+            std.rt.atomic_store_at<u64>(page + POOL_POLL_LEADER_SLOT, 3, .SeqCst)
+            pool_worker_abort_cleanup_with(1, actx, hooks)
+            assert std.rt.atomic_load_at<u64>(page + POOL_POLL_LEADER_SLOT, .SeqCst) == 3
+            std.rt.atomic_store_at<u64>(page + POOL_DEAD_OFF, 0, .SeqCst)
+            rt_store_u64(actx, WCTX_EXIT, 0)
+            std.rt.atomic_store_at<u64>(page + POOL_POLL_LEADER_SLOT, 2, .SeqCst)
+            pool_worker_abort_cleanup_with(1, actx, hooks)
+            assert std.rt.atomic_load_at<u64>(page + POOL_POLL_LEADER_SLOT, .SeqCst) == 0
+            let _ = std.u64.black_box(noop_wake.1)
+            rt_free_host(actx)
+            rt_free_host(ctx)
+        })?
+        std.test.assert_msg(wire_test_child_ok(status), "child status=$status msg=$msg")
+    }
 }
 
 @timeout(ms: 10000)
-test "injector ring: concurrent producers grow 4096 -> 16384 with zero lost or duplicate jobs" {
-    if std.os.target() is .Wasm || std.perf.steps() != 0 { return }
-    let page: u64 = ig_page()
-    let live: u64 = ig_zero(8)
-    let ready: u64 = ig_zero(8)
-    let n_threads: u64 = 4
-    let per_thread: u64 = 2500
-    let total: u64 = n_threads * per_thread
-    let seen: u64 = ig_zero(total)
-    defer {
-        ig_free_owned_ring(page)
-        rt_free_host(seen); rt_free_host(ready); rt_free_host(live); rt_free_host(page)
+test "P-less worker routes resume to seg_inj, skips self-draining wake, and gates has_work" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg) = std.test.child_report({ =>
+            let page = wire_test_zero(POOL_PAGE_BYTES)
+            std.rt.atomic_store_at<u64>(page + POOL_HOOK_OFF, pool_hook_addr(), .Release)
+            std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page, .SeqCst)
+            let none: (u64, u64, u64) = (0, 0, 0)
+            assert pool_start_commit_with(page, 3, 0, 1, 1, pool_tid(), none, 0) == 1
+            pool_install_stackless_hooks_on(page)
+            std.rt.atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), STACKLESS_CAP_LLVM, .Release)
+            std.rt.atomic_store_at<u64>(page + POOL_WIDTH_OFF, 3, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_BASE_CAP_OFF, 3, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_TARGET_OFF, 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_BASE_TARGET_OFF, 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_FAULT_SPAWN_OFF, 16, .SeqCst)
+            assert pool_init_slot_on(page, 1)
+            assert pool_init_slot_on(page, 2)
+            std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 3, .SeqCst)
+            std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_RUNNING, .SeqCst)
+
+            // Pose as detached worker slot 1 while slot 2 holds the sole `P` (`pool_p_free == 0`).
+            let me_tid = pool_tid()
+            pool_st(page_tid_at(page, 0), 0)
+            pool_st(page_tid_at(page, 1), me_tid)
+            tls_set(TLS_POOL_SLOT_HINT, 2)
+            tls_set(TLS_POOL_SLOT_PAGE, page)
+            assert pool_slot_peek(page) == 1
+            std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 1u64 << 2, .SeqCst)
+            assert !pool_slot_holds_p(page, 1) && pool_p_free(page) == 0
+
+            let d1 = page_deque_at(page, 1)
+            let buf = wire_test_zero(64)
+            let live = buf
+            let call_a = buf + 16
+            let gate = buf + 48
+            std.rt.atomic_store_at<u64>(live, 5, .SeqCst)
+            // Keep synthetic `pool_p_handoff` / `pool_block_hint` from spawning a rescue thread.
+            std.rt.atomic_store_at<u64>(page + POOL_RESCUE_STATE_OFF, 2, .SeqCst)
+
+            let ctl = netpoll_ctl_addr()
+            let la = ctl + NETPOLL_CTL_LEADER
+            let wsa = ctl + NETPOLL_CTL_WAKE_SEQ
+            let g0 = std.rt.atomic_load_at<u64>(la, .SeqCst) >> 2
+            let ws0 = std.rt.atomic_load_at<u64>(wsa, .SeqCst)
+
+            // (1) + (3) P-less self-draining leader routes to `seg_inj` and skips `WAKE_SEQ` bump,
+            // both with no free `P` and when a `P` is free (`pool_wake_or_spawn_on` runs).
+            std.rt.atomic_store_at<u64>(page + POOL_POLL_LEADER_SLOT, 2, .SeqCst)
+            std.rt.atomic_store_at<u64>(la, (g0 << 2) | POLL_ST_DRAINING, .SeqCst)
+            let t1 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0xA1, page)
+            pool_enqueue_resume_on(page, t1)
+            assert pool_ld(d1 + DQ_BOTTOM) == std.rt.atomic_load_at<u64>(d1 + DQ_TOP, .Acquire)
+            assert seg_inj_len(page) == 1
+            assert std.rt.atomic_load_at<u64>(wsa, .SeqCst) == ws0
+
+            std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 0, .SeqCst)
+            assert pool_p_free(page) == 1
+            let t1b = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0xA5, page)
+            pool_enqueue_resume_on(page, t1b)
+            assert seg_inj_len(page) == 2
+            assert std.rt.atomic_load_at<u64>(wsa, .SeqCst) == ws0
+            std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 1u64 << 2, .SeqCst)
+
+            // With no free `P` and live workers, leader wake is skipped (deferred to `P` release).
+            std.rt.atomic_store_at<u64>(page + POOL_POLL_LEADER_SLOT, 3, .SeqCst)
+            let t2 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0xA2, page)
+            pool_enqueue_resume_on(page, t2)
+            assert seg_inj_len(page) == 3
+            assert std.rt.atomic_load_at<u64>(wsa, .SeqCst) == ws0
+
+            // With a free `P`, another slot's draining lead and a `Polling` lead receive wakes.
+            std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 0, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_POLL_LEADER_SLOT, 2, .SeqCst)
+            std.rt.atomic_store_at<u64>(la, (g0 << 2) | POLL_ST_POLLING, .SeqCst)
+            let t3 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0xA3, page)
+            pool_enqueue_resume_on(page, t3)
+            assert seg_inj_len(page) == 4
+            assert std.rt.atomic_load_at<u64>(wsa, .SeqCst) > ws0
+            std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 1u64 << 2, .SeqCst)
+            assert pool_ld(d1 + DQ_BOTTOM) == std.rt.atomic_load_at<u64>(d1 + DQ_TOP, .Acquire)
+
+            std.rt.atomic_store_at<u64>(la, ((g0 + 1) << 2) | POLL_ST_IDLE, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_POLL_LEADER_SLOT, 0, .SeqCst)
+
+            // (2) `pool_hook_netpoll_has_work` gates on free `P`, except when 0 workers remain.
+            rt_store_u64(call_a, 0, page)
+            assert !pool_zero_workers_on(page)
+            pool_hook_netpoll_has_work(call_a)
+            assert rt_load_u64(call_a, 16) == 0
+
+            std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 0, .SeqCst)
+            assert pool_p_free(page) == 1
+            pool_hook_netpoll_has_work(call_a)
+            assert rt_load_u64(call_a, 16) == 1
+
+            std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 1u64 << 2, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_DEAD_OFF, 6, .SeqCst)
+            assert pool_p_free(page) == 0 && pool_zero_workers_on(page)
+            pool_hook_netpoll_has_work(call_a)
+            assert rt_load_u64(call_a, 16) == 1
+            std.rt.atomic_store_at<u64>(page + POOL_DEAD_OFF, 0, .SeqCst)
+
+            // (4) P-release with a parked non-deep joiner (slot 1) and a sleeping netpoll leader
+            // (slot 2, no parked bit) wakes both, and `pool_forward_wake_on` also wakes the leader
+            // when no other parked bit remains (while skipping a self-draining leader).
+            std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 1u64, .SeqCst)
+            std.rt.atomic_store_at<u64>(d1 + DQ_BUSY, DQ_WAITING, .SeqCst)
+            std.rt.atomic_store_at<u64>(d1 + DQ_WAIT_LIVE, live, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_PARKED_OFF, 1u64 << 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_POLL_LEADER_SLOT, 3, .SeqCst)
+            std.rt.atomic_store_at<u64>(la, ((g0 + 2) << 2) | POLL_ST_POLLING, .SeqCst)
+            let ws_rel = std.rt.atomic_load_at<u64>(wsa, .SeqCst)
+            assert pool_p_release_on(page, 0)
+            assert std.rt.atomic_load_at<u64>(page + POOL_PARKED_OFF, .SeqCst) == 0
+            assert std.rt.atomic_load_at<u64>(wsa, .SeqCst) == ws_rel + 1
+            assert (std.rt.atomic_load_at<u64>(la, .SeqCst) & POLL_ST_MASK) == POLL_ST_WAKING
+
+            std.rt.atomic_store_at<u64>(la, ((g0 + 3) << 2) | POLL_ST_POLLING, .SeqCst)
+            let ws_fwd = std.rt.atomic_load_at<u64>(wsa, .SeqCst)
+            pool_forward_wake_on(page, 1)
+            assert std.rt.atomic_load_at<u64>(wsa, .SeqCst) == ws_fwd + 1
+            assert (std.rt.atomic_load_at<u64>(la, .SeqCst) & POLL_ST_MASK) == POLL_ST_WAKING
+
+            std.rt.atomic_store_at<u64>(page + POOL_POLL_LEADER_SLOT, 2, .SeqCst)
+            std.rt.atomic_store_at<u64>(la, ((g0 + 4) << 2) | POLL_ST_DRAINING, .SeqCst)
+            let ws_self = std.rt.atomic_load_at<u64>(wsa, .SeqCst)
+            pool_forward_wake_on(page, 1)
+            assert std.rt.atomic_load_at<u64>(wsa, .SeqCst) == ws_self
+
+            std.rt.atomic_store_at<u64>(d1 + DQ_WAIT_LIVE, 0, .SeqCst)
+            std.rt.atomic_store_at<u64>(d1 + DQ_BUSY, DQ_IDLE, .SeqCst)
+            std.rt.atomic_store_at<u64>(la, ((g0 + 5) << 2) | POLL_ST_IDLE, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_POLL_LEADER_SLOT, 0, .SeqCst)
+
+            // (1) Positive check: once slot 1 holds `P`, resume fills its 1-slot `DQ_RUNNEXT`.
+            std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 1u64 << 1, .SeqCst)
+            assert pool_slot_holds_p(page, 1)
+            let t4 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0xA4, page)
+            pool_enqueue_resume_on(page, t4)
+            let d1_len = sub_sat_u64(
+                pool_ld(d1 + DQ_BOTTOM), std.rt.atomic_load_at<u64>(d1 + DQ_TOP, .Acquire),
+            )
+            assert std.rt.atomic_load_at<u64>(d1 + DQ_RUNNEXT, .Acquire) == t4
+            assert d1_len == 0 && seg_inj_len(page) == 4
+
+            // (5) Task-originated `park_u32_timeout` OS fallback surrenders `P` via
+            // `enter_blocking`/`exit_blocking` (waking parked idle slot 2) and retakes it.
+            let bg0 = std.rt.atomic_load_at<u64>(d1 + DQ_BLK_GEN, .Acquire)
+            assert !task_can_park()
+            park_u32_timeout(gate, 0u32, 1_000_000, std.u64.MAX)
+            assert std.rt.atomic_load_at<u64>(d1 + DQ_BLK_GEN, .Acquire) == bg0
+
+            let prev_base_ed = tls_get(TLS_JOB_BASE_EXPORT_DEPTH)
+            tls_set(TLS_JOB_BASE_EXPORT_DEPTH, tls_get(std.sync.TLS_EXPORT_DEPTH))
+            tls_set(TLS_CUR_TASK, t4)
+            assert task_can_park()
+            std.rt.atomic_store_at<u64>(page + POOL_PARKED_OFF, 1u64 << 2, .SeqCst)
+            park_u32_timeout(gate, 0u32, 1_000_000, std.u64.MAX)
+            tls_set(TLS_CUR_TASK, 0)
+            tls_set(TLS_JOB_BASE_EXPORT_DEPTH, prev_base_ed)
+            assert std.rt.atomic_load_at<u64>(d1 + DQ_BLK_GEN, .Acquire) == bg0 + 2
+            assert std.rt.atomic_load_at<u64>(page + POOL_PARKED_OFF, .Acquire) == 0
+            assert pool_slot_holds_p(page, 1)
+
+            // (4) `DQ_FIFO_RESUME` routes `PARK_YIELD` / tick-poll wakes to FIFO `seg_inj` even
+            // while slot 1 holds `P`, and clearing it restores `DQ_RUNNEXT` (displacing `t4` to
+            // the local stamped deque).
+            let _ = std.rt.atomic_fetch_add_at<u64>(live, 2, .SeqCst)
+            rt_store_u64(d1, DQ_FIFO_RESUME, 1)
+            let t5 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0xA5, page)
+            pool_enqueue_resume_on(page, t5)
+            let d1_after_fifo = sub_sat_u64(
+                pool_ld(d1 + DQ_BOTTOM), std.rt.atomic_load_at<u64>(d1 + DQ_TOP, .Acquire),
+            )
+            assert std.rt.atomic_load_at<u64>(d1 + DQ_RUNNEXT, .Acquire) == t4
+            assert d1_after_fifo == 0 && seg_inj_len(page) == 5
+            rt_store_u64(d1, DQ_FIFO_RESUME, 0)
+            let t6 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0xA6, page)
+            pool_enqueue_resume_on(page, t6)
+            let d1_top_clr = std.rt.atomic_load_at<u64>(d1 + DQ_TOP, .Acquire)
+            let d1_after_clr = sub_sat_u64(pool_ld(d1 + DQ_BOTTOM), d1_top_clr)
+            assert std.rt.atomic_load_at<u64>(d1 + DQ_RUNNEXT, .Acquire) == t6
+            assert d1_after_clr == 1 && seg_inj_len(page) == 5
+            let d1_ring = rt_load_u64(d1, DQ_RING)
+            assert job_slot_read(d1_ring + ((d1_top_clr & RING_MASK) << 6)).e0 == t4
+
+            unwind_drain_own(page, d1, live)
+            unwind_drain_inj(page, me_tid, live)
+            assert std.rt.atomic_load_at<u64>(d1 + DQ_RUNNEXT, .Acquire) == 0
+            assert pool_ld(d1 + DQ_BOTTOM) == std.rt.atomic_load_at<u64>(d1 + DQ_TOP, .Acquire)
+            assert seg_inj_len(page) == 0
+            assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
+
+            // Empty pool: `pool_forward_wake_on` stays silent even with a sleeping leader.
+            std.rt.atomic_store_at<u64>(page + POOL_POLL_LEADER_SLOT, 3, .SeqCst)
+            std.rt.atomic_store_at<u64>(la, ((g0 + 6) << 2) | POLL_ST_POLLING, .SeqCst)
+            let ws_empty = std.rt.atomic_load_at<u64>(wsa, .SeqCst)
+            pool_forward_wake_on(page, 1)
+            assert std.rt.atomic_load_at<u64>(wsa, .SeqCst) == ws_empty
+            std.rt.atomic_store_at<u64>(la, ((g0 + 7) << 2) | POLL_ST_IDLE, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_POLL_LEADER_SLOT, 0, .SeqCst)
+            tls_set(TLS_POOL_SLOT_HINT, 0)
+            tls_set(TLS_POOL_SLOT_PAGE, 0)
+            rt_free_host(buf)
+        })?
+        std.test.assert_msg(wire_test_child_ok(status), "child status=$status msg=$msg")
     }
-    provide { std.sys.Threads.Live } {
-        let handles: Vec<std.sys.Thread<bool>> = Vec.new_linear<std.sys.Thread<bool>>()
-        let spawned_all = true
-        for tid: u64 in 0..n_threads {
-            let arg = (page, live, ready, tid)
-            match std.sys.Thread.spawn(arg, { move a =>
-                let (pg, lv, rd, id) = a
-                if std.rt.atomic_fetch_add_at<u32>(rd, 1, .AcqRel) + 1 >= 4 { std.rt.wake_all_u32(rd) }
-                loop {
-                    let v = std.rt.atomic_load_at<u32>(rd, .Acquire)
-                    if v >= 4 { break }
-                    std.rt.park_u32_timeout_raw(rd, v, 10_000_000)
+}
+
+@timeout(ms: 10000)
+test "POOL_RESUME_FALLBACK nested unwind, fresh-slice eager frame abort, and follower handoff" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg) = std.test.child_report({ =>
+            let page = wire_test_zero(POOL_PAGE_BYTES)
+            std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_RUNNING, .SeqCst)
+            pool_st(page + POOL_WIDTH_OFF, 3)
+            pool_st(page + POOL_BASE_CAP_OFF, 3)
+            pool_st(page + POOL_TARGET_OFF, 2)
+            pool_st(page + POOL_BASE_TARGET_OFF, 2)
+            std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 3, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_HOOK_OFF, pool_hook_addr(), .Release)
+            assert pool_init_slot_on(page, 0)
+            assert pool_init_slot_on(page, 1)
+            assert pool_init_slot_on(page, 2)
+            pool_st(page + POOL_TIDS_OFF, pool_tid())
+            pool_st(page + POOL_TIDS_OFF + 8, 0x1111)
+            pool_st(page + POOL_TIDS_OFF + 16, 0x2222)
+            let _ = pool_slot_remember(page, 0)
+            std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page, .SeqCst)
+            pool_install_stackless_hooks_on(page)
+            std.rt.atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), STACKLESS_CAP_LLVM, .Release)
+
+            // (c) Nested POOL_RESUME_FALLBACK unwind: parent and child share the fallback stack;
+            //     child is republished and parked slot 1 is woken BEFORE parent's abort runs.
+            let parent_live = wire_test_zero(8)
+            let child_live = wire_test_zero(8)
+            let cancel_cell = wire_test_zero(8)
+            let scope_node = wire_test_zero(24)
+            let log_a = wire_test_zero(16)
+            rt_store_u64(scope_node, 0, 0)
+            rt_store_u64(scope_node, 8, cancel_cell)
+            rt_store_u64(scope_node, 16, child_live)
+            std.rt.atomic_store_at<u64>(parent_live, 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(child_live, 1, .SeqCst)
+            let d1 = page_deque_at(page, 1)
+            std.rt.atomic_store_at<u32>(d1 + DQ_WAKE, 0u32, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_PARKED_OFF, 2, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 0, .SeqCst)
+
+            let tp = wire_test_new_task(TASK_STATE_RUNNABLE, parent_live, 0xA1, page)
+            let tp_ext = task_ensure_ext(tp)
+            rt_store_u64(tp_ext, TASK_EXT_OFF_SAVED_ACTIVE_SCOPE, scope_node)
+            rt_store_u64(tp, TASK_OFF_LEAF, wire_test_make_abort_frame(0, 1, log_a, d1 + DQ_WAKE))
+            let tc = wire_test_new_task(TASK_STATE_RUNNABLE, child_live, 0xA2, page)
+            pool_scope_task_track(tc)
+            // Push parent then child: drain reverses LIFO -> FIFO so parent comes before child.
+            pool_resume_fallback_push(page, tp)
+            pool_resume_fallback_push(page, tc)
+            unwind_drain_inj(page, pool_tid(), parent_live)
+            assert (std.rt.atomic_load_at<u64>(parent_live, .Acquire) & LIVE_COUNT) == 0
+            assert (std.rt.atomic_load_at<u64>(child_live, .Acquire) & LIVE_COUNT) == 0
+            assert unwind_scope_tasks_clear_of(page, child_live)
+            assert !pool_resume_fallback_nonempty(page)
+            assert rt_load_u64(log_a, 0) == 1 && rt_load_u64(log_a, 8) > 0
+
+            // unwind_inj_quiesced and pool_resume_fallback_pop_one also wake on repush.
+            std.rt.atomic_store_at<u64>(child_live, 1, .SeqCst)
+            let tk = wire_test_new_task(TASK_STATE_RUNNABLE, child_live, 0xA3, page)
+            pool_resume_fallback_push(page, tk)
+            std.rt.atomic_store_at<u32>(d1 + DQ_WAKE, 0u32, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_PARKED_OFF, 2, .SeqCst)
+            assert unwind_inj_quiesced(page, pool_tid(), parent_live)
+            assert std.rt.atomic_load_at<u32>(d1 + DQ_WAKE, .SeqCst) > 0u32
+            // With spare carrier capacity and no parked peer, unwind republish stays wake-only.
+            pool_st(page + POOL_WIDTH_OFF, 4)
+            pool_st(page + POOL_BASE_CAP_OFF, 4)
+            pool_st(page + POOL_TARGET_OFF, 4)
+            pool_st(page + POOL_BASE_TARGET_OFF, 4)
+            pool_st(page + BLK_BUDGET_OFF, 16)
+            std.rt.atomic_store_at<u64>(page + POOL_PARKED_OFF, 0, .SeqCst)
+            assert unwind_inj_quiesced(page, pool_tid(), parent_live)
+            unwind_drain_inj(page, pool_tid(), parent_live)
+            assert std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, .SeqCst) == 3
+            assert pool_resume_fallback_nonempty(page)
+            pool_st(page + POOL_WIDTH_OFF, 3)
+            pool_st(page + POOL_BASE_CAP_OFF, 3)
+            pool_st(page + POOL_TARGET_OFF, 2)
+            pool_st(page + POOL_BASE_TARGET_OFF, 2)
+            std.rt.atomic_store_at<u32>(d1 + DQ_WAKE, 0u32, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_PARKED_OFF, 2, .SeqCst)
+            assert pool_resume_fallback_pop_one(page, parent_live, 0, 0, false) == 0
+            assert std.rt.atomic_load_at<u32>(d1 + DQ_WAKE, .SeqCst) > 0u32
+            let popped = pool_resume_fallback_pop_one(page, 0, 0, 0, false)
+            assert popped == tk
+            task_abort_stranded(popped)
+
+            // (e) Fresh-slice trap while TLS_CUR_TASK == TASK_SENTINEL_FRESH aborts eager frames
+            //     in child-then-parent order and restores carrier TLS; !parkable leaves carrier's.
+            //     Under CAP=1 the enclosing child_report frame may itself hold TLS_CONT_FRAME.
+            let saved_cf = tls_get(TLS_CONT_FRAME)
+            if stackless_compiler_cap() == 0u32 { assert saved_cf == 0 }
+            rt_store_u64(log_a, 0, 0)
+            let pf = wire_test_make_abort_frame(0, 2, log_a, 0)
+            let cf = wire_test_make_abort_frame(pf, 1, log_a, 0)
+            std.rt.atomic_store_at<u64>(parent_live, 1, .SeqCst)
+            let (ec, ee, ep) = rt_job_parts_fn(|| -> () {
+                assert tls_get(TLS_CUR_TASK) == TASK_SENTINEL_FRESH
+                tls_set(TLS_CONT_FRAME, cf)
+                tls_set(TLS_JOB_TRAP_CODE, TRAP_ASSERTION_FAILED.to_u64())
+            })
+            let ej = job_from_fresh_packet(parent_live, ec, ee, ep, 0, 0)
+            pool_run_on_exec(page, ej, 1, 0, 0, false, false, 0, true)
+            let _ = std.u64.black_box(ee)
+            assert rt_load_u64(log_a, 0) == 0x12
+            assert tls_get(TLS_CONT_FRAME) == saved_cf && tls_get(TLS_CUR_TASK) == 0
+            assert (std.rt.atomic_load_at<u64>(parent_live, .Acquire) & LIVE_COUNT) == 0
+            assert live_trap_code(parent_live) == TRAP_ASSERTION_FAILED
+
+            // Non-parkable slice trap must NOT abort the enclosing carrier's TLS_CONT_FRAME.
+            rt_store_u64(log_a, 0, 0)
+            let outer_f = wire_test_make_abort_frame(0, 9, log_a, 0)
+            tls_set(TLS_CONT_FRAME, outer_f)
+            task_pin_enter()
+            std.rt.atomic_store_at<u64>(parent_live, 1, .SeqCst)
+            let (nc, ne, np_pay) = rt_job_parts_fn(|| -> () {
+                tls_set(TLS_JOB_TRAP_CODE, TRAP_ASSERTION_FAILED.to_u64())
+            })
+            let nj = job_from_fresh_packet(parent_live, nc, ne, np_pay, 0, 0)
+            pool_run_on_exec(page, nj, 1, 0, 0, false, false, 0, false)
+            let _ = std.u64.black_box(ne)
+            task_pin_leave()
+            assert rt_load_u64(log_a, 0) == 0 && tls_get(TLS_CONT_FRAME) == outer_f
+            task_abort_frame_chain(0, outer_f)
+            tls_set(TLS_CONT_FRAME, saved_cf)
+            assert rt_load_u64(log_a, 0) == 9
+
+            // (d) Netpoll follower handoff: park bit published strictly BEFORE FOLLOWERS inc.
+            let ctl = netpoll_ctl_addr()
+            let np = netpoll_get()
+            assert np != 0
+            std.rt.atomic_store_at<u64>(page + POOL_PARKED_OFF, 0, .SeqCst)
+            std.rt.atomic_store_at<u64>(ctl + NETPOLL_CTL_LEADER, POLL_ST_IDLE, .SeqCst)
+            // Already Idle: untimed follower park returns immediately without sleeping.
+            let (_, did_idle, _) =
+                pool_park_inner_on(page, 2, 0, 0, 0, 0, .WidenWhenFull, true)
+            assert !did_idle
+            assert std.rt.atomic_load_at<u64>(ctl + NETPOLL_CTL_FOLLOWERS, .SeqCst) == 0
+            assert (std.rt.atomic_load_at<u64>(page + POOL_PARKED_OFF, .SeqCst) & 4) == 0
+
+            // Mark slot 1 as a non-deep pool_wait joiner; handoff must wake idle follower slot 2.
+            std.rt.atomic_store_at<u64>(d1 + DQ_WAIT_LIVE, 0x1234, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_PARKED_OFF, 2, .SeqCst)
+            std.rt.atomic_store_at<u64>(ctl + NETPOLL_CTL_LEADER, POLL_ST_POLLING, .SeqCst)
+            provide { std.sys.Threads.Live } {
+                let sp = std.sys.Thread.spawn(page, { move pg =>
+                    let (woken, parked, _) =
+                        pool_park_inner_on(pg, 2, 0, 0, 0, 5_000_000_000, .WidenWhenFull, true)
+                    if !parked { 2u64 } else if woken { 1u64 } else { 0u64 }
+                })
+                let .Ok(th) = sp else {
+                    assert false
+                    return
                 }
-                let ok = true
-                for k: u64 in 0..2500 {
-                    if !pool_inject_on(pg, lv, id * 2500 + k + 1, 0, 0, 1) { ok = false }
+                let dl = add_sat_u64(std.rt.monotonic_ns(), 5_000_000_000)
+                while std.rt.atomic_load_at<u64>(ctl + NETPOLL_CTL_FOLLOWERS, .SeqCst) == 0 {
+                    assert std.rt.monotonic_ns() < dl
+                    spin_loop_hint()
                 }
-                ok
-            }) {
-                .Ok(th) => handles.push_linear(move th),
-                .Err(_) => {
-                    // Unblock any already-spawned threads on a tight host before joining.
-                    std.rt.atomic_store_at<u32>(ready, 4, .Release)
-                    std.rt.wake_all_u32(ready)
-                    spawned_all = false
-                    break
-                },
+                // The instant FOLLOWERS == 1 is visible, slot 2's parked bit MUST already be set.
+                let pk_seen = std.rt.atomic_load_at<u64>(page + POOL_PARKED_OFF, .SeqCst)
+                assert (pk_seen & 4) != 0
+                std.rt.atomic_store_at<u64>(
+                    ctl + NETPOLL_CTL_LEADER, (1u64 << 2) | POLL_ST_IDLE, .SeqCst,
+                )
+                let woke_n = netpoll_wake_followers(np, page, 1)
+                // Slot 1 (joiner) stayed parked; slot 2 either parked and was woken, or observed
+                // `Idle` between `FOLLOWERS += 1` and its `LEADER` load and skipped sleep cleanly.
+                assert (std.rt.atomic_load_at<u64>(page + POOL_PARKED_OFF, .SeqCst) & 2) != 0
+                let outcome = std.sys.Thread.join(move th)
+                if outcome == 1u64 {
+                    assert woke_n == 1
+                } else {
+                    assert outcome == 2u64 && woke_n <= 1
+                }
             }
-        }
-        let all_ok = true
-        for h in move handles { all_ok = std.sys.Thread.join(move h) && all_ok }
-        assert spawned_all && all_ok
+            assert std.rt.atomic_load_at<u64>(ctl + NETPOLL_CTL_FOLLOWERS, .SeqCst) == 0
+            std.rt.atomic_store_at<u64>(d1 + DQ_WAIT_LIVE, 0, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_PARKED_OFF, 0, .SeqCst)
+
+            // Tight concurrent leader-retirement vs follower-park stress (32 rounds, no lost wake).
+            let race = wire_test_zero(16)
+            for r: u64 in 0..32 {
+                let g = r + 2
+                std.rt.atomic_store_at<u64>(
+                    ctl + NETPOLL_CTL_LEADER, (g << 2) | POLL_ST_POLLING, .SeqCst,
+                )
+                std.rt.atomic_store_at<u32>(race, 0u32, .SeqCst)
+                provide { std.sys.Threads.Live } {
+                    let sp = std.sys.Thread.spawn((page, race), { move pair =>
+                        let (pg, rc_a) = pair
+                        std.rt.atomic_store_at<u32>(rc_a, 1u32, .Release)
+                        let t0 = std.rt.monotonic_ns()
+                        let (woken, parked, seq_ch) = pool_park_inner_on(
+                            pg, 2, 0, 0, 0, 5_000_000_000, .WidenWhenFull, true,
+                        )
+                        if parked && !woken && !seq_ch { return std.u64.MAX }
+                        sub_sat_u64(std.rt.monotonic_ns(), t0)
+                    })
+                    let .Ok(th) = sp else {
+                        assert false
+                        return
+                    }
+                    while std.rt.atomic_load_at<u32>(race, .Acquire) == 0u32 { spin_loop_hint() }
+                    std.rt.atomic_store_at<u64>(
+                        ctl + NETPOLL_CTL_LEADER, ((g + 1) << 2) | POLL_ST_IDLE, .SeqCst,
+                    )
+                    if std.rt.atomic_load_at<u64>(ctl + NETPOLL_CTL_FOLLOWERS, .SeqCst) > 0 {
+                        let _ = netpoll_wake_followers(np, page, 1)
+                    }
+                    let dt = std.sys.Thread.join(move th)
+                    assert dt < 4_000_000_000
+                }
+                assert std.rt.atomic_load_at<u64>(ctl + NETPOLL_CTL_FOLLOWERS, .SeqCst) == 0
+                assert (std.rt.atomic_load_at<u64>(page + POOL_PARKED_OFF, .SeqCst) & 4) == 0
+            }
+
+            // pool_rescue_netpoll_on consumes netpoll_poll_now_status and wakes a parked worker.
+            let d2 = page_deque_at(page, 2)
+            std.rt.atomic_store_at<u32>(d2 + DQ_WAKE, 0u32, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_PARKED_OFF, 4, .SeqCst)
+            let qj = PoolJob { code: 123, live: parent_live, pay: 0, tag: 0,
+                e0: 0, e1: 0, e2: 0, e3: 0, e4: 0 }
+            assert seg_inj_push(page, qj, 1) is .Some(_)
+            let _ = pool_rescue_netpoll_on(page)
+            assert std.rt.atomic_load_at<u32>(d2 + DQ_WAKE, .SeqCst) > 0u32
+            assert pool_inj_take_on(page, 0, 0, 0).code == 123
+            assert seg_inj_teardown(page)
+        })?
+        std.test.assert_msg(wire_test_child_ok(status), "child status=$status msg=$msg")
     }
-    assert std.rt.atomic_load_at<u32>(page + INJ_LOCK_OFF, .Acquire) == 0
-    assert pool_ld(page + INJ_CAP_OFF) == 16_384
-    assert pool_inj_live_count_on(page) == total
-    for _ in 0..total {
-        let j: PoolJob = pool_inj_take_on(page, 0, 0, 0)
-        assert j.code >= 1 && j.code <= total
-        let idx: u64 = j.code - 1
-        assert rt_load_u8(seen, idx) == 0
-        rt_store_u8(seen, idx, 1)
+}
+
+@timeout(ms: 15000)
+test "unwind quiescence: sleeping netpoll leader is quiescent and wakeable" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg) = std.test.child_report({ =>
+            let page = wire_test_zero(POOL_PAGE_BYTES)
+            std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_RUNNING, .SeqCst)
+            pool_st(page + POOL_WIDTH_OFF, 2)
+            pool_st(page + POOL_BASE_CAP_OFF, 2)
+            pool_st(page + POOL_TARGET_OFF, 2)
+            pool_st(page + POOL_BASE_TARGET_OFF, 2)
+            std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 2, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_HOOK_OFF, pool_hook_addr(), .Release)
+            assert pool_init_slot_on(page, 0)
+            assert pool_init_slot_on(page, 1)
+            pool_st(page + POOL_TIDS_OFF, pool_tid())
+            pool_st(page + POOL_TIDS_OFF + 8, 0x1111)
+            let _ = pool_slot_remember(page, 0)
+            std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page, .SeqCst)
+            pool_install_stackless_hooks_on(page)
+            std.rt.atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), STACKLESS_CAP_LLVM, .Release)
+
+            let ctl = netpoll_ctl_addr()
+            let leader_a = ctl + NETPOLL_CTL_LEADER
+            let cells = wire_test_zero(48)
+            let cancel_a = cells
+            let live_a = cells + 8
+            let node_a = cells + 16
+            let saved_scope = rt_state_get(STATE_ACTIVE_SCOPE)
+
+            provide { std.sys.Threads.Live } {
+                let sp = std.sys.Thread.spawn(page, { move pg =>
+                    std.rt.atomic_store_at<u64>(pg + POOL_TIDS_OFF + 8, pool_tid(), .Release)
+                    let retired = pool_park_idle_on(pg, 1)
+                    if retired { 2u64 } else { 1u64 }
+                })
+                let .Ok(th) = sp else {
+                    assert false
+                    return
+                }
+                let dl = add_sat_u64(std.rt.monotonic_ns(), 5_000_000_000)
+                while std.rt.atomic_load_at<u64>(page + POOL_POLL_LEADER_SLOT, .SeqCst) != 2
+                    || (std.rt.atomic_load_at<u64>(leader_a, .SeqCst) & POLL_ST_MASK)
+                        != POLL_ST_POLLING
+                {
+                    assert std.rt.monotonic_ns() < dl
+                    pool_yield()
+                }
+                // Real blocking leader does NOT set POOL_PARKED_OFF, yet inline-trap unwind
+                // with residual live == 1 and empty queues must quiesce without hanging.
+                assert (std.rt.atomic_load_at<u64>(page + POOL_PARKED_OFF, .SeqCst) & 2) == 0
+                std.rt.atomic_store_at<u64>(cancel_a, 0, .SeqCst)
+                std.rt.atomic_store_at<u64>(live_a, 1, .SeqCst)
+                rt_store_u64(node_a, 0, saved_scope)
+                rt_store_u64(node_a, 8, cancel_a)
+                rt_store_u64(node_a, 16, live_a)
+                rt_state_set(STATE_ACTIVE_SCOPE, node_a)
+                scope_unwind_with(saved_scope, page)
+                assert std.rt.atomic_load_at<u64>(cancel_a, .Acquire) == 1
+                assert rt_state_get(STATE_ACTIVE_SCOPE) == saved_scope
+
+                // Unwind wake path must also reach the unmarked sleeping netpoll leader.
+                assert unwind_has_parked_detached(page, 2, 0)
+                assert unwind_wake_parked_detached(page, 0)
+                assert std.sys.Thread.join(move th) == 1u64
+            }
+            assert std.rt.atomic_load_at<u64>(page + POOL_POLL_LEADER_SLOT, .SeqCst) == 0
+
+            // Only `POLL_ST_POLLING` with `DQ_BUSY == DQ_IDLE` counts as quiescent.
+            let g = (std.rt.atomic_load_at<u64>(leader_a, .SeqCst) >> 2) + 1
+            std.rt.atomic_store_at<u64>(page + POOL_POLL_LEADER_SLOT, 2, .SeqCst)
+            for st in [POLL_ST_IDLE, POLL_ST_WAKING, POLL_ST_DRAINING] {
+                std.rt.atomic_store_at<u64>(leader_a, (g << 2) | st, .SeqCst)
+                assert !unwind_pool_quiesced(page, 2, 0, live_a, false, pool_tid(), 0)
+            }
+            let d1 = page_deque_at(page, 1)
+            std.rt.atomic_store_at<u64>(leader_a, (g << 2) | POLL_ST_POLLING, .SeqCst)
+            std.rt.atomic_store_at<u64>(d1 + DQ_BUSY, DQ_RUNNING, .SeqCst)
+            assert !unwind_pool_quiesced(page, 2, 0, live_a, false, pool_tid(), 0)
+            std.rt.atomic_store_at<u64>(d1 + DQ_BUSY, DQ_IDLE, .SeqCst)
+            assert unwind_pool_quiesced(page, 2, 0, live_a, false, pool_tid(), 0)
+            std.rt.atomic_store_at<u64>(page + POOL_POLL_LEADER_SLOT, 0, .SeqCst)
+            std.rt.atomic_store_at<u64>(leader_a, ((g + 1) << 2) | POLL_ST_IDLE, .SeqCst)
+            rt_free_host(cells)
+        })?
+        std.test.assert_msg(wire_test_child_ok(status), "child status=$status msg=$msg")
     }
-    assert pool_inj_live_count_on(page) == 0
+}
+
+test "segmented injector: trap or OOM during growth unlocks, decrements live once, keeps queue" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    let shm_bytes: u64 = POOL_PAGE_BYTES + 4096
+    let shm: u64 = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(
+            0, shm_bytes, std.rt.PROT_READ | std.rt.PROT_WRITE,
+            std.rt.MAP_SHARED | std.rt.MAP_ANON, -1, 0,
+        )
+    }
+    assert shm != 0 && shm != std.rt.MAP_FAILED
+    defer { let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(shm, shm_bytes) } }
+    let cpage: u64 = shm
+    let clive: u64 = shm + POOL_PAGE_BYTES
+    let cout: u64 = clive + 64
+    let cenv: u64 = clive + 128
+    let corig: u64 = clive + 256
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg) = std.test.child_report(|| {
+            std.rt.atomic_store_at<u32>(cpage + POOL_STATE_OFF, POOL_RUNNING, .Release)
+            pool_st(cpage + POOL_WIDTH_OFF, 2)
+            pool_st(cpage + POOL_TIDS_OFF + 8, 0xBEEF)
+            std.rt.atomic_store_at<u64>(cpage + POOL_SPAWNED_OFF, 2, .Release)
+            // Fill the first segment so the next push must allocate a second segment via ring_hook.
+            for i: u64 in 0..SQ_SEG_SLOTS {
+                assert pool_inject_on(cpage, clive, i + 1, cenv, 0, 1)
+            }
+            rt_store_u64(corig, 0, pool_ld(cpage + SEG_INJ_HEAD))
+            std.rt.atomic_store_at<u64>(clive, 2, .SeqCst)
+            let none: (u64, u64, u64) = (0, 0, 0)
+            // Non-trapping OOM returns false, unlocks, and leaves live untouched.
+            let oom_hook = rt_job_parts_fn(|| -> () { rt_store_u64(cout, 0, 0) })
+            assert !pool_inject_with(cpage, clive, 9998, cenv, 64, 1, none, oom_hook, cout)
+            let _ = std.u64.black_box(oom_hook.1)
+            assert (std.rt.atomic_load_at<u64>(clive, .Acquire) & LIVE_COUNT) == 2
+            assert std.rt.atomic_load_at<u32>(cpage + INJ_LOCK_OFF, .Acquire) == 0
+            // Trapping growth frees the candidate segment, unlocks, decrements live once, re-traps.
+            let trap_hook = rt_job_parts_fn(|| -> () {
+                rt_store_u64(cout, 0, pool_ring_alloc(SQ_SEG_BYTES))
+                tls_set(TLS_JOB_TRAP_CODE, TRAP_ARENA_OUT_OF_MEMORY.to_u64())
+            })
+            let _ = pool_inject_with(cpage, clive, 9999, cenv, 64, 1, none, trap_hook, cout)
+            let _ = std.u64.black_box(trap_hook.1)
+        })?
+        assert (status & 127) == 0 && ((status >> 8) & 255) == 101 && msg.contains("blood trap:")
+        assert rt_load_u64(corig, 0) != 0 && rt_load_u64(cout, 0) != 0
+        assert (std.rt.atomic_load_at<u64>(clive, .Acquire) & LIVE_COUNT) == 1
+        assert std.rt.atomic_load_at<u32>(cpage + INJ_LOCK_OFF, .Acquire) == 0
+        assert pool_ld(cpage + SEG_INJ_HEAD) == rt_load_u64(corig, 0)
+        assert seg_inj_len(cpage) == SQ_SEG_SLOTS
+    }
 }
 
 @timeout(ms: 15000)
@@ -326,8 +2408,9 @@ test "PoolTasks: forking past workers + 5121 blocked tasks does not run inline o
         let released = std.sync.Atomic.new(0u64)
         let inline_hits = std.sync.Atomic.new(0u64)
         let owner_tid: u64 = pool_tid()
-        let min_push: u64 = lim + RING_SLOTS + INJ_SLOTS + 256
-        // Each blocked carrier can hold 1 active job plus up to `INJ_BATCH_MAX` migrated deque jobs.
+        let legacy_cap: u64 = 4096
+        let min_push: u64 = lim + RING_SLOTS + legacy_cap + 256
+        // Each blocked carrier can hold 1 active job plus `INJ_BATCH_MAX` migrated deque jobs.
         let max_push: u64 = min_push + lim * INJ_BATCH_MAX
         let root_page: u64 = pool_page()
         scope {
@@ -343,8 +2426,9 @@ test "PoolTasks: forking past workers + 5121 blocked tasks does not run inline o
                     }
                 })
                 pushed += 1
-                if pushed >= min_push && !grew && (pushed == min_push || pushed == max_push || (pushed & 63) == 0) {
-                    grew = ig_read_cap(root_page) > INJ_SLOTS
+                let check_now = pushed == min_push || pushed == max_push || (pushed & 63) == 0
+                if pushed >= min_push && !grew && check_now {
+                    grew = pool_inj_live_count_on(root_page) > legacy_cap
                 }
             }
             let hits: u64 = inline_hits.load(.Acquire)
@@ -352,48 +2436,278 @@ test "PoolTasks: forking past workers + 5121 blocked tasks does not run inline o
             gate.notify_all()
             for t in move tasks { t.join_ok() }
             assert hits == 0
-            assert grew
+            // Under CAP=1, gate.wait_cancel parks cooperatively so workers drain the injector
+            // instead of blocking carriers; only CAP=0 guarantees backlog past legacy_cap.
+            if stackless_compiler_cap() == 0u32 { assert grew }
         }
     }
 }
 
-test "injector ring: trap during growth unlocks, decrements live once, and keeps ring" {
-    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
-    let shm_bytes: u64 = POOL_PAGE_BYTES + 4096
-    let shm: u64 = provide { std.rt.RtSys } {
-        std.rt.RtSys.mmap(0, shm_bytes, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_SHARED | std.rt.MAP_ANON, -1, 0)
+priv fn inj_test_fresh_cnt(page: u64) -> u64 {
+    std.rt.atomic_load_at<u64>(page + POOL_INJ_FRESH_COUNT, .Acquire)
+}
+
+priv fn inj_test_mk_fresh(live: u64, cell: u64) -> PoolJob {
+    PoolJob {
+        code: 0x1000, live, pay: 8, tag: 0, kind: .Fresh,
+        e0: cell, e1: 0, e2: 0, e3: 0, e4: 0,
     }
-    assert shm != 0 && shm != std.rt.MAP_FAILED
-    defer { let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(shm, shm_bytes) } }
-    let cpage: u64 = shm
-    let clive: u64 = shm + POOL_PAGE_BYTES
-    let cout: u64 = clive + 64
-    let cenv: u64 = clive + 128
-    let corig: u64 = clive + 256
-    provide { std.os.Libc, std.r#test.TrapChild } {
-        let (status, msg) = std.r#test.child_report(|| {
-            pool_st(cpage + POOL_WIDTH_OFF, 2)
-            std.rt.atomic_store_at<u64>(cpage + POOL_SPAWNED_OFF, 2, .Release)
-            let r: u64 = pool_ring_alloc(inj_ring_bytes(INJ_SLOTS))
-            rt_store_u64(corig, 0, r)
-            pool_st(cpage + INJ_RING_OFF, r)
-            pool_st(cpage + INJ_STAMPS_OFF, r + (INJ_SLOTS << 6))
-            pool_st(cpage + INJ_CAP_OFF, INJ_SLOTS)
-            pool_st(cpage + INJ_TAIL_OFF, INJ_SLOTS)
-            std.rt.atomic_store_at<u64>(clive, 2, .SeqCst)
+}
+
+priv fn inj_test_mk_resume(live: u64, tp: u64) -> PoolJob {
+    PoolJob {
+        code: 0x2000, live, pay: 16, tag: 0, kind: .ResumeTask,
+        e0: tp, e1: 0, e2: 0, e3: 0, e4: 0,
+    }
+}
+
+test "seg_inj: POOL_INJ_FRESH_COUNT stays exact across push, pop, batch, and teardown" {
+    if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
+    let page = wire_test_zero(POOL_PAGE_BYTES)
+    defer {
+        assert seg_inj_teardown(page)
+        rt_free_host(page)
+    }
+    let live_buf = wire_test_zero(16)
+    defer rt_free_host(live_buf)
+    std.rt.atomic_store_at<u64>(live_buf, 10, .SeqCst)
+    std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_RUNNING, .SeqCst)
+    assert pool_init_slot_on(page, 1)
+    let d1 = page_deque_at(page, 1)
+    defer {
+        let r = rt_load_u64(d1, DQ_RING)
+        if r != 0 { pool_ring_free(r, RING_BLOCK_BYTES) }
+    }
+    assert inj_test_fresh_cnt(page) == 0 && !pool_inj_has_fresh_on(page)
+    // Resume-only queue keeps fresh count at 0 and skips fresh-only probes.
+    assert seg_inj_push(page, inj_test_mk_resume(live_buf, 0x4000), 1) is .Some(_)
+    assert seg_inj_push(page, inj_test_mk_resume(live_buf, 0x4040), 2) is .Some(_)
+    assert seg_inj_len(page) == 2 && inj_test_fresh_cnt(page) == 0
+    assert !pool_inj_holds_on(page, live_buf, 0, 0, false)
+    assert pool_inj_take_on(page, live_buf, 0, 0, false).code == 0
+    assert pool_inj_holds_on(page, live_buf, 0, 0, true)
+
+    // Push + take_exact + reserve/cancel/commit + pop_matching.
+    let .Some(tk1) = seg_inj_push(page, inj_test_mk_fresh(live_buf, 11), 3) else {
+        assert false
+        return
+    }
+    assert inj_test_fresh_cnt(page) == 1 && pool_inj_has_fresh_on(page)
+    assert seg_inj_take_exact(page, live_buf, tk1) is .Some(_)
+    assert inj_test_fresh_cnt(page) == 0
+
+    let .Some(rc) = seg_inj_reserve_one(page) else {
+        assert false
+        return
+    }
+    seg_inj_cancel_reserved(page, rc)
+    assert inj_test_fresh_cnt(page) == 0
+    let .Some(r1) = seg_inj_reserve_one(page) else {
+        assert false
+        return
+    }
+    let _ = seg_inj_commit_reserved(page, r1, inj_test_mk_fresh(live_buf, 12), 4)
+    assert inj_test_fresh_cnt(page) == 1
+    let .Some(r2) = seg_inj_reserve_one(page) else {
+        assert false
+        return
+    }
+    let _ = seg_inj_commit_reserved(page, r2, inj_test_mk_resume(live_buf, 0x4080), 5)
+    assert inj_test_fresh_cnt(page) == 1
+    assert pool_inj_take_on(page, live_buf, 12, 0, false).code == 0x1000
+    assert inj_test_fresh_cnt(page) == 0
+
+    // Mixed batch drain into slot 1's empty deque decrements only Fresh jobs.
+    assert seg_inj_push(page, inj_test_mk_fresh(live_buf, 21), 6) is .Some(_)
+    assert seg_inj_push(page, inj_test_mk_fresh(live_buf, 22), 7) is .Some(_)
+    assert seg_inj_push(page, inj_test_mk_fresh(live_buf, 23), 8) is .Some(_)
+    assert inj_test_fresh_cnt(page) == 3 && seg_inj_len(page) == 6
+    let (bj, pushed) = pool_inj_take_batch_on(page, 0, 1, true)
+    assert bj.code != 0
+    let drained_fresh: u64 = if bj.kind is .Fresh { 1 } else { 0 }
+    let b0 = std.rt.atomic_load_at<u64>(d1 + DQ_TOP, .Acquire)
+    let ring = rt_load_u64(d1, DQ_RING)
+    for i: u64 in 0..pushed {
+        let j = job_slot_read(ring + (((b0 + i) & RING_MASK) << 6))
+        if j.kind is .Fresh { drained_fresh += 1 }
+    }
+    assert inj_test_fresh_cnt(page) + drained_fresh == 3
+
+    // Teardown resets POOL_INJ_FRESH_COUNT to 0.
+    assert seg_inj_push(page, inj_test_mk_fresh(live_buf, 99), 9) is .Some(_)
+    assert inj_test_fresh_cnt(page) >= 1
+    assert seg_inj_teardown(page)
+    assert inj_test_fresh_cnt(page) == 0 && seg_inj_len(page) == 0
+}
+
+test "DQ_RUNNEXT: unwind_queues_have_work, drain_own spill, and peer quiescence" {
+    if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
+    let page = wire_test_zero(POOL_PAGE_BYTES)
+    let buf = wire_test_zero(32)
+    let live = buf
+    let other = buf + 8
+    defer {
+        assert seg_inj_teardown(page)
+        rt_free_host(buf)
+        rt_free_host(page)
+    }
+    std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_RUNNING, .SeqCst)
+    std.rt.atomic_store_at<u64>(page + POOL_WIDTH_OFF, 3, .SeqCst)
+    std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 3, .SeqCst)
+    assert pool_init_slot_on(page, 1)
+    assert pool_init_slot_on(page, 2)
+    let d1 = page_deque_at(page, 1)
+    let d2 = page_deque_at(page, 2)
+    defer {
+        let r1 = rt_load_u64(d1, DQ_RING)
+        if r1 != 0 { pool_ring_free(r1, RING_BLOCK_BYTES) }
+        let r2 = rt_load_u64(d2, DQ_RING)
+        if r2 != 0 { pool_ring_free(r2, RING_BLOCK_BYTES) }
+    }
+    let my_tid = pool_tid()
+    assert !unwind_queues_have_work(page, 3)
+
+    // Matching-live DQ_RUNNEXT is visible as work and aborted by unwind_drain_own.
+    std.rt.atomic_store_at<u64>(live, 2, .SeqCst)
+    std.rt.atomic_store_at<u64>(other, 2, .SeqCst)
+    let tm1 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0xB1, page)
+    std.rt.atomic_store_at<u64>(d1 + DQ_RUNNEXT, tm1, .Release)
+    assert unwind_queues_have_work(page, 3)
+    unwind_drain_own(page, d1, live)
+    assert std.rt.atomic_load_at<u64>(d1 + DQ_RUNNEXT, .Acquire) == 0
+    assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 1
+    assert !unwind_queues_have_work(page, 3)
+
+    // Foreign-live DQ_RUNNEXT spills to POOL_RESUME_FALLBACK instead of being restored.
+    let tf1 = wire_test_new_task(TASK_STATE_RUNNABLE, other, 0xB2, page)
+    std.rt.atomic_store_at<u64>(d1 + DQ_RUNNEXT, tf1, .Release)
+    unwind_drain_own(page, d1, live)
+    assert std.rt.atomic_load_at<u64>(d1 + DQ_RUNNEXT, .Acquire) == 0
+    assert pool_resume_fallback_nonempty(page)
+    assert (std.rt.atomic_load_at<u64>(other, .Acquire) & LIVE_COUNT) == 2
+
+    // Peer's matching-live DQ_RUNNEXT makes unwind_deques_clear_of return false and moves it out.
+    let tm2 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0xB3, page)
+    std.rt.atomic_store_at<u64>(d2 + DQ_RUNNEXT, tm2, .Release)
+    assert !unwind_deques_clear_of(page, 3, live)
+    assert std.rt.atomic_load_at<u64>(d2 + DQ_RUNNEXT, .Acquire) == 0
+    unwind_drain_inj(page, my_tid, live)
+    assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
+
+    // Deep-parked peer (slot 2) holding a foreign-live DQ_RUNNEXT does not block quiescence and
+    // does not bump POOL_WAKE_EPOCH_OFF when no worker is wakeable.
+    let tf2 = wire_test_new_task(TASK_STATE_RUNNABLE, other, 0xB4, page)
+    std.rt.atomic_store_at<u64>(d2 + DQ_RUNNEXT, tf2, .Release)
+    std.rt.atomic_store_at<u64>(d2 + DQ_BUSY, DQ_WAITING, .SeqCst)
+    std.rt.atomic_store_at<u64>(d2 + DQ_WAIT_LIVE, other, .SeqCst)
+    std.rt.atomic_store_at<u64>(page + POOL_DEEP_PARKED_OFF, 1u64 << 2, .SeqCst)
+    let ep0 = std.rt.atomic_load_at<u64>(page + POOL_WAKE_EPOCH_OFF, .SeqCst)
+    assert unwind_pool_quiesced(page, 3, 1, live, false, my_tid, 0)
+    assert std.rt.atomic_load_at<u64>(d2 + DQ_RUNNEXT, .Acquire) == 0
+    assert pool_resume_fallback_nonempty(page)
+    // Second check with both foreign tasks now sitting in POOL_RESUME_FALLBACK also succeeds.
+    assert unwind_pool_quiesced(page, 3, 1, live, false, my_tid, 0)
+    assert std.rt.atomic_load_at<u64>(page + POOL_WAKE_EPOCH_OFF, .SeqCst) == ep0
+
+    // Drain foreign tasks cleanly.
+    unwind_drain_inj(page, my_tid, other)
+    assert (std.rt.atomic_load_at<u64>(other, .Acquire) & LIVE_COUNT) == 0
+    assert !pool_resume_fallback_nonempty(page)
+}
+
+@timeout(ms: 10000)
+test "DQ_RUNNEXT: streak cap and tick poll count fallback dispatch and poll injector before deque" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg) = std.test.child_report({ =>
+            let page = wire_test_zero(POOL_PAGE_BYTES)
+            std.rt.atomic_store_at<u64>(page + POOL_HOOK_OFF, pool_hook_addr(), .Release)
+            std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page, .SeqCst)
             let none: (u64, u64, u64) = (0, 0, 0)
-            let trap_hook = rt_job_parts_fn(|| -> () {
-                rt_store_u64(cout, 0, block_fresh((INJ_SLOTS << 1) << 6, 64))
-                tls_set(TLS_JOB_TRAP_CODE, TRAP_ARENA_OUT_OF_MEMORY.to_u64())
-            })
-            let _ = pool_inject_with(cpage, clive, 9999, cenv, 64, 1, none, trap_hook, cout)
-            let _ = std.u64.black_box(trap_hook.1)
+            assert pool_start_commit_with(page, 2, 0, 1, 1, pool_tid(), none, 0) == 1
+            pool_install_stackless_hooks_on(page)
+            std.rt.atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), STACKLESS_CAP_LLVM, .Release)
+            std.rt.atomic_store_at<u64>(page + POOL_WIDTH_OFF, 2, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_BASE_CAP_OFF, 2, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_TARGET_OFF, 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_BASE_TARGET_OFF, 1, .SeqCst)
+            std.rt.atomic_store_at<u64>(page + POOL_FAULT_SPAWN_OFF, 16, .SeqCst)
+            std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, 1, .SeqCst)
+            assert pool_init_slot_on(page, 1)
+            std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 2, .SeqCst)
+            std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_RUNNING, .SeqCst)
+
+            let me_tid = pool_tid()
+            pool_st(page_tid_at(page, 0), 0)
+            pool_st(page_tid_at(page, 1), me_tid)
+            tls_set(TLS_POOL_SLOT_HINT, 2)
+            tls_set(TLS_POOL_SLOT_PAGE, page)
+            std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 1u64 << 1, .SeqCst)
+            let d1 = page_deque_at(page, 1)
+            let code = pool_resume_code_on(page)
+
+            let buf = wire_test_zero(64)
+            let live = buf
+            let c_rn = buf + 8
+            let c_dq = buf + 16
+            let c_inj = buf + 24
+            std.rt.atomic_store_at<u64>(live, 5, .SeqCst)
+
+            // 1. Streak-cap fallback to DQ_RUNNEXT sets DQ_RUNNEXT_STREAK = 1 (not 0).
+            let t1 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+            rt_store_u64(t1, TASK_OFF_LEAF, wire_test_make_inc_frame(c_rn))
+            std.rt.atomic_store_at<u64>(d1 + DQ_RUNNEXT, t1, .Release)
+            rt_store_u64(d1, DQ_TICK, 0)
+            rt_store_u64(d1, DQ_RUNNEXT_STREAK, POOL_RUNNEXT_MAX_STREAK)
+            assert pool_worker_step_local_on(page, 1, d1)
+            assert std.rt.atomic_load_at<u64>(c_rn, .Acquire) == 1
+            assert rt_load_u64(d1, DQ_RUNNEXT_STREAK) == 1
+
+            // 2. Periodic tick-poll fallback to DQ_RUNNEXT resets DQ_TICK and sets streak = 1.
+            let t2 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+            rt_store_u64(t2, TASK_OFF_LEAF, wire_test_make_inc_frame(c_rn))
+            std.rt.atomic_store_at<u64>(d1 + DQ_RUNNEXT, t2, .Release)
+            rt_store_u64(d1, DQ_TICK, POOL_INJ_POLL_TICK - 1)
+            rt_store_u64(d1, DQ_RUNNEXT_STREAK, 3)
+            assert pool_worker_step_local_on(page, 1, d1)
+            assert std.rt.atomic_load_at<u64>(c_rn, .Acquire) == 2
+            assert rt_load_u64(d1, DQ_TICK) == 0
+            assert rt_load_u64(d1, DQ_RUNNEXT_STREAK) == 1
+
+            // 3. At streak == POOL_RUNNEXT_MAX_STREAK, injector runs before deque and runnext.
+            let t_dq = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+            rt_store_u64(t_dq, TASK_OFF_LEAF, wire_test_make_inc_frame(c_dq))
+            let t_rn = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+            rt_store_u64(t_rn, TASK_OFF_LEAF, wire_test_make_inc_frame(c_rn))
+            let t_inj = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+            rt_store_u64(t_inj, TASK_OFF_LEAF, wire_test_make_inc_frame(c_inj))
+            pool_enqueue_resume_on(page, t_dq)
+            pool_enqueue_resume_on(page, t_rn)
+            assert std.rt.atomic_load_at<u64>(d1 + DQ_RUNNEXT, .Acquire) == t_rn
+            assert pool_ld(d1 + DQ_BOTTOM) > std.rt.atomic_load_at<u64>(d1 + DQ_TOP, .Acquire)
+            assert seg_inj_push(page, job_from_resume_task(t_inj, code), 1) is .Some(_)
+
+            rt_store_u64(d1, DQ_TICK, 0)
+            rt_store_u64(d1, DQ_RUNNEXT_STREAK, POOL_RUNNEXT_MAX_STREAK)
+            assert pool_worker_step_local_on(page, 1, d1)
+            assert std.rt.atomic_load_at<u64>(c_inj, .Acquire) == 1
+            assert std.rt.atomic_load_at<u64>(c_dq, .Acquire) == 0
+            assert std.rt.atomic_load_at<u64>(c_rn, .Acquire) == 2
+            assert rt_load_u64(d1, DQ_RUNNEXT_STREAK) == 0
+
+            // 4. With injector now empty, streak cap runs local deque before DQ_RUNNEXT.
+            rt_store_u64(d1, DQ_RUNNEXT_STREAK, POOL_RUNNEXT_MAX_STREAK)
+            assert pool_worker_step_local_on(page, 1, d1)
+            assert std.rt.atomic_load_at<u64>(c_dq, .Acquire) == 1
+            assert std.rt.atomic_load_at<u64>(c_rn, .Acquire) == 2
+            assert rt_load_u64(d1, DQ_RUNNEXT_STREAK) == 0
+
+            // 5. Normal step drains remaining DQ_RUNNEXT and increments streak 0 -> 1.
+            assert pool_worker_step_local_on(page, 1, d1)
+            assert std.rt.atomic_load_at<u64>(c_rn, .Acquire) == 3
+            assert rt_load_u64(d1, DQ_RUNNEXT_STREAK) == 1
+            assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
         })?
-        assert (status & 127) == 0 && ((status >> 8) & 255) == 101 && msg.contains("blood trap:")
-        assert rt_load_u64(corig, 0) != 0 && rt_load_u64(cout, 0) != 0
-        assert (std.rt.atomic_load_at<u64>(clive, .Acquire) & LIVE_COUNT) == 1
-        assert std.rt.atomic_load_at<u32>(cpage + INJ_LOCK_OFF, .Acquire) == 0
-        assert pool_ld(cpage + INJ_RING_OFF) == rt_load_u64(corig, 0)
-        assert pool_ld(cpage + INJ_CAP_OFF) == INJ_SLOTS && pool_ld(cpage + INJ_TAIL_OFF) == INJ_SLOTS
+        std.test.assert_msg(wire_test_child_ok(status), "child status=$status msg=$msg")
     }
 }

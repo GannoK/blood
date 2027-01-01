@@ -1,0 +1,821 @@
+/// OS readiness-poller and wake-source seam for the shared `K=1` stackless netpoll.
+///
+/// Backends:
+/// - Linux (`target_os == 0`): `epoll_create1(EPOLL_CLOEXEC)` with `EPOLLET | EPOLLRDHUP`
+///   (preserving the other direction via `EPOLL_CTL_ADD` vs `EPOLL_CTL_MOD`, healing `EEXIST` and
+///   `ENOENT`), `epoll_pwait2` via `syscall(SYS_EPOLL_PWAIT2)` for zero, finite, and infinite waits
+///   with latched fallback to `syscall(SYS_epoll_pwait)` (null sigmask, `sigsetsize = 8`) on
+///   `ENOSYS`/`EPERM` (rounding positive sub-millisecond timeouts up to `1 ms`), and a
+///   level-triggered `eventfd` wake source drained exclusively while holding `POLL_ST_DRAINING`.
+///   Kernel events land directly in the leader-exclusive `NETPOLL_OFF_KBUF` buffer and are decoded
+///   in place with zero stack zero-fill or intermediate copy.
+/// - macOS (`target_os == 1`): `kqueue` + `kevent64` with independent `EV_ADD | EV_CLEAR`
+///   read/write knotes and an `EVFILT_USER` (`EV_ADD | EV_CLEAR`) wake knote.
+/// - Windows (`target_os == 2`): interruptible timer-only wait via `park_u32_timeout_raw` /
+///   `park_u32_raw` on `POLL_WAKE_WORD` behind the `poller_os_*` seam for future IOCP.
+/// - Wasm32 (`target_os == 3`): clean no-op stubs with zero OS syscalls or imports.
+///
+/// Calls only `extern service`s, intrinsics, `std.os` constants, and `std.rt` helpers so every
+/// body stays free of step-counted `std.os` / `std.sys` call edges. Zero `@derive(std.Eq)`.
+namespace std.rt
+
+/// Maximum kernel events returned by a single `poller_os_poll` call.
+priv const NETPOLL_OS_BATCH: u64 = 64
+
+/// Byte capacity of the leader-exclusive `NETPOLL_OFF_KBUF` buffer (64 x 16 B).
+priv const POLLER_KBUF_BYTES: u64 = NETPOLL_OS_BATCH * 16
+
+/// Linux `epoll` wait mode cached in `NETPOLL_OFF_WAIT_MODE`: nanosecond `epoll_pwait2`.
+priv const POLLER_WAIT_PWAIT2: u32 = 0
+/// Linux `epoll` wait mode latched after `ENOSYS` or `EPERM`: millisecond `epoll_pwait`.
+priv const POLLER_WAIT_PWAIT_MS: u32 = 1
+
+/// Linux `SYS_epoll_pwait` syscall numbers (`x86_64` = 281, `aarch64` = 22).
+priv const POLLER_SYS_EPOLL_PWAIT_X64: i64 = 281
+priv const POLLER_SYS_EPOLL_PWAIT_ARM64: i64 = 22
+
+/// Return sentinels from `poller_os_poll` (non-negative values are event counts).
+priv const POLLER_OS_EINTR: i32 = -1
+priv const POLLER_OS_ERR: i32 = -2
+
+/// Darwin `EVFILT_USER` identifier and `kevent64` immediate-poll flag (`<sys/event.h>`).
+priv const POLLER_WAKE_IDENT: u64 = 1
+priv const POLLER_KEVENT_FLAG_IMMEDIATE: u32 = 1
+
+/// Maximum `EINTR` retries for short descriptor-setup syscalls.
+priv const POLLER_OPEN_EINTR_MAX: u64 = 8
+/// Maximum seconds accepted by Darwin `kevent64` and Linux `epoll_pwait2` (`2^31 - 1`).
+priv const POLLER_MAX_TIMEOUT_SEC: u64 = 2_147_483_647
+/// Maximum milliseconds accepted by `epoll_pwait` (`i32.MAX`).
+priv const POLLER_MAX_TIMEOUT_MS: u64 = 2_147_483_647
+
+/// Addressable 16-byte Linux `__kernel_timespec` mirror passed by address to `epoll_pwait2`.
+@repr(C) @interior_mut priv struct PollerTimespec {
+    priv sec: i64,
+    priv nsec: i64,
+}
+
+priv fn poller_timespec_addr(ts: PollerTimespec) -> u64 = @intrinsic("atomic_addr")
+
+/// Classification of a failed Linux `epoll_pwait2` syscall.
+@derive(Copy) priv enum PollerPwait2Action { RetryEintr, LatchFallbackMs, Fail }
+
+/// Classification of a Linux `eventfd` read/write error.
+@derive(Copy) priv enum PollerEfdAction { Done, RetryEintr, Fatal }
+
+/// Minimal POSIX `close` and variadic `fcntl` seam (avoids `std.os.close` recursion and
+/// `std.os.Libc` widening). `...arg` matches Darwin arm64's variadic `fcntl` stack ABI.
+@target(os: "linux", os: "macos")
+priv shareable extern service PollerPosixSys {
+    fn close(fd: i32) -> i32 = "close"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl"
+}
+
+/// Linux `SYS_epoll_pwait2` and `SYS_epoll_pwait` invoked through variadic `syscall(2)` directly
+/// into the leader-exclusive `NETPOLL_OFF_KBUF` address (null sigmask, kernel `sigsetsize = 8`).
+@target(os: "linux")
+priv shareable extern service PollerLinuxSys {
+    fn epoll_pwait2(
+        nr: i64,
+        ...ep: i64,
+        events: u64,
+        max: i64,
+        timeout: u64,
+        sigmask: u64,
+        sigsetsize: i64,
+    ) -> i64 = "syscall"
+    fn epoll_pwait(
+        nr: i64,
+        ...ep: i64,
+        events: u64,
+        max: i64,
+        timeout_ms: i64,
+        sigmask: u64,
+        sigsetsize: i64,
+    ) -> i64 = "syscall"
+}
+
+// ---- Pure target, timeout, and event-codec helpers ----
+
+@inline(always) priv fn poller_os_is_posix() -> bool {
+    let os = std.os.target_os()
+    os == 0 || os == 1
+}
+
+/// Converts `timeout_ns` to `epoll_pwait` milliseconds: `-1` for `u64.MAX`, `0` for `0`, and
+/// positive values rounded up so sub-millisecond waits never spin at `0 ms`.
+@inline @overflow(wrap) priv fn poller_timeout_ms(timeout_ns: u64) -> i32 {
+    if timeout_ns == std.u64.MAX { return -1 }
+    if timeout_ns == 0 { return 0 }
+    let whole = timeout_ns / 1_000_000
+    let ms = if timeout_ns % 1_000_000 != 0 { whole + 1 } else { whole }
+    if ms > POLLER_MAX_TIMEOUT_MS { POLLER_MAX_TIMEOUT_MS.to_i32() } else { ms.to_i32() }
+}
+
+/// Converts a finite `timeout_ns` into a `Timespec`, capped at `2^31 - 1` seconds so Darwin
+/// `kevent64` and Linux `epoll_pwait2` never reject a long deadline with `EINVAL`.
+@inline @overflow(wrap) priv fn poller_timespec(timeout_ns: u64) -> std.os.Timespec {
+    let sec = timeout_ns / 1_000_000_000
+    if sec > POLLER_MAX_TIMEOUT_SEC {
+        std.os.Timespec { sec: POLLER_MAX_TIMEOUT_SEC.to_i64(), nsec: 999_999_999 }
+    } else {
+        std.os.Timespec { sec: sec.to_i64(), nsec: (timeout_ns % 1_000_000_000).to_i64() }
+    }
+}
+
+/// Classifies a Linux `epoll_pwait2` errno: `EINTR` retries, `ENOSYS`/`EPERM` latches the
+/// `epoll_pwait` fallback, and all other errors fail the poll call.
+@inline(always) priv fn poller_classify_pwait2_err(err: i32) -> PollerPwait2Action {
+    if err == std.os.EINTR {
+        .RetryEintr
+    } else if err == std.os.ENOSYS || err == std.os.EPERM {
+        .LatchFallbackMs
+    } else {
+        .Fail
+    }
+}
+
+/// Classifies a Linux `eventfd` read/write errno: only `EAGAIN` is equivalent to success
+/// (saturated counter on write, already drained on read); `EINTR` retries; all else is fatal.
+@inline(always) priv fn poller_classify_efd_err(err: i32) -> PollerEfdAction {
+    if err == std.os.EAGAIN {
+        .Done
+    } else if err == std.os.EINTR {
+        .RetryEintr
+    } else {
+        .Fatal
+    }
+}
+
+/// Builds the Linux `epoll_event.events` mask for the union of registered directions `kern`.
+/// Always includes `EPOLLET | EPOLLRDHUP` on both `ADD` and `MOD` as contracted.
+@inline(always) priv fn poller_ep_events_mask(kern: u32) -> u32 {
+    let m: u32 = std.os.EPOLLET | std.os.EPOLLRDHUP
+    if (kern & FD_IN_KERN_R) != 0 { m = m | std.os.EPOLLIN }
+    if (kern & FD_IN_KERN_W) != 0 { m = m | std.os.EPOLLOUT }
+    m
+}
+
+/// Encodes one Linux `struct epoll_event` (`arch == 1`: packed 12 B x86_64; `arch == 2`: 16 B
+/// aarch64 with a 4 B pad word before `data`).
+@inline(always) @overflow(wrap)
+priv fn poller_ep_entry(arch: u32, events: u32, data: u64) -> std.os.EpollEntry {
+    let lo = (data & 0xFFFF_FFFF).to_u32()
+    let hi = (data >> 32).to_u32()
+    let words: [u32; 4] = if arch == 2 { [events, 0, lo, hi] } else { [events, lo, hi, 0] }
+    std.os.EpollEntry { words }
+}
+
+/// Maps Linux `epoll` readiness bits into compact `NETPOLL_IO_*` bits in `WAIT_WON_IO_MASK`.
+@inline(always) priv fn poller_linux_event_mask(flags: u32) -> u8 {
+    let m: u32 = 0
+    if (flags & std.os.EPOLLIN) != 0 { m = m | NETPOLL_IO_R }
+    if (flags & std.os.EPOLLOUT) != 0 { m = m | NETPOLL_IO_W }
+    if (flags & std.os.EPOLLRDHUP) != 0 { m = m | NETPOLL_IO_R | NETPOLL_IO_RDHUP }
+    if (flags & std.os.EPOLLHUP) != 0 { m = m | NETPOLL_IO_HUP }
+    if (flags & std.os.EPOLLERR) != 0 { m = m | NETPOLL_IO_ERR }
+    m.to_u8()
+}
+
+/// Maps a Darwin `Kevent64` into compact `NETPOLL_IO_*` bits in `WAIT_WON_IO_MASK`.
+@inline(always) priv fn poller_darwin_event_mask(filter: i16, flags: u16, fflags: u32) -> u8 {
+    let m: u32 = 0
+    if filter == std.os.EVFILT_READ { m = m | NETPOLL_IO_R }
+    if filter == std.os.EVFILT_WRITE { m = m | NETPOLL_IO_W }
+    if (flags & std.os.EV_EOF) != 0 {
+        m = m | NETPOLL_IO_HUP
+        if fflags != 0 { m = m | NETPOLL_IO_ERR }
+    }
+    if (flags & std.os.EV_ERROR) != 0 { m = m | NETPOLL_IO_ERR }
+    m.to_u8()
+}
+
+@inline(always) priv fn poller_kev(
+    ident: u64, filter: i16, flags: u16, fflags: u32, udata: u64,
+) -> std.os.Kevent64 {
+    std.os.Kevent64 { ident, filter, flags, fflags, data: 0, udata, ext: [0; 2] }
+}
+
+@inline(always) priv fn poller_kev_zero() -> std.os.Kevent64 { poller_kev(0, 0, 0, 0, 0) }
+
+/// Decodes event `idx` (`0..nev`) directly from the leader-exclusive `kbuf_a` filled by
+/// `poller_os_poll`, returning `(udata, mask)`.
+@inline(always) @overflow(wrap)
+priv fn poller_os_event_at(np: u64, kbuf_a: u64, idx: u64) -> (u64, u8) {
+    let os = std.os.target_os()
+    if os == 0 {
+        let arch = cell_load_at<u32>(np + NETPOLL_OFF_EP_ARCH)
+        let stride: u64 = if arch == 2 { 16 } else { 12 }
+        let data_off: u64 = if arch == 2 { 8 } else { 4 }
+        let base = kbuf_a + idx * stride
+        let flags = cell_load_at<u32>(base)
+        let lo = cell_load_at<u32>(base + data_off).to_u64()
+        let hi = cell_load_at<u32>(base + data_off + 4).to_u64()
+        let udata = lo | (hi << 32)
+        let mask = if udata == NETPOLL_WAKE_TOKEN { 0 } else { poller_linux_event_mask(flags) }
+        return (udata, mask)
+    }
+    if os == 1 {
+        let off = idx << 4
+        return (rt_load_u64(kbuf_a, off), rt_load_u8(kbuf_a, off + 8))
+    }
+    (0, 0)
+}
+
+// ---- Shared POSIX descriptor helpers ----
+
+priv fn poller_posix_close(fd: i32) {
+    let os = std.os.target_os()
+    if os == 3 { return }
+    if os == 2 { return }
+    if fd < 0 { return }
+    let _ = provide { PollerPosixSys } { PollerPosixSys.close(fd) }
+}
+
+/// Calls `fcntl(fd, F_GETFL, 0)` retrying `EINTR`. Returns flags (`>= 0`) or `-errno`.
+priv fn poller_os_getfl(fd: i32) -> i32 {
+    let os = std.os.target_os()
+    if os == 3 { return 0 - std.os.ENOTSUP }
+    if os == 2 { return 0 - std.os.ENOTSUP }
+    loop () {
+        let rc = provide { PollerPosixSys } { PollerPosixSys.fcntl(fd, std.os.F_GETFL, 0) }
+        if rc >= 0 { return rc }
+        let err = rt_posix_errno(std.os.EIO)
+        if err != std.os.EINTR { return 0 - err }
+        continue()
+    }
+}
+
+/// Calls `fcntl(fd, F_SETFL, flags)` retrying `EINTR`. Returns `0` or positive `errno`.
+priv fn poller_os_setfl(fd: i32, flags: i32) -> i32 {
+    let os = std.os.target_os()
+    if os == 3 { return std.os.ENOTSUP }
+    if os == 2 { return std.os.ENOTSUP }
+    loop () {
+        let rc = provide { PollerPosixSys } { PollerPosixSys.fcntl(fd, std.os.F_SETFL, flags) }
+        if rc == 0 { return 0 }
+        let err = rt_posix_errno(std.os.EIO)
+        if err != std.os.EINTR { return err }
+        continue()
+    }
+}
+
+/// Sets or clears `O_NONBLOCK` on `fd`. Returns `0` or positive `errno`.
+priv fn poller_os_set_nonblock(fd: i32, on: bool) -> i32 {
+    let fl = poller_os_getfl(fd)
+    if fl < 0 { return 0 - fl }
+    let nb = std.os.O_NONBLOCK
+    let want = if on {
+        fl | nb
+    } else if (fl & nb) != 0 {
+        fl ^ nb
+    } else {
+        fl
+    }
+    if want == fl { return 0 }
+    poller_os_setfl(fd, want)
+}
+
+// ---- Linux epoll + eventfd backend ----
+
+priv fn poller_linux_arch() -> u32 {
+    if std.os.target_os() != 0 { return 0 }
+    let cached = host_cpu_word()
+    if cached == 1 || cached == 2 { return cached.to_u32() }
+    let w = host_arch_word()
+    if w == 1 || w == 2 {
+        set_host_cpu_word(w)
+        return w.to_u32()
+    }
+    0
+}
+
+priv fn poller_linux_ctl(epfd: i32, op: i32, fd: i32, ev: std.os.EpollEntry) -> i32 {
+    if std.os.target_os() != 0 { return std.os.ENOTSUP }
+    provide { std.os.EpollSys } {
+        try {
+            let _ = std.os.EpollSys.epoll_ctl(epfd, op, fd, ev)?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+    }
+}
+
+@cold priv fn poller_linux_open() -> (i32, i32, u32) {
+    if std.os.target_os() != 0 { return (-1, -1, 0) }
+    let arch = poller_linux_arch()
+    if arch == 0 { return (-1, -1, 0) }
+    let epfd: i32 = provide { std.os.EpollSys } {
+        loop (tries: u64 = 0) {
+            let got = try {
+                std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)?
+            } catch {
+                std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 },
+            }
+            if got == -2 && tries < POLLER_OPEN_EINTR_MAX { continue(tries + 1) }
+            break if got >= 0 { got } else { -1 }
+        }
+    }
+    if epfd < 0 { return (-1, -1, 0) }
+    let efd: i32 = provide { std.os.EpollSys } {
+        loop (tries: u64 = 0) {
+            let got = try {
+                std.os.EpollSys.eventfd(0, std.os.EFD_NONBLOCK_CLOEXEC)?
+            } catch {
+                std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 },
+            }
+            if got == -2 && tries < POLLER_OPEN_EINTR_MAX { continue(tries + 1) }
+            break if got >= 0 { got } else { -1 }
+        }
+    }
+    if efd < 0 {
+        poller_posix_close(epfd)
+        return (-1, -1, 0)
+    }
+    // Level-triggered EPOLLIN: a wake is never dropped even if a 64-event batch is full;
+    // the leader drains it strictly inside POLL_ST_DRAINING.
+    let ev = poller_ep_entry(arch, std.os.EPOLLIN, NETPOLL_WAKE_TOKEN)
+    if poller_linux_ctl(epfd, std.os.EPOLL_CTL_ADD, efd, ev) != 0 {
+        poller_posix_close(efd)
+        poller_posix_close(epfd)
+        return (-1, -1, 0)
+    }
+    (epfd, efd, arch)
+}
+
+/// Signals the Linux `eventfd` wake source. Only `rc == 8` or `EAGAIN` (already saturated and
+/// readable) counts as success; `EINTR` retries; permanent errors trap fatally so a leader can
+/// never be stranded in `Waking` forever.
+priv fn poller_linux_wake(efd: i32) {
+    if std.os.target_os() != 0 { return }
+    if efd < 0 { netpoll_fatal() }
+    let one = std.os.EventFdBuf { value: 1 }
+    provide { std.os.EpollSys } {
+        loop () {
+            let act: PollerEfdAction = try {
+                let n = std.os.EpollSys.eventfd_write(efd, one, 8)?
+                if n == 8 { .Done } else { .Fatal }
+            } catch {
+                std.os.Errno { code } => poller_classify_efd_err(code),
+            }
+            match act {
+                .Done => break,
+                .RetryEintr => continue(),
+                .Fatal => {
+                    netpoll_fatal()
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Drains the Linux `eventfd` wake source while holding `POLL_ST_DRAINING`. Treats `rc == 8` and
+/// `EAGAIN` as success, retries `EINTR`, and traps fatally on permanent errors.
+priv fn poller_linux_drain(efd: i32) {
+    if std.os.target_os() != 0 { return }
+    if efd < 0 { netpoll_fatal() }
+    let buf = std.os.EventFdBuf { value: 0 }
+    provide { std.os.EpollSys } {
+        loop () {
+            let act: PollerEfdAction = try {
+                let n = std.os.EpollSys.eventfd_read(efd, mut buf, 8)?
+                if n == 8 { .Done } else { .Fatal }
+            } catch {
+                std.os.Errno { code } => poller_classify_efd_err(code),
+            }
+            match act {
+                .Done => break,
+                .RetryEintr => continue(),
+                .Fatal => {
+                    netpoll_fatal()
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Executes one Linux `epoll_pwait2` (for zero, finite, and infinite waits) directly into
+/// `kbuf_a`, latching `SYS_epoll_pwait` on `ENOSYS`/`EPERM`. When `inject_pwait2_err != 0`,
+/// simulates `epoll_pwait2` failing with that errno (test seam; production always passes `0`).
+@inline @overflow(wrap)
+priv fn poller_linux_poll_inner(
+    np: u64, epfd: i32, arch: u32, timeout_ns: u64, kbuf_a: u64, inject_pwait2_err: i32,
+) -> i32 {
+    if std.os.target_os() != 0 { return 0 }
+    if epfd < 0 || (arch != 1 && arch != 2) { return POLLER_OS_ERR }
+    let mode = atomic_load_at<u32>(np + NETPOLL_OFF_WAIT_MODE, .Acquire)
+    let rc: i32 = 0
+    let done = false
+    if mode == POLLER_WAIT_PWAIT2 {
+        let (r, err): (i64, i32) = if inject_pwait2_err != 0 {
+            (-1, inject_pwait2_err)
+        } else {
+            let raw_ts = if timeout_ns == std.u64.MAX {
+                std.os.Timespec { sec: 0, nsec: 0 }
+            } else {
+                poller_timespec(timeout_ns)
+            }
+            let ts = PollerTimespec { sec: raw_ts.sec, nsec: raw_ts.nsec }
+            let ts_a = if timeout_ns == std.u64.MAX { 0 } else { poller_timespec_addr(ts) }
+            let got = provide { PollerLinuxSys } {
+                PollerLinuxSys.epoll_pwait2(
+                    std.os.SYS_EPOLL_PWAIT2,
+                    epfd.to_i64(),
+                    kbuf_a,
+                    NETPOLL_OS_BATCH.to_i64(),
+                    ts_a,
+                    0,
+                    std.os.LINUX_SIGSET_BYTES,
+                )
+            }
+            if got >= 0 { (got, 0) } else { (got, rt_posix_errno(std.os.EIO)) }
+        }
+        if r >= 0 {
+            rc = r.to_i32()
+            done = true
+        } else {
+            match poller_classify_pwait2_err(err) {
+                .RetryEintr => return POLLER_OS_EINTR,
+                .LatchFallbackMs => {
+                    atomic_store_at<u32>(np + NETPOLL_OFF_WAIT_MODE, POLLER_WAIT_PWAIT_MS, .Release)
+                }
+                .Fail => return POLLER_OS_ERR,
+            }
+        }
+    }
+    if !done {
+        let nr = if arch == 2 {
+            POLLER_SYS_EPOLL_PWAIT_ARM64
+        } else {
+            POLLER_SYS_EPOLL_PWAIT_X64
+        }
+        let ms = poller_timeout_ms(timeout_ns).to_i64()
+        let got = provide { PollerLinuxSys } {
+            PollerLinuxSys.epoll_pwait(
+                nr,
+                epfd.to_i64(),
+                kbuf_a,
+                NETPOLL_OS_BATCH.to_i64(),
+                ms,
+                0,
+                std.os.LINUX_SIGSET_BYTES,
+            )
+        }
+        if got < 0 {
+            let err = rt_posix_errno(std.os.EIO)
+            return if err == std.os.EINTR { POLLER_OS_EINTR } else { POLLER_OS_ERR }
+        }
+        rc = got.to_i32()
+    }
+    if rc <= 0 { return 0 }
+    let raw_n = rc.to_u64()
+    if raw_n > NETPOLL_OS_BATCH { NETPOLL_OS_BATCH.to_i32() } else { rc }
+}
+
+// ---- macOS kqueue + EVFILT_USER backend ----
+
+priv fn poller_darwin_apply_one(kq: i32, ch: std.os.Kevent64) -> i32 {
+    if std.os.target_os() != 1 { return std.os.ENOTSUP }
+    provide { std.os.KqueueSys } {
+        loop () {
+            let receipt = poller_kev_zero()
+            let code = try {
+                let n = std.os.KqueueSys.kevent64_one(
+                    kq, ch, 1, mut receipt, 1, std.os.KEVENT_FLAG_ERROR_EVENTS, .None,
+                )?
+                if n > 0 && (receipt.flags & std.os.EV_ERROR) != 0 {
+                    receipt.data.to_i32()
+                } else {
+                    0
+                }
+            } catch {
+                std.os.Errno { code } => code,
+            }
+            if code != std.os.EINTR { return code }
+            continue()
+        }
+    }
+}
+
+@cold priv fn poller_darwin_open() -> i32 {
+    if std.os.target_os() != 1 { return -1 }
+    let kq: i32 = provide { std.os.KqueueSys } {
+        loop (tries: u64 = 0) {
+            let got = try {
+                std.os.KqueueSys.kqueue()?
+            } catch {
+                std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 },
+            }
+            if got == -2 && tries < POLLER_OPEN_EINTR_MAX { continue(tries + 1) }
+            break if got >= 0 { got } else { -1 }
+        }
+    }
+    if kq < 0 { return -1 }
+    let fl_rc = provide { PollerPosixSys } {
+        PollerPosixSys.fcntl(kq, std.os.F_SETFD, std.os.FD_CLOEXEC)
+    }
+    if fl_rc < 0 {
+        poller_posix_close(kq)
+        return -1
+    }
+    let wake_ch = poller_kev(
+        POLLER_WAKE_IDENT, std.os.EVFILT_USER, std.os.EV_ADD | std.os.EV_CLEAR,
+        std.os.NOTE_FFNOP, NETPOLL_WAKE_TOKEN,
+    )
+    if poller_darwin_apply_one(kq, wake_ch) != 0 {
+        poller_posix_close(kq)
+        return -1
+    }
+    kq
+}
+
+/// Triggers the Darwin `EVFILT_USER` wake knote, repairing `ENOENT` once and trapping fatally on
+/// any permanent error so `Waking` can never be stranded without a delivered wake.
+priv fn poller_darwin_wake(kq: i32) {
+    if std.os.target_os() != 1 { return }
+    if kq < 0 { netpoll_fatal() }
+    let ch = poller_kev(
+        POLLER_WAKE_IDENT, std.os.EVFILT_USER, 0, std.os.NOTE_TRIGGER, NETPOLL_WAKE_TOKEN,
+    )
+    let code = poller_darwin_apply_one(kq, ch)
+    if code == 0 { return }
+    if code == std.os.ENOENT {
+        let readd = poller_kev(
+            POLLER_WAKE_IDENT, std.os.EVFILT_USER, std.os.EV_ADD | std.os.EV_CLEAR,
+            std.os.NOTE_TRIGGER, NETPOLL_WAKE_TOKEN,
+        )
+        if poller_darwin_apply_one(kq, readd) == 0 { return }
+    }
+    netpoll_fatal()
+}
+
+/// Clears an unconsumed pending `EVFILT_USER` trigger without popping any FD's `EV_CLEAR` knote.
+/// Called ONLY when `!saw_wake_token && was_waking && inflight_zero` (when `saw_wake_token` is
+/// true, `EV_CLEAR` already cleared the knote inside `kevent64`). Fails closed on permanent
+/// `EV_ADD` failure so the sole wake knote can never vanish silently.
+priv fn poller_darwin_drain(kq: i32) {
+    if std.os.target_os() != 1 { return }
+    if kq < 0 { netpoll_fatal() }
+    let z = poller_kev_zero()
+    let ch = std.os.KeventBatch8 { items: [z; 8] }
+    ch.items[0] = poller_kev(POLLER_WAKE_IDENT, std.os.EVFILT_USER, std.os.EV_DELETE, 0, 0)
+    ch.items[1] = poller_kev(
+        POLLER_WAKE_IDENT, std.os.EVFILT_USER, std.os.EV_ADD | std.os.EV_CLEAR,
+        std.os.NOTE_FFNOP, NETPOLL_WAKE_TOKEN,
+    )
+    let out = std.os.KeventBatch8 { items: [z; 8] }
+    let ok = provide { std.os.KqueueSys } {
+        loop () {
+            let res: i32 = try {
+                let n = std.os.KqueueSys.kevent64_8(
+                    kq, ch, 2, mut out, 2, std.os.KEVENT_FLAG_ERROR_EVENTS, .None,
+                )?
+                if n == 0 { 1 } else { 0 }
+            } catch {
+                std.os.Errno { code } => if code == std.os.EINTR { -1 } else { 0 },
+            }
+            if res == -1 { continue() }
+            break res == 1
+        }
+    }
+    if !ok && poller_darwin_apply_one(kq, ch.items[1]) != 0 {
+        netpoll_fatal()
+    }
+}
+
+@overflow(wrap) priv fn poller_darwin_poll(kq: i32, timeout_ns: u64, kbuf_a: u64) -> i32 {
+    if std.os.target_os() != 1 { return 0 }
+    if kq < 0 { return POLLER_OS_ERR }
+    let events = std.os.KeventBatch64 { items: [poller_kev_zero(); 64] }
+    let (flags, to): (u32, Option<std.os.Timespec>) = if timeout_ns == 0 {
+        (POLLER_KEVENT_FLAG_IMMEDIATE, .None)
+    } else if timeout_ns == std.u64.MAX {
+        (0, .None)
+    } else {
+        (0, .Some(poller_timespec(timeout_ns)))
+    }
+    let rc = provide { std.os.KqueueSys } {
+        try {
+            std.os.KqueueSys.kevent64_64(
+                kq, .None, 0, mut events, NETPOLL_OS_BATCH.to_i32(), flags, to,
+            )?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { POLLER_OS_EINTR } else { POLLER_OS_ERR }
+            }
+        }
+    }
+    if rc < 0 { return rc }
+    if rc == 0 { return 0 }
+    let raw_n = rc.to_u64()
+    let n = if raw_n > NETPOLL_OS_BATCH { NETPOLL_OS_BATCH } else { raw_n }
+    for i in 0..n {
+        let ev = events.items[i]
+        let off = i << 4
+        if ev.filter == std.os.EVFILT_USER || ev.udata == NETPOLL_WAKE_TOKEN {
+            rt_store_u64(kbuf_a, off, NETPOLL_WAKE_TOKEN)
+            rt_store_u8(kbuf_a, off + 8, 0)
+        } else {
+            rt_store_u64(kbuf_a, off, ev.udata)
+            rt_store_u8(kbuf_a, off + 8, poller_darwin_event_mask(ev.filter, ev.flags, ev.fflags))
+        }
+    }
+    n.to_i32()
+}
+
+// ---- Unified poller_os_* seam (Linux / macOS / Windows / Wasm32) ----
+
+/// Lazily creates the OS poller and wake source on first FD or first timer. Returns `true` iff
+/// ready (`false` on Windows, Wasm32, or transient `EMFILE`/`ENOMEM`). When `wake_if_opened` is
+/// true, wakes any leader currently sleeping on `POLL_WAKE_WORD` so it switches to the OS poller.
+@overflow(wrap) priv fn netpoll_os_ensure(np: u64, wake_if_opened: bool) -> bool {
+    if !poller_os_is_posix() { return false }
+    if atomic_load_at<u32>(np + NETPOLL_OFF_OS_STATE, .Acquire) == 1 { return true }
+    fs_lock(np + NETPOLL_OFF_OS_LOCK)
+    if atomic_load_at<u32>(np + NETPOLL_OFF_OS_STATE, .Acquire) == 1 {
+        fs_unlock(np + NETPOLL_OFF_OS_LOCK)
+        return true
+    }
+    let (pfd, wfd, arch) = poller_os_open()
+    if pfd < 0 {
+        fs_unlock(np + NETPOLL_OFF_OS_LOCK)
+        return false
+    }
+    cell_store_at<i32>(np + NETPOLL_OFF_POLL_FD, pfd)
+    cell_store_at<i32>(np + NETPOLL_OFF_WAKE_FD, wfd)
+    cell_store_at<u32>(np + NETPOLL_OFF_EP_ARCH, arch)
+    atomic_store_at<u32>(np + NETPOLL_OFF_OS_STATE, 1, .SeqCst)
+    fs_unlock(np + NETPOLL_OFF_OS_LOCK)
+    if wake_if_opened { netpoll_wake_leader(0) }
+    true
+}
+
+/// Opens the OS poller and wake source, returning `(poll_fd, wake_fd, ep_arch)` or `(-1, -1, 0)`.
+@cold priv fn poller_os_open() -> (i32, i32, u32) {
+    let os = std.os.target_os()
+    if os == 0 { return poller_linux_open() }
+    if os == 1 {
+        let kq = poller_darwin_open()
+        return (kq, -1, 0)
+    }
+    (-1, -1, 0)
+}
+
+/// Registers `want_kern` (`FD_IN_KERN_R | FD_IN_KERN_W`) for `fd` given existing `cur_kern`,
+/// preserving any already-armed direction. Returns `0` on success or positive `errno`.
+priv fn poller_os_register(np: u64, fd: i32, cur_kern: u32, want_kern: u32, udata: u64) -> i32 {
+    let os = std.os.target_os()
+    if os == 0 {
+        let epfd = cell_load_at<i32>(np + NETPOLL_OFF_POLL_FD)
+        let arch = cell_load_at<u32>(np + NETPOLL_OFF_EP_ARCH)
+        if epfd < 0 || arch == 0 { return std.os.ENOTSUP }
+        let op = if cur_kern == 0 { std.os.EPOLL_CTL_ADD } else { std.os.EPOLL_CTL_MOD }
+        let ev = poller_ep_entry(arch, poller_ep_events_mask(want_kern), udata)
+        let rc = poller_linux_ctl(epfd, op, fd, ev)
+        if rc == std.os.EEXIST && op == std.os.EPOLL_CTL_ADD {
+            return poller_linux_ctl(epfd, std.os.EPOLL_CTL_MOD, fd, ev)
+        }
+        if rc == std.os.ENOENT && op == std.os.EPOLL_CTL_MOD {
+            return poller_linux_ctl(epfd, std.os.EPOLL_CTL_ADD, fd, ev)
+        }
+        return rc
+    }
+    if os == 1 {
+        let kq = cell_load_at<i32>(np + NETPOLL_OFF_POLL_FD)
+        if kq < 0 { return std.os.ENOTSUP }
+        let add = want_kern & (cur_kern ^ FD_IN_KERN_MASK)
+        let ident = fd.to_u64()
+        let flags = std.os.EV_ADD | std.os.EV_CLEAR
+        if (add & FD_IN_KERN_R) != 0 {
+            let ch = poller_kev(ident, std.os.EVFILT_READ, flags, 0, udata)
+            let rc = poller_darwin_apply_one(kq, ch)
+            if rc != 0 { return rc }
+        }
+        if (add & FD_IN_KERN_W) != 0 {
+            let ch = poller_kev(ident, std.os.EVFILT_WRITE, flags, 0, udata)
+            let rc = poller_darwin_apply_one(kq, ch)
+            if rc != 0 {
+                if (add & FD_IN_KERN_R) != 0 {
+                    let del = poller_kev(ident, std.os.EVFILT_READ, std.os.EV_DELETE, 0, 0)
+                    let _ = poller_darwin_apply_one(kq, del)
+                }
+                return rc
+            }
+        }
+        return 0
+    }
+    std.os.ENOTSUP
+}
+
+/// Removes all registered directions in `cur_kern` for `fd` (best-effort on close/detach).
+priv fn poller_os_deregister(np: u64, fd: i32, cur_kern: u32) {
+    if cur_kern == 0 || atomic_load_at<u32>(np + NETPOLL_OFF_OS_STATE, .Acquire) != 1 { return }
+    let os = std.os.target_os()
+    if os == 0 {
+        let epfd = cell_load_at<i32>(np + NETPOLL_OFF_POLL_FD)
+        if epfd >= 0 {
+            let ev = std.os.EpollEntry { words: [0; 4] }
+            let _ = poller_linux_ctl(epfd, std.os.EPOLL_CTL_DEL, fd, ev)
+        }
+        return
+    }
+    if os == 1 {
+        let kq = cell_load_at<i32>(np + NETPOLL_OFF_POLL_FD)
+        if kq < 0 { return }
+        let z = poller_kev_zero()
+        let ch = std.os.KeventBatch8 { items: [z; 8] }
+        let n: u64 = 0
+        let ident = fd.to_u64()
+        if (cur_kern & FD_IN_KERN_R) != 0 {
+            ch.items[n] = poller_kev(ident, std.os.EVFILT_READ, std.os.EV_DELETE, 0, 0)
+            n += 1
+        }
+        if (cur_kern & FD_IN_KERN_W) != 0 {
+            ch.items[n] = poller_kev(ident, std.os.EVFILT_WRITE, std.os.EV_DELETE, 0, 0)
+            n += 1
+        }
+        if n > 0 {
+            let out = std.os.KeventBatch8 { items: [z; 8] }
+            let _ = provide { std.os.KqueueSys } {
+                try {
+                    std.os.KqueueSys.kevent64_8(
+                        kq, ch, n.to_i32(), mut out, n.to_i32(),
+                        std.os.KEVENT_FLAG_ERROR_EVENTS, .None,
+                    )?
+                } catch {
+                    std.os.Errno { .. } => 0,
+                }
+            }
+        }
+    }
+}
+
+/// Executes one OS poll into `kbuf_a` (`POLLER_KBUF_BYTES`). Returns `0..=64`, `POLLER_OS_EINTR`,
+/// or `POLLER_OS_ERR`. Caller must hold `POLL_LEADER_STATE` leadership and `os_state == 1`.
+priv fn poller_os_poll(np: u64, timeout_ns: u64, kbuf_a: u64) -> i32 {
+    let os = std.os.target_os()
+    if os == 0 {
+        let epfd = cell_load_at<i32>(np + NETPOLL_OFF_POLL_FD)
+        let arch = cell_load_at<u32>(np + NETPOLL_OFF_EP_ARCH)
+        return poller_linux_poll_inner(np, epfd, arch, timeout_ns, kbuf_a, 0)
+    }
+    if os == 1 {
+        let kq = cell_load_at<i32>(np + NETPOLL_OFF_POLL_FD)
+        return poller_darwin_poll(kq, timeout_ns, kbuf_a)
+    }
+    0
+}
+
+/// Signals the OS wake source (`eventfd` on Linux, `EVFILT_USER` on macOS).
+priv fn poller_os_wake(np: u64) {
+    let os = std.os.target_os()
+    if os == 0 {
+        poller_linux_wake(cell_load_at<i32>(np + NETPOLL_OFF_WAKE_FD))
+    } else if os == 1 {
+        poller_darwin_wake(cell_load_at<i32>(np + NETPOLL_OFF_POLL_FD))
+    }
+}
+
+/// Drains the OS wake source while the caller exclusively holds `POLL_ST_DRAINING`.
+/// Returns `true` iff an OS drain syscall was executed.
+priv fn poller_os_drain_wake(
+    np: u64, saw_wake_token: bool, was_waking: bool, inflight_zero: bool,
+) -> bool {
+    let os = std.os.target_os()
+    if os == 0 {
+        if saw_wake_token || (was_waking && inflight_zero) {
+            poller_linux_drain(cell_load_at<i32>(np + NETPOLL_OFF_WAKE_FD))
+            return true
+        }
+        return false
+    }
+    if os == 1 {
+        // EV_CLEAR already cleared the knote when saw_wake_token is true.
+        if !saw_wake_token && was_waking && inflight_zero {
+            poller_darwin_drain(cell_load_at<i32>(np + NETPOLL_OFF_POLL_FD))
+            return true
+        }
+    }
+    false
+}
+
+/// Interruptible 0-FD timer wait on `POLL_WAKE_WORD` (Windows primary wait via `WaitOnAddress`
+/// inside `park_u32_timeout_raw`, and POSIX wait before any FD/timer opens the OS poller).
+priv fn poller_os_wait_word(word_addr: u64, expected: u32, timeout_ns: u64) {
+    if std.os.target_os() == 3 || timeout_ns == 0 { return }
+    if timeout_ns == std.u64.MAX {
+        park_u32_raw(word_addr, expected)
+    } else {
+        park_u32_timeout_raw(word_addr, expected, timeout_ns)
+    }
+}
+
+/// Wakes a leader parked in `poller_os_wait_word` on `POLL_WAKE_WORD`.
+@inline priv fn poller_os_wake_word(word_addr: u64) {
+    if std.os.target_os() == 3 { return }
+    let _ = atomic_fetch_add_at<u32>(word_addr, 1, .SeqCst)
+    wake_one_u32_raw(word_addr)
+}

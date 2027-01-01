@@ -1,0 +1,1016 @@
+/// Unbounded 1,024-slot segmented FIFO injector for `PoolTasks` (`POOL_PAGE` tail `47360..47456`).
+///
+/// Each `SegNode` is 73,792 bytes: a 64-byte header, 1,024 x 64-byte `PoolJob` slots, and
+/// 1,024 x 8-byte monotonic slot stamps. Up to four emptied segments stay cached on
+/// `SEG_INJ_FREE_SEG` unless `BLOOD_RT_NOCACHE=1` or `BLOOD_RT_SCRUB=1` is active; excess
+/// segments, losing allocation races, and teardown chains are detached under `INJ_LOCK_OFF` and
+/// released strictly outside the lock.
+///
+/// Invariant: every segment on `[SEG_INJ_HEAD .. SEG_INJ_TAIL]` has `live_cnt + rsv_cnt >= 1`,
+/// `head < tail`, and `jobs[head].code != 0 || stamps[head] != 0`. A slot with `code == 0` and
+/// `stamp != 0` is an uncommitted [[InjReserve]]; `code == 0 && stamp == 0` is a tombstone.
+namespace std.rt;
+
+priv const SQ_SEG_SLOTS: u64 = 1024u64
+priv const SQ_SEG_JOBS_OFF: u64 = 64u64
+priv const SQ_SEG_STAMPS_OFF: u64 = 65600u64
+priv const SQ_SEG_BYTES: u64 = 73792u64
+priv const SQ_FREE_CACHE_MAX: u64 = 4u64
+priv const SQ_DEFAULT_MAX_SCAN: u64 = 256u64
+priv const SQ_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv const SQ_OFF_NEXT: u64 = 0u64
+priv const SQ_OFF_HEAD: u64 = 8u64
+priv const SQ_OFF_TAIL: u64 = 16u64
+priv const SQ_OFF_LIVE_CNT: u64 = 24u64
+priv const SQ_OFF_ENQ_NS: u64 = 32u64
+priv const SQ_OFF_SEG_ID: u64 = 40u64
+priv const SQ_OFF_SEG_GEN: u64 = 48u64
+priv const SQ_OFF_RSV_CNT: u64 = 56u64
+
+// Lock-protected (`INJ_LOCK_OFF`) exact earliest live slot `(SegNode*, idx)`, or `(0, 0)` iff
+// `SEG_INJ_COUNT == 0`.
+priv const SQ_FIRST_LIVE_SEG: u64 = SEG_INJ_FIRST_LIVE_SEG
+priv const SQ_FIRST_LIVE_IDX: u64 = SEG_INJ_FIRST_LIVE_IDX
+
+/// Exact identity ticket returned by [[seg_inj_push]] for removal via [[seg_inj_take_exact]].
+/// Becomes stale after consumption, segment reuse, or teardown.
+@repr(C)
+@derive(Copy)
+pub struct InjTicket {
+    pub seg_id: u64,
+    pub idx: u32,
+    pub _pad: u32,
+    pub gen: u64,
+    pub seq: u64,
+}
+
+/// Exclusive single-slot insertion reservation returned by [[seg_inj_reserve_one]]. Holds no raw
+/// pointer; commit via [[seg_inj_commit_reserved]] or release via [[seg_inj_cancel_reserved]].
+@repr(C)
+@derive(Copy)
+pub struct InjReserve {
+    pub seg_id: u64,
+    pub idx: u32,
+    pub _pad: u32,
+    pub gen: u64,
+    pub seq: u64,
+}
+
+/// Rotating scan cursor for bounded [[seg_inj_pop_matching]] and [[seg_inj_take_batch]] calls.
+/// Holds a monotonic segment id and slot index (never a raw pointer), so it stays valid across
+/// segment reclamation. Keep one cursor per distinct filter predicate.
+@repr(C)
+@derive(Copy)
+pub struct InjCursor {
+    pub seg_id: u64,
+    pub idx: u64,
+}
+
+// --- Local deque migration (slot encoding lives in job_codec.blood) ---
+
+@inline
+priv fn sq_append_local_migrated(d: u64, ring: u64, pos: u64, job: PoolJob, mirror_cell: u64) {
+    let st_a: u64 = dq_stamp_addr(d, pos)
+    let stamp: u64 = if st_a != 0u64 {
+        let n: u64 = dq_next_push_seq(d)
+        std.rt.atomic_store_at<u64>(st_a, STAMP_WRITING, .Relaxed)
+        std.sync.fence(.Release)
+        n
+    } else { 0u64 }
+    job_slot_write(ring + ((pos & RING_MASK) << 6u64), job, mirror_cell)
+    if st_a != 0u64 { std.rt.atomic_store_at<u64>(st_a, stamp, .Release) }
+}
+
+// --- Address, counter, lock, and sanitizer helpers ---
+
+@inline
+priv fn sq_slot(seg: u64, idx: u64) -> u64 { seg + SQ_SEG_JOBS_OFF + (idx << 6u64) }
+
+@inline
+priv fn sq_stamp(seg: u64, idx: u64) -> u64 { seg + SQ_SEG_STAMPS_OFF + (idx << 3u64) }
+
+/// Advances a monotonic `u64` counter, returning `0` without wrapping once it reaches `u64.MAX`.
+@inline
+priv fn sq_try_next_id(addr: u64) -> u64 {
+    let cur: u64 = pool_ld(addr)
+    if cur == SQ_U64_MAX { return 0u64 }
+    let v: u64 = cur + 1u64
+    pool_st(addr, v)
+    v
+}
+
+@inline
+priv fn sq_can_attach_seg(page: u64) -> bool {
+    pool_ld(page + SEG_INJ_NEXT_ID) < SQ_U64_MAX && pool_ld(page + SEG_INJ_GEN) < SQ_U64_MAX
+}
+
+@inline
+priv fn sq_id_after(a: u64, b: u64) -> bool { a > b }
+
+@inline
+priv fn sq_rsv_live(seg: u64, r: InjReserve, idx: u64) -> bool {
+    seg != 0u64 && pool_ld(seg + SQ_OFF_SEG_GEN) == r.gen
+        && idx >= pool_ld(seg + SQ_OFF_HEAD) && idx < pool_ld(seg + SQ_OFF_TAIL)
+        && pool_ld(sq_slot(seg, idx) + JOB_CODE) == 0u64 && pool_ld(sq_stamp(seg, idx)) == r.seq
+}
+
+@inline
+priv fn sq_lock(page: u64) {
+    std.rt.mutex_lock_no_hint_at(page + INJ_LOCK_OFF, page + INJ_OWNER_OFF)
+}
+
+@inline
+priv fn sq_unlock(page: u64) {
+    std.rt.mutex_unlock_at(page + INJ_LOCK_OFF, page + INJ_OWNER_OFF)
+}
+
+@inline
+priv fn sq_scrub_on() -> bool {
+    std.os.target_os() != 3u8 && std.perf.steps() == 0u64 && rt_scrub_enabled()
+}
+
+@inline
+priv fn sq_bypass_cache() -> bool {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return false }
+    (rt_sanitize_flags() & (CACHE_NOCACHE_ON | CACHE_SCRUB_ON)) != 0u64
+}
+
+priv fn sq_alloc_seg() -> u64 {
+    let seg: u64 = pool_ring_alloc(SQ_SEG_BYTES)
+    pool_ring_zero_if_fallback(seg, SQ_SEG_BYTES)
+    seg
+}
+
+priv fn sq_free_chain(head: u64) {
+    if head == 0u64 { return }
+    let scrub: bool = sq_scrub_on()
+    loop (cur: u64 = head) {
+        if cur == 0u64 { break }
+        let next: u64 = pool_ld(cur + SQ_OFF_NEXT)
+        if scrub { rt_scrub_fill(cur, SQ_SEG_BYTES) }
+        pool_ring_free(cur, SQ_SEG_BYTES)
+        continue(next)
+    }
+}
+
+@inline
+priv fn sq_prepend_free(head: u64, single: u64) -> u64 {
+    if single == 0u64 { return head }
+    pool_st(single + SQ_OFF_NEXT, head)
+    single
+}
+
+// --- Locked segment-list maintenance (caller holds INJ_LOCK_OFF) ---
+
+@inline
+priv fn sq_set_first_live_locked(page: u64, seg: u64, idx: u64) {
+    pool_st(page + SQ_FIRST_LIVE_SEG, seg)
+    pool_st(page + SQ_FIRST_LIVE_IDX, idx)
+}
+
+@inline
+priv fn sq_note_live_locked(page: u64, seg: u64, idx: u64) {
+    let fs: u64 = pool_ld(page + SQ_FIRST_LIVE_SEG)
+    if fs == 0u64 || (fs != seg && pool_ld(seg + SQ_OFF_SEG_ID) < pool_ld(fs + SQ_OFF_SEG_ID)) {
+        sq_set_first_live_locked(page, seg, idx)
+    } else if fs == seg && idx < pool_ld(page + SQ_FIRST_LIVE_IDX) {
+        pool_st(page + SQ_FIRST_LIVE_IDX, idx)
+    }
+}
+
+priv fn sq_advance_first_live_locked(page: u64, start_seg: u64, start_idx: u64) {
+    if pool_ld(page + SEG_INJ_COUNT) == 0u64 {
+        sq_set_first_live_locked(page, 0u64, 0u64)
+        return
+    }
+    let (ns, ni) = loop (cur: u64 = start_seg, i0: u64 = start_idx) {
+        if cur == 0u64 { break (0u64, 0u64) }
+        if pool_ld(cur + SQ_OFF_LIVE_CNT) > 0u64 {
+            let t: u64 = pool_ld(cur + SQ_OFF_TAIL)
+            let found: u64 = loop (i: u64 = max_u64(i0, pool_ld(cur + SQ_OFF_HEAD))) {
+                if i >= t || pool_ld(sq_slot(cur, i) + JOB_CODE) != 0u64 { break i }
+                continue(i + 1u64)
+            }
+            if found < t { break (cur, found) }
+        }
+        continue(pool_ld(cur + SQ_OFF_NEXT), 0u64)
+    }
+    sq_set_first_live_locked(page, ns, ni)
+}
+
+@inline
+priv fn sq_refresh_oldest_locked(page: u64) {
+    let fs: u64 = pool_ld(page + SQ_FIRST_LIVE_SEG)
+    let oldest: u64 = if fs != 0u64 { pool_ld(fs + SQ_OFF_ENQ_NS) } else { 0u64 }
+    std.rt.atomic_store_at<u64>(page + SEG_INJ_OLDEST_NS, oldest, .Release)
+}
+
+/// Caller must have verified `sq_can_attach_seg(page)`.
+priv fn sq_init_and_attach_locked(page: u64, seg: u64, now_ns: u64) {
+    let id: u64 = sq_try_next_id(page + SEG_INJ_NEXT_ID)
+    let gen: u64 = sq_try_next_id(page + SEG_INJ_GEN)
+    pool_st(seg + SQ_OFF_NEXT, 0u64)
+    pool_st(seg + SQ_OFF_HEAD, 0u64)
+    pool_st(seg + SQ_OFF_TAIL, 0u64)
+    pool_st(seg + SQ_OFF_LIVE_CNT, 0u64)
+    pool_st(seg + SQ_OFF_ENQ_NS, now_ns)
+    pool_st(seg + SQ_OFF_SEG_ID, id)
+    pool_st(seg + SQ_OFF_SEG_GEN, gen)
+    pool_st(seg + SQ_OFF_RSV_CNT, 0u64)
+    let tail: u64 = pool_ld(page + SEG_INJ_TAIL)
+    if tail == 0u64 { pool_st(page + SEG_INJ_HEAD, seg) } else { pool_st(tail + SQ_OFF_NEXT, seg) }
+    pool_st(page + SEG_INJ_TAIL, seg)
+}
+
+priv fn sq_retire_seg_locked(page: u64, seg: u64, bypass: bool) -> u64 {
+    pool_st(seg + SQ_OFF_SEG_ID, 0u64)
+    pool_st(seg + SQ_OFF_SEG_GEN, 0u64)
+    pool_st(seg + SQ_OFF_LIVE_CNT, 0u64)
+    pool_st(seg + SQ_OFF_RSV_CNT, 0u64)
+    pool_st(seg + SQ_OFF_HEAD, 0u64)
+    pool_st(seg + SQ_OFF_TAIL, 0u64)
+    let cnt: u64 = pool_ld(page + SEG_INJ_FREE_CNT)
+    let has_seq: bool = pool_ld(page + SEG_INJ_NEXT_SEQ) < SQ_U64_MAX
+    if !bypass && has_seq && sq_can_attach_seg(page) && cnt < SQ_FREE_CACHE_MAX {
+        pool_st(seg + SQ_OFF_NEXT, pool_ld(page + SEG_INJ_FREE_SEG))
+        pool_st(page + SEG_INJ_FREE_SEG, seg)
+        pool_st(page + SEG_INJ_FREE_CNT, cnt + 1u64)
+        0u64
+    } else {
+        pool_st(seg + SQ_OFF_NEXT, 0u64)
+        seg
+    }
+}
+
+priv fn sq_unlink_empty_locked(
+    page: u64, prev: u64, seg: u64, drop_tomb: u64, bypass: bool,
+) -> u64 {
+    let next: u64 = pool_ld(seg + SQ_OFF_NEXT)
+    let link: u64 = if prev == 0u64 { page + SEG_INJ_HEAD } else { prev + SQ_OFF_NEXT }
+    pool_st(link, next)
+    if pool_ld(page + SEG_INJ_TAIL) == seg { pool_st(page + SEG_INJ_TAIL, prev) }
+    if pool_ld(page + SQ_FIRST_LIVE_SEG) == seg { sq_advance_first_live_locked(page, next, 0u64) }
+    sq_refresh_oldest_locked(page)
+    let new_tomb: u64 = if pool_ld(page + SEG_INJ_HEAD) == 0u64 { 0u64 }
+        else { sub_sat_u64(pool_ld(page + SEG_INJ_TOMBSTONES), drop_tomb) }
+    std.rt.atomic_store_at<u64>(page + SEG_INJ_TOMBSTONES, new_tomb, .Release)
+    sq_retire_seg_locked(page, seg, bypass)
+}
+
+priv fn sq_skip_tombstones(seg: u64, h: u64, t: u64) -> u64 {
+    loop (i: u64 = h) {
+        if i >= t
+            || pool_ld(sq_slot(seg, i) + JOB_CODE) != 0u64
+            || pool_ld(sq_stamp(seg, i)) != 0u64
+        {
+            break i
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn sq_advance_head_after_drop_locked(page: u64, seg: u64, h: u64, t: u64) {
+    let nh: u64 = sq_skip_tombstones(seg, h, t)
+    pool_st(seg + SQ_OFF_HEAD, nh)
+    let cleared: u64 = sub_sat_u64(nh, h)
+    let new_tomb: u64 = sub_sat_u64(u64_add_wrap(pool_ld(page + SEG_INJ_TOMBSTONES), 1u64), cleared)
+    std.rt.atomic_store_at<u64>(page + SEG_INJ_TOMBSTONES, new_tomb, .Release)
+}
+
+priv fn sq_after_take_locked(page: u64, prev: u64, seg: u64, idx: u64, bypass: bool) -> u64 {
+    let lc: u64 = sub_sat_u64(pool_ld(seg + SQ_OFF_LIVE_CNT), 1u64)
+    let rc: u64 = pool_ld(seg + SQ_OFF_RSV_CNT)
+    let h: u64 = pool_ld(seg + SQ_OFF_HEAD)
+    let t: u64 = pool_ld(seg + SQ_OFF_TAIL)
+    let new_cnt: u64 = sub_sat_u64(pool_ld(page + SEG_INJ_COUNT), 1u64)
+    std.rt.atomic_store_at<u64>(page + SEG_INJ_COUNT, new_cnt, .Release)
+    if lc == 0u64 && rc == 0u64 {
+        let drop_tomb: u64 = sub_sat_u64(sub_sat_u64(t, h), 1u64)
+        return sq_unlink_empty_locked(page, prev, seg, drop_tomb, bypass)
+    }
+    pool_st(seg + SQ_OFF_LIVE_CNT, lc)
+    sq_advance_head_after_drop_locked(page, seg, h, t)
+    if pool_ld(page + SQ_FIRST_LIVE_SEG) == seg && pool_ld(page + SQ_FIRST_LIVE_IDX) == idx {
+        let (ns, ni) = if lc == 0u64 {
+            (pool_ld(seg + SQ_OFF_NEXT), 0u64)
+        } else { (seg, idx + 1u64) }
+        sq_advance_first_live_locked(page, ns, ni)
+    }
+    if lc == 0u64 { sq_refresh_oldest_locked(page) }
+    0u64
+}
+
+priv fn sq_find_prev_locked(head: u64, target: u64) -> u64 {
+    loop (prev: u64 = 0u64, cur: u64 = head) {
+        if cur == 0u64 || cur == target { break prev }
+        continue(cur, pool_ld(cur + SQ_OFF_NEXT))
+    }
+}
+
+priv fn sq_find_seg_locked(page: u64, seg_id: u64) -> (u64, u64) {
+    loop (prev: u64 = 0u64, cur: u64 = pool_ld(page + SEG_INJ_HEAD)) {
+        if cur == 0u64 { break (0u64, 0u64) }
+        let cid: u64 = pool_ld(cur + SQ_OFF_SEG_ID)
+        if cid == seg_id { break (prev, cur) }
+        if sq_id_after(cid, seg_id) { break (0u64, 0u64) }
+        continue(cur, pool_ld(cur + SQ_OFF_NEXT))
+    }
+}
+
+priv fn sq_settle_head_locked(page: u64) {
+    let hseg: u64 = pool_ld(page + SEG_INJ_HEAD)
+    if hseg == 0u64 { return }
+    let h: u64 = pool_ld(hseg + SQ_OFF_HEAD)
+    let nh: u64 = sq_skip_tombstones(hseg, h, pool_ld(hseg + SQ_OFF_TAIL))
+    if nh != h {
+        pool_st(hseg + SQ_OFF_HEAD, nh)
+        let new_tomb: u64 = sub_sat_u64(pool_ld(page + SEG_INJ_TOMBSTONES), sub_sat_u64(nh, h))
+        std.rt.atomic_store_at<u64>(page + SEG_INJ_TOMBSTONES, new_tomb, .Release)
+    }
+}
+
+priv fn sq_next_cursor_after_take(seg: u64, idx: u64) -> InjCursor {
+    if pool_ld(seg + SQ_OFF_LIVE_CNT) > 1u64 && idx + 1u64 < pool_ld(seg + SQ_OFF_TAIL) {
+        return InjCursor { seg_id: pool_ld(seg + SQ_OFF_SEG_ID), idx: idx + 1u64 }
+    }
+    let nxt: u64 = pool_ld(seg + SQ_OFF_NEXT)
+    if nxt != 0u64 {
+        InjCursor { seg_id: pool_ld(nxt + SQ_OFF_SEG_ID), idx: pool_ld(nxt + SQ_OFF_HEAD) }
+    } else {
+        InjCursor { seg_id: 0u64, idx: 0u64 }
+    }
+}
+
+priv fn sq_claim_slot_locked(
+    page: u64, prev: u64, seg: u64, idx: u64, bypass: bool,
+) -> (PoolJob, InjCursor, u64) {
+    let s: u64 = sq_slot(seg, idx)
+    let dirty: u64 = lock_dirty_enter(page, INJ_DIRTY_OFF)
+    let next_cur: InjCursor = sq_next_cursor_after_take(seg, idx)
+    let job: PoolJob = job_slot_read(s)
+    pool_st(s + JOB_CODE, 0u64)
+    pool_st(sq_stamp(seg, idx), 0u64)
+    let freed: u64 = sq_after_take_locked(page, prev, seg, idx, bypass)
+    if job.kind is .Fresh {
+        let nf: u64 = sub_sat_u64(pool_ld(page + POOL_INJ_FRESH_COUNT), 1u64)
+        std.rt.atomic_store_at<u64>(page + POOL_INJ_FRESH_COUNT, nf, .Release)
+    }
+    lock_dirty_leave(page, INJ_DIRTY_OFF, dirty)
+    (job, next_cur, freed)
+}
+
+// --- Push and reservation (with lock-drop revalidation and ID-exhaustion guard) ---
+
+priv fn sq_write_tail_locked(page: u64, seg: u64, job: PoolJob, now_ns: u64) -> InjTicket {
+    let idx: u64 = pool_ld(seg + SQ_OFF_TAIL)
+    let seq: u64 = sq_try_next_id(page + SEG_INJ_NEXT_SEQ)
+    let prev_lc: u64 = pool_ld(seg + SQ_OFF_LIVE_CNT)
+    job_slot_write(sq_slot(seg, idx), job, job.e1)
+    pool_st(sq_stamp(seg, idx), seq)
+    pool_st(seg + SQ_OFF_TAIL, idx + 1u64)
+    pool_st(seg + SQ_OFF_LIVE_CNT, prev_lc + 1u64)
+    if job.kind is .Fresh {
+        let nf: u64 = u64_add_wrap(pool_ld(page + POOL_INJ_FRESH_COUNT), 1u64)
+        std.rt.atomic_store_at<u64>(page + POOL_INJ_FRESH_COUNT, nf, .Release)
+    }
+    let next_cnt: u64 = u64_add_wrap(pool_ld(page + SEG_INJ_COUNT), 1u64)
+    std.rt.atomic_store_at<u64>(page + SEG_INJ_COUNT, next_cnt, .Release)
+    sq_note_live_locked(page, seg, idx)
+    if prev_lc == 0u64 {
+        pool_st(seg + SQ_OFF_ENQ_NS, now_ns)
+        sq_refresh_oldest_locked(page)
+    }
+    InjTicket {
+        seg_id: pool_ld(seg + SQ_OFF_SEG_ID),
+        idx: idx.to_u32(),
+        _pad: 0u32,
+        gen: pool_ld(seg + SQ_OFF_SEG_GEN),
+        seq,
+    }
+}
+
+priv fn sq_reserve_tail_locked(page: u64, seg: u64) -> InjReserve {
+    let idx: u64 = pool_ld(seg + SQ_OFF_TAIL)
+    let seq: u64 = sq_try_next_id(page + SEG_INJ_NEXT_SEQ)
+    pool_st(sq_slot(seg, idx) + JOB_CODE, 0u64)
+    pool_st(sq_stamp(seg, idx), seq)
+    pool_st(seg + SQ_OFF_TAIL, idx + 1u64)
+    pool_st(seg + SQ_OFF_RSV_CNT, pool_ld(seg + SQ_OFF_RSV_CNT) + 1u64)
+    InjReserve {
+        seg_id: pool_ld(seg + SQ_OFF_SEG_ID),
+        idx: idx.to_u32(),
+        _pad: 0u32,
+        gen: pool_ld(seg + SQ_OFF_SEG_GEN),
+        seq,
+    }
+}
+
+/// Returns `(seg, exhausted)`. When `seg != 0`, `seg` has room for at least one slot and
+/// `SEG_INJ_NEXT_SEQ < u64.MAX`; caller holds `INJ_LOCK_OFF` and `INJ_DIRTY_OFF`.
+priv fn sq_acquire_seg_try_locked(page: u64, now_ns: u64) -> (u64, bool) {
+    if pool_ld(page + SEG_INJ_NEXT_SEQ) == SQ_U64_MAX { return (0u64, true) }
+    let tail: u64 = pool_ld(page + SEG_INJ_TAIL)
+    if tail != 0u64 && pool_ld(tail + SQ_OFF_TAIL) < SQ_SEG_SLOTS { return (tail, false) }
+    if !sq_can_attach_seg(page) { return (0u64, true) }
+    let cached: u64 = pool_ld(page + SEG_INJ_FREE_SEG)
+    if cached != 0u64 {
+        pool_st(page + SEG_INJ_FREE_SEG, pool_ld(cached + SQ_OFF_NEXT))
+        pool_st(page + SEG_INJ_FREE_CNT, sub_sat_u64(pool_ld(page + SEG_INJ_FREE_CNT), 1u64))
+        sq_init_and_attach_locked(page, cached, now_ns)
+        return (cached, false)
+    }
+    (0u64, false)
+}
+
+/// Revalidates tail capacity and ID headroom after allocating `cand` outside `INJ_LOCK_OFF`.
+/// Returns `(seg, to_free)`; `seg == 0` means a monotonic `u64` counter is exhausted.
+priv fn sq_acquire_seg_cand_locked(
+    page: u64, now_ns: u64, cand: u64, bypass: bool,
+) -> (u64, u64) {
+    if pool_ld(page + SEG_INJ_NEXT_SEQ) == SQ_U64_MAX {
+        return (0u64, sq_retire_seg_locked(page, cand, bypass))
+    }
+    let cur_tail: u64 = pool_ld(page + SEG_INJ_TAIL)
+    if cur_tail != 0u64 && pool_ld(cur_tail + SQ_OFF_TAIL) < SQ_SEG_SLOTS {
+        return (cur_tail, sq_retire_seg_locked(page, cand, bypass))
+    }
+    if !sq_can_attach_seg(page) {
+        return (0u64, sq_retire_seg_locked(page, cand, true))
+    }
+    sq_init_and_attach_locked(page, cand, now_ns)
+    (cand, 0u64)
+}
+
+priv fn sq_push_try_locked(page: u64, job: PoolJob, now_ns: u64) -> (Option<InjTicket>, bool) {
+    let dirty: u64 = lock_dirty_enter(page, INJ_DIRTY_OFF)
+    let (seg, exhausted) = sq_acquire_seg_try_locked(page, now_ns)
+    let out: Option<InjTicket> = if seg != 0u64 {
+        .Some(sq_write_tail_locked(page, seg, job, now_ns))
+    } else { .None }
+    lock_dirty_leave(page, INJ_DIRTY_OFF, dirty)
+    (out, exhausted)
+}
+
+priv fn sq_push_commit_cand_locked(
+    page: u64, job: PoolJob, now_ns: u64, cand: u64, bypass: bool,
+) -> (Option<InjTicket>, u64) {
+    let dirty: u64 = lock_dirty_enter(page, INJ_DIRTY_OFF)
+    let (seg, to_free) = sq_acquire_seg_cand_locked(page, now_ns, cand, bypass)
+    let out: Option<InjTicket> = if seg != 0u64 {
+        .Some(sq_write_tail_locked(page, seg, job, now_ns))
+    } else { .None }
+    lock_dirty_leave(page, INJ_DIRTY_OFF, dirty)
+    (out, to_free)
+}
+
+/// Pushes `job` onto `page`'s segmented injector with timestamp `now_ns`. Returns `.None` when
+/// `page == 0`, `job.code == 0`, `job.pay` sets upper tag bits (`32..63`), a `ResumeTask` job has
+/// `pay_bytes != 16`, allocation fails, or a monotonic `u64` id/gen/seq counter reaches `u64.MAX`.
+/// Heap-spill jobs (`pay_bytes > JOB_INLINE`) must carry their mirrored cell in `job.e1` so
+/// cell-filtered pops match them. Allocates/frees outside `INJ_LOCK_OFF`.
+pub fn seg_inj_push(page: u64, job: PoolJob, now_ns: u64) -> Option<InjTicket> {
+    if page == 0u64 || !job_valid(job) { return .None }
+    sq_lock(page)
+    let (fast, exhausted) = sq_push_try_locked(page, job, now_ns)
+    sq_unlock(page)
+    if fast is .Some(_) || exhausted { return fast }
+    let bypass: bool = sq_bypass_cache()
+    let cand: u64 = sq_alloc_seg()
+    if cand == 0u64 { return .None }
+    sq_lock(page)
+    let (out, to_free) = sq_push_commit_cand_locked(page, job, now_ns, cand, bypass)
+    sq_unlock(page)
+    sq_free_chain(to_free)
+    out
+}
+
+/// Pushes up to `cnt` `ResumeTask` pointers from the `u64` array at `tasks_a` onto `page`'s
+/// segmented injector, amortizing `INJ_LOCK_OFF` and `INJ_DIRTY_OFF` across all entries that fit
+/// in the current/cached tail segments. Allocates and frees segments strictly outside
+/// `INJ_LOCK_OFF`. Returns the prefix count pushed (`< cnt` only on OOM or counter exhaustion).
+@overflow(wrap)
+pub fn seg_inj_push_resume_batch(
+    page: u64, tasks_a: u64, cnt: u64, code: u64, now_ns: u64,
+) -> u64 {
+    if page == 0u64 || tasks_a == 0u64 || cnt == 0u64 || code == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    let bypass: bool = sq_bypass_cache()
+    loop () {
+        if i >= cnt { return i }
+        sq_lock(page)
+        let dirty: u64 = lock_dirty_enter(page, INJ_DIRTY_OFF)
+        let exhausted: bool = false
+        while i < cnt {
+            let (seg, ex) = sq_acquire_seg_try_locked(page, now_ns)
+            if seg == 0u64 {
+                exhausted = ex
+                break
+            }
+            let job = job_from_resume_task(rt_load_u64(tasks_a, i << 3u64), code)
+            let _ = sq_write_tail_locked(page, seg, job, now_ns)
+            i += 1u64
+        }
+        lock_dirty_leave(page, INJ_DIRTY_OFF, dirty)
+        sq_unlock(page)
+        if i >= cnt || exhausted { return i }
+        let cand: u64 = sq_alloc_seg()
+        if cand == 0u64 { return i }
+        sq_lock(page)
+        let dirty2: u64 = lock_dirty_enter(page, INJ_DIRTY_OFF)
+        let (seg2, to_free) = sq_acquire_seg_cand_locked(page, now_ns, cand, bypass)
+        if seg2 != 0u64 {
+            let job0 = job_from_resume_task(rt_load_u64(tasks_a, i << 3u64), code)
+            let _ = sq_write_tail_locked(page, seg2, job0, now_ns)
+            i += 1u64
+            while i < cnt {
+                let (seg3, ex3) = sq_acquire_seg_try_locked(page, now_ns)
+                if seg3 == 0u64 {
+                    exhausted = ex3
+                    break
+                }
+                let job = job_from_resume_task(rt_load_u64(tasks_a, i << 3u64), code)
+                let _ = sq_write_tail_locked(page, seg3, job, now_ns)
+                i += 1u64
+            }
+        } else {
+            exhausted = true
+        }
+        lock_dirty_leave(page, INJ_DIRTY_OFF, dirty2)
+        sq_unlock(page)
+        sq_free_chain(to_free)
+        if exhausted { return i }
+        continue()
+    }
+}
+
+/// Reserves one exclusive slot and monotonic sequence number on `page` before a destructive claim,
+/// allocating a segment outside `INJ_LOCK_OFF` if needed. Returns `.None` on `page == 0`, OOM, or
+/// `u64` id/gen/seq exhaustion. Subsequent commit and cancel are strictly allocation-free. The
+/// reserve-to-commit/cancel window must be trap-free: a leaked reservation pins its segment and
+/// blocks [[seg_inj_teardown]].
+pub fn seg_inj_reserve_one(page: u64) -> Option<InjReserve> {
+    if page == 0u64 { return .None }
+    sq_lock(page)
+    let dirty0: u64 = lock_dirty_enter(page, INJ_DIRTY_OFF)
+    let (seg0, exhausted) = sq_acquire_seg_try_locked(page, 0u64)
+    let fast: Option<InjReserve> = if seg0 != 0u64 {
+        .Some(sq_reserve_tail_locked(page, seg0))
+    } else { .None }
+    lock_dirty_leave(page, INJ_DIRTY_OFF, dirty0)
+    sq_unlock(page)
+    if fast is .Some(_) || exhausted { return fast }
+    let bypass: bool = sq_bypass_cache()
+    let cand: u64 = sq_alloc_seg()
+    if cand == 0u64 { return .None }
+    sq_lock(page)
+    let dirty1: u64 = lock_dirty_enter(page, INJ_DIRTY_OFF)
+    let (seg1, to_free) = sq_acquire_seg_cand_locked(page, 0u64, cand, bypass)
+    let out: Option<InjReserve> = if seg1 != 0u64 {
+        .Some(sq_reserve_tail_locked(page, seg1))
+    } else { .None }
+    lock_dirty_leave(page, INJ_DIRTY_OFF, dirty1)
+    sq_unlock(page)
+    sq_free_chain(to_free)
+    out
+}
+
+/// Commits `job` into a live reservation `r` without allocating or consuming new ids, even across
+/// competing pushes. `ResumeTask` jobs require `pay_bytes == 16`; heap-spill jobs must carry their
+/// mirrored cell in `job.e1`. Traps fatally (`TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL`) outside
+/// `INJ_LOCK_OFF` on an invalid `job` (leaving `r` untouched) or a stale/already-consumed
+/// reservation so `RtMode.Library` cannot silently drop a claimed job. The reserve-to-commit window
+/// must be trap-free.
+pub fn seg_inj_commit_reserved(page: u64, r: InjReserve, job: PoolJob, now_ns: u64) -> InjTicket {
+    let idx: u64 = r.idx.to_u64()
+    if page == 0u64 || !job_valid(job)
+        || r.seg_id == 0u64 || r.seq == 0u64 || idx >= SQ_SEG_SLOTS
+    {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    sq_lock(page)
+    let tail: u64 = pool_ld(page + SEG_INJ_TAIL)
+    let seg: u64 = if tail != 0u64 && pool_ld(tail + SQ_OFF_SEG_ID) == r.seg_id {
+        tail
+    } else {
+        sq_find_seg_locked(page, r.seg_id).1
+    }
+    let ok: bool = sq_rsv_live(seg, r, idx)
+    if ok {
+        let dirty: u64 = lock_dirty_enter(page, INJ_DIRTY_OFF)
+        let prev_lc: u64 = pool_ld(seg + SQ_OFF_LIVE_CNT)
+        job_slot_write(sq_slot(seg, idx), job, job.e1)
+        pool_st(seg + SQ_OFF_RSV_CNT, sub_sat_u64(pool_ld(seg + SQ_OFF_RSV_CNT), 1u64))
+        pool_st(seg + SQ_OFF_LIVE_CNT, prev_lc + 1u64)
+        if job.kind is .Fresh {
+            let nf: u64 = u64_add_wrap(pool_ld(page + POOL_INJ_FRESH_COUNT), 1u64)
+            std.rt.atomic_store_at<u64>(page + POOL_INJ_FRESH_COUNT, nf, .Release)
+        }
+        let next_cnt: u64 = u64_add_wrap(pool_ld(page + SEG_INJ_COUNT), 1u64)
+        std.rt.atomic_store_at<u64>(page + SEG_INJ_COUNT, next_cnt, .Release)
+        sq_note_live_locked(page, seg, idx)
+        if prev_lc == 0u64 {
+            pool_st(seg + SQ_OFF_ENQ_NS, now_ns)
+            sq_refresh_oldest_locked(page)
+        }
+        lock_dirty_leave(page, INJ_DIRTY_OFF, dirty)
+    }
+    sq_unlock(page)
+    if !ok { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+    InjTicket { seg_id: r.seg_id, idx: r.idx, _pad: 0u32, gen: r.gen, seq: r.seq }
+}
+
+/// Releases an unused reservation `r` without allocating. Rewinds `tail` when `r` is still the
+/// segment's newest slot, and retires/frees an emptied segment outside `INJ_LOCK_OFF`. Stale or
+/// already-released reservations are ignored.
+pub fn seg_inj_cancel_reserved(page: u64, r: InjReserve) {
+    let idx: u64 = r.idx.to_u64()
+    if page == 0u64 || r.seg_id == 0u64 || r.seq == 0u64 || idx >= SQ_SEG_SLOTS { return }
+    let bypass: bool = sq_bypass_cache()
+    sq_lock(page)
+    let tail: u64 = pool_ld(page + SEG_INJ_TAIL)
+    let (prev0, seg, need_prev) = if tail != 0u64 && pool_ld(tail + SQ_OFF_SEG_ID) == r.seg_id {
+        (0u64, tail, tail != pool_ld(page + SEG_INJ_HEAD))
+    } else {
+        let (p, s) = sq_find_seg_locked(page, r.seg_id)
+        (p, s, false)
+    }
+    let to_free: u64 = if sq_rsv_live(seg, r, idx) {
+        let dirty: u64 = lock_dirty_enter(page, INJ_DIRTY_OFF)
+        pool_st(sq_stamp(seg, idx), 0u64)
+        let rc: u64 = sub_sat_u64(pool_ld(seg + SQ_OFF_RSV_CNT), 1u64)
+        let lc: u64 = pool_ld(seg + SQ_OFF_LIVE_CNT)
+        let h: u64 = pool_ld(seg + SQ_OFF_HEAD)
+        let t: u64 = pool_ld(seg + SQ_OFF_TAIL)
+        let freed: u64 = if lc == 0u64 && rc == 0u64 {
+            let prev: u64 = if need_prev {
+                sq_find_prev_locked(pool_ld(page + SEG_INJ_HEAD), seg)
+            } else { prev0 }
+            let drop_tomb: u64 = sub_sat_u64(sub_sat_u64(t, h), 1u64)
+            sq_unlink_empty_locked(page, prev, seg, drop_tomb, bypass)
+        } else {
+            pool_st(seg + SQ_OFF_RSV_CNT, rc)
+            if idx + 1u64 == t {
+                pool_st(seg + SQ_OFF_TAIL, idx)
+            } else {
+                sq_advance_head_after_drop_locked(page, seg, h, t)
+            }
+            0u64
+        }
+        lock_dirty_leave(page, INJ_DIRTY_OFF, dirty)
+        freed
+    } else { 0u64 }
+    sq_unlock(page)
+    sq_free_chain(to_free)
+}
+
+// --- Exact-ticket removal ---
+
+/// Removes and returns the exact job identified by `ticket` when it is still queued under exact
+/// scope `live` and matches `(seg_id, idx, gen, seq)`. Returns `.None` if claimed or stale.
+pub fn seg_inj_take_exact(page: u64, live: u64, ticket: InjTicket) -> Option<PoolJob> {
+    let idx: u64 = ticket.idx.to_u64()
+    if page == 0u64 || ticket.seg_id == 0u64 || ticket.seq == 0u64 || idx >= SQ_SEG_SLOTS {
+        return .None
+    }
+    let bypass: bool = sq_bypass_cache()
+    sq_lock(page)
+    let (prev, cur) = sq_find_seg_locked(page, ticket.seg_id)
+    let (out, to_free): (Option<PoolJob>, u64) = if cur != 0u64
+        && pool_ld(cur + SQ_OFF_SEG_GEN) == ticket.gen
+        && idx >= pool_ld(cur + SQ_OFF_HEAD)
+        && idx < pool_ld(cur + SQ_OFF_TAIL)
+        && pool_ld(sq_slot(cur, idx) + JOB_CODE) != 0u64
+        && pool_ld(sq_stamp(cur, idx)) == ticket.seq
+        && pool_ld(sq_slot(cur, idx) + JOB_LIVE) == live
+    {
+        let (job, _, freed) = sq_claim_slot_locked(page, prev, cur, idx, bypass)
+        (.Some(job), freed)
+    } else { (.None, 0u64) }
+    sq_unlock(page)
+    sq_free_chain(to_free)
+    out
+}
+
+// --- Rotating-cursor matching pop ---
+
+@inline
+priv fn sq_slot_matches(
+    s: u64, want_live: u64, want_cell: u64, want_tag: u32, allow_resume: bool,
+) -> bool {
+    if pool_ld(s + JOB_CODE) == 0u64 { return false }
+    if want_live != 0u64 && pool_ld(s + JOB_LIVE) != want_live { return false }
+    let raw_pay: u64 = pool_ld(s + JOB_PAY)
+    if !allow_resume && job_raw_is_resume(raw_pay) { return false }
+    if want_tag != 0u32 && job_pay_tag(raw_pay) != want_tag { return false }
+    want_cell == 0u64 || job_slot_cell_with_pay(s, raw_pay) == want_cell
+}
+
+priv fn sq_locate_cursor(head: u64, cursor: InjCursor) -> (u64, u64, u64) {
+    if cursor.seg_id == 0u64 { return (0u64, head, pool_ld(head + SQ_OFF_HEAD)) }
+    loop (prev: u64 = 0u64, cur: u64 = head) {
+        if cur == 0u64 { break (0u64, head, pool_ld(head + SQ_OFF_HEAD)) }
+        let cid: u64 = pool_ld(cur + SQ_OFF_SEG_ID)
+        if cid == cursor.seg_id {
+            let si: u64 = max_u64(cursor.idx, pool_ld(cur + SQ_OFF_HEAD))
+            if si < pool_ld(cur + SQ_OFF_TAIL) { break (prev, cur, si) }
+            let nxt: u64 = pool_ld(cur + SQ_OFF_NEXT)
+            if nxt != 0u64 { break (cur, nxt, pool_ld(nxt + SQ_OFF_HEAD)) }
+            break (0u64, head, pool_ld(head + SQ_OFF_HEAD))
+        }
+        if sq_id_after(cid, cursor.seg_id) { break (prev, cur, pool_ld(cur + SQ_OFF_HEAD)) }
+        continue(cur, pool_ld(cur + SQ_OFF_NEXT))
+    }
+}
+
+@inline
+priv fn sq_unlink_prev_locked(head: u64, prev: u64, seg: u64) -> u64 {
+    if prev == 0u64 && seg != head
+        && pool_ld(seg + SQ_OFF_LIVE_CNT) == 1u64
+        && pool_ld(seg + SQ_OFF_RSV_CNT) == 0u64
+    { sq_find_prev_locked(head, seg) } else { prev }
+}
+
+priv fn sq_pop_matching_locked(
+    page: u64, live: u64, cell: u64, tag: u32, allow_resume: bool,
+    max_scan: u64, bypass: bool, mut cursor: InjCursor,
+) -> (Option<PoolJob>, u64) {
+    let head: u64 = pool_ld(page + SEG_INJ_HEAD)
+    if head == 0u64 || pool_ld(page + SEG_INJ_COUNT) == 0u64 {
+        cursor = InjCursor { seg_id: 0u64, idx: 0u64 }
+        return (.None, 0u64)
+    }
+    if live == 0u64 && cell == 0u64 && tag == 0u32 && allow_resume {
+        let fs: u64 = pool_ld(page + SQ_FIRST_LIVE_SEG)
+        let fi: u64 = pool_ld(page + SQ_FIRST_LIVE_IDX)
+        cursor = InjCursor { seg_id: 0u64, idx: 0u64 }
+        if fs == 0u64 { return (.None, 0u64) }
+        let fp: u64 = sq_unlink_prev_locked(head, 0u64, fs)
+        let (job, _, freed) = sq_claim_slot_locked(page, fp, fs, fi, bypass)
+        return (.Some(job), freed)
+    }
+    let budget: u64 = if max_scan == 0u64 { SQ_DEFAULT_MAX_SCAN } else { max_scan }
+    let (s_prev, s_seg, s_idx) = if cursor.seg_id == 0u64 && cursor.idx == 0u64 {
+        let fs: u64 = pool_ld(page + SQ_FIRST_LIVE_SEG)
+        if fs != 0u64 { (0u64, fs, pool_ld(page + SQ_FIRST_LIVE_IDX)) }
+        else { (0u64, head, pool_ld(head + SQ_OFF_HEAD)) }
+    } else { sq_locate_cursor(head, cursor) }
+    loop (prev: u64 = s_prev, seg: u64 = s_seg, idx: u64 = s_idx, scanned: u64 = 0u64) {
+        if scanned >= budget {
+            cursor = InjCursor { seg_id: pool_ld(seg + SQ_OFF_SEG_ID), idx }
+            break (.None, 0u64)
+        }
+        if sq_slot_matches(sq_slot(seg, idx), live, cell, tag, allow_resume) {
+            let uprev: u64 = sq_unlink_prev_locked(head, prev, seg)
+            let (job, next_cur, freed) = sq_claim_slot_locked(page, uprev, seg, idx, bypass)
+            cursor = next_cur
+            break (.Some(job), freed)
+        }
+        let nidx: u64 = idx + 1u64
+        if nidx < pool_ld(seg + SQ_OFF_TAIL) { continue(prev, seg, nidx, scanned + 1u64) }
+        let nxt: u64 = pool_ld(seg + SQ_OFF_NEXT)
+        if nxt != 0u64 { continue(seg, nxt, pool_ld(nxt + SQ_OFF_HEAD), scanned + 1u64) }
+        cursor = InjCursor { seg_id: 0u64, idx: 0u64 }
+        break (.None, 0u64)
+    }
+}
+
+/// Pops one job matching `live`, `cell`, `tag` (each `0` = any), and `allow_resume`. Bounds the
+/// predicate search to at most `max_scan` slots (`0` defaults to `256`) per lock hold, starting at
+/// `first_live` when `cursor == (0, 0)`, advancing `cursor`, and resetting it to `(0, 0)` at the
+/// tail. Pass a fresh `InjCursor { seg_id: 0, idx: 0 }` when changing filters. Unfiltered calls
+/// locate the oldest live slot in O(1) via `first_live`. `max_scan` covers only predicate search:
+/// on a match, amortized `first_live` successor advancement (`sq_advance_first_live_locked`) and
+/// the non-head unlink `prev` walk across reservation-only segments are not capped by `max_scan`.
+pub fn seg_inj_pop_matching(
+    page: u64, live: u64, cell: u64, tag: u32, allow_resume: bool,
+    max_scan: u64, mut cursor: InjCursor,
+) -> Option<PoolJob> {
+    if page == 0u64 {
+        cursor = InjCursor { seg_id: 0u64, idx: 0u64 }
+        return .None
+    }
+    let bypass: bool = sq_bypass_cache()
+    sq_lock(page)
+    let (out, to_free) =
+        sq_pop_matching_locked(page, live, cell, tag, allow_resume, max_scan, bypass, mut cursor)
+    sq_unlock(page)
+    sq_free_chain(to_free)
+    out
+}
+
+// --- Scope-isolated batch claim ---
+
+@inline
+priv fn sq_slot0_busy(page: u64) -> bool {
+    pool_ld(page_deque_at(page, 0u64) + DQ_HELP) != 0u64
+        || (pool_ld(page + POOL_DEEP_PARKED_OFF) & 1u64) != 0u64
+}
+
+priv fn sq_batch_drain_locked(
+    page: u64, first_live: u64, d: u64, me_ring: u64, me_b: u64,
+    extra: u64, allow_resume: bool, bypass: bool,
+) -> (u64, bool, u64) {
+    let dirty: u64 = lock_dirty_enter(page, INJ_DIRTY_OFF)
+    let pushed: u64 = 0u64
+    let saw_slot0: bool = false
+    let to_free: u64 = 0u64
+    for _i in 0u64..extra {
+        let hseg: u64 = pool_ld(page + SEG_INJ_HEAD)
+        if hseg == 0u64 { break }
+        let hi: u64 = pool_ld(hseg + SQ_OFF_HEAD)
+        let ht: u64 = pool_ld(hseg + SQ_OFF_TAIL)
+        if hi >= ht { break }
+        let s: u64 = sq_slot(hseg, hi)
+        let raw_pay: u64 = pool_ld(s + JOB_PAY)
+        let s_tag: u32 = job_pay_tag(raw_pay)
+        if pool_ld(s + JOB_CODE) == 0u64
+            || pool_ld(s + JOB_LIVE) != first_live
+            || (!allow_resume && job_raw_is_resume(raw_pay))
+            || (s_tag != 0u32 && s_tag != JOB_ROOT_SLOT0_TAG)
+            || (s_tag == JOB_ROOT_SLOT0_TAG && sq_slot0_busy(page))
+        {
+            break
+        }
+        let j: PoolJob = job_slot_read(s)
+        let mirror: u64 = if job_is_heap_spill(j) {
+            pool_freeze_word_at(s + JOB_ENV + 8u64)
+        } else { 0u64 }
+        pool_st(s + JOB_CODE, 0u64)
+        pool_st(sq_stamp(hseg, hi), 0u64)
+        if s_tag == JOB_ROOT_SLOT0_TAG { saw_slot0 = true }
+        sq_append_local_migrated(d, me_ring, u64_add_wrap(me_b, pushed), j, mirror)
+        pushed += 1u64
+        let lc: u64 = sub_sat_u64(pool_ld(hseg + SQ_OFF_LIVE_CNT), 1u64)
+        let new_cnt: u64 = sub_sat_u64(pool_ld(page + SEG_INJ_COUNT), 1u64)
+        std.rt.atomic_store_at<u64>(page + SEG_INJ_COUNT, new_cnt, .Release)
+        if j.kind is .Fresh {
+            let nf: u64 = sub_sat_u64(pool_ld(page + POOL_INJ_FRESH_COUNT), 1u64)
+            std.rt.atomic_store_at<u64>(page + POOL_INJ_FRESH_COUNT, nf, .Release)
+        }
+        if lc == 0u64 && pool_ld(hseg + SQ_OFF_RSV_CNT) == 0u64 {
+            let drop_tomb: u64 = sub_sat_u64(sub_sat_u64(ht, hi), 1u64)
+            let freed: u64 = sq_unlink_empty_locked(page, 0u64, hseg, drop_tomb, bypass)
+            to_free = sq_prepend_free(to_free, freed)
+        } else {
+            pool_st(hseg + SQ_OFF_LIVE_CNT, lc)
+            pool_st(hseg + SQ_OFF_HEAD, hi + 1u64)
+            if lc == 0u64 {
+                sq_advance_first_live_locked(page, pool_ld(hseg + SQ_OFF_NEXT), 0u64)
+                sq_refresh_oldest_locked(page)
+            } else {
+                sq_advance_first_live_locked(page, hseg, hi + 1u64)
+            }
+        }
+    }
+    if pushed > 0u64 {
+        sq_settle_head_locked(page)
+        std.rt.atomic_store_at<u64>(d + DQ_BOTTOM, u64_add_wrap(me_b, pushed), .Release)
+    }
+    lock_dirty_leave(page, INJ_DIRTY_OFF, dirty)
+    (pushed, saw_slot0, to_free)
+}
+
+/// Pops one matching job using caller-owned per-filter `cursor` (preventing alternating-filter
+/// starvation across `tag` / `allow_resume` predicates) plus up to `INJ_BATCH_MAX` contiguous head
+/// jobs from the exact same non-meta scope (`first.live`) into idle worker `me`'s empty stamped
+/// deque. Caller must already hold claim permission (`P`).
+///
+/// Bounded-scan contract: filtered calls spend at most `256` slots on predicate search per lock
+/// hold (starting at `first_live` when `cursor == (0, 0)`). This budget excludes amortized
+/// `first_live` successor advancement (`sq_advance_first_live_locked`) and any non-head unlink
+/// `prev` walk across reservation-only segments. Returning `(.None, 0)` with `cursor != (0, 0)`
+/// means the search budget was exhausted, not that no job matches. Reaching `(0, 0)` from a
+/// mid-queue cursor is also not a full sweep because a reservation committed behind `cursor` is
+/// skipped until wrap; park decisions require a complete `(0, 0)`-to-`(0, 0)` pass or a
+/// [[seg_inj_len]] recheck.
+pub fn seg_inj_take_batch(
+    page: u64, tag: u32, me: u64, allow_resume: bool, mut cursor: InjCursor,
+) -> (Option<PoolJob>, u64) {
+    if page == 0u64 {
+        cursor = InjCursor { seg_id: 0u64, idx: 0u64 }
+        return (.None, 0u64)
+    }
+    let bypass: bool = sq_bypass_cache()
+    sq_lock(page)
+    let (first_opt, free0) = sq_pop_matching_locked(
+        page, 0u64, 0u64, tag, allow_resume, SQ_DEFAULT_MAX_SCAN, bypass, mut cursor,
+    )
+    let pushed: u64 = 0u64
+    let saw_slot0: bool = false
+    let to_free: u64 = free0
+    if first_opt is .Some(first)
+        && first.code != 0u64
+        && first.live != 0u64
+        && tag == 0u32
+        && me > 0u64
+        && me < POOL_MAX_SLOTS
+        && pool_slot_chunk_ready(page, me)
+    {
+        let lv: u64 = std.rt.atomic_load_at<u64>(first.live, .Acquire)
+        let d: u64 = page_deque_at(page, me)
+        let me_ring: u64 = rt_load_u64(d, DQ_RING)
+        if (lv & LIVE_META_BIT) == 0u64 && me_ring != 0u64 && rt_load_u64(d, DQ_STAMPS) != 0u64 {
+            let me_b: u64 = pool_ld(d + DQ_BOTTOM)
+            let me_t: u64 = std.rt.atomic_load_at<u64>(d + DQ_TOP, .Acquire)
+            let me_used: u64 = sub_sat_u64(me_b, me_t)
+            let me_space: u64 = sub_sat_u64(RING_SLOTS, me_used)
+            let avail: u64 = pool_ld(page + SEG_INJ_COUNT)
+            if me_used == 0u64 && me_space >= 4u64 && avail >= 2u64 {
+                let extra: u64 =
+                    min_u64((avail + 1u64) >> 1u64, min_u64(me_space - 1u64, INJ_BATCH_MAX))
+                let (p, s0, freed) = sq_batch_drain_locked(
+                    page, first.live, d, me_ring, me_b, extra, allow_resume, bypass,
+                )
+                pushed = p
+                saw_slot0 = s0
+                if freed != 0u64 { to_free = sq_prepend_free(freed, free0) }
+            }
+        }
+    }
+    sq_unlock(page)
+    sq_free_chain(to_free)
+    if pushed > 0u64 { pool_wake_migrated_on(page, saw_slot0) }
+    (first_opt, pushed)
+}
+
+/// Whether any live slot in `page`'s segmented injector matches `(want_live, want_cell, want_tag,
+/// allow_resume)`. Caller must hold `INJ_LOCK_OFF`.
+priv fn seg_inj_holds_locked(
+    page: u64, want_live: u64, want_cell: u64, want_tag: u32, allow_resume: bool,
+) -> bool {
+    if pool_ld(page + SEG_INJ_COUNT) == 0u64 { return false }
+    if !allow_resume && pool_ld(page + POOL_INJ_FRESH_COUNT) == 0u64 { return false }
+    let start_seg: u64 = pool_ld(page + SQ_FIRST_LIVE_SEG)
+    if start_seg == 0u64 { return false }
+    if want_live == 0u64 && want_cell == 0u64 && want_tag == 0u32 && allow_resume {
+        return true
+    }
+    let start_idx: u64 = pool_ld(page + SQ_FIRST_LIVE_IDX)
+    loop (seg: u64 = start_seg, idx: u64 = start_idx) {
+        if seg == 0u64 { break false }
+        let tail: u64 = pool_ld(seg + SQ_OFF_TAIL)
+        if pool_ld(seg + SQ_OFF_LIVE_CNT) != 0u64 {
+            let hit: bool = for i: u64 in idx..tail {
+                if sq_slot_matches(sq_slot(seg, i), want_live, want_cell, want_tag, allow_resume) {
+                    break true
+                }
+            } else { false }
+            if hit { break true }
+        }
+        let nxt: u64 = pool_ld(seg + SQ_OFF_NEXT)
+        let nidx: u64 = if nxt != 0u64 { pool_ld(nxt + SQ_OFF_HEAD) } else { 0u64 }
+        continue(nxt, nidx)
+    }
+}
+
+// --- Lock-free queries and teardown ---
+
+/// Returns the current number of live (untombstoned) jobs queued in `page`'s segmented injector.
+@inline
+pub fn seg_inj_len(page: u64) -> u64 {
+    if page == 0u64 { 0u64 } else { std.rt.atomic_load_at<u64>(page + SEG_INJ_COUNT, .Acquire) }
+}
+
+/// Returns the enqueue timestamp (`now_ns`) of the oldest queued segment, or `0` when empty.
+@inline
+pub fn seg_inj_oldest_ns(page: u64) -> u64 {
+    if page == 0u64 { 0u64 } else { std.rt.atomic_load_at<u64>(page + SEG_INJ_OLDEST_NS, .Acquire) }
+}
+
+/// Detaches and releases every live and cached `SegNode` on `page` outside `INJ_LOCK_OFF` once all
+/// reservations are quiescent. Returns `false` without mutating or freeing anything if any linked
+/// segment has an outstanding [[InjReserve]] (`rsv_cnt > 0`), and `true` otherwise (including when
+/// `page == 0`). Does not free caller-owned heap-spill payloads or abort `ResumeTask` frames;
+/// callers own draining queued jobs before teardown. Preserves `SEG_INJ_NEXT_ID` / `NEXT_SEQ`.
+pub fn seg_inj_teardown(page: u64) -> bool {
+    if page == 0u64 { return true }
+    sq_lock(page)
+    let live_head: u64 = pool_ld(page + SEG_INJ_HEAD)
+    let has_rsv: bool = loop (cur: u64 = live_head) {
+        if cur == 0u64 { break false }
+        if pool_ld(cur + SQ_OFF_RSV_CNT) > 0u64 { break true }
+        continue(pool_ld(cur + SQ_OFF_NEXT))
+    }
+    if has_rsv {
+        sq_unlock(page)
+        return false
+    }
+    let dirty: u64 = lock_dirty_enter(page, INJ_DIRTY_OFF)
+    let free_head: u64 = pool_ld(page + SEG_INJ_FREE_SEG)
+    pool_st(page + SEG_INJ_HEAD, 0u64)
+    pool_st(page + SEG_INJ_TAIL, 0u64)
+    pool_st(page + SEG_INJ_FREE_SEG, 0u64)
+    pool_st(page + SEG_INJ_FREE_CNT, 0u64)
+    sq_set_first_live_locked(page, 0u64, 0u64)
+    std.rt.atomic_store_at<u64>(page + SEG_INJ_TOMBSTONES, 0u64, .Release)
+    std.rt.atomic_store_at<u64>(page + SEG_INJ_OLDEST_NS, 0u64, .Release)
+    std.rt.atomic_store_at<u64>(page + SEG_INJ_COUNT, 0u64, .Release)
+    std.rt.atomic_store_at<u64>(page + POOL_INJ_FRESH_COUNT, 0u64, .Release)
+    let _ = sq_try_next_id(page + SEG_INJ_GEN)
+    lock_dirty_leave(page, INJ_DIRTY_OFF, dirty)
+    sq_unlock(page)
+    sq_free_chain(live_head)
+    sq_free_chain(free_head)
+    true
+}

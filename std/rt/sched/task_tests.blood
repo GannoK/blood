@@ -1,0 +1,1412 @@
+/// Tests for `std/rt/sched/task.blood`: exact 128 B / 64 B-aligned `Task` and `TaskExt` layouts,
+/// exhaustive 5-state FSM, 3-phase `wait_state`, commit-before-park ordering (unit and
+/// concurrent round-retired canary), 8-stripe `sched_parked_count` across lazy `ROOT_POOL_PAGE`
+/// publication, `task_bind_job` exact-cell wake, deterministic `Notifying` stall and `.Done`
+/// interleavings, immediate resume/abort/free without extra refs, and MPSC/ref stress.
+namespace std.rt
+
+// Test-only scratch in the unused tail of `ROOT_FRAME_SLAB` (4096 B; prod ends at 3584).
+priv const TASK_TEST_SCRATCH_OFF: u64 = 4080
+priv const TASK_TEST_CLOCK_OFF: u64 = 4088
+// Matches `POOL_RESUME_FALLBACK` (47872) inside a test-allocated `POOL_PAGE_BYTES` buffer.
+priv const TASK_TEST_PAGE_FALLBACK_OFF: u64 = 47872
+
+// Per-test hook log offsets (160 B buffer pointed to by `ROOT_FRAME_SLAB + TASK_TEST_SCRATCH_OFF`).
+priv const HOOK_LOG_ENQ: u64 = 0
+priv const HOOK_LOG_CANCEL_ARM: u64 = 8
+priv const HOOK_LOG_CANCEL_UNREG: u64 = 16
+priv const HOOK_LOG_CANCEL_UNREG_HUB: u64 = 24
+priv const HOOK_LOG_ABORT_FUTEX: u64 = 32
+priv const HOOK_LOG_ABORT_IO: u64 = 40
+priv const HOOK_LOG_ABORT_TIMER: u64 = 48
+priv const HOOK_LOG_ABORT_WASM: u64 = 56
+priv const HOOK_LOG_SCOPE_TRACK: u64 = 64
+priv const HOOK_LOG_SCOPE_UNTRACK: u64 = 72
+priv const HOOK_LOG_UNWIND_TLS: u64 = 80
+priv const HOOK_LOG_WASM_RETIRE: u64 = 88
+priv const HOOK_LOG_WL_COMMIT: u64 = 96
+priv const HOOK_LOG_WL_ABORT: u64 = 104
+priv const HOOK_LOG_WL_MODE: u64 = 112
+priv const HOOK_LOG_FB_HEAD: u64 = 120
+priv const HOOK_LOG_WL_BAD_STATE: u64 = 128
+priv const HOOK_LOG_WL_LAST_STATE: u64 = 136
+priv const HOOK_LOG_HUB_CELL_CALLS: u64 = 144
+priv const HOOK_LOG_WL_ABORT_KEY: u64 = 152
+priv const HOOK_LOG_BYTES: u64 = 160
+
+priv const WORKER_ARG_BYTES: u64 = 64
+priv const WORKER_ARG_ROLE: u64 = 0
+priv const WORKER_ARG_ID: u64 = 8
+priv const WORKER_ARG_CTX: u64 = 16
+priv const WORKER_ARG_COUNT: u64 = 24
+
+priv const ROUND_RETIRED_CANARY: u64 = 0xDEAD_BEEF_CAFE_0001
+
+// ---- Shared test helpers (reused by task_tls_tests.blood and task_cont_tests.blood) ----
+
+priv fn task_test_alloc_zero(bytes: u64) -> u64 {
+    let p = rt_alloc_host(bytes)
+    assert p != 0
+    zero_bytes(p, bytes)
+    p
+}
+
+priv fn task_test_set_scratch(ptr: u64) {
+    let r = fs_root_ensure()
+    atomic_store_at<u64>(r + TASK_TEST_SCRATCH_OFF, ptr, .Release)
+}
+
+priv fn task_test_scratch() -> u64 {
+    let r = atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    if r == 0 { 0 } else { atomic_load_at<u64>(r + TASK_TEST_SCRATCH_OFF, .Acquire) }
+}
+
+priv fn task_test_set_cap(cap: u32) -> u32 {
+    atomic_swap_at<u32>(root_at(ROOT_STACKLESS_CAP), cap, .AcqRel)
+}
+
+priv fn task_test_bin_outstanding(bin: u64) -> u64 {
+    let root = atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    if root == 0 { return 0 }
+    let cls = fs_bin_cls(bin)
+    let cb = FS_CLASS_BYTES[cls]
+    let spc = (fs_chunk_bytes_for(cls) - FS_CHUNK_HDR_BYTES) / cb
+    let ba = fs_bin_addr(root, bin)
+    fs_lock(ba + FS_BIN_LOCK)
+    let ccnt = cell_load_at<u32>(ba + FS_BIN_CHUNK_COUNT).to_u64()
+    let fcnt = rt_load_u64(ba, FS_BIN_FREE_COUNT)
+    let bcur = rt_load_u64(ba, FS_BIN_BUMP_CUR)
+    let bend = rt_load_u64(ba, FS_BIN_BUMP_END)
+    fs_unlock(ba + FS_BIN_LOCK)
+    let brem = if bend > bcur { (bend - bcur) / cb } else { 0 }
+    ccnt * spc - (fcnt + brem)
+}
+
+priv fn task_test_new_running(page: u64) -> u64 {
+    let t = task_alloc()
+    atomic_store_at<u32>(t + TASK_OFF_STATE, TASK_STATE_RUNNING, .Relaxed)
+    atomic_store_at<u32>(t + TASK_OFF_REFS, 1, .Relaxed)
+    atomic_store_at<u32>(t + TASK_OFF_T_HEAP_IDX, TASK_TIMER_UNARMED, .Relaxed)
+    if page != 0 {
+        let ext = task_ensure_ext(t)
+        rt_store_u64(ext, TASK_EXT_OFF_PAGE, page)
+    }
+    t
+}
+
+priv fn task_test_new_runnable() -> u64 {
+    let t = task_alloc()
+    atomic_store_at<u32>(t + TASK_OFF_STATE, TASK_STATE_RUNNABLE, .Relaxed)
+    atomic_store_at<u32>(t + TASK_OFF_REFS, 1, .Relaxed)
+    atomic_store_at<u32>(t + TASK_OFF_T_HEAP_IDX, TASK_TIMER_UNARMED, .Relaxed)
+    t
+}
+
+priv fn task_test_arm_waitline(t: u64, round_a: u64, gen: u64) {
+    task_retain_ref(t)
+    task_set_waitline(t, round_a, gen)
+    task_set_park_reason(t, PARK_WAITLINE)
+}
+
+@cold priv fn task_test_require_hook_quiescence() {
+    if atomic_load_at<u32>(root_at(ROOT_STACKLESS_CAP), .Acquire) != 0 { task_fatal() }
+    if sched_parked_count() != 0 { task_fatal() }
+}
+
+@overflow(wrap) priv fn task_test_retire_hook_node(r: u64, node: u64) {
+    let head_at = r + TASK_ROOT_RETIRED_HOOKS
+    let head = atomic_load_at<u64>(head_at, .Relaxed)
+    loop () {
+        rt_store_u64(node, 0, head)
+        let (seen, won) = atomic_cas_at<u64>(head_at, head, node, .Release, .Relaxed)
+        if won { return }
+        head = seen
+        spin_loop_hint()
+        continue()
+    }
+}
+
+@cold @overflow(wrap) priv fn task_test_replace_hook_node(slot_off: u64, node: u64) {
+    if atomic_load_at<u32>(root_at(ROOT_STACKLESS_CAP), .Acquire) != 0
+        || sched_parked_count() != 0 {
+        if node != 0 { rt_free_host(node) }
+        task_fatal()
+    }
+    let r = if node != 0 {
+        fs_root_ensure()
+    } else {
+        atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    }
+    if r == 0 { return }
+    let old = atomic_swap_at<u64>(r + slot_off, node, .AcqRel)
+    if old != 0 { task_test_retire_hook_node(r, old) }
+}
+
+/// Quiescent test-only replacement/clear of `TaskRegHooks` (retires old node until
+/// [[task_test_reset_hooks]]). Requires `ROOT_STACKLESS_CAP == 0 && sched_parked_count() == 0`.
+@cold priv fn task_test_replace_reg_hooks(h: TaskRegHooks) {
+    task_test_replace_hook_node(TASK_ROOT_REG_HOOKS_PTR, task_alloc_reg_hook_node(h))
+}
+
+/// Quiescent test-only replacement/clear of `WaitLine` hooks (retires old node until
+/// [[task_test_reset_hooks]]). Requires `ROOT_STACKLESS_CAP == 0 && sched_parked_count() == 0`.
+@cold priv fn task_test_replace_waitline_hooks(commit_fn: u64, abort_fn: u64) {
+    let node = task_alloc_wl_hook_node(commit_fn, abort_fn)
+    task_test_replace_hook_node(TASK_ROOT_WL_HOOKS_PTR, node)
+}
+
+/// Quiesced test-only reset: clears all hook tables and frees every retired hook node.
+/// Traps fatally unless `ROOT_STACKLESS_CAP == 0` and `sched_parked_count() == 0`; caller must
+/// have joined all concurrent hook readers.
+@cold @overflow(wrap) priv fn task_test_reset_hooks() {
+    task_test_require_hook_quiescence()
+    let r = atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    if r == 0 { return }
+    let reg = atomic_swap_at<u64>(r + TASK_ROOT_REG_HOOKS_PTR, 0, .AcqRel)
+    let wl = atomic_swap_at<u64>(r + TASK_ROOT_WL_HOOKS_PTR, 0, .AcqRel)
+    atomic_store_at<u64>(r + TASK_ROOT_CLOCK_HOOK, 0, .Release)
+    let cur = atomic_swap_at<u64>(r + TASK_ROOT_RETIRED_HOOKS, 0, .AcqRel)
+    if reg != 0 { rt_free_host(reg) }
+    if wl != 0 { rt_free_host(wl) }
+    while cur != 0 {
+        let next = rt_load_u64(cur, 0)
+        rt_free_host(cur)
+        cur = next
+    }
+}
+
+priv fn task_test_reset_all() {
+    let _ = task_test_set_cap(0)
+    task_test_reset_hooks()
+    let r = atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    if r != 0 {
+        atomic_store_at<u64>(r + TASK_TEST_SCRATCH_OFF, 0, .Release)
+        atomic_store_at<u64>(r + TASK_TEST_CLOCK_OFF, 0, .Release)
+    }
+}
+
+// ---- Non-capturing test hook callbacks ----
+
+priv fn task_test_hook_enq_page(t: u64) {
+    let ext = rt_load_u64(t, TASK_OFF_SAVED_EXT)
+    let page = if ext != 0 { rt_load_u64(ext, TASK_EXT_OFF_PAGE) } else { 0 }
+    if page != 0 {
+        task_fallback_push(page + TASK_TEST_PAGE_FALLBACK_OFF, t)
+        return
+    }
+    let log = task_test_scratch()
+    let _ = atomic_fetch_add_at<u64>(log + HOOK_LOG_ENQ, 1, .AcqRel)
+    task_fallback_push(log + HOOK_LOG_FB_HEAD, t)
+}
+
+priv fn task_test_hook_enq_log(t: u64) {
+    let log = task_test_scratch()
+    let _ = atomic_fetch_add_at<u64>(log + HOOK_LOG_ENQ, 1, .AcqRel)
+    task_fallback_push(log + HOOK_LOG_FB_HEAD, t)
+}
+
+priv fn task_test_hook_clock(call_a: u64) {
+    let r = atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    rt_store_u64(call_a, 16, atomic_load_at<u64>(r + TASK_TEST_CLOCK_OFF, .Acquire))
+}
+
+/// Fake `CancelHub`: word `+0` stores `cancel_at` (also counts indirect invocations).
+priv fn task_test_hook_hub_cell(call_a: u64) {
+    let log = task_test_scratch()
+    if log != 0 {
+        let _ = atomic_fetch_add_at<u64>(log + HOOK_LOG_HUB_CELL_CALLS, 1, .AcqRel)
+    }
+    let hub = rt_load_u64(call_a, 0)
+    rt_store_u64(call_a, 16, rt_load_u64(hub, 0))
+}
+
+priv fn task_test_hook_cancel_arm(call_a: u64) {
+    let t = rt_load_u64(call_a, 0)
+    let log = task_test_scratch()
+    let _ = atomic_fetch_add_at<u64>(log + HOOK_LOG_CANCEL_ARM, 1, .AcqRel)
+    let hub = tls_get(TLS_CANCEL_HUB)
+    if hub == 0 {
+        rt_store_u64(call_a, 16, TASK_CANCEL_NONE.to_u64())
+        rt_store_u64(call_a, 24, 0)
+        return
+    }
+    if hub != rt_load_u64(t, TASK_OFF_SAVED_CANCEL_HUB) {
+        let ext = task_ensure_ext(t)
+        rt_store_u64(ext, TASK_EXT_OFF_C_HUB_OVERRIDE, hub)
+        let _ = task_flags_set(t, TASK_FLAG_C_HUB_IN_EXT)
+    }
+    task_retain_ref(t)
+    let _ = task_flags_set(t, TASK_FLAG_C_LINKED)
+    rt_store_u64(call_a, 16, TASK_CANCEL_LINKED.to_u64())
+    rt_store_u64(call_a, 24, hub)
+}
+
+priv fn task_test_hook_cancel_unreg(call_a: u64) {
+    let t = rt_load_u64(call_a, 0)
+    let hub = rt_load_u64(call_a, 8)
+    let log = task_test_scratch()
+    let _ = atomic_fetch_add_at<u64>(log + HOOK_LOG_CANCEL_UNREG, 1, .AcqRel)
+    atomic_store_at<u64>(log + HOOK_LOG_CANCEL_UNREG_HUB, hub, .Release)
+    let cm = TASK_FLAG_C_LINKED | TASK_FLAG_C_FIRING | TASK_FLAG_C_HUB_IN_EXT
+    let prev = task_flags_replace(t, cm, 0)
+    if (prev & TASK_FLAG_C_LINKED) != 0 { task_drop_ref(t) }
+}
+
+priv fn task_test_hook_abort_futex(t: u64) {
+    let _ = atomic_fetch_add_at<u64>(task_test_scratch() + HOOK_LOG_ABORT_FUTEX, 1, .AcqRel)
+    let prev = task_flags_replace(t, TASK_FLAG_W_LINKED, 0)
+    if (prev & TASK_FLAG_W_LINKED) != 0 { task_drop_ref(t) }
+}
+
+priv fn task_test_hook_abort_io(t: u64) {
+    let _ = atomic_fetch_add_at<u64>(task_test_scratch() + HOOK_LOG_ABORT_IO, 1, .AcqRel)
+    let prev = task_flags_replace(t, TASK_FLAG_W_LINKED, 0)
+    if (prev & TASK_FLAG_W_LINKED) != 0 { task_drop_ref(t) }
+}
+
+priv fn task_test_hook_abort_timer(t: u64) {
+    let _ = atomic_fetch_add_at<u64>(task_test_scratch() + HOOK_LOG_ABORT_TIMER, 1, .AcqRel)
+    atomic_store_at<u32>(t + TASK_OFF_T_HEAP_IDX, TASK_TIMER_UNARMED, .Release)
+    let prev = task_flags_replace(t, TASK_FLAG_HAS_TIMER, 0)
+    if (prev & TASK_FLAG_HAS_TIMER) != 0 { task_drop_ref(t) }
+}
+
+priv fn task_test_hook_abort_wasm(t: u64) {
+    let _ = atomic_fetch_add_at<u64>(task_test_scratch() + HOOK_LOG_ABORT_WASM, 1, .AcqRel)
+    let prev = task_flags_replace(t, TASK_FLAG_W_LINKED, 0)
+    if (prev & TASK_FLAG_W_LINKED) != 0 { task_drop_ref(t) }
+}
+
+priv fn task_test_hook_scope_track(t: u64) {
+    let _ = atomic_fetch_add_at<u64>(task_test_scratch() + HOOK_LOG_SCOPE_TRACK, 1, .AcqRel)
+    task_retain_ref(t)
+    let _ = task_flags_set(t, TASK_FLAG_SCOPE_TRACKED)
+}
+
+priv fn task_test_hook_scope_untrack(t: u64) {
+    let _ = atomic_fetch_add_at<u64>(task_test_scratch() + HOOK_LOG_SCOPE_UNTRACK, 1, .AcqRel)
+    let prev = task_flags_replace(t, TASK_FLAG_SCOPE_TRACKED, 0)
+    if (prev & TASK_FLAG_SCOPE_TRACKED) != 0 { task_drop_ref(t) }
+}
+
+priv fn task_test_hook_unwind_tls(t: u64) {
+    let _ = atomic_fetch_add_at<u64>(task_test_scratch() + HOOK_LOG_UNWIND_TLS, 1, .AcqRel)
+    let ext = rt_load_u64(t, TASK_OFF_SAVED_EXT)
+    rt_store_u64(ext, TASK_EXT_OFF_SAVED_ACTIVE_SCOPE, 0)
+    rt_store_u64(ext, TASK_EXT_OFF_SAVED_HELD_MUTEX, 0)
+    rt_store_u64(ext, TASK_EXT_OFF_SAVED_CANCEL_WAIT, 0)
+    rt_store_u64(ext, TASK_EXT_OFF_UNWIND_BOX_HEAD, 0)
+    rt_store_u64(ext, TASK_EXT_OFF_UNWIND_CLEANUP_HEAD, 0)
+}
+
+priv fn task_test_hook_wasm_retire(_t: u64) {
+    let _ = atomic_fetch_add_at<u64>(task_test_scratch() + HOOK_LOG_WASM_RETIRE, 1, .AcqRel)
+}
+
+/// Enforces commit-before-park: `Task.state` MUST be `Running` or `RunningNotified`.
+priv fn task_test_hook_wl_commit(call_a: u64) {
+    let log = task_test_scratch()
+    let _ = atomic_fetch_add_at<u64>(log + HOOK_LOG_WL_COMMIT, 1, .AcqRel)
+    let t = rt_load_u64(call_a, 8)
+    let st = atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire)
+    atomic_store_at<u64>(log + HOOK_LOG_WL_LAST_STATE, st.to_u64(), .Release)
+    if st != TASK_STATE_RUNNING && st != TASK_STATE_RUNNING_NOTIFIED {
+        let _ = atomic_fetch_add_at<u64>(log + HOOK_LOG_WL_BAD_STATE, 1, .AcqRel)
+    }
+    let mode = atomic_load_at<u64>(log + HOOK_LOG_WL_MODE, .Acquire)
+    if mode == 2 {
+        // Competing cancel wins while commit_waitline runs: must be WonPending (never WonEnqueue).
+        let gen = rt_load_u64(t, TASK_OFF_W_EXTRA) >> 8
+        let wr = task_wake(t, gen, WAIT_WON_CANCEL)
+        if !(wr is .WonPending) {
+            let _ = atomic_fetch_add_at<u64>(log + HOOK_LOG_WL_BAD_STATE, 1, .AcqRel)
+        }
+        rt_store_u64(call_a, 16, 0)
+    } else {
+        rt_store_u64(call_a, 16, mode)
+    }
+}
+
+/// Concurrent WaitLine commit hook checking the "round retired" canary on `round_a`.
+/// round (48 B): +0 state(u32), +4 in_commit(u32), +8 canary(u64), +16 pause(u32),
+/// +20 entered(u32), +24 timer_done(u32), +28 ret_ok(u32), +32 ctx(u64).
+priv fn task_test_hook_wl_commit_canary(call_a: u64) {
+    let round_a = rt_load_u64(call_a, 0)
+    let t = rt_load_u64(call_a, 8)
+    let ctx = rt_load_u64(round_a, 32)
+    let st0 = atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire)
+    if st0 != TASK_STATE_RUNNING && st0 != TASK_STATE_RUNNING_NOTIFIED {
+        let _ = atomic_fetch_add_at<u64>(ctx + 48, 1, .AcqRel)
+    }
+    atomic_store_at<u32>(round_a + 4, 1, .Release)
+    if atomic_load_at<u64>(round_a + 8, .Acquire) != 0 {
+        let _ = atomic_fetch_add_at<u64>(ctx + 40, 1, .AcqRel)
+    }
+    if atomic_load_at<u32>(round_a + 16, .Acquire) != 0 {
+        atomic_store_at<u32>(round_a + 20, 1, .Release)
+        while atomic_load_at<u32>(round_a + 24, .Acquire) == 0 { pool_yield() }
+    }
+    if atomic_load_at<u64>(round_a + 8, .Acquire) != 0 {
+        let _ = atomic_fetch_add_at<u64>(ctx + 40, 1, .AcqRel)
+    }
+    let st1 = atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire)
+    if st1 != TASK_STATE_RUNNING && st1 != TASK_STATE_RUNNING_NOTIFIED {
+        let _ = atomic_fetch_add_at<u64>(ctx + 48, 1, .AcqRel)
+    }
+    let ret_ok = atomic_load_at<u32>(round_a + 28, .Acquire)
+    if ret_ok != 0 {
+        let _ = atomic_cas_at<u32>(round_a, 0, 1, .AcqRel, .Acquire)
+    }
+    atomic_store_at<u32>(round_a + 4, 0, .Release)
+    rt_store_u64(call_a, 16, ret_ok.to_u64())
+}
+
+priv fn task_test_hook_wl_abort(t: u64) {
+    let log = task_test_scratch()
+    let _ = atomic_fetch_add_at<u64>(log + HOOK_LOG_WL_ABORT, 1, .AcqRel)
+    atomic_store_at<u64>(log + HOOK_LOG_WL_ABORT_KEY, rt_load_u64(t, TASK_OFF_W_KEY), .Release)
+    task_clear_waitline(t)
+    task_drop_ref(t)
+}
+
+priv fn task_test_install_all_hooks(log: u64) {
+    task_test_set_scratch(log)
+    task_set_reg_hooks(TaskRegHooks {
+        enqueue_resume: task_hook_code(task_test_hook_enq_log),
+        cancel_arm: task_hook_code(task_test_hook_cancel_arm),
+        cancel_unreg: task_hook_code(task_test_hook_cancel_unreg),
+        cancel_hub_cell: task_hook_code(task_test_hook_hub_cell),
+        abort_futex: task_hook_code(task_test_hook_abort_futex),
+        abort_io: task_hook_code(task_test_hook_abort_io),
+        abort_timer: task_hook_code(task_test_hook_abort_timer),
+        abort_wasm: task_hook_code(task_test_hook_abort_wasm),
+        scope_track: task_hook_code(task_test_hook_scope_track),
+        scope_untrack: task_hook_code(task_test_hook_scope_untrack),
+        unwind_saved_tls: task_hook_code(task_test_hook_unwind_tls),
+        wasm_retire: task_hook_code(task_test_hook_wasm_retire),
+    })
+    task_set_waitline_hooks(
+        task_hook_code(task_test_hook_wl_commit),
+        task_hook_code(task_test_hook_wl_abort),
+    )
+}
+
+// ---- 1. Layout, alignment, offsets, and bitmask invariants ----
+
+test "task_layout: exact 128B/64B Task and TaskExt, ABI, offsets, and disjoint masks" {
+    assert std.mem.size_of<Task>() == TASK_BYTES && TASK_BYTES == 128
+    assert std.mem.align_of<Task>() == TASK_ALIGN && TASK_ALIGN == 64
+    assert std.mem.size_of<TaskExt>() == TASK_EXT_BYTES && TASK_EXT_BYTES == 128
+    assert std.mem.align_of<TaskExt>() == TASK_EXT_ALIGN && TASK_EXT_ALIGN == 64
+    let want_fn_sz: u64 = if std.os.target_os() == 3 { 8 } else { 16 }
+    assert std.mem.size_of<StepFn>() == want_fn_sz
+    assert std.mem.size_of<TaskHookFn>() == want_fn_sz
+    assert std.mem.size_of<TaskHookCall>() == 32
+    assert std.mem.size_of<TaskRegHooks>() == 112
+    assert std.mem.size_of<TaskSliceOut>() <= 64
+
+    // ROOT_FRAME_SLAB tail disjointness (hooks 2304..2336, stripes 2560..3584, test 4080..4096).
+    assert TASK_ROOT_BASE == FRAME_SLAB_ROOT_TAIL_OFF
+    assert FS_ROOT_HDR_BYTES + FS_NUM_BINS * FS_BIN_STRIDE <= TASK_ROOT_BASE
+    assert (TASK_ROOT_BASE & 63) == 0 && (TASK_ROOT_PARKED_BASE & 127) == 0
+    assert TASK_ROOT_RETIRED_HOOKS + 8 <= TASK_ROOT_PARKED_BASE
+    assert TASK_ROOT_PARKED_BASE + TASK_PARKED_STRIPES * TASK_PARKED_STRIPE_STRIDE == TASK_ROOT_END
+    assert (1u64 << TASK_PARKED_STRIPE_SHIFT) == TASK_PARKED_STRIPE_STRIDE
+    assert TASK_PARKED_STRIPE_MASK == TASK_PARKED_STRIPES - 1
+    assert TASK_ROOT_END <= TASK_TEST_SCRATCH_OFF
+    assert TASK_TEST_CLOCK_OFF + 8 <= FS_ROOT_BYTES
+
+    let raw = task_test_alloc_zero(256)
+    defer rt_free_host(raw)
+    let buf = (raw + 63) & (63u64 ^ std.u64.MAX)
+    cell_store_at<Task>(buf, Task {
+        state: 0x1111_0001, refs: 0x1111_0002, wait_state: 0x2222_0000_0000_0003,
+        flags: 0x1111_0004, t_heap_idx: 0x1111_0005, leaf: 0x2222_0000_0000_0006,
+        sched_next: 0x2222_0000_0000_0007, live: 0x2222_0000_0000_0008,
+        job_cell: 0x2222_0000_0000_0009, last_slot: 0x1111_000A, root_tag: 0x1111_000B,
+        w_prev: 0x2222_0000_0000_000C, w_next: 0x2222_0000_0000_000D,
+        w_key: 0x2222_0000_0000_000E, w_extra: 0x2222_0000_0000_000F,
+        c_prev: 0x2222_0000_0000_0010, c_next: 0x2222_0000_0000_0011,
+        saved_cancel_hub: 0x2222_0000_0000_0012, saved_ext: 0x2222_0000_0000_0013,
+    })
+    assert cell_load_at<u32>(buf + TASK_OFF_STATE) == 0x1111_0001
+    assert cell_load_at<u32>(buf + TASK_OFF_REFS) == 0x1111_0002
+    assert rt_load_u64(buf, TASK_OFF_WAIT_STATE) == 0x2222_0000_0000_0003
+    assert cell_load_at<u32>(buf + TASK_OFF_FLAGS) == 0x1111_0004
+    assert cell_load_at<u32>(buf + TASK_OFF_T_HEAP_IDX) == 0x1111_0005
+    assert rt_load_u64(buf, TASK_OFF_LEAF) == 0x2222_0000_0000_0006
+    assert rt_load_u64(buf, TASK_OFF_SCHED_NEXT) == 0x2222_0000_0000_0007
+    assert rt_load_u64(buf, TASK_OFF_LIVE) == 0x2222_0000_0000_0008
+    assert rt_load_u64(buf, TASK_OFF_JOB_CELL) == 0x2222_0000_0000_0009
+    assert cell_load_at<u32>(buf + TASK_OFF_LAST_SLOT) == 0x1111_000A
+    assert cell_load_at<u32>(buf + TASK_OFF_ROOT_TAG) == 0x1111_000B
+    assert rt_load_u64(buf, TASK_OFF_W_PREV) == 0x2222_0000_0000_000C
+    assert rt_load_u64(buf, TASK_OFF_W_NEXT) == 0x2222_0000_0000_000D
+    assert rt_load_u64(buf, TASK_OFF_W_KEY) == 0x2222_0000_0000_000E
+    assert rt_load_u64(buf, TASK_OFF_W_EXTRA) == 0x2222_0000_0000_000F
+    assert rt_load_u64(buf, TASK_OFF_C_PREV) == 0x2222_0000_0000_0010
+    assert rt_load_u64(buf, TASK_OFF_C_NEXT) == 0x2222_0000_0000_0011
+    assert rt_load_u64(buf, TASK_OFF_SAVED_CANCEL_HUB) == 0x2222_0000_0000_0012
+    assert rt_load_u64(buf, TASK_OFF_SAVED_EXT) == 0x2222_0000_0000_0013
+
+    cell_store_at<TaskExt>(buf, TaskExt {
+        alloc_flags: 0x3333_0001, _pad: 0x3333_0002, page: 0x4444_0003,
+        saved_job_id: 0x4444_0004, saved_cancel_cell: 0x4444_0005,
+        saved_mask_depth: 0x4444_0006, saved_active_scope: 0x4444_0007,
+        saved_held_mutex: 0x4444_0008, saved_cancel_wait: 0x4444_0009,
+        unwind_box_head: 0x4444_000A, unwind_cleanup_head: 0x4444_000B,
+        join_cell: 0x4444_000C, join_cap: 0x4444_000D, c_hub_override: 0x4444_000E,
+        wasm_waitable: 0x4444_000F, wasm_event: 0x4444_0010, scope_next: 0x4444_0011,
+    })
+    assert cell_load_at<u32>(buf + TASK_EXT_OFF_ALLOC_FLAGS) == 0x3333_0001
+    assert cell_load_at<u32>(buf + TASK_EXT_OFF_PAD) == 0x3333_0002
+    assert rt_load_u64(buf, TASK_EXT_OFF_PAGE) == 0x4444_0003
+    assert rt_load_u64(buf, TASK_EXT_OFF_SAVED_JOB_ID) == 0x4444_0004
+    assert rt_load_u64(buf, TASK_EXT_OFF_SAVED_CANCEL_CELL) == 0x4444_0005
+    assert rt_load_u64(buf, TASK_EXT_OFF_SAVED_MASK_DEPTH) == 0x4444_0006
+    assert rt_load_u64(buf, TASK_EXT_OFF_SAVED_ACTIVE_SCOPE) == 0x4444_0007
+    assert rt_load_u64(buf, TASK_EXT_OFF_SAVED_HELD_MUTEX) == 0x4444_0008
+    assert rt_load_u64(buf, TASK_EXT_OFF_SAVED_CANCEL_WAIT) == 0x4444_0009
+    assert rt_load_u64(buf, TASK_EXT_OFF_UNWIND_BOX_HEAD) == 0x4444_000A
+    assert rt_load_u64(buf, TASK_EXT_OFF_UNWIND_CLEANUP_HEAD) == 0x4444_000B
+    assert rt_load_u64(buf, TASK_EXT_OFF_JOIN_CELL) == 0x4444_000C
+    assert rt_load_u64(buf, TASK_EXT_OFF_JOIN_CAP) == 0x4444_000D
+    assert rt_load_u64(buf, TASK_EXT_OFF_C_HUB_OVERRIDE) == 0x4444_000E
+    assert rt_load_u64(buf, TASK_EXT_OFF_WASM_WAITABLE) == 0x4444_000F
+    assert rt_load_u64(buf, TASK_EXT_OFF_WASM_EVENT) == 0x4444_0010
+    assert rt_load_u64(buf, TASK_EXT_OFF_SCOPE_PREV) == 0x4444_0010
+    assert rt_load_u64(buf, TASK_EXT_OFF_SCOPE_NEXT) == 0x4444_0011
+
+    // Verify named PoolRunFrame offsets read by task_ensure_current().
+    let prf = PoolRunFrame {
+        cell: 1, scope_node: 2, page: 0xAA11, slot: 0xBB22, exec_depth: 5,
+        prev_help: 6, prev_root_tag: 7, live: 0xCC33, heap_env: 9,
+    }
+    let pa = run_frame_addr(prf)
+    assert rt_load_u64(pa, POOL_RUN_FRAME_OFF_PAGE) == 0xAA11
+    assert rt_load_u64(pa, POOL_RUN_FRAME_OFF_SLOT) == 0xBB22
+    assert rt_load_u64(pa, POOL_RUN_FRAME_OFF_LIVE) == 0xCC33
+
+    // Verify Task.flags bitfields and TLS_CALL_DEPTH bitfields are pairwise disjoint.
+    let masks: [u32; 18] = [
+        TASK_FLAG_ALLOC_DIRECT, TASK_FLAG_ALLOC_GUARDED, TASK_FLAG_W_LINKED, TASK_FLAG_C_LINKED,
+        TASK_FLAG_C_FIRING, TASK_FLAG_C_DRAIN_WAIT, TASK_FLAG_C_HUB_IN_EXT, TASK_FLAG_HAS_TIMER,
+        TASK_FLAG_CANCEL_CELL_FROM_HUB, TASK_FLAG_FORCE_MIGRATE, TASK_FLAG_WASM, TASK_FLAG_TRAPPED,
+        TASK_PARK_REASON_MASK, TASK_W_KIND_MASK, TASK_READY_BUDGET_MASK,
+        TASK_FLAG_SCOPE_TRACKED, TASK_FLAG_SCOPE_ABORTING, TASK_FLAGS_RESERVED_MASK,
+    ]
+    let acc: u32 = 0
+    for m in masks {
+        assert m != 0 && (acc & m) == 0
+        acc = acc | m
+    }
+    assert acc == std.u32.MAX
+    assert TASK_FLAGS_RESERVED_MASK == FS_TASK_FLAGS_RESERVED
+    assert TASK_FLAG_ALLOC_MASK == (TASK_FLAG_ALLOC_DIRECT | TASK_FLAG_ALLOC_GUARDED)
+    assert TASK_OFF_FLAGS == FS_TASK_FLAGS_OFF
+
+    let cd_masks: [u64; 6] = [
+        TLS_CALL_DEPTH_MASK, TLS_FRESH_BUDGET_MASK, TLS_PARK_REASON_MASK,
+        TLS_SLICE_RETIRED_BIT, TLS_SLICE_MOUNTED_BIT, TLS_SLICE_BOUNCE_MASK,
+    ]
+    let cd_acc: u64 = 0
+    for cm in cd_masks {
+        assert cm != 0 && (cd_acc & cm) == 0
+        cd_acc = cd_acc | cm
+    }
+
+    let reasons: [u8; 7] = [
+        WAIT_WON_SIGNAL, WAIT_WON_TIMEOUT, WAIT_WON_CANCEL, WAIT_WON_CLOSED,
+        WAIT_WON_TRAP, WAIT_WON_WAITLINE, WAIT_WON_ABORT,
+    ]
+    for r in reasons { assert (r & WAIT_NOTIFYING_BIT) == 0 && task_valid_reason(r) }
+    for ev in 0u8..64u8 {
+        let tag = wait_won_io(ev | 0xC0)
+        assert tag == (0x80 | ev) && (tag & WAIT_NOTIFYING_BIT) == 0 && task_valid_reason(tag)
+    }
+    assert !task_valid_reason(WAIT_IDLE) && !task_valid_reason(WAIT_ARMED)
+    assert !task_valid_reason(WAIT_NOTIFYING_BIT | WAIT_WON_SIGNAL)
+
+    let t = task_test_new_running(0)
+    assert (t & 63) == 0 && rt_load_u64(t, TASK_OFF_SAVED_EXT) == 0
+    let e1 = task_ensure_ext(t)
+    assert e1 == task_ensure_ext(t) && (e1 & 63) == 0
+    task_finish(t)
+    frame_cache_flush()
+    if !fs_use_direct(rt_sanitize_flags()) {
+        assert task_test_bin_outstanding(FS_BIN_TASK) == 0
+        assert task_test_bin_outstanding(FS_BIN_EXT) == 0
+    }
+}
+
+// ---- 2. Exhaustive 5-state FSM table ----
+
+priv fn task_test_effect_eq(a: TaskEffect, b: TaskEffect) -> bool {
+    match (a, b) {
+        (.None, .None) | (.Run, .Run) | (.WonPending, .WonPending)
+        | (.WonEnqueue, .WonEnqueue) | (.LostAlreadyWon, .LostAlreadyWon)
+        | (.Done, .Done) | (.Parked, .Parked) | (.Reenqueue, .Reenqueue)
+        | (.Complete, .Complete) | (.Illegal, .Illegal) => true
+        _ => false
+    }
+}
+
+test "task_fsm: exhaustive 5x6 transition matrix" {
+    let states: [TaskState; 5] = [.Runnable, .Running, .RunningNotified, .Parked, .Done]
+    let events: [TaskEvent; 6] = [.Mount, .ClearNotif, .Wake, .CommitPark, .CommitYield, .Finish]
+    let legal: u32 = 0
+    for s in states {
+        for ev in events {
+            let (ns, eff) = task_fsm_step(s, ev)
+            let (ws, we): (TaskState, TaskEffect) = match (s, ev) {
+                (.Runnable, .Mount) => (.Running, .Run)
+                (.Running, .ClearNotif) | (.RunningNotified, .ClearNotif) => (.Running, .None)
+                (.Running, .Wake) => (.RunningNotified, .WonPending)
+                (.Parked, .Wake) => (.Runnable, .WonEnqueue)
+                (.Runnable, .Wake) | (.RunningNotified, .Wake) => (s, .LostAlreadyWon)
+                (.Done, .Wake) => (.Done, .Done)
+                (.Running, .CommitPark) => (.Parked, .Parked)
+                (.RunningNotified, .CommitPark) => (.Runnable, .Reenqueue)
+                (.Running, .CommitYield) | (.RunningNotified, .CommitYield) =>
+                    (.Runnable, .Reenqueue)
+                (.Running, .Finish) | (.RunningNotified, .Finish) => (.Done, .Complete)
+                _ => (s, .Illegal)
+            }
+            assert task_encode_state(ns) == task_encode_state(ws)
+            assert task_test_effect_eq(eff, we)
+            if !(eff is .Illegal) { legal += 1 }
+        }
+    }
+    assert legal == 14
+}
+
+// ---- 3. 3-phase wait_state, commit_park, and commit-before-park ----
+
+test "task_wait_state_and_commit: 3-phase wake, rollback, and WaitLine commit-before-park" {
+    let saved = task_carrier_save()
+    let log = task_test_alloc_zero(HOOK_LOG_BYTES)
+    defer {
+        task_carrier_restore(saved)
+        task_test_reset_all()
+        rt_free_host(log)
+        frame_cache_flush()
+    }
+    task_test_install_all_hooks(log)
+    assert task_waitline_hook_ready()
+
+    let base_parked = sched_parked_count()
+    let t = task_test_new_running(0)
+    tls_set(TLS_CUR_TASK, t)
+
+    // Gen 1: wake while Running -> WonPending; duplicate -> LostAlreadyWon; rollback honors winner.
+    let g1 = task_arm_wait(t)
+    assert g1 == 1 && rt_load_u64(t, TASK_OFF_W_EXTRA) == (1u64 << 8)
+    assert task_wake(t, 0, WAIT_WON_SIGNAL) is .LostStale
+    assert task_wake(t, TASK_WAIT_GEN_MAX + 1, WAIT_WON_SIGNAL) is .LostStale
+    assert task_wake(t, 2, WAIT_WON_SIGNAL) is .LostStale
+    assert atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire) == TASK_STATE_RUNNING
+    assert task_wake_enqueue(t, g1, wait_won_io(0x15))
+    assert atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire) == TASK_STATE_RUNNING_NOTIFIED
+    assert rt_load_u64(log, HOOK_LOG_ENQ) == 0
+    assert task_wake(t, g1, WAIT_WON_TIMEOUT) is .LostAlreadyWon
+    assert !task_wake_enqueue(t, g1, WAIT_WON_CANCEL)
+    assert task_disarm_wait(t, g1) == wait_won_io(0x15)
+    assert atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire) == TASK_STATE_RUNNING
+    assert task_disarm_wait(t, g1) == WAIT_IDLE
+
+    // Gen 2: park -> stale gen 1 does NOT touch state -> wake gen 2 -> WonEnqueue.
+    let g2 = task_arm_wait(t)
+    task_set_park_reason(t, PARK_PARK)
+    assert task_commit_park(t) is .Parked
+    assert task_park_reason(t) == PARK_NONE
+    assert sched_parked_count() == base_parked + 1
+    assert task_wake(t, g1, WAIT_WON_TIMEOUT) is .LostStale
+    assert atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire) == TASK_STATE_PARKED
+    assert task_wake_enqueue(t, g2, WAIT_WON_SIGNAL)
+    assert sched_parked_count() == base_parked
+    let (pop2, rest2) = task_fallback_take_next(task_fallback_drain(log + HOOK_LOG_FB_HEAD))
+    assert pop2 == t && rest2 == 0
+    task_mount_state(t)
+    assert task_disarm_wait(t, g2) == WAIT_WON_SIGNAL
+
+    // Gen 3: RunningNotified before commit_park_with (after TLS_CALL_DEPTH wiped) -> Reenqueue.
+    let g3 = task_arm_wait(t)
+    assert task_wake(t, g3, WAIT_WON_CANCEL) is .WonPending
+    tls_set(TLS_CALL_DEPTH, 0)
+    assert task_commit_park_with(t, PARK_PARK) is .Reenqueue
+    assert sched_parked_count() == base_parked
+    let (pop3, _) = task_fallback_take_next(task_fallback_drain(log + HOOK_LOG_FB_HEAD))
+    assert pop3 == t
+    task_mount_state(t)
+    assert task_disarm_wait(t, g3) == WAIT_WON_CANCEL
+
+    // PARK_YIELD and PARK_BOUNCE (while WAIT_IDLE) -> CommitYield -> Reenqueue.
+    for reason in [PARK_YIELD, PARK_BOUNCE] {
+        task_set_park_reason(t, reason)
+        assert task_commit_park(t) is .Reenqueue
+        let (py, _) = task_fallback_take_next(task_fallback_drain(log + HOOK_LOG_FB_HEAD))
+        assert py == t
+        task_mount_state(t)
+    }
+
+    // WaitLine Case A: commit sees Running, returns 1 -> Parked; round ref (2) preserved.
+    let g4 = task_arm_wait(t)
+    task_test_arm_waitline(t, 0x9000, g4)
+    atomic_store_at<u64>(log + HOOK_LOG_WL_MODE, 1, .Release)
+    assert task_commit_park(t) is .Parked
+    assert rt_load_u64(log, HOOK_LOG_WL_LAST_STATE) == TASK_STATE_RUNNING.to_u64()
+    assert sched_parked_count() == base_parked + 1
+    assert atomic_load_at<u32>(t + TASK_OFF_REFS, .Acquire) == 2
+    assert task_wake_enqueue(t, g4, WAIT_WON_WAITLINE)
+    assert sched_parked_count() == base_parked
+    let _ = task_fallback_take_next(task_fallback_drain(log + HOOK_LOG_FB_HEAD))
+    task_mount_state(t)
+    task_clear_waitline(t)
+    assert task_disarm_wait(t, g4) == WAIT_WON_WAITLINE
+    task_drop_ref(t)
+
+    // WaitLine Case B: commit sees Running, returns 0 -> wakes & Reenqueue; round ref preserved.
+    let g5 = task_arm_wait(t)
+    task_test_arm_waitline(t, 0x9001, g5)
+    atomic_store_at<u64>(log + HOOK_LOG_WL_MODE, 0, .Release)
+    assert task_commit_park(t) is .Reenqueue
+    assert rt_load_u64(log, HOOK_LOG_WL_LAST_STATE) == TASK_STATE_RUNNING.to_u64()
+    assert sched_parked_count() == base_parked
+    assert atomic_load_at<u32>(t + TASK_OFF_REFS, .Acquire) == 2
+    let (p5, r5) = task_fallback_take_next(task_fallback_drain(log + HOOK_LOG_FB_HEAD))
+    assert p5 == t && r5 == 0
+    task_mount_state(t)
+    task_clear_waitline(t)
+    assert task_disarm_wait(t, g5) == WAIT_WON_WAITLINE
+    task_drop_ref(t)
+
+    // WaitLine Case C: competing cancel wins synchronously inside commit_waitline -> WonPending,
+    // commit returns 0 -> task_commit_park returns .Reenqueue with EXACTLY ONE enqueue.
+    let g6 = task_arm_wait(t)
+    task_test_arm_waitline(t, 0x9002, g6)
+    atomic_store_at<u64>(log + HOOK_LOG_WL_MODE, 2, .Release)
+    let enq_before = rt_load_u64(log, HOOK_LOG_ENQ)
+    assert task_commit_park(t) is .Reenqueue
+    assert rt_load_u64(log, HOOK_LOG_ENQ) == enq_before + 1
+    assert sched_parked_count() == base_parked
+    assert atomic_load_at<u32>(t + TASK_OFF_REFS, .Acquire) == 2
+    let (p6, r6) = task_fallback_take_next(task_fallback_drain(log + HOOK_LOG_FB_HEAD))
+    assert p6 == t && r6 == 0
+    task_mount_state(t)
+    task_clear_waitline(t)
+    assert task_disarm_wait(t, g6) == WAIT_WON_CANCEL
+    task_drop_ref(t)
+
+    // WaitLine Case D/E: already RunningNotified -> commit_fn STILL runs unconditionally (both
+    // ret=0 and ret=1), observes RunningNotified, and preserves WAIT_WON_TIMEOUT winner.
+    for ret_mode in [0u64, 1u64] {
+        let g7 = task_arm_wait(t)
+        task_test_arm_waitline(t, 0x9003, g7)
+        assert task_wake(t, g7, WAIT_WON_TIMEOUT) is .WonPending
+        atomic_store_at<u64>(log + HOOK_LOG_WL_MODE, ret_mode, .Release)
+        let wl_before = rt_load_u64(log, HOOK_LOG_WL_COMMIT)
+        let enq7 = rt_load_u64(log, HOOK_LOG_ENQ)
+        assert task_commit_park(t) is .Reenqueue
+        assert rt_load_u64(log, HOOK_LOG_WL_COMMIT) == wl_before + 1
+        assert rt_load_u64(log, HOOK_LOG_WL_LAST_STATE) == TASK_STATE_RUNNING_NOTIFIED.to_u64()
+        assert rt_load_u64(log, HOOK_LOG_ENQ) == enq7 + 1
+        assert sched_parked_count() == base_parked
+        assert atomic_load_at<u32>(t + TASK_OFF_REFS, .Acquire) == 2
+        let _ = task_fallback_take_next(task_fallback_drain(log + HOOK_LOG_FB_HEAD))
+        task_mount_state(t)
+        task_clear_waitline(t)
+        assert task_disarm_wait(t, g7) == WAIT_WON_TIMEOUT
+        task_drop_ref(t)
+    }
+    assert rt_load_u64(log, HOOK_LOG_WL_BAD_STATE) == 0
+
+    // Wake after Done (with extra ref held) returns .Done and clears Notifying.
+    let g8 = task_arm_wait(t)
+    task_retain_ref(t)
+    task_finish(t)
+    assert task_wake(t, g8, WAIT_WON_SIGNAL) is .Done
+    assert (atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire) & 0x40) == 0
+    task_drop_ref(t)
+}
+
+// ---- 5. task_bind_job and non-final exact-cell join wake ----
+
+test "task_bind_job: stores frozen job_cell at +48 and wakes exact joiner with siblings live" {
+    let page = task_test_alloc_zero(POOL_PAGE_BYTES)
+    let live_cell = task_test_alloc_zero(8)
+    defer {
+        rt_free_host(live_cell)
+        rt_free_host(page)
+        frame_cache_flush()
+    }
+    // page == 0 allocates 0 B TaskExt; non-root page allocates TaskExt; rebind to 0 clears it.
+    let t0 = task_test_new_running(0)
+    task_bind_job(t0, live_cell, 0xCAFE_0009, 3, 0)
+    assert rt_load_u64(t0, TASK_OFF_LIVE) == live_cell
+    assert rt_load_u64(t0, TASK_OFF_JOB_CELL) == 0xCAFE_0009
+    assert cell_load_at<u32>(t0 + TASK_OFF_LAST_SLOT) == 3
+    assert rt_load_u64(t0, TASK_OFF_SAVED_EXT) == 0
+    task_bind_job(t0, live_cell, 0xCAFE_0009, 4, page)
+    let ext0 = rt_load_u64(t0, TASK_OFF_SAVED_EXT)
+    assert ext0 != 0 && rt_load_u64(ext0, TASK_EXT_OFF_PAGE) == page
+    task_bind_job(t0, live_cell, 0xCAFE_0009, 0, 0)
+    assert rt_load_u64(ext0, TASK_EXT_OFF_PAGE) == 0
+    task_finish(t0)
+
+    // Slot 0 parked waiting specifically on (live_cell, cell = 0xCAFE_0001) with 3 live children.
+    let d0 = page_deque_at(page, 0)
+    pool_wait_meta_set(d0, live_cell, 0xCAFE_0001, 0)
+    atomic_store_at<u64>(page + POOL_PARKED_OFF, 1, .SeqCst)
+    atomic_store_at<u64>(live_cell, (1u64 << LIVE_TAG_SHIFT) | 3, .SeqCst)
+
+    // Non-matching sibling (0xCAFE_0002, rem = 2): slot 0 MUST stay parked (proves job_cell != 0).
+    let sib_other = task_test_new_runnable()
+    task_bind_job(sib_other, live_cell, 0xCAFE_0002, 1, page)
+    task_abort_stranded(sib_other)
+    assert (atomic_load_at<u64>(live_cell, .Acquire) & LIVE_COUNT) == 2
+    assert (atomic_load_at<u64>(page + POOL_PARKED_OFF, .Acquire) & 1) == 1
+
+    // Exact-matching non-final sibling (0xCAFE_0001, rem = 1): slot 0 IS woken.
+    let sib_match = task_test_new_runnable()
+    task_bind_job(sib_match, live_cell, 0xCAFE_0001, 2, page)
+    task_abort_stranded(sib_match)
+    assert (atomic_load_at<u64>(live_cell, .Acquire) & LIVE_COUNT) == 1
+    assert (atomic_load_at<u64>(page + POOL_PARKED_OFF, .Acquire) & 1) == 0
+}
+
+// ---- 6. Multi-threaded harness and stress tests ----
+
+priv fn task_test_barrier(bar: u64, total: u32) {
+    let g = atomic_load_at<u32>(bar + 4, .Acquire)
+    if atomic_fetch_add_at<u32>(bar, 1, .AcqRel) + 1 == total {
+        atomic_store_at<u32>(bar, 0, .Relaxed)
+        atomic_store_at<u32>(bar + 4, g + 1, .Release)
+        wake_all_u32_raw(bar + 4)
+        return
+    }
+    while atomic_load_at<u32>(bar + 4, .Acquire) == g { park_u32_raw(bar + 4, g) }
+}
+
+priv fn task_test_worker_notifying(id: u64, ctx: u64) {
+    let t = rt_load_u64(ctx, 0)
+    let g1 = rt_load_u64(ctx, 40)
+    atomic_store_at<u32>(ctx + 8, 1, .Release)
+    let won = if id == 0 {
+        task_disarm_wait_inner(t, g1, ctx + 48)
+    } else {
+        task_disarm_wait(t, g1)
+    }
+    atomic_store_at<u32>(ctx + 16, 1, .Release)
+    rt_store_u64(ctx, 24, won.to_u64())
+    let st_after = atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire)
+    let g2 = task_arm_wait(t)
+    let st_g2 = atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire)
+    rt_store_u64(ctx, 32, (g2 << 16) | (st_after.to_u64() << 8) | st_g2.to_u64())
+}
+
+priv fn task_test_worker_wake_race(id: u64, ctx: u64, n: u64) {
+    let t = rt_load_u64(ctx, 0)
+    let bar = ctx + 8
+    let reason: u8 = if id == 0 { WAIT_WON_SIGNAL }
+        else if id == 1 { WAIT_WON_TIMEOUT }
+        else if id == 2 { WAIT_WON_CANCEL }
+        else { wait_won_io(0x0B) }
+    for _ in 0..n {
+        task_test_barrier(bar, 6)
+        let g = atomic_load_at<u64>(ctx + 24, .Acquire)
+        if id == 4 {
+            if g > 1 && !(task_wake(t, g - 1, WAIT_WON_TIMEOUT) is .LostStale) {
+                let _ = atomic_fetch_add_at<u64>(ctx + 48, 1, .Relaxed)
+            }
+            if g > 2 && !(task_wake(t, g - 2, WAIT_WON_CANCEL) is .LostStale) {
+                let _ = atomic_fetch_add_at<u64>(ctx + 48, 1, .Relaxed)
+            }
+        } else {
+            match task_wake(t, g, reason) {
+                .WonPending => {
+                    let _ = atomic_fetch_add_at<u32>(ctx + 32, 1, .AcqRel)
+                    atomic_store_at<u32>(ctx + 40, reason.to_u32(), .Release)
+                }
+                .WonEnqueue => {
+                    let _ = atomic_fetch_add_at<u32>(ctx + 32, 1, .AcqRel)
+                    atomic_store_at<u32>(ctx + 40, reason.to_u32(), .Release)
+                    task_enqueue_resume_hook(t)
+                }
+                .LostAlreadyWon | .LostStale => ()
+                .Done => { let _ = atomic_fetch_add_at<u64>(ctx + 48, 1, .Relaxed) }
+            }
+        }
+        task_test_barrier(bar, 6)
+    }
+}
+
+priv fn task_test_worker_wl_canary(id: u64, ctx: u64, n: u64) {
+    // ctx: +0 t, +8 round, +16 gen, +24 bar(16B), +40 uaf_err, +48 bad_st, +56 won_pending,
+    // +64 log_ptr.
+    let bar = ctx + 24
+    let log = rt_load_u64(ctx, 64)
+    let fb = log + HOOK_LOG_FB_HEAD
+    for _ in 0..n {
+        task_test_barrier(bar, 3)
+        let t = atomic_load_at<u64>(ctx, .Acquire)
+        let round_a = atomic_load_at<u64>(ctx + 8, .Acquire)
+        let g = atomic_load_at<u64>(ctx + 16, .Acquire)
+        if id == 0 {
+            if atomic_load_at<u32>(round_a + 16, .Acquire) != 0 {
+                while atomic_load_at<u32>(round_a + 20, .Acquire) == 0 { pool_yield() }
+            }
+            match task_wake(t, g, WAIT_WON_TIMEOUT) {
+                .WonPending => { let _ = atomic_fetch_add_at<u64>(ctx + 56, 1, .AcqRel) }
+                .WonEnqueue => { task_enqueue_resume_hook(t) }
+                .LostAlreadyWon | .LostStale | .Done => ()
+            }
+            atomic_store_at<u32>(round_a + 24, 1, .Release)
+            task_drop_ref(t)
+        } else {
+            let popped: u64 = 0
+            while popped == 0 {
+                let chain = task_fallback_drain(fb)
+                if chain == 0 {
+                    pool_yield()
+                    continue
+                }
+                let (head, rest) = task_fallback_take_next(chain)
+                if rest != 0 { let _ = atomic_fetch_add_at<u64>(ctx + 40, 1, .AcqRel) }
+                popped = head
+            }
+            task_mount_state(popped)
+            if atomic_load_at<u32>(round_a + 4, .Acquire) != 0 {
+                let _ = atomic_fetch_add_at<u64>(ctx + 40, 1, .AcqRel)
+            }
+            atomic_store_at<u64>(round_a + 8, ROUND_RETIRED_CANARY, .Release)
+            task_clear_waitline(popped)
+            let _ = task_disarm_wait(popped, g)
+            task_drop_ref(popped)
+            task_finish(popped)
+        }
+        task_test_barrier(bar, 3)
+    }
+}
+
+priv fn task_test_worker_imm_free(id: u64, ctx: u64, n: u64) {
+    // ctx: +0 t, +8 g_stale, +16 g_cur, +24 bar(16B), +40 err, +48 log_ptr, +56 retired_flag(u32).
+    let bar = ctx + 24
+    let fb = rt_load_u64(ctx, 48) + HOOK_LOG_FB_HEAD
+    let reason: u8 = if id == 0 { WAIT_WON_SIGNAL }
+        else if id == 1 { WAIT_WON_TIMEOUT }
+        else { WAIT_WON_CANCEL }
+    for r in 0..n {
+        task_test_barrier(bar, 6)
+        let t = atomic_load_at<u64>(ctx, .Acquire)
+        if id < 3 {
+            let g = atomic_load_at<u64>(ctx + 16, .Acquire)
+            if task_wake(t, g, reason) is .WonEnqueue {
+                task_enqueue_resume_hook(t)
+            }
+            task_drop_ref(t)
+        } else if id == 3 {
+            let gs = atomic_load_at<u64>(ctx + 8, .Acquire)
+            // On even rounds, wait until carrier B already finished/aborted `t` so this stale
+            // waker executes against a Done task and often drops the final reference.
+            if (r & 1) == 0 {
+                while atomic_load_at<u32>(ctx + 56, .Acquire) == 0 { pool_yield() }
+            }
+            if !(task_wake(t, gs, WAIT_WON_TIMEOUT) is .LostStale) {
+                let _ = atomic_fetch_add_at<u64>(ctx + 40, 1, .Relaxed)
+            }
+            task_drop_ref(t)
+        } else {
+            let g = atomic_load_at<u64>(ctx + 16, .Acquire)
+            let popped: u64 = 0
+            while popped == 0 {
+                let chain = task_fallback_drain(fb)
+                if chain == 0 {
+                    pool_yield()
+                    continue
+                }
+                let (head, rest) = task_fallback_take_next(chain)
+                if rest != 0 { let _ = atomic_fetch_add_at<u64>(ctx + 40, 1, .Relaxed) }
+                popped = head
+            }
+            if (r & 1) == 0 {
+                task_mount_state(popped)
+                let won = task_disarm_wait(popped, g)
+                if won == WAIT_IDLE { let _ = atomic_fetch_add_at<u64>(ctx + 40, 1, .Relaxed) }
+                task_finish(popped)
+            } else {
+                task_abort_stranded(popped)
+            }
+            atomic_store_at<u32>(ctx + 56, 1, .Release)
+        }
+        task_test_barrier(bar, 6)
+    }
+}
+
+priv fn task_test_worker_live_scanner(ctx: u64) {
+    // ctx: +0 lock(u32), +4 stop(u32), +8 cur_t(u64), +16 want_live(u64), +24 want_cell(u64),
+    //      +32 err(u64), +40 scans(u64), +48 bar(16B).
+    task_test_barrier(ctx + 48, 3)
+    let want_live = rt_load_u64(ctx, 16)
+    let want_cell = rt_load_u64(ctx, 24)
+    while atomic_load_at<u32>(ctx + 4, .Acquire) == 0 {
+        fs_lock(ctx)
+        let t = rt_load_u64(ctx, 8)
+        if t != 0 {
+            // Plain read of T.live under the registry lock (mirrors a scope-registry unwinder).
+            let lv = rt_load_u64(t, TASK_OFF_LIVE)
+            let jc = atomic_load_at<u64>(t + TASK_OFF_JOB_CELL, .Acquire)
+            if lv != want_live || (jc != 0 && jc != want_cell) {
+                let _ = atomic_fetch_add_at<u64>(ctx + 32, 1, .Relaxed)
+            }
+            let _ = atomic_fetch_add_at<u64>(ctx + 40, 1, .Relaxed)
+        }
+        fs_unlock(ctx)
+        spin_loop_hint()
+    }
+}
+
+priv fn task_test_hook_scan_track(t: u64) {
+    let ctx = task_test_scratch()
+    task_retain_ref(t)
+    let _ = task_flags_set(t, TASK_FLAG_SCOPE_TRACKED)
+    fs_lock(ctx)
+    rt_store_u64(ctx, 8, t)
+    fs_unlock(ctx)
+}
+
+priv fn task_test_hook_scan_untrack(t: u64) {
+    let ctx = task_test_scratch()
+    fs_lock(ctx)
+    if rt_load_u64(ctx, 8) == t { rt_store_u64(ctx, 8, 0) }
+    fs_unlock(ctx)
+    let _ = task_flags_replace(t, TASK_FLAG_SCOPE_TRACKED, 0)
+    task_drop_ref(t)
+}
+
+priv fn task_test_worker_hook_reader(ctx: u64) {
+    // ctx: +0 stop(u32), +4 mode(u32), +8 err(u64), +16 reads(u64), +24 bar(16B).
+    task_test_barrier(ctx + 24, 4)
+    let mode = atomic_load_at<u32>(ctx + 4, .Acquire)
+    while atomic_load_at<u32>(ctx, .Acquire) == 0 {
+        if mode == 0 {
+            let h = task_get_reg_hooks()
+            let vals: [u64; 13] = [
+                h.enqueue_resume, h.cancel_arm, h.cancel_unreg, h.cancel_hub_cell, h.abort_futex,
+                h.abort_io, h.abort_timer, h.abort_wasm, h.scope_track, h.scope_untrack,
+                h.unwind_saved_tls, h.wasm_retire, h.cancel_hub_cell_off,
+            ]
+            let base = vals[0]
+            if base == 0 {
+                for v in vals {
+                    if v != 0 { let _ = atomic_fetch_add_at<u64>(ctx + 8, 1, .Relaxed) }
+                }
+            } else {
+                for i in 0u64..13 {
+                    if vals[i] != base + i {
+                        let _ = atomic_fetch_add_at<u64>(ctx + 8, 1, .Relaxed)
+                    }
+                }
+            }
+            let (wc, wa) = task_wl_hooks_snapshot()
+            if (wc == 0 && wa != 0) || (wc != 0 && wa != wc + 1) {
+                let _ = atomic_fetch_add_at<u64>(ctx + 8, 1, .Relaxed)
+            }
+        } else if task_waitline_hook_ready() {
+            let (wc, wa) = task_wl_hooks_snapshot()
+            if wc != 7700 || wa != 7701 {
+                let _ = atomic_fetch_add_at<u64>(ctx + 8, 1, .Relaxed)
+            }
+        }
+        let _ = atomic_fetch_add_at<u64>(ctx + 16, 1, .Relaxed)
+    }
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service TaskTestThreadSym {
+    @c_symbol("task_test_pthread_entry") fn entry() -> std.ffi.CFn<u64>
+}
+
+@target(os: "linux", os: "macos")
+@c_fn("task_test_pthread_entry")
+priv fn task_test_pthread_entry(arg: u64) -> u64 {
+    let role = rt_load_u64(arg, WORKER_ARG_ROLE)
+    let id = rt_load_u64(arg, WORKER_ARG_ID)
+    let ctx = rt_load_u64(arg, WORKER_ARG_CTX)
+    let n = rt_load_u64(arg, WORKER_ARG_COUNT)
+    if role == 1 {
+        task_test_worker_notifying(id, ctx)
+    } else if role == 2 {
+        task_test_worker_wake_race(id, ctx, n)
+    } else if role == 3 {
+        let arr = rt_load_u64(ctx, 8)
+        task_test_barrier(ctx + 24, 5)
+        let base = id * n
+        for i in 0..n { task_fallback_push(ctx, rt_load_u64(arr, (base + i) << 3)) }
+        let _ = atomic_fetch_add_at<u32>(ctx + 16, 1, .AcqRel)
+    } else if role == 4 {
+        let arr = rt_load_u64(ctx, 0)
+        task_test_barrier(ctx + 8, 4)
+        for i in 0..n { task_drop_ref(rt_load_u64(arr, ((i + id * 37) % n) << 3)) }
+    } else if role == 5 {
+        // Order A: waker pauses in Notifying while main swaps state = Done and drops sched ref.
+        let t = rt_load_u64(ctx, 0)
+        let g = rt_load_u64(ctx, 8)
+        let (claimed, _) = task_wake_claim(t, g, WAIT_WON_SIGNAL)
+        atomic_store_at<u32>(ctx + 16, if claimed { 1 } else { 2 }, .Release)
+        while atomic_load_at<u32>(ctx + 20, .Acquire) == 0 { pool_yield() }
+        let res = task_wake_complete(t, g, WAIT_WON_SIGNAL)
+        let ws = atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire)
+        let ok = (res is .Done) && ws == wait_state_pack(g, WAIT_WON_SIGNAL)
+        atomic_store_at<u32>(ctx + 24, if ok { 1 } else { 2 }, .Release)
+        task_drop_ref(t)
+    } else if role == 6 {
+        // Order B: finisher stalls on Notifying (observed) then completes task_finish(t).
+        let t = rt_load_u64(ctx, 0)
+        if id == 0 { let _ = task_await_not_notifying_inner(t, ctx + 16) }
+        else { atomic_store_at<u32>(ctx + 16, 1, .Release) }
+        task_finish(t)
+        atomic_store_at<u32>(ctx + 20, 1, .Release)
+    } else if role == 7 {
+        task_test_worker_wl_canary(id, ctx, n)
+    } else if role == 8 {
+        task_test_worker_imm_free(id, ctx, n)
+    } else if role == 9 {
+        task_test_worker_hook_reader(ctx)
+    } else if role == 10 {
+        task_test_worker_live_scanner(ctx)
+    }
+    frame_cache_flush()
+    buf_flush()
+    0
+}
+
+priv fn task_test_spawn(arg: u64) -> u64 {
+    if false { let _ = task_test_pthread_entry(0) }
+    let entry = std.ffi.CFn.raw(provide { TaskTestThreadSym } { TaskTestThreadSym.entry() })
+    let tid: u64 = 0
+    let rc = provide { ThreadSys } {
+        ThreadSys.create(mut tid, std.Option.None, thread_ptr(entry), thread_ptr(arg))
+    }
+    assert rc == 0
+    tid
+}
+
+priv fn task_test_join(tid: u64) {
+    let rc = provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) }
+    assert rc == 0
+}
+
+priv fn task_test_set_arg(args: u64, slot: u64, role: u64, id: u64, ctx: u64, n: u64) -> u64 {
+    let a = args + slot * WORKER_ARG_BYTES
+    rt_store_u64(a, WORKER_ARG_ROLE, role)
+    rt_store_u64(a, WORKER_ARG_ID, id)
+    rt_store_u64(a, WORKER_ARG_CTX, ctx)
+    rt_store_u64(a, WORKER_ARG_COUNT, n)
+    a
+}
+
+test "task_mt_notifying_stall_and_done: observed blocked loop and both Finish/Wake orders" {
+    if std.perf.steps() != 0 || std.os.target_os() >= 2 { return }
+    let ctx = task_test_alloc_zero(64)
+    let args = task_test_alloc_zero(WORKER_ARG_BYTES)
+    defer {
+        rt_free_host(args)
+        rt_free_host(ctx)
+        frame_cache_flush()
+    }
+
+    // 1. Observed blocked loop in task_disarm_wait_inner (id=0) and public task_disarm_wait (id=1).
+    for mode in 0u64..2 {
+        zero_bytes(ctx, 64)
+        let t = task_test_new_running(0)
+        let g1 = task_arm_wait(t)
+        let reason = wait_won_io(0x05)
+        assert task_wake_claim(t, g1, reason).0
+        assert task_wake(t, g1, WAIT_WON_CANCEL) is .LostAlreadyWon
+        assert atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire) == TASK_STATE_RUNNING
+        rt_store_u64(ctx, 0, t)
+        rt_store_u64(ctx, 40, g1)
+        let tid = task_test_spawn(task_test_set_arg(args, 0, 1, mode, ctx, 0))
+        if mode == 0 {
+            // Deterministically wait for the flag written INSIDE the WAIT_NOTIFYING_BIT loop.
+            while atomic_load_at<u32>(ctx + 48, .Acquire) == 0 { pool_yield() }
+        } else {
+            while atomic_load_at<u32>(ctx + 8, .Acquire) == 0 { pool_yield() }
+            park_u32_timeout_raw(ctx + 16, 0, 2_000_000)
+        }
+        assert atomic_load_at<u32>(ctx + 16, .Acquire) == 0
+        assert wait_state_gen(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire)) == g1
+        assert task_wake_complete(t, g1, reason) is .WonPending
+        task_test_join(tid)
+        assert rt_load_u64(ctx, 24) == reason.to_u64()
+        let packed = rt_load_u64(ctx, 32)
+        assert (packed >> 16) == g1 + 1
+        assert ((packed >> 8) & 0xFF) == TASK_STATE_RUNNING.to_u64()
+        assert (packed & 0xFF) == TASK_STATE_RUNNING.to_u64()
+        assert task_disarm_wait(t, g1 + 1) == WAIT_IDLE
+        task_finish(t)
+    }
+
+    // 2. Order A: Finish swaps Done while waker is paused mid-Notifying; waker drops final ref.
+    zero_bytes(ctx, 64)
+    let ta = task_test_new_running(0)
+    let ga = task_arm_wait(ta)
+    task_retain_ref(ta)
+    rt_store_u64(ctx, 0, ta)
+    rt_store_u64(ctx, 8, ga)
+    let tid_a = task_test_spawn(task_test_set_arg(args, 0, 5, 0, ctx, 0))
+    while atomic_load_at<u32>(ctx + 16, .Acquire) == 0 { pool_yield() }
+    assert atomic_load_at<u32>(ctx + 16, .Acquire) == 1
+    let prev = atomic_swap_at<u32>(ta + TASK_OFF_STATE, TASK_STATE_DONE, .AcqRel)
+    assert prev == TASK_STATE_RUNNING
+    task_drop_ref(ta)
+    atomic_store_at<u32>(ctx + 20, 1, .Release)
+    task_test_join(tid_a)
+    assert atomic_load_at<u32>(ctx + 24, .Acquire) == 1
+
+    // 3. Order B: task_finish blocks while waker holds Notifying, then finishes RunningNotified.
+    for mode in 0u64..2 {
+        zero_bytes(ctx, 64)
+        let tb = task_test_new_running(0)
+        let gb = task_arm_wait(tb)
+        task_retain_ref(tb)
+        assert task_wake_claim(tb, gb, WAIT_WON_CANCEL).0
+        rt_store_u64(ctx, 0, tb)
+        let tid_b = task_test_spawn(task_test_set_arg(args, 0, 6, mode, ctx, 0))
+        while atomic_load_at<u32>(ctx + 16, .Acquire) == 0 { pool_yield() }
+        if mode == 1 { park_u32_timeout_raw(ctx + 20, 0, 2_000_000) }
+        assert atomic_load_at<u32>(ctx + 20, .Acquire) == 0
+        assert atomic_load_at<u32>(tb + TASK_OFF_STATE, .Acquire) == TASK_STATE_RUNNING
+        assert task_wake_complete(tb, gb, WAIT_WON_CANCEL) is .WonPending
+        task_test_join(tid_b)
+        assert atomic_load_at<u32>(tb + TASK_OFF_STATE, .Acquire) == TASK_STATE_DONE
+        task_drop_ref(tb)
+    }
+    frame_cache_flush()
+    if !fs_use_direct(rt_sanitize_flags()) {
+        assert task_test_bin_outstanding(FS_BIN_TASK) == 0
+    }
+}
+
+test "task_mt_waitline_commit_canary: timer wake cannot retire round during commit_waitline" {
+    if std.perf.steps() != 0 || std.os.target_os() >= 2 { return }
+    let saved = task_carrier_save()
+    let rounds: u64 = 400
+    let log = task_test_alloc_zero(HOOK_LOG_BYTES)
+    let ctx = task_test_alloc_zero(80)
+    let round_buf = task_test_alloc_zero(48)
+    let args = task_test_alloc_zero(2 * WORKER_ARG_BYTES)
+    defer {
+        task_carrier_restore(saved)
+        task_test_reset_all()
+        rt_free_host(args)
+        rt_free_host(round_buf)
+        rt_free_host(ctx)
+        rt_free_host(log)
+        frame_cache_flush()
+    }
+    task_test_set_scratch(log)
+    task_set_reg_hooks(TaskRegHooks { enqueue_resume: task_hook_code(task_test_hook_enq_log) })
+    task_set_waitline_hooks(
+        task_hook_code(task_test_hook_wl_commit_canary),
+        task_hook_code(task_test_hook_wl_abort),
+    )
+    let base_parked = sched_parked_count()
+    rt_store_u64(ctx, 64, log)
+    let tid_timer = task_test_spawn(task_test_set_arg(args, 0, 7, 0, ctx, rounds))
+    let tid_resumer = task_test_spawn(task_test_set_arg(args, 1, 7, 1, ctx, rounds))
+    let bar = ctx + 24
+    for r in 0..rounds {
+        zero_bytes(round_buf, 48)
+        rt_store_u64(round_buf, 32, ctx)
+        // First 4 rounds deterministically force the timer wake while commit_waitline is paused.
+        let pause: u32 = if r < 4 { 1 } else { 0 }
+        atomic_store_at<u32>(round_buf + 16, pause, .Release)
+        atomic_store_at<u32>(round_buf + 28, (r & 1).to_u32(), .Release)
+        let t = task_test_new_running(0)
+        tls_set(TLS_CUR_TASK, t)
+        let g = task_arm_wait(t)
+        task_test_arm_waitline(t, round_buf, g)
+        task_retain_ref(t) // timer waker's own ref; zero extra test ref!
+        atomic_store_at<u64>(ctx, t, .Release)
+        atomic_store_at<u64>(ctx + 8, round_buf, .Release)
+        atomic_store_at<u64>(ctx + 16, g, .Release)
+        task_test_barrier(bar, 3)
+        let eff = task_commit_park(t)
+        if pause != 0 { assert eff is .Reenqueue }
+        else { assert eff is .Parked || eff is .Reenqueue }
+        task_test_barrier(bar, 3)
+        assert atomic_load_at<u64>(round_buf + 8, .Acquire) == ROUND_RETIRED_CANARY
+    }
+    task_test_join(tid_timer)
+    task_test_join(tid_resumer)
+    assert atomic_load_at<u64>(ctx + 40, .Acquire) == 0
+    assert atomic_load_at<u64>(ctx + 48, .Acquire) == 0
+    assert atomic_load_at<u64>(ctx + 56, .Acquire) >= 4
+    assert sched_parked_count() == base_parked
+    frame_cache_flush()
+    if !fs_use_direct(rt_sanitize_flags()) {
+        assert task_test_bin_outstanding(FS_BIN_TASK) == 0
+    }
+}
+
+test "task_mt_wake_park_rollback_and_immediate_free: races and zero-extra-ref retirement" {
+    if std.perf.steps() != 0 || std.os.target_os() >= 2 { return }
+    let saved = task_carrier_save()
+    let page = task_test_alloc_zero(POOL_PAGE_BYTES)
+    let log = task_test_alloc_zero(HOOK_LOG_BYTES)
+    let ctx = task_test_alloc_zero(64)
+    let args = task_test_alloc_zero(5 * WORKER_ARG_BYTES)
+    let tids = task_test_alloc_zero(5 * 8)
+    defer {
+        task_carrier_restore(saved)
+        task_test_reset_all()
+        rt_free_host(tids)
+        rt_free_host(args)
+        rt_free_host(ctx)
+        rt_free_host(log)
+        rt_free_host(page)
+        frame_cache_flush()
+    }
+    task_test_set_scratch(log)
+    task_set_reg_hooks(TaskRegHooks { enqueue_resume: task_hook_code(task_test_hook_enq_page) })
+    let base_parked = sched_parked_count()
+
+    // Part 1: 1,000 rounds of 4 wakers + stale waker vs park and early rollback.
+    let rounds: u64 = 1000
+    let t = task_test_new_running(page)
+    tls_set(TLS_CUR_TASK, t)
+    task_retain_ref(t)
+    rt_store_u64(ctx, 0, t)
+    for i in 0u64..5 {
+        rt_store_u64(tids, i << 3, task_test_spawn(task_test_set_arg(args, i, 2, i, ctx, rounds)))
+    }
+    let bar = ctx + 8
+    let fb = page + TASK_TEST_PAGE_FALLBACK_OFF
+    for r in 0..rounds {
+        let g = task_arm_wait(t)
+        atomic_store_at<u64>(ctx + 24, g, .Release)
+        atomic_store_at<u32>(ctx + 32, 0, .Release)
+        atomic_store_at<u32>(ctx + 40, 0, .Release)
+        let rollback = (r & 1) == 1
+        if !rollback { task_set_park_reason(t, PARK_PARK) }
+        task_test_barrier(bar, 6)
+        if rollback {
+            let won = task_disarm_wait(t, g)
+            task_test_barrier(bar, 6)
+            let wc = atomic_load_at<u32>(ctx + 32, .Acquire)
+            let wr = atomic_load_at<u32>(ctx + 40, .Acquire)
+            if wc == 0 { assert won == WAIT_IDLE }
+            else { assert wc == 1 && won.to_u32() == wr }
+            assert !task_fallback_nonempty(fb)
+        } else {
+            let eff = task_commit_park(t)
+            assert eff is .Parked || eff is .Reenqueue
+            task_test_barrier(bar, 6)
+            assert atomic_load_at<u32>(ctx + 32, .Acquire) == 1
+            let wr = atomic_load_at<u32>(ctx + 40, .Acquire)
+            let (pop, rest) = task_fallback_take_next(task_fallback_drain(fb))
+            assert pop == t && rest == 0
+            assert sched_parked_count() == base_parked
+            task_mount_state(t)
+            assert task_disarm_wait(t, g).to_u32() == wr
+        }
+        assert atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire) == TASK_STATE_RUNNING
+    }
+    for i in 0u64..5 { task_test_join(rt_load_u64(tids, i << 3)) }
+    assert atomic_load_at<u64>(ctx + 48, .Acquire) == 0
+    task_drop_ref(t)
+    task_finish(t)
+
+    // Part 2: 600 rounds of immediate resume/abort/free with NO extra test ref + delayed stale ref.
+    let imm_rounds: u64 = 600
+    zero_bytes(ctx, 64)
+    rt_store_u64(ctx, 48, log)
+    for i in 0u64..5 {
+        let a = task_test_set_arg(args, i, 8, i, ctx, imm_rounds)
+        rt_store_u64(tids, i << 3, task_test_spawn(a))
+    }
+    let ibar = ctx + 24
+    for r in 0..imm_rounds {
+        let ti = task_test_new_running(0)
+        if (r & 3) == 0 { let _ = task_ensure_ext(ti) }
+        let g_stale = task_arm_wait(ti)
+        assert task_disarm_wait(ti, g_stale) == WAIT_IDLE
+        let g_cur = task_arm_wait(ti)
+        for _ in 0..4 { task_retain_ref(ti) } // 3 live wakers + 1 delayed stale waker; 0 extra!
+        atomic_store_at<u64>(ctx, ti, .Release)
+        atomic_store_at<u64>(ctx + 8, g_stale, .Release)
+        atomic_store_at<u64>(ctx + 16, g_cur, .Release)
+        atomic_store_at<u32>(ctx + 56, 0, .Release)
+        tls_set(TLS_CUR_TASK, ti)
+        task_set_park_reason(ti, PARK_PARK)
+        task_test_barrier(ibar, 6)
+        let eff = task_commit_park(ti)
+        tls_set(TLS_CUR_TASK, 0)
+        assert eff is .Parked || eff is .Reenqueue
+        // Never touch `ti` again!
+        task_test_barrier(ibar, 6)
+    }
+    for i in 0u64..5 { task_test_join(rt_load_u64(tids, i << 3)) }
+    assert atomic_load_at<u64>(ctx + 40, .Acquire) == 0
+    assert sched_parked_count() == base_parked
+    frame_cache_flush()
+    if !fs_use_direct(rt_sanitize_flags()) {
+        assert task_test_bin_outstanding(FS_BIN_TASK) == 0
+        assert task_test_bin_outstanding(FS_BIN_EXT) == 0
+    }
+}
+
+test "task_bind_job_mt_scanner: concurrent registry scan sees frozen T.live without rewrite" {
+    if std.perf.steps() != 0 || std.os.target_os() >= 2 { return }
+    let saved = task_carrier_save()
+    let prev_prf = tls_get(TLS_POOL_RUN_HEAD)
+    let prev_ed = tls_get(std.sync.TLS_EXPORT_DEPTH)
+    let ctx = task_test_alloc_zero(64)
+    let live_cell = task_test_alloc_zero(8)
+    let args = task_test_alloc_zero(2 * WORKER_ARG_BYTES)
+    defer {
+        tls_set(std.sync.TLS_EXPORT_DEPTH, prev_ed)
+        tls_set(TLS_POOL_RUN_HEAD, prev_prf)
+        task_carrier_restore(saved)
+        task_test_reset_all()
+        rt_free_host(args)
+        rt_free_host(live_cell)
+        rt_free_host(ctx)
+        frame_cache_flush()
+    }
+    let want_cell: u64 = 0xCAFE_BEEF
+    rt_store_u64(ctx, 16, live_cell)
+    rt_store_u64(ctx, 24, want_cell)
+    task_test_set_scratch(ctx)
+    task_set_reg_hooks(TaskRegHooks {
+        scope_track: task_hook_code(task_test_hook_scan_track),
+        scope_untrack: task_hook_code(task_test_hook_scan_untrack),
+    })
+    let tid0 = task_test_spawn(task_test_set_arg(args, 0, 10, 0, ctx, 0))
+    let tid1 = task_test_spawn(task_test_set_arg(args, 1, 10, 1, ctx, 0))
+    task_test_barrier(ctx + 48, 3)
+    let prf = PoolRunFrame {
+        cell: 0, scope_node: 0, page: 0, slot: 2, exec_depth: 0,
+        prev_help: 0, prev_root_tag: 0, live: live_cell, heap_env: 0,
+    }
+    for r in 0u64..400 {
+        tls_set(TLS_POOL_RUN_HEAD, run_frame_addr(prf))
+        tls_set(std.sync.TLS_EXPORT_DEPTH, CDYLIB_TOP_JOB_DEPTH)
+        tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+        let t = task_ensure_current()
+        tls_set(std.sync.TLS_EXPORT_DEPTH, prev_ed)
+        tls_set(TLS_POOL_RUN_HEAD, prev_prf)
+        // Concurrent scanners are now reading T.live via plain load under ctx lock.
+        task_bind_job(t, live_cell, want_cell, (r & 7).to_u32(), 0)
+        task_bind_job(t, live_cell, want_cell, (r & 7).to_u32(), 0)
+        if (r & 15) == 0 { pool_yield() }
+        task_finish(t)
+        tls_set(TLS_CUR_TASK, 0)
+    }
+    atomic_store_at<u32>(ctx + 4, 1, .Release)
+    task_test_join(tid0)
+    task_test_join(tid1)
+    assert atomic_load_at<u64>(ctx + 32, .Acquire) == 0
+    assert atomic_load_at<u64>(ctx + 40, .Acquire) > 0
+}

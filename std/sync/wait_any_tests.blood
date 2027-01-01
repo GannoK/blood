@@ -1783,3 +1783,445 @@ test "wait_any deadline budget terminates on stalled, zero, backward, and recove
     }
     assert wait_budget_rem(cur) == 0 && naps == 2 && first_nap_at == 64
 }
+
+@inline(never)
+@budget(max_heap_allocs: 0)
+priv fn budget_bind_slot(mut s: IoSlot, page: u64, slot: u64) -> bool {
+    let prev = std.rt.task_pin_save()
+    std.rt.task_pin_enter()
+    defer std.rt.task_pin_restore(prev)
+    std.rt.io_slot_bind(mut s, page, slot)
+}
+
+@inline(never)
+@budget(max_heap_allocs: 0)
+priv fn budget_unbind_slot(mut s: IoSlot) {
+    let prev = std.rt.task_pin_save()
+    std.rt.task_pin_enter()
+    defer std.rt.task_pin_restore(prev)
+    s.unbind()
+}
+
+@inline(never)
+priv fn scrub_stack_for_ioslot(seed: u64) -> u64 {
+    let buf: [u64; 32] = [seed; 32]
+    let acc: u64 = 0
+    for i in 0..32 { acc = acc ^ std.u64.black_box(buf[i] ^ i) }
+    acc
+}
+
+test "IoSlot bind, rebind, failed bind, unbind, and close balance TLS_PIN_DEPTH" {
+    provide { std.sys.Poll.Test } {
+        let pin_off = std.rt.TLS_PIN_DEPTH
+        let step = std.rt.TLS_PIN_RES_STEP
+        let saved = std.rt.tls_get(pin_off)
+        defer std.rt.tls_set(pin_off, saved)
+        let base: u64 = 3
+        std.rt.tls_set(pin_off, base)
+
+        let page = wt_page()
+        defer std.rt.cell_free(page)
+        let s = IoSlot.new()
+        let other = IoSlot.new()
+
+        // Unbound unbind and failed binds leave TLS_PIN_DEPTH unchanged.
+        s.unbind()
+        assert std.rt.tls_get(pin_off) == base
+        assert !std.rt.io_slot_bind(mut s, 0, 1)
+        assert !std.rt.io_slot_bind(mut s, page, std.u64.MAX)
+        assert !s.is_bound() && std.rt.tls_get(pin_off) == base
+
+        // Successful bind adds one resource pin (bits 32..62); duplicate bind fails cleanly.
+        assert std.rt.io_slot_bind(mut s, page, 2)
+        assert s.is_bound() && std.rt.tls_get(pin_off) == base + step
+        assert std.rt.task_pin_save() == base
+        assert !std.rt.io_slot_bind(mut other, page, 2)
+        assert !other.is_bound() && std.rt.tls_get(pin_off) == base + step
+
+        // Rebind (same slot and different slot) neither double-increments nor leaks.
+        assert std.rt.io_slot_bind(mut s, page, 2)
+        assert std.rt.tls_get(pin_off) == base + step
+        assert std.rt.io_slot_bind(mut s, page, 5)
+        assert std.rt.tls_get(pin_off) == base + step
+
+        // Failed rebind leaves s unbound and releases its prior resource pin.
+        assert !std.rt.io_slot_bind(mut s, page, std.u64.MAX)
+        assert !s.is_bound() && std.rt.tls_get(pin_off) == base
+
+        // Unbind is idempotent; close releases a live binding and is a no-op when unbound.
+        assert std.rt.io_slot_bind(mut s, page, 5)
+        assert std.rt.tls_get(pin_off) == base + step
+        s.unbind()
+        assert std.rt.tls_get(pin_off) == base
+        s.unbind()
+        assert std.rt.tls_get(pin_off) == base
+
+        // Bind inside a @budget + lexical pin bracket, unbind outside: resource pin survives exit
+        // and lexical depth returns to 0 (and to nonzero inherited depth) without underflow.
+        std.rt.tls_set(pin_off, 0)
+        assert budget_bind_slot(mut s, page, 4)
+        assert s.is_bound() && std.rt.tls_get(pin_off) == step
+        assert !std.rt.task_can_park()
+        s.unbind()
+        assert !s.is_bound() && std.rt.tls_get(pin_off) == 0
+
+        // Bind outside, unbind inside a @budget + nested lexical bracket: pin is not resurrected.
+        std.rt.tls_set(pin_off, base)
+        assert std.rt.io_slot_bind(mut s, page, 4)
+        assert std.rt.tls_get(pin_off) == base + step
+        let outer_lex = std.rt.task_pin_save()
+        std.rt.task_pin_enter()
+        budget_unbind_slot(mut s)
+        assert std.rt.tls_get(pin_off) == base + 1
+        // Failed rebind inside a nested boundary also keeps the resource count at 0.
+        assert budget_bind_slot(mut s, page, 7)
+        assert std.rt.tls_get(pin_off) == base + 1 + step
+        assert !budget_bind_slot(mut s, page, std.u64.MAX)
+        assert !s.is_bound() && std.rt.tls_get(pin_off) == base + 1
+        std.rt.task_pin_restore(outer_lex)
+        assert std.rt.tls_get(pin_off) == base
+
+        assert std.rt.io_slot_bind(mut s, page, 6)
+        assert std.rt.tls_get(pin_off) == base + step
+        assert wt_close(move s)
+        assert std.rt.tls_get(pin_off) == base
+        assert wt_close(move other)
+        assert std.rt.tls_get(pin_off) == base
+    }
+}
+
+test "IoSlot recoverable unwind clears inner bind, ready, parked, and resource pin only" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (st, msg) = std.test.child_report(|| {
+            provide { std.sys.Poll.Test } {
+                let pin_off = std.rt.TLS_PIN_DEPTH
+                let step = std.rt.TLS_PIN_RES_STEP
+                let page = wt_page()
+                defer std.rt.cell_free(page)
+                let outer = IoSlot.new()
+                let inner = IoSlot.new()
+                let rebound = IoSlot.new()
+
+                std.rt.tls_set(pin_off, 2)
+                std.rt.tls_set(TLS_EXPORT_DEPTH, 1)
+                assert budget_bind_slot(mut outer, page, 2)
+                assert std.rt.pool_ioslot_set_ready_on(page, 2, true)
+                assert std.rt.tls_get(pin_off) == 2 + step
+
+                // Bind inner at nested depth 2 inside a zero-alloc @budget helper, then scrub the
+                // stack before unwinding so the copied closure env in IoSlot.core is proven live.
+                std.rt.tls_set(TLS_EXPORT_DEPTH, 2)
+                assert budget_bind_slot(mut inner, page, 3)
+                assert std.rt.pool_ioslot_set_ready_on(page, 3, true)
+                assert std.rt.pool_ioslot_set_parked_on(page, 3, true)
+                assert std.rt.pool_ioslot_should_yield_on(page, 3)
+                assert std.rt.tls_get(pin_off) == 2 + step * 2
+                let _ = scrub_stack_for_ioslot(0xDEAD_BEEF_CAFE_BABE)
+
+                // Simulate nested unwind from depth 2 back to depth 1.
+                std.rt.tls_set(TLS_EXPORT_DEPTH, 1)
+                std.rt.scope_unwind(0)
+
+                assert !inner.is_bound()
+                assert !std.rt.pool_ioslot_should_yield_on(page, 3)
+                assert !std.rt.pool_ioslot_set_ready_on(page, 3, false)
+                assert !std.rt.pool_ioslot_set_parked_on(page, 3, false)
+                assert std.rt.tls_get(pin_off) == 2 + step
+                assert outer.is_bound() && std.rt.pool_ioslot_should_yield_on(page, 2)
+
+                // Rebinding slot 3 succeeds; closing the unwound inner slot must not clobber it
+                // or drop its resource pin.
+                assert std.rt.io_slot_bind(mut rebound, page, 3)
+                assert std.rt.pool_ioslot_set_ready_on(page, 3, true)
+                assert std.rt.tls_get(pin_off) == 2 + step * 2
+                let out: Vec<WaitSource> = []
+                assert wt_turn(mut inner, mut out) == 0
+                assert std.rt.pool_ioslot_should_yield_on(page, 3)
+                inner.unbind()
+                assert wt_close(move inner)
+                assert rebound.is_bound() && std.rt.pool_ioslot_should_yield_on(page, 3)
+                assert std.rt.tls_get(pin_off) == 2 + step * 2
+
+                // Normal unbind of outer (interior node on TLS_UNWIND_CLEANUP_HEAD) preserves
+                // rebound; unwinding depth 1 -> 0 clears rebound cleanly.
+                outer.unbind()
+                assert wt_close(move outer)
+                assert std.rt.tls_get(pin_off) == 2 + step
+                std.rt.tls_set(TLS_EXPORT_DEPTH, 0)
+                std.rt.scope_unwind(0)
+                assert !rebound.is_bound() && !std.rt.pool_ioslot_should_yield_on(page, 3)
+                assert std.rt.tls_get(pin_off) == 2
+                assert wt_close(move rebound)
+                assert std.rt.tls_get(pin_off) == 2
+                std.rt.tls_set(pin_off, 0)
+            }
+        })?
+        assert st == 0 && msg.len() == 0
+
+        // Off-thread unbind fails closed before touching TLS_PIN_DEPTH or pool bits.
+        let (off_st, _) = std.test.child_report(|| {
+            provide { std.sys.Poll.Test } {
+                let page = wt_page()
+                let s = IoSlot.new()
+                assert std.rt.io_slot_bind(mut s, page, 1)
+                s.binder_tid = s.binder_tid ^ 2
+                s.unbind()
+                let _ = wt_close(move s)
+                std.rt.cell_free(page)
+            }
+        })?
+        assert off_st != 0
+    }
+}
+
+/// 320 bytes, 16-byte aligned to satisfy `target_setjmp_abi` across Linux (including AArch64)
+/// and macOS.
+@repr(C)
+@align(16)
+priv struct SlotJumpBuf {
+    words: [u64; 40],
+}
+
+@derive(Copy)
+@repr(transparent)
+priv struct SlotJumpPtr {
+    priv addr: u64,
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service SlotJumpSys {
+    fn setjmp(mut buf: SlotJumpBuf) -> i32 = "_setjmp"
+    fn longjmp(buf: SlotJumpPtr, val: i32) = "_longjmp"
+}
+
+@overflow(trap)
+priv fn slot_jump_addr(buf: SlotJumpBuf) -> u64 = @intrinsic("atomic_addr")
+
+/// Models `@__blood_export_unwind` + `_longjmp` inside an `RtMode.Program` test binary (where
+/// `@blood_rt_run_job` is a direct call without `_setjmp`): lowers `TLS_EXPORT_DEPTH`, runs
+/// `std.rt.scope_unwind(0)`, and jumps directly through the original saved jump buffer past active
+/// `defer`s and `IoSlot.unbind`.
+@inline(never)
+priv fn slot_unwind_longjmp(target_depth: u64, jump_addr: u64) {
+    std.rt.tls_set(TLS_EXPORT_DEPTH, target_depth)
+    std.rt.scope_unwind(0)
+    let target = SlotJumpPtr { addr: jump_addr }
+    provide { SlotJumpSys } { SlotJumpSys.longjmp(target, 1) }
+}
+
+@inline(never)
+priv fn run_sibling_bind_and_longjmp(
+    page: u64, slot: u64, target_depth: u64, skipped_flag: u64,
+) -> bool {
+    let buf = SlotJumpBuf { words: [0; 40] }
+    let jump_addr = slot_jump_addr(buf)
+    assert (jump_addr & 15) == 0
+    if provide { SlotJumpSys } { SlotJumpSys.setjmp(mut buf) } == 0 {
+        let parts = std.rt.rt_job_parts_fn(|| -> () {
+            provide { std.sys.Poll.Test } {
+                std.rt.tls_set(TLS_EXPORT_DEPTH, target_depth + 1)
+                let sibling = IoSlot.new()
+                assert budget_bind_slot(mut sibling, page, slot)
+                assert std.rt.pool_ioslot_set_ready_on(page, slot, true)
+                assert std.rt.pool_ioslot_set_parked_on(page, slot, true)
+                defer std.rt.atomic_store_at<u32>(skipped_flag, 1, .Release)
+                let _ = scrub_stack_for_ioslot(0xCAFE_BABE_1234_5678)
+                slot_unwind_longjmp(target_depth, jump_addr)
+                let _ = wt_close(move sibling)
+            }
+        })
+        let at = if parts.2 == 0 { 0 } else { parts.1 }
+        let _ = std.rt.rt_job_run_uncounted(parts.0, at)
+        let _ = std.u64.black_box(parts.1)
+        return false
+    }
+    true
+}
+
+@inline(never)
+priv fn run_enclosing_longjmp(target_depth: u64, skipped_flag: u64) -> bool {
+    let buf = SlotJumpBuf { words: [0; 40] }
+    let jump_addr = slot_jump_addr(buf)
+    assert (jump_addr & 15) == 0
+    if provide { SlotJumpSys } { SlotJumpSys.setjmp(mut buf) } == 0 {
+        let parts = std.rt.rt_job_parts_fn(|| -> () {
+            defer std.rt.atomic_store_at<u32>(skipped_flag, 1, .Release)
+            slot_unwind_longjmp(target_depth, jump_addr)
+        })
+        let at = if parts.2 == 0 { 0 } else { parts.1 }
+        let _ = std.rt.rt_job_run_uncounted(parts.0, at)
+        let _ = std.u64.black_box(parts.1)
+        return false
+    }
+    true
+}
+
+@target(os: "linux", os: "macos")
+test "IoSlot escaped binding reparents across sibling longjmp and clears on enclosing unwind" {
+    assert WAIT_CORE_BYTES <= IOSLOT_UNWIND_NODE
+    assert IOSLOT_UNWIND_NODE + 32 <= IOSLOT_UNWIND_PAGE
+    assert IOSLOT_UNWIND_ENV + IOSLOT_UNWIND_ENV_CAP <= IOSLOT_CORE_BYTES
+    if std.perf.steps() != 0 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (st, msg) = std.test.child_report(|| {
+            provide { std.sys.Poll.Test } {
+                let pin_off = std.rt.TLS_PIN_DEPTH
+                let step = std.rt.TLS_PIN_RES_STEP
+                let page = wt_page()
+                defer std.rt.cell_free(page)
+                let flag = std.rt.cell_alloc(8)
+                defer std.rt.cell_free(flag)
+                std.rt.atomic_store_at<u32>(flag, 0, .Release)
+
+                let escaped = IoSlot.new()
+                let rebound = IoSlot.new()
+                let sibling_rebound = IoSlot.new()
+                let root_escaped = IoSlot.new()
+
+                // Bind at d=2, then return normally to d=1 and reparent surviving cleanup nodes.
+                std.rt.tls_set(pin_off, 0)
+                std.rt.tls_set(TLS_EXPORT_DEPTH, 2)
+                assert budget_bind_slot(mut escaped, page, 4)
+                assert std.rt.pool_ioslot_set_ready_on(page, 4, true)
+                assert std.rt.pool_ioslot_set_parked_on(page, 4, true)
+                assert std.rt.tls_get(pin_off) == step
+                std.rt.tls_set(TLS_EXPORT_DEPTH, 1)
+                std.rt.unwind_cleanup_reparent(1)
+
+                // Sibling d=2 -> 1 _longjmp unwind clears slot 5, preserving escaped slot 4.
+                assert run_sibling_bind_and_longjmp(page, 5, 1, flag)
+                assert std.rt.atomic_load_at<u32>(flag, .Acquire) == 0
+                assert std.rt.tls_get(TLS_EXPORT_DEPTH) == 1
+                assert !std.rt.pool_ioslot_should_yield_on(page, 5)
+                assert !std.rt.pool_ioslot_set_ready_on(page, 5, false)
+                assert !std.rt.pool_ioslot_set_parked_on(page, 5, false)
+                assert escaped.is_bound()
+                assert std.rt.pool_ioslot_should_yield_on(page, 4)
+                assert std.rt.tls_get(pin_off) == step
+
+                // Enclosing d=1 -> 0 _longjmp unwind clears escaped slot 4 and drops its pin to 0.
+                assert run_enclosing_longjmp(0, flag)
+                assert std.rt.atomic_load_at<u32>(flag, .Acquire) == 0
+                assert std.rt.tls_get(TLS_EXPORT_DEPTH) == 0
+                assert !escaped.is_bound()
+                assert !std.rt.pool_ioslot_should_yield_on(page, 4)
+                assert !std.rt.pool_ioslot_set_ready_on(page, 4, false)
+                assert !std.rt.pool_ioslot_set_parked_on(page, 4, false)
+                assert std.rt.tls_get(pin_off) == 0
+                assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == 0
+
+                // Rebinding both unwound slots succeeds; closing stale escaped leaves rebound live.
+                assert std.rt.io_slot_bind(mut rebound, page, 4)
+                assert std.rt.pool_ioslot_set_ready_on(page, 4, true)
+                assert std.rt.io_slot_bind(mut sibling_rebound, page, 5)
+                assert std.rt.tls_get(pin_off) == step * 2
+                escaped.unbind()
+                assert wt_close(move escaped)
+                assert rebound.is_bound() && std.rt.pool_ioslot_should_yield_on(page, 4)
+                assert std.rt.tls_get(pin_off) == step * 2
+                assert wt_close(move rebound)
+                assert wt_close(move sibling_rebound)
+                assert std.rt.tls_get(pin_off) == 0
+
+                // Escaping d=1 -> 0 clamps depth to 0, surviving a later d=1 -> 0 _longjmp.
+                std.rt.tls_set(TLS_EXPORT_DEPTH, 1)
+                assert budget_bind_slot(mut root_escaped, page, 6)
+                std.rt.tls_set(TLS_EXPORT_DEPTH, 0)
+                std.rt.unwind_cleanup_reparent(0)
+                assert run_sibling_bind_and_longjmp(page, 7, 0, flag)
+                assert std.rt.atomic_load_at<u32>(flag, .Acquire) == 0
+                assert root_escaped.is_bound()
+                assert std.rt.tls_get(pin_off) == step
+                assert wt_close(move root_escaped)
+                assert std.rt.tls_get(pin_off) == 0
+                assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == 0
+            }
+        })?
+        assert st == 0 && msg.len() == 0
+    }
+}
+
+@derive(Copy)
+@repr(C)
+priv struct StackCleanupNode {
+    words: [u64; 4],
+}
+
+@overflow(trap)
+priv fn cleanup_words_addr(node: StackCleanupNode) -> u64 = @intrinsic("atomic_addr")
+
+@inline(never)
+priv fn push_stack_node_bind_above_and_pop(
+    mut slot: IoSlot, page: u64, slot_idx: u64, fired_flag: u64,
+) -> u64 {
+    let stack_node = StackCleanupNode { words: [0; 4] }
+    let stack_addr = cleanup_words_addr(stack_node)
+    let thunk = std.rt.rt_job_parts_fn(|| -> () {
+        std.rt.atomic_store_at<u32>(fired_flag, 1, .Release)
+    })
+    let env_addr = if thunk.2 == 0 { 0 } else { thunk.1 }
+    let prev_before = std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD)
+    std.rt.unwind_cleanup_push(stack_addr, thunk.0, env_addr)
+    // Bind heap IoSlot at d=2 above the stack node, then exit d=2 -> d=1 and clamp it.
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 2)
+    assert budget_bind_slot(mut slot, page, slot_idx)
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 1)
+    std.rt.unwind_cleanup_reparent(1)
+    let heap_node = std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD)
+    assert heap_node == slot.core + IOSLOT_UNWIND_NODE
+    assert std.rt.atomic_load_at<u64>(heap_node + std.rt.CNODE_PREV, .Relaxed) == stack_addr
+    // Normal completion pops the interior stack node while the heap IoSlot remains head.
+    std.rt.unwind_cleanup_pop(stack_addr)
+    assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == heap_node
+    assert std.rt.atomic_load_at<u64>(heap_node + std.rt.CNODE_PREV, .Relaxed) == prev_before
+    let _ = std.u64.black_box(thunk.1)
+    prev_before
+}
+
+@target(os: "linux", os: "macos")
+test "IoSlot above an interior-popped stack cleanup node survives stack reuse and unwind" {
+    if std.perf.steps() != 0 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (st, msg) = std.test.child_report(|| {
+            provide { std.sys.Poll.Test } {
+                let page = wt_page()
+                defer std.rt.cell_free(page)
+                let fired = std.rt.cell_alloc(8)
+                defer std.rt.cell_free(fired)
+                std.rt.atomic_store_at<u32>(fired, 0, .Release)
+                let skipped = std.rt.cell_alloc(8)
+                defer std.rt.cell_free(skipped)
+                std.rt.atomic_store_at<u32>(skipped, 0, .Release)
+
+                std.rt.tls_set(std.rt.TLS_PIN_DEPTH, 0)
+                std.rt.tls_set(TLS_EXPORT_DEPTH, 1)
+                let outer = IoSlot.new()
+                assert budget_bind_slot(mut outer, page, 2)
+                let outer_node = outer.core + IOSLOT_UNWIND_NODE
+
+                let inner = IoSlot.new()
+                let prev_before = push_stack_node_bind_above_and_pop(mut inner, page, 3, fired)
+                assert prev_before == outer_node
+                let _ = scrub_stack_for_ioslot(0xDEAD_BEEF_9876_5432)
+                let inner_node = inner.core + IOSLOT_UNWIND_NODE
+                assert std.rt.atomic_load_at<u64>(inner_node + std.rt.CNODE_PREV, .Relaxed)
+                    == outer_node
+
+                // Unbind inner (reads next.prev on outer_node, never the dead stack frame),
+                // then unwind enclosing d=1 -> 0 and confirm the stack node never ran.
+                inner.unbind()
+                assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == outer_node
+                assert run_enclosing_longjmp(0, skipped)
+                assert std.rt.atomic_load_at<u32>(skipped, .Acquire) == 0
+                assert std.rt.atomic_load_at<u32>(fired, .Acquire) == 0
+                assert !outer.is_bound()
+                assert std.rt.tls_get(std.rt.TLS_PIN_DEPTH) == 0
+                assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == 0
+                assert wt_close(move inner)
+                assert wt_close(move outer)
+            }
+        })?
+        assert st == 0 && msg.len() == 0
+    }
+}

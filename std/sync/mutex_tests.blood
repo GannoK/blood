@@ -527,7 +527,7 @@ test "Mutex: 8 deterministic VM fibers contend on with, a failing with, and try_
 /// `Vec<u8>` out of `va`, forces a heap reallocation (freeing the buffer still referenced by the
 /// stale `va` bytes), drops the new `Vec<u8>`, and skips the `defer` write-back/unlock.
 priv fn simulate_unwind_after_realloc(sa: u64, oa: u64, va: u64) {
-    std.rt.mutex_lock_at(sa, oa);
+    mutex_lock_task(sa, oa, 0u64);
     mutex_poison_at(sa, oa);
     let moved_out: Vec<u8> = std.rt.cell_load_at<Vec<u8>>(va);
     moved_out.reserve(4096u64);
@@ -663,7 +663,7 @@ test "the Mutex poison transition wakes a contender parked on the lock word" {
     let poisoned = Atomic.new<u32>(0u32);
     let timed_out = Atomic.new<u32>(0u32);
     let (sa, oa, _va) = s.with(|m: Mutex<u64>| -> (u64, u64, u64) { mutex_addrs<u64>(m) });
-    std.rt.mutex_lock_at(sa, oa);
+    mutex_lock_task(sa, oa, 0u64);
     let job = PoisonWakerJob {
         sa,
         parked_a: atomic_addr_of(parked),
@@ -1260,7 +1260,7 @@ priv fn mutex_lin_align64_consume(move a: MutexLinearAlign64) -> u64 {
 }
 
 priv fn simulate_linear_vec_unwind_after_realloc(sa: u64, oa: u64, va: u64, contended: bool) {
-    std.rt.mutex_lock_at(sa, oa);
+    mutex_lock_task(sa, oa, 0u64);
     if contended {
         std.rt.atomic_store_at<u32>(sa, MUTEX_LOCKED_CONTENDED, Ordering.Release);
     }
@@ -1408,7 +1408,7 @@ test "Shared.release_mutex_with reclaims poisoned boxes without invoking cleanup
         let w_drops = Atomic.new<u64>(0u64);
         let w = Shared.new_mutex<MutexLinearAlign64>(move mutex_lin_align64_new(round, atomic_addr_of(w_drops)));
         let (wsa, woa, wva) = w.with(|m: Mutex<MutexLinearAlign64>| -> (u64, u64, u64) { mutex_addrs<MutexLinearAlign64>(m) });
-        std.rt.mutex_lock_at(wsa, woa);
+        mutex_lock_task(wsa, woa, 0u64);
         mutex_poison_at(wsa, woa);
         let moved_w: MutexLinearAlign64 = std.rt.cell_load_at<MutexLinearAlign64>(wva);
         let _ = mutex_lin_align64_consume(move moved_w);
@@ -1429,7 +1429,7 @@ test "Shared.release_mutex_with reclaims poisoned boxes without invoking cleanup
 priv fn mutex_no_hint_poisoned_entry_trap_body() {
     let s = Shared.new_mutex<u64>(1u64);
     let (sa, oa, _va) = s.with(|m: Mutex<u64>| -> (u64, u64, u64) { mutex_addrs<u64>(m) });
-    mutex_poison_at(sa, oa);
+    mutex_poison_at_raw(sa, oa);
     std.rt.mutex_lock_no_hint_at(sa, oa);
     Shared.release_mutex<u64>(move s);
 }
@@ -1460,7 +1460,7 @@ priv fn mutex_no_hint_poisoned_while_parked_trap_body() {
                     std.rt.park_u32_timeout(nap_a, 0u32, 1_000_000u64);
                 }
                 std.rt.park_u32_timeout(nap_a, 0u32, 10_000_000u64);
-                mutex_poison_at(sa, oa);
+                mutex_poison_at_raw(sa, oa);
             };
             while std.rt.atomic_load_at<u32>(held_a, Ordering.Acquire) == 0u32 {
                 std.rt.park_u32_timeout(nap_a, 0u32, 100_000u64);
@@ -1731,4 +1731,158 @@ test "linked mutex helpers skip TLS linking at depth 0 and link and unlock clean
     assert unwind_head() == base
     assert Atomic.into_inner(move owner) == 0
     assert Atomic.into_inner(move word) == MUTEX_UNLOCKED
+}
+
+test "Mutex.with keeps untracked and export-depth paths balanced and uses task owner ID" {
+    assert mutex_self_tid() == std.rt.current_task_owner_id()
+    let m = Mutex.new<u64>(10)
+    if std.perf.steps() == 0 {
+        let prev_depth = std.rt.tls_get(TLS_EXPORT_DEPTH)
+        let prev_head = std.rt.tls_get(TLS_HELD_MUTEX)
+        let prev_pin = std.rt.tls_get(std.rt.TLS_PIN_DEPTH)
+        let seeded_pin = std.rt.TLS_PIN_STICKY_HOT | (std.rt.TLS_PIN_RES_STEP * 2) | 4
+        std.rt.tls_set(std.rt.TLS_PIN_DEPTH, seeded_pin)
+        defer {
+            std.rt.tls_set(TLS_EXPORT_DEPTH, prev_depth)
+            std.rt.tls_set(TLS_HELD_MUTEX, prev_head)
+            std.rt.tls_set(std.rt.TLS_PIN_DEPTH, prev_pin)
+        }
+        std.rt.tls_set(TLS_EXPORT_DEPTH, 0)
+        let (sa, oa, _va) = mutex_addrs<u64>(m)
+        let fast_v = m.with { mut v =>
+            assert unwind_head() == prev_head
+            assert std.rt.atomic_load_at<u64>(oa, .Acquire) == std.rt.current_task_owner_id()
+            v += 5
+            v
+        }
+        assert fast_v == 15 && unwind_head() == prev_head
+
+        std.rt.tls_set(TLS_EXPORT_DEPTH, 2)
+        let tracked_v = m.with { mut v =>
+            let cur = unwind_head()
+            assert cur != prev_head
+            assert unwind_word(cur, MUTEX_NODE_STATE) == sa
+            assert unwind_word(cur, MUTEX_NODE_OWNER) == oa
+            assert unwind_word(cur, MUTEX_NODE_DEPTH) == 2
+            v += 7
+            v
+        }
+        assert tracked_v == 22 && unwind_head() == prev_head
+        let err = try {
+            m.with<u64, u64> { mut v =>
+                assert unwind_head() != prev_head
+                v += 3
+                fail MutexBoom { code: 11 }
+            }
+        } catch { MutexBoom { code } => code }
+        assert err == 11 && unwind_head() == prev_head && !m.is_locked()
+        assert std.rt.tls_get(std.rt.TLS_PIN_DEPTH) == seeded_pin
+        assert Mutex.into_inner<u64>(move m) == 25
+    } else {
+        let v = m.with { mut x =>
+            x += 1
+            x
+        }
+        let final_v = Mutex.into_inner<u64>(move m)
+        assert v == 11 && final_v == 11
+    }
+}
+
+test "Mutex and Shared export-depth heap unwind node: busy try_with, nested, and fail exit" {
+    if std.perf.steps() != 0 { return }
+    let m1 = Mutex.new<u64>(10)
+    let m2 = Mutex.new<u64>(20)
+    let sm = Shared.new_mutex<u64>(30)
+    defer Shared.release_mutex(move sm)
+    let saved_depth = std.rt.tls_get(TLS_EXPORT_DEPTH)
+    let base_held = std.rt.tls_get(TLS_HELD_MUTEX)
+    let base_uch = std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD)
+    defer std.rt.tls_set(TLS_EXPORT_DEPTH, saved_depth)
+
+    // Depth 0 skips both TLS_HELD_MUTEX and TLS_UNWIND_CLEANUP_HEAD.
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 0)
+    m1.with { mut v =>
+        assert std.rt.tls_get(TLS_HELD_MUTEX) == base_held
+        assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == base_uch
+        v += 1
+    }
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == base_held
+    assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == base_uch
+
+    // Depth 1 links an 80 B heap record (48 B MutexUnwindNode + trailing 32 B CleanupNode).
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 1)
+    m1.with { mut v1 =>
+        let h1 = std.rt.tls_get(TLS_HELD_MUTEX)
+        assert h1 != base_held
+        assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == h1 + MUTEX_NODE_BYTES
+
+        // Busy try_with on m1 must return None and pop/free its temporary heap node.
+        let busy = m1.try_with { mut _x => 99u64 }
+        assert busy is .None
+        assert std.rt.tls_get(TLS_HELD_MUTEX) == h1
+        assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == h1 + MUTEX_NODE_BYTES
+
+        // Nested Mutex.with and Shared.with_mutex / busy try_with_mutex chain and restore LIFO.
+        m2.with { mut v2 =>
+            let h2 = std.rt.tls_get(TLS_HELD_MUTEX)
+            assert h2 != h1 && unwind_word(h2, MUTEX_NODE_PREV) == h1
+            assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == h2 + MUTEX_NODE_BYTES
+            sm.with_mutex { mut vs =>
+                let h3 = std.rt.tls_get(TLS_HELD_MUTEX)
+                assert h3 != h2 && unwind_word(h3, MUTEX_NODE_PREV) == h2
+                assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == h3 + MUTEX_NODE_BYTES
+                assert sm.try_with_mutex { mut _y => 1u64 } is .None
+                assert std.rt.tls_get(TLS_HELD_MUTEX) == h3
+                assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == h3 + MUTEX_NODE_BYTES
+                vs += 5
+            }
+            assert std.rt.tls_get(TLS_HELD_MUTEX) == h2
+            assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == h2 + MUTEX_NODE_BYTES
+            v2 += 2
+        }
+        assert std.rt.tls_get(TLS_HELD_MUTEX) == h1
+        assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == h1 + MUTEX_NODE_BYTES
+        v1 += 3
+    }
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == base_held
+    assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == base_uch
+
+    // Free try_with succeeds after m1 unlocks, then restores both TLS heads.
+    let got = m1.try_with { mut v =>
+        let h = std.rt.tls_get(TLS_HELD_MUTEX)
+        assert h != base_held
+        assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == h + MUTEX_NODE_BYTES
+        v += 6
+        v
+    }
+    assert got == .Some(20u64)
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == base_held
+    assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == base_uch
+
+    // Failing out of with and try_with writes back, unlocks without poisoning, and restores TLS.
+    let e1 = try {
+        m1.with<u64, u64> { mut v =>
+            v += 4
+            fail MutexBoom { code: 41 }
+        }
+    } catch { MutexBoom { code } => code }
+    assert e1 == 41 && !m1.is_locked()
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == base_held
+    assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == base_uch
+
+    let e2 = try {
+        (m1.try_with<u64, u64> { mut v =>
+            v += 1
+            fail MutexBoom { code: 42 }
+        }) ?? 0u64
+    } catch { MutexBoom { code } => code }
+    assert e2 == 42 && !m1.is_locked()
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == base_held
+    assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == base_uch
+
+    assert Mutex.into_inner<u64>(move m1) == 25
+    assert Mutex.into_inner<u64>(move m2) == 22
+    assert sm.with_mutex { mut v => v } == 35
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == base_held
+    assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == base_uch
 }

@@ -1,0 +1,515 @@
+/// Intrusive 4-ary timer min-heap for stackless [[Task]] deadlines.
+///
+/// Stores 24-byte [[TimerEntry]] records (`due_ns`, `task`, `wait_gen`) ordered by
+/// `(due_ns, task)` with zero per-timer allocation. Each slot index is mirrored in
+/// `Task.t_heap_idx` (`+20`, [[TASK_TIMER_UNARMED]] when unarmed) and [[TASK_FLAG_HAS_TIMER]]
+/// (`Task.flags` bit 7). Tie-breaking by `task` keeps `TimerEntry` at 24 B; if simulation needs
+/// reproducible equal-deadline ordering across runs, use a monotonic arm sequence instead.
+///
+/// Invariants:
+/// - Initialize the 64 B, 64 B-aligned header via [[timer_init]] before use; `next_due` is
+///   plain-encoded with `u64.MAX` as the empty sentinel.
+/// - The latch uses only raw OS futex helpers ([[fs_lock]] / [[fs_unlock]]), never hooked
+///   `park_u32`. Zero alloc, free, sanitizer init, refcount RMW, or trap runs under the latch.
+/// - [[timer_arm]] retains `Task.refs` and claims `TASK_FLAG_HAS_TIMER` before locking, rolling
+///   both back outside the latch on failure.
+/// - Leader `SeqCst` wake handshake: every top change stores `next_due`, any attached
+///   `due_pub_addr`, and `len` with `.Release` plus `std.sync.fence(.SeqCst)` before unlocking and
+///   before [[timer_arm]] or [[timer_set_due_pub]] returns `true`. On `true`, the caller must
+///   inspect/wake the leader state with `SeqCst`. The leader must advertise sleeping with `SeqCst`
+///   (or `.Release` + `fence(.SeqCst)`), then re-read the mirror or [[timer_next_due]] with
+///   `SeqCst` (or after `fence(.SeqCst)`) before parking.
+/// - [[timer_drain_due]] pops bounded 16-entry chunks under the latch, then unlocks before calling
+///   [[task_wake]], [[task_enqueue_resume_hook]], and [[task_drop_ref]].
+namespace std.rt
+
+/// Byte size of one 64-byte-aligned timer heap header (one cache line).
+pub const TIMER_HEAP_BYTES: u64 = 64
+
+priv const TIMER_ENTRY_BYTES: u64 = 24
+priv const TIMER_MAX_CAP: u64 = 0xFFFF_FFFF
+priv const TIMER_INIT_CAP: u64 = 128
+
+priv const TIMER_OFF_LOCK: u64 = 0
+priv const TIMER_OFF_DATA: u64 = 8
+priv const TIMER_OFF_LEN: u64 = 16
+priv const TIMER_OFF_CAP: u64 = 24
+priv const TIMER_OFF_BUF_BYTES: u64 = 32
+priv const TIMER_OFF_NEXT_DUE: u64 = 40
+priv const TIMER_OFF_DUE_PUB: u64 = 48
+priv const TIMER_OFF_BUF_RAW: u64 = 56
+
+priv const TIMER_ENTRY_DUE: u64 = 0
+priv const TIMER_ENTRY_TASK: u64 = 8
+priv const TIMER_ENTRY_GEN: u64 = 16
+
+priv const TIMER_PAGE_ALIGN: u64 = 4096
+priv const TIMER_WASM_MAX_BYTES: u64 = 0x7FFF_FFFF
+priv const TIMER_DRAIN_CHUNK: u64 = 16
+priv const TIMER_BATCH_GENS_OFF: u64 = TIMER_DRAIN_CHUNK * 8
+
+/// Exact 24-byte layout mirror of an entry in the 4-ary timer min-heap.
+@repr(C) @derive(Copy)
+priv struct TimerEntry {
+    priv due_ns: u64,
+    priv task: u64,
+    priv wait_gen: u64,
+}
+
+/// Exact 64-byte, 64-byte-aligned header (named to avoid colliding with `std.sys.TimerHeap`).
+@repr(C) @align(64) @interior_mut
+priv struct TimerHeader {
+    priv lock: u32,
+    priv pad: u32,
+    priv data: u64,
+    priv len: u64,
+    priv cap: u64,
+    priv buf_bytes: u64,
+    priv next_due: u64,
+    priv due_pub_addr: u64,
+    priv buf_raw: u64,
+}
+
+@repr(C) @interior_mut
+priv struct TimerBatch {
+    priv tasks: [u64; 16],
+    priv gens: [u64; 16],
+}
+
+priv fn timer_batch_addr(b: TimerBatch) -> u64 = @intrinsic("atomic_addr")
+
+@cold priv fn timer_fatal() { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0) }
+
+@cold priv fn timer_unlock_fatal(np: u64) {
+    fs_unlock(np + TIMER_OFF_LOCK)
+    timer_fatal()
+}
+
+@inline(always) priv fn timer_check_header(np: u64) {
+    if np == 0 || (np & 63) != 0 { timer_fatal() }
+}
+
+@inline(always) priv fn timer_check_pub(addr: u64) {
+    if addr != 0 && (addr & 7) != 0 { timer_fatal() }
+}
+
+@inline(always) priv fn timer_scrub_on() -> bool {
+    std.os.target_os() != 3 && std.perf.steps() == 0 && rt_scrub_enabled()
+}
+
+@inline(always) @overflow(wrap) priv fn timer_entry_at(data: u64, idx: u64) -> u64 {
+    data + idx * TIMER_ENTRY_BYTES
+}
+
+@inline(always) priv fn timer_less(a_due: u64, a_task: u64, b_due: u64, b_task: u64) -> bool {
+    a_due < b_due || (a_due == b_due && a_task < b_task)
+}
+
+@inline(always) @overflow(wrap) priv fn timer_next_cap(cap: u64) -> u64 {
+    if cap == 0 { return TIMER_INIT_CAP }
+    if cap >= (TIMER_MAX_CAP >> 1) { return TIMER_MAX_CAP }
+    cap << 1
+}
+
+@cold @overflow(wrap) priv fn timer_buf_alloc(cap: u64) -> (u64, u64, u64) {
+    if cap == 0 || cap > TIMER_MAX_CAP { return (0, 0, 0) }
+    let bytes = fs_align_up(cap * TIMER_ENTRY_BYTES, TIMER_PAGE_ALIGN)
+    if std.os.target_os() == 3 && bytes > TIMER_WASM_MAX_BYTES { return (0, 0, 0) }
+    let (base, raw) = fs_os_map(bytes, false)
+    if base == 0 { return (0, 0, 0) }
+    (base, raw, bytes)
+}
+
+@inline(always) @overflow(wrap)
+priv fn timer_write_slot(data: u64, idx: u64, due: u64, task: u64, gen: u64) {
+    let e = timer_entry_at(data, idx)
+    rt_store_u64(e, TIMER_ENTRY_DUE, due)
+    rt_store_u64(e, TIMER_ENTRY_TASK, task)
+    rt_store_u64(e, TIMER_ENTRY_GEN, gen)
+    atomic_store_at<u32>(task + TASK_OFF_T_HEAP_IDX, idx.to_u32(), .Release)
+}
+
+@overflow(wrap) priv fn timer_sift_up(data: u64, start: u64, due: u64, task: u64, gen: u64) {
+    let cur = start
+    while cur > 0 {
+        let parent = (cur - 1) >> 2
+        let pe = timer_entry_at(data, parent)
+        let p_due = rt_load_u64(pe, TIMER_ENTRY_DUE)
+        let p_task = rt_load_u64(pe, TIMER_ENTRY_TASK)
+        if !timer_less(due, task, p_due, p_task) { break }
+        timer_write_slot(data, cur, p_due, p_task, rt_load_u64(pe, TIMER_ENTRY_GEN))
+        cur = parent
+    }
+    timer_write_slot(data, cur, due, task, gen)
+}
+
+@overflow(wrap)
+priv fn timer_sift_down(data: u64, len: u64, start: u64, due: u64, task: u64, gen: u64) {
+    let cur = start
+    loop () {
+        let first = (cur << 2) + 1
+        if first >= len { break }
+        let fe = timer_entry_at(data, first)
+        let best = first
+        let b_due = rt_load_u64(fe, TIMER_ENTRY_DUE)
+        let b_task = rt_load_u64(fe, TIMER_ENTRY_TASK)
+        let end = if first + 4 > len { len } else { first + 4 }
+        let c = first + 1
+        while c < end {
+            let ce = timer_entry_at(data, c)
+            let c_due = rt_load_u64(ce, TIMER_ENTRY_DUE)
+            let c_task = rt_load_u64(ce, TIMER_ENTRY_TASK)
+            if timer_less(c_due, c_task, b_due, b_task) {
+                best = c
+                b_due = c_due
+                b_task = c_task
+            }
+            c += 1
+        }
+        if !timer_less(b_due, b_task, due, task) { break }
+        let b_gen = rt_load_u64(timer_entry_at(data, best), TIMER_ENTRY_GEN)
+        timer_write_slot(data, cur, b_due, b_task, b_gen)
+        cur = best
+        continue()
+    }
+    timer_write_slot(data, cur, due, task, gen)
+}
+
+@overflow(wrap) priv fn timer_remove_at_locked(data: u64, len: u64, idx: u64, scrub: bool) -> u64 {
+    let new_len = len - 1
+    if idx < new_len {
+        let le = timer_entry_at(data, new_len)
+        let l_due = rt_load_u64(le, TIMER_ENTRY_DUE)
+        let l_task = rt_load_u64(le, TIMER_ENTRY_TASK)
+        let l_gen = rt_load_u64(le, TIMER_ENTRY_GEN)
+        let go_up = idx > 0 && {
+            let pe = timer_entry_at(data, (idx - 1) >> 2)
+            let p_due = rt_load_u64(pe, TIMER_ENTRY_DUE)
+            timer_less(l_due, l_task, p_due, rt_load_u64(pe, TIMER_ENTRY_TASK))
+        }
+        if go_up {
+            timer_sift_up(data, idx, l_due, l_task, l_gen)
+        } else {
+            timer_sift_down(data, new_len, idx, l_due, l_task, l_gen)
+        }
+    }
+    if scrub { rt_scrub_fill(timer_entry_at(data, new_len), TIMER_ENTRY_BYTES) }
+    new_len
+}
+
+@inline @overflow(wrap) priv fn timer_publish_top_locked(np: u64, top_due: u64, len: u64) {
+    let pub_a = atomic_load_at<u64>(np + TIMER_OFF_DUE_PUB, .Relaxed)
+    if len == 0 {
+        atomic_store_at<u64>(np + TIMER_OFF_LEN, 0, .Release)
+        atomic_store_at<u64>(np + TIMER_OFF_NEXT_DUE, std.u64.MAX, .Release)
+        if pub_a != 0 { atomic_store_at<u64>(pub_a, std.u64.MAX, .Release) }
+    } else {
+        atomic_store_at<u64>(np + TIMER_OFF_NEXT_DUE, top_due, .Release)
+        if pub_a != 0 { atomic_store_at<u64>(pub_a, top_due, .Release) }
+        atomic_store_at<u64>(np + TIMER_OFF_LEN, len, .Release)
+    }
+    std.sync.fence(.SeqCst)
+}
+
+@inline priv fn timer_clear_task_slot_locked(t: u64, expected_idx: u32) -> bool {
+    // t_heap_idx is written only under the latch; Release precedes the AcqRel flag clear.
+    if atomic_load_at<u32>(t + TASK_OFF_T_HEAP_IDX, .Relaxed) != expected_idx { return false }
+    atomic_store_at<u32>(t + TASK_OFF_T_HEAP_IDX, TASK_TIMER_UNARMED, .Release)
+    (task_flags_replace(t, TASK_FLAG_HAS_TIMER, 0) & TASK_FLAG_HAS_TIMER) != 0
+}
+
+@overflow(wrap)
+priv fn timer_pop_batch(
+    np: u64, now_ns: u64, lim: u64, batch_a: u64, scrub: bool,
+) -> (u64, bool) {
+    let cap_lim = if lim > TIMER_DRAIN_CHUNK { TIMER_DRAIN_CHUNK } else { lim }
+    fs_lock(np + TIMER_OFF_LOCK)
+    let len = rt_load_u64(np, TIMER_OFF_LEN)
+    let data = rt_load_u64(np, TIMER_OFF_DATA)
+    let cnt: u64 = 0
+    while cnt < cap_lim && len > 0 && rt_load_u64(data, TIMER_ENTRY_DUE) <= now_ns {
+        let t = rt_load_u64(data, TIMER_ENTRY_TASK)
+        let gen = rt_load_u64(data, TIMER_ENTRY_GEN)
+        if !timer_clear_task_slot_locked(t, 0) {
+            if cnt > 0 { timer_publish_top_locked(np, rt_load_u64(data, TIMER_ENTRY_DUE), len) }
+            timer_unlock_fatal(np)
+        }
+        len = timer_remove_at_locked(data, len, 0, scrub)
+        rt_store_u64(batch_a, cnt << 3, t)
+        rt_store_u64(batch_a, TIMER_BATCH_GENS_OFF + (cnt << 3), gen)
+        cnt += 1
+    }
+    let next_due = if len == 0 { std.u64.MAX } else { rt_load_u64(data, TIMER_ENTRY_DUE) }
+    if cnt > 0 { timer_publish_top_locked(np, next_due, len) }
+    let more = len > 0 && next_due <= now_ns
+    fs_unlock(np + TIMER_OFF_LOCK)
+    (cnt, more)
+}
+
+@inline priv fn timer_fire_entry(t: u64, gen: u64) -> WakeResult {
+    let res = task_wake(t, gen, WAIT_WON_TIMEOUT)
+    if res is .WonEnqueue { task_enqueue_resume_hook(t) }
+    task_drop_ref(t)
+    res
+}
+
+@inline @overflow(wrap) priv fn timer_fire_batch(ba: u64, cnt: u64) {
+    for i in 0..cnt {
+        let _ = timer_fire_entry(
+            rt_load_u64(ba, i << 3), rt_load_u64(ba, TIMER_BATCH_GENS_OFF + (i << 3)),
+        )
+    }
+}
+
+@cold priv fn timer_fire_batch_guarded(ba: u64, cnt: u64) {
+    let prev_trap = tls_get(TLS_JOB_TRAP_CODE)
+    tls_set(TLS_JOB_TRAP_CODE, 0)
+    let trap = rt_try_run(rt_job_parts_fn(|| -> () { timer_fire_batch(ba, cnt) }))
+    tls_set(TLS_JOB_TRAP_CODE, prev_trap)
+    if trap != 0 { rt_trap(trap | TRAP_FLAG_FATAL, 0) }
+}
+
+@cold priv fn timer_arm_rollback(t: u64, spare_raw: u64, spare_bytes: u64) {
+    fs_os_unmap(spare_raw, spare_bytes)
+    let _ = task_flags_replace(t, TASK_FLAG_HAS_TIMER, 0)
+    task_drop_ref(t)
+}
+
+/// Initializes a 64-byte, 64-byte-aligned timer heap header at `np` before concurrent publication.
+/// Must be called before any other timer operation on `np`. Non-zero `due_pub_addr` is set to
+/// `u64.MAX` and updated under the latch whenever the heap minimum changes.
+pub fn timer_init(np: u64, due_pub_addr: u64) {
+    timer_check_header(np)
+    timer_check_pub(due_pub_addr)
+    zero_bytes(np, TIMER_HEAP_BYTES)
+    atomic_store_at<u64>(np + TIMER_OFF_NEXT_DUE, std.u64.MAX, .Release)
+    rt_store_u64(np, TIMER_OFF_DUE_PUB, due_pub_addr)
+    if due_pub_addr != 0 { atomic_store_at<u64>(due_pub_addr, std.u64.MAX, .Release) }
+}
+
+/// Attaches, rebinds, or clears (`0`) the external atomic `u64` deadline mirror (such as
+/// `POLL_NEXT_DUE_NS`), publishing the current minimum when non-zero. Returns `true` iff the heap
+/// is non-empty, in which case the caller MUST wake any sleeping poller leader. Detaching (`0`)
+/// while non-empty traps fatally after releasing the latch.
+pub fn timer_set_due_pub(np: u64, due_pub_addr: u64) -> bool {
+    timer_check_header(np)
+    timer_check_pub(due_pub_addr)
+    fs_lock(np + TIMER_OFF_LOCK)
+    let len = rt_load_u64(np, TIMER_OFF_LEN)
+    if due_pub_addr == 0 {
+        if len != 0 { timer_unlock_fatal(np) }
+        atomic_store_at<u64>(np + TIMER_OFF_DUE_PUB, 0, .Relaxed)
+        fs_unlock(np + TIMER_OFF_LOCK)
+        return false
+    }
+    atomic_store_at<u64>(np + TIMER_OFF_DUE_PUB, due_pub_addr, .Relaxed)
+    let due = if len == 0 {
+        std.u64.MAX
+    } else {
+        atomic_load_at<u64>(np + TIMER_OFF_NEXT_DUE, .Relaxed)
+    }
+    atomic_store_at<u64>(due_pub_addr, due, .Release)
+    std.sync.fence(.SeqCst)
+    fs_unlock(np + TIMER_OFF_LOCK)
+    len > 0
+}
+
+/// Releases the backing buffer of an empty timer heap outside the latch; returns `false` if armed.
+priv fn timer_teardown(np: u64) -> bool {
+    timer_check_header(np)
+    fs_lock(np + TIMER_OFF_LOCK)
+    if rt_load_u64(np, TIMER_OFF_LEN) != 0 {
+        fs_unlock(np + TIMER_OFF_LOCK)
+        return false
+    }
+    let raw = rt_load_u64(np, TIMER_OFF_BUF_RAW)
+    let bytes = rt_load_u64(np, TIMER_OFF_BUF_BYTES)
+    rt_store_u64(np, TIMER_OFF_DATA, 0)
+    rt_store_u64(np, TIMER_OFF_CAP, 0)
+    rt_store_u64(np, TIMER_OFF_BUF_BYTES, 0)
+    rt_store_u64(np, TIMER_OFF_BUF_RAW, 0)
+    timer_publish_top_locked(np, std.u64.MAX, 0)
+    fs_unlock(np + TIMER_OFF_LOCK)
+    fs_os_unmap(raw, bytes)
+    true
+}
+
+@overflow(wrap)
+priv fn timer_arm_try(np: u64, t: u64, gen: u64, due_ns: u64, fail_alloc: bool) -> (bool, u8) {
+    timer_check_header(np)
+    task_check_ptr(t)
+    if gen == 0 || gen > TASK_WAIT_GEN_MAX { timer_fatal() }
+    task_retain_ref(t)
+    if (task_flags_set(t, TASK_FLAG_HAS_TIMER) & TASK_FLAG_HAS_TIMER) != 0 {
+        task_drop_ref(t)
+        timer_fatal()
+    }
+    let spare_base: u64 = 0
+    let spare_raw: u64 = 0
+    let spare_bytes: u64 = 0
+    let spare_cap: u64 = 0
+    let old_raw: u64 = 0
+    let old_bytes: u64 = 0
+    let is_earliest = false
+    loop () {
+        fs_lock(np + TIMER_OFF_LOCK)
+        if atomic_load_at<u32>(t + TASK_OFF_T_HEAP_IDX, .Relaxed) != TASK_TIMER_UNARMED {
+            fs_unlock(np + TIMER_OFF_LOCK)
+            timer_arm_rollback(t, spare_raw, spare_bytes)
+            timer_fatal()
+        }
+        let len = rt_load_u64(np, TIMER_OFF_LEN)
+        let cap = rt_load_u64(np, TIMER_OFF_CAP)
+        let data = rt_load_u64(np, TIMER_OFF_DATA)
+        if len >= cap {
+            if len >= TIMER_MAX_CAP {
+                fs_unlock(np + TIMER_OFF_LOCK)
+                timer_arm_rollback(t, spare_raw, spare_bytes)
+                return (false, TRAP_ARENA_OUT_OF_MEMORY)
+            }
+            let want_cap = timer_next_cap(cap)
+            if spare_cap < want_cap {
+                fs_unlock(np + TIMER_OFF_LOCK)
+                fs_os_unmap(spare_raw, spare_bytes)
+                let (nb, nr, nbytes) = if fail_alloc {
+                    (0u64, 0u64, 0u64)
+                } else {
+                    timer_buf_alloc(want_cap)
+                }
+                if nb == 0 {
+                    timer_arm_rollback(t, 0, 0)
+                    return (false, TRAP_ARENA_OUT_OF_MEMORY)
+                }
+                spare_base = nb
+                spare_raw = nr
+                spare_bytes = nbytes
+                spare_cap = want_cap
+                continue()
+            }
+            old_raw = rt_load_u64(np, TIMER_OFF_BUF_RAW)
+            old_bytes = rt_load_u64(np, TIMER_OFF_BUF_BYTES)
+            if len > 0 { rt_memcpy(spare_base, 0, data, 0, len * TIMER_ENTRY_BYTES) }
+            data = spare_base
+            rt_store_u64(np, TIMER_OFF_DATA, data)
+            rt_store_u64(np, TIMER_OFF_CAP, spare_cap)
+            rt_store_u64(np, TIMER_OFF_BUF_BYTES, spare_bytes)
+            rt_store_u64(np, TIMER_OFF_BUF_RAW, spare_raw)
+            spare_raw = 0
+            spare_bytes = 0
+            spare_cap = 0
+        }
+        is_earliest = len == 0 || due_ns < atomic_load_at<u64>(np + TIMER_OFF_NEXT_DUE, .Relaxed)
+        timer_sift_up(data, len, due_ns, t, gen)
+        let new_len = len + 1
+        if is_earliest {
+            timer_publish_top_locked(np, due_ns, new_len)
+        } else {
+            atomic_store_at<u64>(np + TIMER_OFF_LEN, new_len, .Release)
+        }
+        fs_unlock(np + TIMER_OFF_LOCK)
+        break
+    }
+    fs_os_unmap(spare_raw, spare_bytes)
+    fs_os_unmap(old_raw, old_bytes)
+    (is_earliest, 0)
+}
+
+/// Arms `t` (for wait incarnation `gen`) to expire at absolute deadline `due_ns`, retaining one
+/// `Task.refs` and growing the backing array outside the latch when full. Returns `true` iff the
+/// heap was empty or `due_ns` is strictly earlier than the prior minimum (caller must then run the
+/// module's `SeqCst` leader-wake check).
+///
+/// Preconditions: `timer_arm` and `timer_cancel` for the same `t` are owner-serialized, and at
+/// most one timer incarnation may be armed per `(t, gen)` (re-arming the same `gen` while a popped
+/// entry is in flight lets the delayed fire win `task_wake` early). Traps fatally if already armed
+/// or `gen` is outside `1..=TASK_WAIT_GEN_MAX`; traps `TRAP_ARENA_OUT_OF_MEMORY` on OOM with `t`,
+/// the heap, and the latch untouched.
+@inline pub fn timer_arm(np: u64, t: u64, gen: u64, due_ns: u64) -> bool {
+    let (earliest, trap) = timer_arm_try(np, t, gen, due_ns, false)
+    if trap != 0 { rt_trap(trap, 0) }
+    earliest
+}
+
+/// Cancels any active timer for `t` in `np` and drops its `Task.refs` outside the latch.
+/// Idempotent and lock-free when `t` is already unarmed.
+@overflow(wrap) pub fn timer_cancel(np: u64, t: u64) {
+    timer_check_header(np)
+    task_check_ptr(t)
+    let fast_idx = atomic_load_at<u32>(t + TASK_OFF_T_HEAP_IDX, .Acquire)
+    let fast_flags = atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire)
+    if fast_idx == TASK_TIMER_UNARMED && (fast_flags & TASK_FLAG_HAS_TIMER) == 0 { return }
+    let scrub = timer_scrub_on()
+    fs_lock(np + TIMER_OFF_LOCK)
+    let idx = atomic_load_at<u32>(t + TASK_OFF_T_HEAP_IDX, .Relaxed)
+    let has = (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_HAS_TIMER) != 0
+    if idx == TASK_TIMER_UNARMED && !has {
+        fs_unlock(np + TIMER_OFF_LOCK)
+        return
+    }
+    if idx == TASK_TIMER_UNARMED || !has { timer_unlock_fatal(np) }
+    let pos = idx.to_u64()
+    let len = rt_load_u64(np, TIMER_OFF_LEN)
+    let data = rt_load_u64(np, TIMER_OFF_DATA)
+    if pos >= len || rt_load_u64(timer_entry_at(data, pos), TIMER_ENTRY_TASK) != t {
+        timer_unlock_fatal(np)
+    }
+    if !timer_clear_task_slot_locked(t, idx) { timer_unlock_fatal(np) }
+    let new_len = timer_remove_at_locked(data, len, pos, scrub)
+    if pos == 0 {
+        let top_due = if new_len == 0 { std.u64.MAX } else { rt_load_u64(data, TIMER_ENTRY_DUE) }
+        timer_publish_top_locked(np, top_due, new_len)
+    } else {
+        atomic_store_at<u64>(np + TIMER_OFF_LEN, new_len, .Release)
+    }
+    fs_unlock(np + TIMER_OFF_LOCK)
+    task_drop_ref(t)
+}
+
+/// Pops up to `max_batch` entries with `due_ns <= now_ns` in `(due_ns, task)` order (bounded
+/// 16-entry locked chunks), then outside the latch wakes each via [[task_wake]] with
+/// [[WAIT_WON_TIMEOUT]], calls [[task_enqueue_resume_hook]] on `.WonEnqueue`, and drops its ref.
+///
+/// Precondition: [[task_enqueue_resume_hook]] MUST be infallible (backed by `POOL_RESUME_FALLBACK`
+/// in the scheduler), because popped entries are already detached. Under `TLS_EXPORT_DEPTH != 0`
+/// (native `RtMode.Library` frames), each chunk runs inside [[rt_try_run]] and escalates any
+/// caught trap to `TRAP_FLAG_FATAL`; the `TLS_EXPORT_DEPTH == 0` hot path skips `setjmp`.
+@overflow(wrap) pub fn timer_drain_due(np: u64, now_ns: u64, max_batch: u64) -> u64 {
+    timer_check_header(np)
+    if max_batch == 0 { return 0 }
+    if now_ns < std.u64.MAX {
+        if timer_next_due(np) > now_ns { return 0 }
+    } else if timer_len(np) == 0 {
+        return 0
+    }
+    let scrub = timer_scrub_on()
+    let guarded = std.os.target_os() != 3 && tls_get(std.sync.TLS_EXPORT_DEPTH) != 0
+    let batch = TimerBatch { tasks: [0; 16], gens: [0; 16] }
+    let ba = timer_batch_addr(batch)
+    let drained: u64 = 0
+    while drained < max_batch {
+        let (cnt, more) = timer_pop_batch(np, now_ns, max_batch - drained, ba, scrub)
+        if cnt == 0 { break }
+        if guarded { timer_fire_batch_guarded(ba, cnt) } else { timer_fire_batch(ba, cnt) }
+        drained += cnt
+        if !more { break }
+    }
+    drained
+}
+
+/// Returns `sched_now_ns() + delay_ns`, saturating at `u64.MAX`.
+@inline @overflow(wrap) pub fn timer_deadline_after(delay_ns: u64) -> u64 {
+    let now = sched_now_ns()
+    if delay_ns >= std.u64.MAX - now { std.u64.MAX } else { now + delay_ns }
+}
+
+/// Returns the earliest armed deadline in `np`, or `u64.MAX` when empty (lock-free `SeqCst`).
+@inline(always) pub fn timer_next_due(np: u64) -> u64 {
+    timer_check_header(np)
+    atomic_load_at<u64>(np + TIMER_OFF_NEXT_DUE, .SeqCst)
+}
+
+/// Returns the number of currently armed timers in `np` (lock-free `SeqCst`).
+@inline(always) pub fn timer_len(np: u64) -> u64 {
+    timer_check_header(np)
+    atomic_load_at<u64>(np + TIMER_OFF_LEN, .SeqCst)
+}

@@ -1,0 +1,901 @@
+/// Multi-threaded concurrency and stress tests for `std/rt/sched/futex_tab.blood`: Dekker
+/// lost-wake, mixed OS+task waiters (strict `< 2.5s` wake latency and verified simultaneous
+/// parking), `wake_one`-vs-timeout re-offer, colliding-key `B, A, B, A` sleeping OS-waiter
+/// no-starvation, bounded `wake_one` loser-batch re-offer under live replenishment, concurrent
+/// pre-init OS sleeper vs `futex_tab_ensure` vs task waiter vs waker, and 2-joiner
+/// `sole_join_cell` races (including forced `b.lock` interleaving) against a sibling completer.
+/// Pre-init/cap tests mutate process-global `ROOT_FUTEX_TAB` and `ROOT_STACKLESS_CAP` and must not
+/// share a process with concurrent OS waiters.
+namespace std.rt
+
+@target(os: "linux", os: "macos")
+priv shareable extern service FutexTestThreadSym {
+    @c_symbol("futex_test_pthread_entry") fn entry() -> std.ffi.CFn<u64>
+}
+
+priv fn futex_test_sleep_us(dummy_addr: u64, us: u64) {
+    park_u32_timeout_raw(dummy_addr, 0, us * 1000)
+}
+
+// ---- Worker routines ----
+
+@overflow(wrap)
+priv fn futex_test_worker_dekker_waker(m: u64) -> u64 {
+    let rounds = rt_load_u64(m, FUTEX_STRESS_ROUNDS)
+    let word = m + FUTEX_STRESS_WORD
+    for r in 0..rounds {
+        let target = r + 1
+        if !futex_test_wait_u64_eq(m + FUTEX_STRESS_READY_A, target, 5_000_000_000) { return 1 }
+        let delay = (r & 15).to_u32()
+        for _ in 0..delay { spin_loop_hint() }
+        atomic_store_at<u32>(word, target.to_u32(), .Release)
+        if task_futex_wake_one(word) { wake_one_u32_raw(word) }
+        if !futex_test_wait_u64_eq(m + FUTEX_STRESS_DONE_A, target, 5_000_000_000) { return 2 }
+    }
+    0
+}
+
+/// OS waiter that publishes `READY_A` strictly AFTER `futex_os_waiter_enter` and fails on ANY
+/// `elapsed >= 2.5s` (even when `word` already reached `target`, catching omitted raw wakes).
+@overflow(wrap)
+priv fn futex_test_worker_os_waiter(m: u64, word_arg: u64) -> u64 {
+    let rounds = rt_load_u64(m, FUTEX_STRESS_ROUNDS)
+    let word = if word_arg != 0 { word_arg } else { m + FUTEX_STRESS_WORD }
+    for r in 0..rounds {
+        let target = (r + 1).to_u32()
+        let published = false
+        loop () {
+            let cur = atomic_load_at<u32>(word, .Acquire)
+            if cur >= target {
+                if !published { atomic_store_at<u64>(m + FUTEX_STRESS_READY_A, r + 1, .Release) }
+                break
+            }
+            let tok = futex_os_waiter_enter(word)
+            if !published {
+                atomic_store_at<u64>(m + FUTEX_STRESS_READY_A, r + 1, .Release)
+                published = true
+            }
+            let before = monotonic_ns()
+            park_u32_timeout_raw(word, cur, 3_000_000_000)
+            let elapsed = monotonic_ns() - before
+            futex_os_waiter_leave(tok)
+            if elapsed >= 2_500_000_000 { return 10 }
+            continue()
+        }
+        let _ = atomic_fetch_add_at<u64>(m + FUTEX_STRESS_OS_WOKE, 1, .Relaxed)
+        atomic_store_at<u64>(m + FUTEX_STRESS_DONE_A, r + 1, .Release)
+    }
+    0
+}
+
+/// Task waiter that publishes `READY_B` strictly AFTER linking and committing `Parked`.
+@overflow(wrap)
+priv fn futex_test_worker_task_waiter(m: u64) -> u64 {
+    let rounds = rt_load_u64(m, FUTEX_STRESS_ROUNDS)
+    let word = m + FUTEX_STRESS_WORD
+    let tab = futex_tab_ensure()
+    let t = futex_test_new_running()
+    for r in 0..rounds {
+        let target = (r + 1).to_u32()
+        let published = false
+        loop () {
+            let cur = atomic_load_at<u32>(word, .Acquire)
+            if cur >= target {
+                if !published { atomic_store_at<u64>(m + FUTEX_STRESS_READY_B, r + 1, .Release) }
+                break
+            }
+            let gen = task_arm_wait(t)
+            let a = futex_test_arm_u32(tab, t, gen, word, cur)
+            if !a.armed { continue() }
+            let eff = task_commit_park_with(t, PARK_PARK)
+            if !published {
+                atomic_store_at<u64>(m + FUTEX_STRESS_READY_B, r + 1, .Release)
+                published = true
+            }
+            if eff is .Parked {
+                if !futex_test_wait_runnable(t, 2_500_000_000) {
+                    futex_abort_task(t)
+                    return 20
+                }
+            }
+            task_mount_state(t)
+            let _ = futex_finish_wait(t, gen, word, a)
+            continue()
+        }
+        let _ = atomic_fetch_add_at<u64>(m + FUTEX_STRESS_TASK_WOKE, 1, .Relaxed)
+        atomic_store_at<u64>(m + FUTEX_STRESS_DONE_B, r + 1, .Release)
+    }
+    task_finish(t)
+    0
+}
+
+@overflow(wrap)
+priv fn futex_test_worker_timeout_racer(m: u64) -> u64 {
+    let rounds = rt_load_u64(m, FUTEX_STRESS_ROUNDS)
+    for r in 0..rounds {
+        let target = r + 1
+        if !futex_test_wait_u64_eq(m + FUTEX_STRESS_GO, target, 5_000_000_000) { return 30 }
+        let t0 = atomic_load_at<u64>(m + FUTEX_STRESS_TASK0, .Acquire)
+        let g0 = atomic_load_at<u64>(m + FUTEX_STRESS_GEN0, .Acquire)
+        let _ = task_wake_enqueue(t0, g0, WAIT_WON_TIMEOUT)
+        atomic_store_at<u64>(m + FUTEX_STRESS_DONE_A, target, .Release)
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn futex_test_worker_join_completer(m: u64) -> u64 {
+    let rounds = rt_load_u64(m, FUTEX_STRESS_ROUNDS)
+    let live = m + FUTEX_STRESS_LIVE
+    let cell_a = m + FUTEX_STRESS_CELL_A
+    let cell_b = m + FUTEX_STRESS_CELL_B
+    for r in 0..rounds {
+        let target = r + 1
+        if !futex_test_wait_u64_eq(m + FUTEX_STRESS_READY_A, target, 5_000_000_000) { return 40 }
+        atomic_store_at<u64>(cell_b, TASK_BOX_DONE_MARK, .Release)
+        let prev_b = atomic_fetch_add_at<u64>(live, LIVE_DONE, .AcqRel)
+        if (prev_b & LIVE_TASK_WAIT_BIT) != 0 {
+            task_futex_wake_join(live, cell_b, (prev_b & LIVE_COUNT) - 1, false)
+        }
+        let is_trap = (r % 7) == 6
+        if is_trap {
+            let prev_t = atomic_fetch_or_at<u64>(live, 1u64 << LIVE_TRAP_SHIFT, .AcqRel)
+            if (prev_t & LIVE_TASK_WAIT_BIT) != 0 {
+                task_futex_wake_join(live, cell_a, prev_t & LIVE_COUNT, true)
+            }
+        } else {
+            atomic_store_at<u64>(cell_a, TASK_BOX_DONE_MARK, .Release)
+            let prev_a = atomic_fetch_add_at<u64>(live, LIVE_DONE, .AcqRel)
+            if (prev_a & LIVE_TASK_WAIT_BIT) != 0 {
+                task_futex_wake_join(live, cell_a, (prev_a & LIVE_COUNT) - 1, false)
+            }
+        }
+        atomic_store_at<u64>(m + FUTEX_STRESS_DONE_B, target, .Release)
+        if !futex_test_wait_u64_eq(m + FUTEX_STRESS_DONE_A, target, 5_000_000_000) { return 41 }
+    }
+    0
+}
+
+/// Appends 64-node chunks of already-timed-out `W_FUTEX` losers strictly while `0 < b.count < k`
+/// (proving `wake_one` already popped batch 1 and is still mid-drain on the first injection).
+@overflow(wrap)
+priv fn futex_test_worker_loser_replenish(m: u64) -> u64 {
+    let word = m + FUTEX_STRESS_WORD
+    let b = rt_load_u64(m, FUTEX_STRESS_TASK0)
+    let spares = rt_load_u64(m, FUTEX_STRESS_GEN0)
+    let init_k = rt_load_u64(m, FUTEX_STRESS_LIVE)
+    let spare_cap = rt_load_u64(m, FUTEX_STRESS_CELL_A)
+    atomic_store_at<u64>(m + FUTEX_STRESS_READY_B, 1, .Release)
+    while atomic_load_at<u64>(m + FUTEX_STRESS_GO, .Acquire) == 0 {
+        let inj = atomic_load_at<u64>(m + FUTEX_STRESS_CELL_B, .Relaxed)
+        if inj + 64 > spare_cap { break }
+        if atomic_load_at<u32>(b + FUTEX_OFF_COUNT, .Acquire).to_u64() >= init_k {
+            spin_loop_hint()
+        } else {
+            fs_lock(b + FUTEX_OFF_LOCK)
+            let cnt = atomic_load_at<u32>(b + FUTEX_OFF_COUNT, .Relaxed).to_u64()
+            let stopped = atomic_load_at<u64>(m + FUTEX_STRESS_GO, .Acquire) != 0
+            if !stopped && cnt > 0 && cnt < init_k {
+                futex_set_sole_join_locked(b, 0)
+                for i in 0..64u64 {
+                    let t = rt_load_u64(spares, (inj + i) << 3)
+                    futex_count_inc(b)
+                    futex_link_node_locked(b, t, word, W_FUTEX)
+                }
+                atomic_store_at<u64>(m + FUTEX_STRESS_CELL_B, inj + 64, .Release)
+            }
+            fs_unlock(b + FUTEX_OFF_LOCK)
+        }
+    }
+    0
+}
+
+/// Gate-synchronized OS sleeper for pre-init vs `futex_tab_ensure` vs waker races.
+/// `MODE == 1`: forced pre-init (waits on `PHASE`, asserts first `tok == 0`, publishes `READY_A`).
+/// `MODE == 2`: free race (waits on `GO`, may get `tok == 0` or `b`).
+/// `MODE == 3`: `ROOT_STACKLESS_CAP != 0` free race (waits on `GO`, asserts `tok != 0`).
+@overflow(wrap)
+priv fn futex_test_worker_preinit_os(m: u64) -> u64 {
+    let rounds = rt_load_u64(m, FUTEX_STRESS_ROUNDS)
+    let word = m + FUTEX_STRESS_WORD
+    for r in 0..rounds {
+        let target = r + 1
+        if !futex_test_wait_u64_eq(m + FUTEX_STRESS_PHASE, target, 5_000_000_000) { return 50 }
+        let mode = atomic_load_at<u64>(m + FUTEX_STRESS_MODE, .Acquire)
+        if mode != 1 {
+            if !futex_test_wait_u64_eq(m + FUTEX_STRESS_GO, target, 5_000_000_000) { return 51 }
+        }
+        let published = false
+        let first_enter = true
+        loop () {
+            let cur = atomic_load_at<u32>(word, .Acquire)
+            if cur >= target.to_u32() {
+                if !published { atomic_store_at<u64>(m + FUTEX_STRESS_READY_A, target, .Release) }
+                break
+            }
+            let tok = futex_os_waiter_enter(word)
+            if first_enter {
+                first_enter = false
+                if tok == 0 {
+                    let _ = atomic_fetch_add_at<u64>(m + FUTEX_STRESS_PREINIT_SEEN, 1, .Relaxed)
+                }
+                if mode == 1 && tok != 0 {
+                    futex_os_waiter_leave(tok)
+                    return 52
+                }
+            }
+            if mode == 3 && tok == 0 {
+                futex_os_waiter_leave(tok)
+                return 53
+            }
+            if !published {
+                atomic_store_at<u64>(m + FUTEX_STRESS_READY_A, target, .Release)
+                published = true
+            }
+            let before = monotonic_ns()
+            park_u32_timeout_raw(word, cur, 3_000_000_000)
+            let elapsed = monotonic_ns() - before
+            futex_os_waiter_leave(tok)
+            if elapsed >= 2_500_000_000 { return 54 }
+            continue()
+        }
+        atomic_store_at<u64>(m + FUTEX_STRESS_DONE_A, target, .Release)
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn futex_test_worker_preinit_pub(m: u64) -> u64 {
+    let rounds = rt_load_u64(m, FUTEX_STRESS_ROUNDS)
+    for r in 0..rounds {
+        let target = r + 1
+        if !futex_test_wait_u64_eq(m + FUTEX_STRESS_GO, target, 5_000_000_000) { return 60 }
+        if futex_tab_ensure() == 0 { return 61 }
+        atomic_store_at<u64>(m + FUTEX_STRESS_DONE_B, target, .Release)
+    }
+    0
+}
+
+/// Non-publishing/racing task waiter for the 3-thread lazy-init publication/wait/wake litmus.
+@overflow(wrap)
+priv fn futex_test_worker_preinit_task(m: u64) -> u64 {
+    let rounds = rt_load_u64(m, FUTEX_STRESS_ROUNDS)
+    let word = m + FUTEX_STRESS_WORD
+    let t = futex_test_new_running()
+    for r in 0..rounds {
+        let target = r + 1
+        if !futex_test_wait_u64_eq(m + FUTEX_STRESS_GO, target, 5_000_000_000) { return 70 }
+        loop () {
+            let cur = atomic_load_at<u32>(word, .Acquire)
+            if cur >= target.to_u32() { break }
+            let tab = futex_tab_ensure()
+            let gen = task_arm_wait(t)
+            let a = futex_test_arm_u32(tab, t, gen, word, cur)
+            if !a.armed { continue() }
+            if task_commit_park_with(t, PARK_PARK) is .Parked {
+                if !futex_test_wait_runnable(t, 2_500_000_000) {
+                    futex_abort_task(t)
+                    return 71
+                }
+            }
+            task_mount_state(t)
+            let _ = futex_finish_wait(t, gen, word, a)
+            continue()
+        }
+        atomic_store_at<u64>(m + FUTEX_STRESS_DONE_C, target, .Release)
+    }
+    task_finish(t)
+    0
+}
+
+/// Second joiner racing `sole_join_cell: cell_a -> 0` against sibling `cell_b` completion.
+/// Even rounds join `cell_b`; odd rounds wait on `cap = 2` (`cell = 0`).
+@overflow(wrap)
+priv fn futex_test_worker_second_joiner(m: u64) -> u64 {
+    let rounds = rt_load_u64(m, FUTEX_STRESS_ROUNDS)
+    let live = m + FUTEX_STRESS_LIVE
+    let cell_b = m + FUTEX_STRESS_CELL_B
+    let tab = futex_tab_ensure()
+    let tb = futex_test_new_running()
+    let ext = task_ensure_ext(tb)
+    for r in 0..rounds {
+        let target = r + 1
+        if !futex_test_wait_u64_eq(m + FUTEX_STRESS_GO, target, 5_000_000_000) { return 80 }
+        let want_cell = if (r & 1) == 0 { cell_b } else { 0 }
+        let want_cap: u64 = if (r & 1) == 0 { 0 } else { 2 }
+        atomic_store_at<u64>(m + FUTEX_STRESS_READY_B, target, .Release)
+        loop () {
+            if pool_waited_seqcst(live, want_cell, want_cap) { break }
+            rt_store_u64(ext, TASK_EXT_OFF_JOIN_CELL, want_cell)
+            rt_store_u64(ext, TASK_EXT_OFF_JOIN_CAP, want_cap)
+            let gen = task_arm_wait(tb)
+            let (armed, _) = futex_arm_join(tab, tb, gen, false, live, want_cell, want_cap)
+            if !armed { continue() }
+            if task_commit_park_with(tb, PARK_PARK) is .Parked {
+                if !futex_test_wait_runnable(tb, 2_500_000_000) {
+                    futex_abort_task(tb)
+                    return 81
+                }
+            }
+            task_mount_state(tb)
+            let _ = futex_finish_bucket(tb, gen, live)
+            continue()
+        }
+        atomic_store_at<u64>(m + FUTEX_STRESS_DONE_B, target, .Release)
+    }
+    task_finish(tb)
+    0
+}
+
+@target(os: "linux", os: "macos")
+@c_fn("futex_test_pthread_entry")
+@overflow(wrap)
+priv fn futex_test_pthread_entry(arg: u64) -> u64 {
+    let role = rt_load_u64(arg, FUTEX_WORKER_ROLE)
+    let a0 = rt_load_u64(arg, FUTEX_WORKER_ARG0)
+    let a1 = rt_load_u64(arg, FUTEX_WORKER_ARG1)
+    let err: u64 = match role {
+        1 => {
+            let rc = netpoll_try_lead(a0, a1)
+            rt_store_u64(arg, FUTEX_WORKER_OUT, rc.to_u64())
+            0
+        }
+        2 => futex_test_worker_dekker_waker(a0),
+        3 => futex_test_worker_os_waiter(a0, a1),
+        4 => futex_test_worker_task_waiter(a0),
+        5 => futex_test_worker_timeout_racer(a0),
+        6 => futex_test_worker_join_completer(a0),
+        7 => futex_test_worker_loser_replenish(a0),
+        8 => futex_test_worker_preinit_os(a0),
+        9 => futex_test_worker_preinit_pub(a0),
+        10 => futex_test_worker_preinit_task(a0),
+        11 => futex_test_worker_second_joiner(a0),
+        _ => 99,
+    }
+    atomic_store_at<u64>(arg + FUTEX_WORKER_ERR, err, .Release)
+    atomic_store_at<u64>(arg + FUTEX_WORKER_DONE, 1, .Release)
+    frame_cache_flush()
+    buf_flush()
+    0
+}
+
+priv fn futex_test_spawn(arg: u64, role: u64, a0: u64, a1: u64) -> u64 {
+    if false { let _ = futex_test_pthread_entry(0) }
+    zero_bytes(arg, FUTEX_WORKER_BYTES)
+    rt_store_u64(arg, FUTEX_WORKER_ROLE, role)
+    rt_store_u64(arg, FUTEX_WORKER_ARG0, a0)
+    rt_store_u64(arg, FUTEX_WORKER_ARG1, a1)
+    let entry = std.ffi.CFn.raw(provide { FutexTestThreadSym } { FutexTestThreadSym.entry() })
+    let tid: u64 = 0
+    let rc = provide { ThreadSys } {
+        ThreadSys.create(mut tid, .None, thread_ptr(entry), thread_ptr(arg))
+    }
+    assert rc == 0
+    tid
+}
+
+priv fn futex_test_join(tid: u64, arg: u64) {
+    let rc = provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), .None) }
+    assert rc == 0
+    assert atomic_load_at<u64>(arg + FUTEX_WORKER_ERR, .Acquire) == 0
+}
+
+// ---- Stress tests ----
+
+test "futex_tab: MT Dekker lost-wake, mixed OS+task, wake_one-vs-timeout, and join stress" {
+    if !poller_os_is_posix() || std.perf.steps() != 0 { return }
+    defer futex_test_reset()
+    let tab = futex_tab_ensure()
+    let s = futex_test_zero(FUTEX_STATE_BYTES)
+    let m = futex_test_zero(FUTEX_STRESS_BYTES)
+    let wa = futex_test_zero(FUTEX_WORKER_BYTES)
+    let wb = futex_test_zero(FUTEX_WORKER_BYTES)
+    defer {
+        rt_free_host(wb)
+        rt_free_host(wa)
+        rt_free_host(m)
+        rt_free_host(s)
+    }
+    futex_test_install_hooks(s)
+    let word = m + FUTEX_STRESS_WORD
+    let b = futex_bucket_at(tab, word)
+
+    // Part A: Dekker lost-wake stress (2,000 rounds).
+    let rounds_a: u64 = 2000
+    rt_store_u64(m, FUTEX_STRESS_ROUNDS, rounds_a)
+    let tid_a = futex_test_spawn(wa, 2, m, 0)
+    let ta = futex_test_new_running()
+    for r in 0..rounds_a {
+        let target = r + 1
+        atomic_store_at<u64>(m + FUTEX_STRESS_READY_A, target, .Release)
+        loop () {
+            let cur = atomic_load_at<u32>(word, .Acquire)
+            if cur >= target.to_u32() { break }
+            let gen = task_arm_wait(ta)
+            let a = futex_test_arm_u32(tab, ta, gen, word, cur)
+            if !a.armed { continue() }
+            if task_commit_park_with(ta, PARK_PARK) is .Parked {
+                assert futex_test_wait_runnable(ta, 2_500_000_000)
+            }
+            task_mount_state(ta)
+            let _ = futex_finish_wait(ta, gen, word, a)
+            continue()
+        }
+        atomic_store_at<u64>(m + FUTEX_STRESS_DONE_A, target, .Release)
+    }
+    futex_test_join(tid_a, wa)
+    assert futex_test_refs(ta) == 1
+    task_finish(ta)
+    assert futex_test_bucket_count(b) == 0
+
+    // Part B: Mixed OS-thread + stackless-task waiters (300 rounds, strict < 2.5s latency).
+    // Both workers publish READY strictly after futex_os_waiter_enter / link+commit.
+    zero_bytes(m, FUTEX_STRESS_BYTES)
+    let rounds_b: u64 = 300
+    rt_store_u64(m, FUTEX_STRESS_ROUNDS, rounds_b)
+    let tid_os = futex_test_spawn(wa, 3, m, 0)
+    let tid_tk = futex_test_spawn(wb, 4, m, 0)
+    let both_parked: u64 = 0
+    for r in 0..rounds_b {
+        let target = r + 1
+        assert futex_test_wait_u64_eq(m + FUTEX_STRESS_READY_A, target, 5_000_000_000)
+        assert futex_test_wait_u64_eq(m + FUTEX_STRESS_READY_B, target, 5_000_000_000)
+        if (r & 7) == 0 { futex_test_sleep_us(m + FUTEX_STRESS_DUMMY, 200) }
+        let os_w = atomic_load_at<u32>(b + FUTEX_OFF_OS_WAITERS, .SeqCst)
+        let cnt = atomic_load_at<u32>(b + FUTEX_OFF_COUNT, .SeqCst)
+        if os_w > 0 && cnt > 0 { both_parked += 1 }
+        atomic_store_at<u32>(word, target.to_u32(), .Release)
+        if (r & 1) == 0 {
+            if task_futex_wake_all(word) { wake_all_u32_raw(word) }
+        } else {
+            // One wake_one wakes the task waiter and returns true to wake the OS waiter.
+            if task_futex_wake_one(word) { wake_one_u32_raw(word) }
+        }
+        assert futex_test_wait_u64_eq(m + FUTEX_STRESS_DONE_A, target, 2_500_000_000)
+        assert futex_test_wait_u64_eq(m + FUTEX_STRESS_DONE_B, target, 2_500_000_000)
+    }
+    futex_test_join(tid_os, wa)
+    futex_test_join(tid_tk, wb)
+    assert both_parked >= 250
+    assert atomic_load_at<u64>(m + FUTEX_STRESS_OS_WOKE, .Acquire) == rounds_b
+    assert atomic_load_at<u64>(m + FUTEX_STRESS_TASK_WOKE, .Acquire) == rounds_b
+    assert futex_test_bucket_count(b) == 0
+    assert atomic_load_at<u32>(b + FUTEX_OFF_OS_WAITERS, .Acquire) == 0
+
+    // Part C: wake_one vs concurrent timeout re-offer stress (500 rounds).
+    zero_bytes(m, FUTEX_STRESS_BYTES)
+    let rounds_c: u64 = 500
+    rt_store_u64(m, FUTEX_STRESS_ROUNDS, rounds_c)
+    let tid_to = futex_test_spawn(wa, 5, m, 0)
+    let t0 = futex_test_new_running()
+    let t1 = futex_test_new_running()
+    for r in 0..rounds_c {
+        let g0 = task_arm_wait(t0)
+        let a0 = futex_test_arm_u32(tab, t0, g0, word, 0)
+        assert a0.armed && (task_commit_park_with(t0, PARK_PARK) is .Parked)
+        let g1 = task_arm_wait(t1)
+        let a1 = futex_test_arm_u32(tab, t1, g1, word, 0)
+        assert a1.armed && (task_commit_park_with(t1, PARK_PARK) is .Parked)
+
+        atomic_store_at<u64>(m + FUTEX_STRESS_TASK0, t0, .Release)
+        atomic_store_at<u64>(m + FUTEX_STRESS_GEN0, g0, .Release)
+        let target = r + 1
+        atomic_store_at<u64>(m + FUTEX_STRESS_GO, target, .Release)
+        if (r & 1) == 0 { spin_loop_hint() }
+        assert !task_futex_wake_one(word)
+        assert futex_test_wait_u64_eq(m + FUTEX_STRESS_DONE_A, target, 5_000_000_000)
+
+        task_mount_state(t0)
+        let w0 = futex_finish_wait(t0, g0, word, a0)
+        if w0 == WAIT_WON_TIMEOUT {
+            assert futex_test_wait_runnable(t1, 1_000_000_000)
+            task_mount_state(t1)
+            assert futex_finish_wait(t1, g1, word, a1) == WAIT_WON_SIGNAL
+        } else {
+            assert w0 == WAIT_WON_SIGNAL
+            assert task_wake(t1, g1, WAIT_WON_ABORT) is .WonEnqueue
+            task_mount_state(t1)
+            assert futex_finish_wait(t1, g1, word, a1) == WAIT_WON_ABORT
+        }
+        assert futex_test_refs(t0) == 1 && futex_test_refs(t1) == 1
+    }
+    futex_test_join(tid_to, wa)
+    task_finish(t0)
+    task_finish(t1)
+    assert futex_test_bucket_count(b) == 0
+
+    // Part D: Concurrent 1-joiner Task.join + sticky LIVE_TASK_WAIT_BIT (500 rounds).
+    zero_bytes(m, FUTEX_STRESS_BYTES)
+    let rounds_d: u64 = 500
+    rt_store_u64(m, FUTEX_STRESS_ROUNDS, rounds_d)
+    let live = m + FUTEX_STRESS_LIVE
+    let cell_a = m + FUTEX_STRESS_CELL_A
+    let cell_b = m + FUTEX_STRESS_CELL_B
+    let tid_jc = futex_test_spawn(wa, 6, m, 0)
+    let tj = futex_test_new_running()
+    let ext = task_ensure_ext(tj)
+    for r in 0..rounds_d {
+        atomic_store_at<u64>(live, 2, .SeqCst)
+        atomic_store_at<u64>(cell_a, 0, .SeqCst)
+        atomic_store_at<u64>(cell_b, 0, .SeqCst)
+        let target = r + 1
+        atomic_store_at<u64>(m + FUTEX_STRESS_READY_A, target, .Release)
+        loop () {
+            if pool_waited_seqcst(live, cell_a, 0) { break }
+            rt_store_u64(ext, TASK_EXT_OFF_JOIN_CELL, cell_a)
+            rt_store_u64(ext, TASK_EXT_OFF_JOIN_CAP, 0)
+            let gen = task_arm_wait(tj)
+            let (armed, _) = futex_arm_join(tab, tj, gen, false, live, cell_a, 0)
+            if !armed { continue() }
+            if task_commit_park_with(tj, PARK_PARK) is .Parked {
+                assert futex_test_wait_runnable(tj, 2_500_000_000)
+            }
+            task_mount_state(tj)
+            let _ = futex_finish_bucket(tj, gen, live)
+            continue()
+        }
+        assert futex_test_wait_u64_eq(m + FUTEX_STRESS_DONE_B, target, 5_000_000_000)
+        atomic_store_at<u64>(m + FUTEX_STRESS_DONE_A, target, .Release)
+    }
+    futex_test_join(tid_jc, wa)
+    assert futex_test_refs(tj) == 1
+    task_finish(tj)
+    let bj = futex_bucket_at(tab, live)
+    assert futex_test_bucket_count(bj) == 0 && futex_test_sole_join(bj) == 0
+}
+
+test "futex_tab: MT colliding-key B, A, B, A wakes sleeping OS waiter and reoffer" {
+    if !poller_os_is_posix() || std.perf.steps() != 0 { return }
+    defer futex_test_reset()
+    let tab = futex_tab_ensure()
+    let s = futex_test_zero(FUTEX_STATE_BYTES)
+    let m = futex_test_zero(FUTEX_STRESS_BYTES)
+    let wa = futex_test_zero(FUTEX_WORKER_BYTES)
+    let cbytes = futex_test_colliding_buf_bytes()
+    let buf = futex_test_zero(cbytes)
+    defer {
+        rt_free_host(buf)
+        rt_free_host(wa)
+        rt_free_host(m)
+        rt_free_host(s)
+    }
+    futex_test_install_hooks(s)
+    let (key_a, key_b) = futex_test_colliding_pair(buf, cbytes)
+    let b = futex_bucket_at(tab, key_a)
+    let rounds: u64 = 16
+    rt_store_u64(m, FUTEX_STRESS_ROUNDS, rounds)
+    let tid_os = futex_test_spawn(wa, 3, m, key_a)
+
+    for r in 0..rounds {
+        let target = r + 1
+        let (tb, gb, ab) = futex_test_park_u32(tab, key_b, 0)
+        let (ta, ga, aa) = futex_test_park_u32(tab, key_a, r.to_u32())
+        assert futex_test_wait_u64_eq(m + FUTEX_STRESS_READY_A, target, 5_000_000_000)
+        futex_test_sleep_us(m + FUTEX_STRESS_DUMMY, 300)
+        // Wake colliding B first, then A (B, A, B, A pattern must never starve A's OS waiter).
+        if task_futex_wake_one(key_b) { wake_one_u32_raw(key_b) }
+        atomic_store_at<u32>(key_a, target.to_u32(), .Release)
+        if r + 1 == rounds {
+            futex_reoffer_signal(key_a)
+        } else {
+            let need_a = task_futex_wake_one(key_a)
+            assert need_a
+            wake_one_u32_raw(key_a)
+        }
+        assert futex_test_wait_u64_eq(m + FUTEX_STRESS_DONE_A, target, 2_500_000_000)
+        task_mount_state(tb)
+        assert futex_finish_wait(tb, gb, key_b, ab) == WAIT_WON_SIGNAL
+        task_finish(tb)
+        task_mount_state(ta)
+        assert futex_finish_wait(ta, ga, key_a, aa) == WAIT_WON_SIGNAL
+        task_finish(ta)
+    }
+    futex_test_join(tid_os, wa)
+    assert futex_test_bucket_count(b) == 0
+    assert atomic_load_at<u32>(b + FUTEX_OFF_OS_WAITERS, .Acquire) == 0
+}
+
+test "futex_tab: MT wake_one bounds loser-batch re-offer under replenishment" {
+    if !poller_os_is_posix() || std.perf.steps() != 0 { return }
+    defer futex_test_reset()
+    let tab = futex_tab_ensure()
+    let init_k: u64 = 321
+    let spare_cap: u64 = 256
+    let s = futex_test_zero(FUTEX_STATE_BYTES)
+    let m = futex_test_zero(FUTEX_STRESS_BYTES)
+    let wa = futex_test_zero(FUTEX_WORKER_BYTES)
+    let wb = futex_test_zero(FUTEX_WORKER_BYTES)
+    let inits = futex_test_zero(init_k * 8)
+    let init_gens = futex_test_zero(init_k * 8)
+    let spares = futex_test_zero(spare_cap * 8)
+    let spare_gens = futex_test_zero(spare_cap * 8)
+    defer {
+        rt_free_host(spare_gens)
+        rt_free_host(spares)
+        rt_free_host(init_gens)
+        rt_free_host(inits)
+        rt_free_host(wb)
+        rt_free_host(wa)
+        rt_free_host(m)
+        rt_free_host(s)
+    }
+    futex_test_install_hooks(s)
+    for i in 0..init_k { rt_store_u64(inits, i << 3, futex_test_new_running()) }
+    for i in 0..spare_cap { rt_store_u64(spares, i << 3, futex_test_new_running()) }
+
+    let word = m + FUTEX_STRESS_WORD
+    let b = futex_bucket_at(tab, word)
+
+    // Deterministic O(1) batch-cap check (also holds on 1 CPU): after batch 1 pops 32 of init_k,
+    // bumping b.count by +64 on every subsequent batch still stops after exactly init_k pops.
+    atomic_store_at<u32>(b + FUTEX_OFF_COUNT, (init_k - 32).to_u32(), .Relaxed)
+    let (d_more, d_cap) = futex_next_batch_cap(b, true, 32, 32, true, std.u64.MAX)
+    assert d_more && d_cap == init_k - 32
+    let d_popped: u64 = 32
+    while d_more {
+        let lim = if d_cap < FUTEX_WAKE_BATCH_CAP { d_cap } else { FUTEX_WAKE_BATCH_CAP }
+        let cur_c = atomic_load_at<u32>(b + FUTEX_OFF_COUNT, .Relaxed).to_u64()
+        atomic_store_at<u32>(b + FUTEX_OFF_COUNT, (cur_c - lim + 64).to_u32(), .Relaxed)
+        d_popped += lim
+        let (nm, nc) = futex_next_batch_cap(b, false, lim, lim, true, d_cap)
+        d_more = nm
+        d_cap = nc
+    }
+    assert d_popped == init_k && d_cap == 0
+    atomic_store_at<u32>(b + FUTEX_OFF_COUNT, 0, .Relaxed)
+
+    let hits: u64 = 0
+    for _ in 0..40u64 {
+        if hits >= 3 { break }
+        zero_bytes(m, FUTEX_STRESS_BYTES)
+        rt_store_u64(m, FUTEX_STRESS_ROUNDS, 1)
+        rt_store_u64(m, FUTEX_STRESS_TASK0, b)
+        rt_store_u64(m, FUTEX_STRESS_GEN0, spares)
+        rt_store_u64(m, FUTEX_STRESS_LIVE, init_k)
+        rt_store_u64(m, FUTEX_STRESS_CELL_A, spare_cap)
+
+        // Prepare init_k linked already-timed-out losers and spare_cap unlinked losers.
+        for i in 0..init_k {
+            let t = rt_load_u64(inits, i << 3)
+            let g = task_arm_wait(t)
+            assert task_wake(t, g, WAIT_WON_TIMEOUT) is .WonPending
+            rt_store_u64(init_gens, i << 3, g)
+        }
+        for i in 0..spare_cap {
+            let t = rt_load_u64(spares, i << 3)
+            let g = task_arm_wait(t)
+            assert task_wake(t, g, WAIT_WON_TIMEOUT) is .WonPending
+            rt_store_u64(spare_gens, i << 3, g)
+        }
+        fs_lock(b + FUTEX_OFF_LOCK)
+        futex_set_sole_join_locked(b, 0)
+        for i in 0..init_k {
+            futex_count_inc(b)
+            futex_link_node_locked(b, rt_load_u64(inits, i << 3), word, W_FUTEX)
+        }
+        fs_unlock(b + FUTEX_OFF_LOCK)
+
+        let tid_os = futex_test_spawn(wa, 3, m, 0)
+        assert futex_test_wait_u64_eq(m + FUTEX_STRESS_READY_A, 1, 5_000_000_000)
+        futex_test_sleep_us(m + FUTEX_STRESS_DUMMY, 200)
+        let tid_rep = futex_test_spawn(wb, 7, m, 0)
+        assert futex_test_wait_u64_eq(m + FUTEX_STRESS_READY_B, 1, 5_000_000_000)
+
+        atomic_store_at<u32>(word, 1, .Release)
+        let need_os = task_futex_wake_one(word)
+        atomic_store_at<u64>(m + FUTEX_STRESS_GO, 1, .Release)
+        assert need_os
+        wake_one_u32_raw(word)
+
+        futex_test_join(tid_rep, wb)
+        assert futex_test_wait_u64_eq(m + FUTEX_STRESS_DONE_A, 1, 2_500_000_000)
+        futex_test_join(tid_os, wa)
+
+        let injected = atomic_load_at<u64>(m + FUTEX_STRESS_CELL_B, .Acquire)
+        assert futex_test_bucket_count(b).to_u64() == injected
+        assert atomic_load_at<u64>(s + FUTEX_STATE_ENQ_CNT, .Acquire) == 0
+        if injected >= 64 { hits += 1 }
+
+        for i in 0..init_k {
+            let t = rt_load_u64(inits, i << 3)
+            let g = rt_load_u64(init_gens, i << 3)
+            assert !futex_test_w_linked(t) && futex_test_refs(t) == 1
+            rt_store_u64(t, TASK_OFF_W_KEY, 0)
+            assert task_disarm_wait(t, g) == WAIT_WON_TIMEOUT
+        }
+        for i in 0..spare_cap {
+            let t = rt_load_u64(spares, i << 3)
+            let g = rt_load_u64(spare_gens, i << 3)
+            if i < injected {
+                assert futex_test_w_linked(t)
+                futex_unlink_task(t, word)
+            } else {
+                assert !futex_test_w_linked(t)
+            }
+            rt_store_u64(t, TASK_OFF_W_KEY, 0)
+            assert futex_test_refs(t) == 1
+            assert task_disarm_wait(t, g) == WAIT_WON_TIMEOUT
+        }
+        assert futex_test_bucket_count(b) == 0
+    }
+    // Per-round invariants above are unconditional; do not assert live overlap (hits >= 1) because
+    // a 1-CPU, quota-limited, or loaded host can drain all ~10 batches without preemption.
+    for i in 0..init_k { task_finish(rt_load_u64(inits, i << 3)) }
+    for i in 0..spare_cap { task_finish(rt_load_u64(spares, i << 3)) }
+    assert atomic_load_at<u32>(b + FUTEX_OFF_OS_WAITERS, .Acquire) == 0
+}
+
+test "futex_tab: MT concurrent pre-init OS sleeper vs futex_tab_ensure vs task waiter vs waker" {
+    if !poller_os_is_posix() || std.perf.steps() != 0 { return }
+    if stackless_compiler_cap() != 0 { return }
+    defer futex_test_reset()
+    let s = futex_test_zero(FUTEX_STATE_BYTES)
+    let m = futex_test_zero(FUTEX_STRESS_BYTES)
+    let wa = futex_test_zero(FUTEX_WORKER_BYTES)
+    let wb = futex_test_zero(FUTEX_WORKER_BYTES)
+    let wc = futex_test_zero(FUTEX_WORKER_BYTES)
+    defer {
+        rt_free_host(wc)
+        rt_free_host(wb)
+        rt_free_host(wa)
+        rt_free_host(m)
+        rt_free_host(s)
+    }
+    futex_test_install_hooks(s)
+
+    let saved_tab = atomic_swap_at<u64>(root_at(ROOT_FUTEX_TAB), 0, .SeqCst)
+    let saved_cap = atomic_load_at<u32>(root_at(ROOT_STACKLESS_CAP), .Acquire)
+    defer {
+        atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), saved_cap, .SeqCst)
+        let old = atomic_swap_at<u64>(root_at(ROOT_FUTEX_TAB), saved_tab, .SeqCst)
+        if old != saved_tab { futex_test_unmap_temp_tab(old) }
+    }
+
+    // 20 forced pre-init + 30 free 3-thread race (cap=0) + 10 cap=1 bucket-init race.
+    let rounds: u64 = 60
+    let word = m + FUTEX_STRESS_WORD
+    rt_store_u64(m, FUTEX_STRESS_ROUNDS, rounds)
+    let tid_os = futex_test_spawn(wa, 8, m, 0)
+    let tid_pub = futex_test_spawn(wb, 9, m, 0)
+    let tid_tk = futex_test_spawn(wc, 10, m, 0)
+
+    for r in 0..rounds {
+        let target = r + 1
+        let mode: u64 = if r < 20 { 1 } else if r < 50 { 2 } else { 3 }
+        let cap: u32 = if mode == 3 { STACKLESS_CAP_LLVM } else { 0 }
+        atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), cap, .SeqCst)
+        atomic_store_at<u64>(root_at(ROOT_FUTEX_TAB), 0, .SeqCst)
+        atomic_store_at<u64>(m + FUTEX_STRESS_MODE, mode, .Release)
+        atomic_store_at<u64>(m + FUTEX_STRESS_PHASE, target, .Release)
+        if mode == 1 {
+            assert futex_test_wait_u64_eq(m + FUTEX_STRESS_READY_A, target, 5_000_000_000)
+            futex_test_sleep_us(m + FUTEX_STRESS_DUMMY, 200)
+        }
+        atomic_store_at<u64>(m + FUTEX_STRESS_GO, target, .Release)
+        if mode == 1 {
+            assert futex_test_wait_u64_eq(m + FUTEX_STRESS_DONE_B, target, 5_000_000_000)
+            let pub_tab = atomic_load_at<u64>(root_at(ROOT_FUTEX_TAB), .SeqCst)
+            assert pub_tab != 0
+            let pb = futex_bucket_at(pub_tab, word)
+            let wait_dl = monotonic_ns() + 5_000_000_000
+            let seen_waiter = false
+            let spins: u32 = 0
+            loop () {
+                let pre = atomic_load_at<u32>(root_at(ROOT_OS_WAITERS_PREINIT), .SeqCst)
+                let bos = atomic_load_at<u32>(pb + FUTEX_OFF_OS_WAITERS, .SeqCst)
+                if pre >= 1 || bos >= 1 {
+                    seen_waiter = true
+                    break
+                }
+                if monotonic_ns() >= wait_dl { break }
+                if spins < 128 {
+                    spin_loop_hint()
+                    spins += 1
+                } else {
+                    pool_yield()
+                }
+            }
+            assert seen_waiter
+        } else {
+            let delay = (r & 15).to_u32()
+            for _ in 0..delay { spin_loop_hint() }
+        }
+        atomic_store_at<u32>(word, target.to_u32(), .Release)
+        if (r & 1) == 0 {
+            if task_futex_wake_one(word) { wake_one_u32_raw(word) }
+        } else {
+            if task_futex_wake_all(word) { wake_all_u32_raw(word) }
+        }
+        assert futex_test_wait_u64_eq(m + FUTEX_STRESS_DONE_A, target, 2_500_000_000)
+        assert futex_test_wait_u64_eq(m + FUTEX_STRESS_DONE_B, target, 5_000_000_000)
+        assert futex_test_wait_u64_eq(m + FUTEX_STRESS_DONE_C, target, 2_500_000_000)
+
+        assert atomic_load_at<u32>(root_at(ROOT_OS_WAITERS_PREINIT), .SeqCst) == 0
+        let rtab = atomic_swap_at<u64>(root_at(ROOT_FUTEX_TAB), 0, .SeqCst)
+        assert rtab != 0
+        let rb = futex_bucket_at(rtab, word)
+        assert futex_test_bucket_count(rb) == 0
+        assert atomic_load_at<u32>(rb + FUTEX_OFF_OS_WAITERS, .Acquire) == 0
+        futex_test_unmap_temp_tab(rtab)
+    }
+    futex_test_join(tid_os, wa)
+    futex_test_join(tid_pub, wb)
+    futex_test_join(tid_tk, wc)
+    assert atomic_load_at<u64>(m + FUTEX_STRESS_PREINIT_SEEN, .Acquire) >= 20
+}
+
+test "futex_tab: MT 2-joiner sole_join_cell race against sibling completer" {
+    if !poller_os_is_posix() || std.perf.steps() != 0 { return }
+    defer futex_test_reset()
+    let tab = futex_tab_ensure()
+    let s = futex_test_zero(FUTEX_STATE_BYTES)
+    let m = futex_test_zero(FUTEX_STRESS_BYTES)
+    let wb = futex_test_zero(FUTEX_WORKER_BYTES)
+    defer {
+        rt_free_host(wb)
+        rt_free_host(m)
+        rt_free_host(s)
+    }
+    futex_test_install_hooks(s)
+    let live = m + FUTEX_STRESS_LIVE
+    let cell_a = m + FUTEX_STRESS_CELL_A
+    let cell_b = m + FUTEX_STRESS_CELL_B
+    let b = futex_bucket_at(tab, live)
+    let rounds: u64 = 500
+    rt_store_u64(m, FUTEX_STRESS_ROUNDS, rounds)
+    let tid_b = futex_test_spawn(wb, 11, m, 0)
+    let ta = futex_test_new_running()
+    let ext_a = task_ensure_ext(ta)
+
+    for r in 0..rounds {
+        let target = r + 1
+        atomic_store_at<u64>(live, 2, .SeqCst)
+        atomic_store_at<u64>(cell_a, 0, .SeqCst)
+        atomic_store_at<u64>(cell_b, 0, .SeqCst)
+
+        // Park joiner A first so b.count == 1 and b.sole_join_cell == cell_a.
+        rt_store_u64(ext_a, TASK_EXT_OFF_JOIN_CELL, cell_a)
+        rt_store_u64(ext_a, TASK_EXT_OFF_JOIN_CAP, 0)
+        let ga = task_arm_wait(ta)
+        let (armed_a, _) = futex_arm_join(tab, ta, ga, false, live, cell_a, 0)
+        assert armed_a && (task_commit_park_with(ta, PARK_PARK) is .Parked)
+        assert futex_test_sole_join(b) == cell_a
+
+        // First 16 rounds force interleaving: hold b.lock while joiner B starts and completer
+        // fast-skips on sole_join_cell == cell_a, then unlock so B must recheck and roll back.
+        let forced = r < 16
+        if forced { fs_lock(b + FUTEX_OFF_LOCK) }
+        atomic_store_at<u64>(m + FUTEX_STRESS_GO, target, .Release)
+        assert futex_test_wait_u64_eq(m + FUTEX_STRESS_READY_B, target, 5_000_000_000)
+        if forced {
+            futex_test_sleep_us(m + FUTEX_STRESS_DUMMY, 100)
+        } else {
+            let delay = (r & 15).to_u32()
+            for _ in 0..delay { spin_loop_hint() }
+        }
+
+        // Complete sibling cell_b with rem == 1 (> 0, so sole_join_cell fast-skip is active).
+        atomic_store_at<u64>(cell_b, TASK_BOX_DONE_MARK, .Release)
+        let prev_b = atomic_fetch_add_at<u64>(live, LIVE_DONE, .AcqRel)
+        assert (prev_b & LIVE_TASK_WAIT_BIT) != 0
+        task_futex_wake_join(live, cell_b, (prev_b & LIVE_COUNT) - 1, false)
+        if forced { fs_unlock(b + FUTEX_OFF_LOCK) }
+
+        // Joiner B must observe cell_b / rem < 2 without losing its wake; A stays parked!
+        assert futex_test_wait_u64_eq(m + FUTEX_STRESS_DONE_B, target, 2_500_000_000)
+        assert futex_test_w_linked(ta)
+        assert futex_test_sole_join(b) == cell_a
+
+        // Now complete cell_a and retire joiner A for this round.
+        atomic_store_at<u64>(cell_a, TASK_BOX_DONE_MARK, .Release)
+        let prev_a = atomic_fetch_add_at<u64>(live, LIVE_DONE, .AcqRel)
+        task_futex_wake_join(live, cell_a, (prev_a & LIVE_COUNT) - 1, false)
+        assert futex_test_wait_runnable(ta, 2_500_000_000)
+        task_mount_state(ta)
+        assert futex_finish_bucket(ta, ga, live) == WAIT_WON_SIGNAL
+        assert futex_test_bucket_count(b) == 0 && futex_test_sole_join(b) == 0
+    }
+    futex_test_join(tid_b, wb)
+    assert futex_test_refs(ta) == 1
+    task_finish(ta)
+}

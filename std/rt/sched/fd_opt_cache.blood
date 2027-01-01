@@ -1,0 +1,102 @@
+/// Cached default socket-option bits stored in `FdSlot.state` (bits `7..10`) for unshared, open
+/// POSIX descriptors managed by stackless netpoll.
+///
+/// Mutation boundary: `std.sys.Net.Live` caches default `O_NONBLOCK`, `SO_RCVTIMEO`, `SO_SNDTIMEO`,
+/// and `SO_RCVLOWAT <= 1` on unshared managed descriptors, and separately tracks sticky managed
+/// nonblocking mode (`FD_MANAGED_NB`). OFD mode ownership and option-cache clearing are distinct:
+/// - `O_NONBLOCK` (`F_SETFL`) changes MUST go through [[std.os.fcntl_nonblocking]],
+///   [[std.os.set_nonblocking]], or [[std.sys.Net.set_nonblocking]]; OR a prior exclusive
+///   [[std.os.detach_raw]] (one-shot, not sticky: no `std` wait may run between `detach_raw` and
+///   the raw mutation); OR [[std.os.adopt_shared_raw]] (sticky `FD_SHARED_OFD`, disabling managed
+///   mode and caching). [[netpoll_opt_cache_clear]] only clears [[FD_OPT_CACHE_MASK]] and does NOT
+///   clear `FD_MANAGED_NB`.
+/// - `SO_RCVTIMEO`, `SO_SNDTIMEO`, and `SO_RCVLOWAT` changes should go through
+///   [[std.os.set_option]], [[std.os.set_recv_timeout]], or [[std.os.set_send_timeout]]. Trusted
+///   `allow_ffi: true` or direct `std.os.Libc.setsockopt` callers bypassing them must call
+///   [[netpoll_opt_cache_clear]] afterward (strictly for those three socket options), call
+///   [[std.os.detach_raw]] exclusively beforehand with no intervening `std` wait, or wrap shared
+///   descriptors with [[std.os.adopt_shared_raw]].
+namespace std.rt
+
+/// Cached `F_GETFL` observation: descriptor is user-blocking (no user `O_NONBLOCK`).
+pub const FD_CACHED_BLOCKING: u32 = 128
+/// Cached `getsockopt(SO_RCVTIMEO)` observation: unset (`0`).
+pub const FD_NO_RCVTIMEO: u32 = 256
+/// Cached `getsockopt(SO_SNDTIMEO)` observation: unset (`0`).
+pub const FD_NO_SNDTIMEO: u32 = 512
+/// Cached `getsockopt(SO_RCVLOWAT)` observation: `<= 1` (no reprobe slicing needed).
+pub const FD_RCVLOWAT_LE1: u32 = 1024
+/// Mask of all cached socket-option bits in `FdSlot.state`.
+pub const FD_OPT_CACHE_MASK: u32 =
+    FD_CACHED_BLOCKING | FD_NO_RCVTIMEO | FD_NO_SNDTIMEO | FD_RCVLOWAT_LE1
+
+/// Reads cached socket-option bits ([[FD_OPT_CACHE_MASK]]) for an unshared, open `fd` matching
+/// `want_gen`. Returns `0` when closing, shared, mode-changing, missing, or generation-stale.
+@inline @overflow(wrap) pub fn netpoll_opt_cache_get(fd: i32, want_gen: u64) -> u32 {
+    let slot = fd_slot_lookup(netpoll_get(), fd)
+    if slot == 0 { return 0 }
+    let st = atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire)
+    if (st & (FD_CLOSING | FD_SHARED_OFD | FD_MODE_CHANGING)) != 0 { return 0 }
+    if atomic_load_at<u64>(slot + FD_OFF_GEN, .Acquire) != want_gen { return 0 }
+    st & FD_OPT_CACHE_MASK
+}
+
+/// Records observed default socket-option bits ([[FD_OPT_CACHE_MASK]]) while the caller holds a
+/// `NetpollLease` at `want_gen`. No-op on shared, closing, mode-changing, or stale slots.
+@overflow(wrap) pub fn netpoll_opt_cache_set(fd: i32, want_gen: u64, bits: u32) {
+    let want = bits & FD_OPT_CACHE_MASK
+    if want == 0 { return }
+    let slot = fd_slot_lookup(netpoll_get(), fd)
+    if slot == 0 { return }
+    let at = slot + FD_OFF_STATE
+    loop () {
+        let st = atomic_load_at<u32>(at, .Acquire)
+        if (st & (FD_CLOSING | FD_SHARED_OFD | FD_MODE_CHANGING)) != 0 { return }
+        if (st & want) == want { return }
+        if atomic_load_at<u64>(slot + FD_OFF_GEN, .Acquire) != want_gen { return }
+        let (_, won) = atomic_cas_at<u32>(at, st, st | want, .AcqRel, .Acquire)
+        if won { return }
+        continue()
+    }
+}
+
+/// Invalidates cached socket-option bits ([[FD_OPT_CACHE_MASK]] only) after `setsockopt` (or a
+/// std-internal `F_SETFL` restore), serialized via `FD_MODE_CHANGING` (`in_flight == 0`) so an
+/// in-flight probe cannot republish a stale bit. Fast-skips without waiting when `FD_SHARED_OFD`
+/// (sticky for the generation) or `FD_CLOSING` (published before the `gen` store; atomically clears
+/// `FD_OPT_CACHE_MASK` and blocks [[netpoll_opt_cache_set]] until `gen` has advanced) is set, or
+/// when neither `bits` nor any `in_flight` lease is present after a `SeqCst` fence (Dekker-paired
+/// with the prober's post-lease `SeqCst` fence before `fcntl`/`getsockopt`). Caller must not hold
+/// a `NetpollLease` on `fd`. Zero allocations when no slot exists yet.
+///
+/// Does NOT clear `FD_MANAGED_NB`. Post-mutation clearing by raw `allow_ffi: true` or
+/// `std.os.Libc.setsockopt` callers is strictly for `SO_RCVTIMEO`, `SO_SNDTIMEO`, and
+/// `SO_RCVLOWAT`. Raw `O_NONBLOCK` (`F_SETFL`) changes MUST instead use
+/// [[std.os.fcntl_nonblocking]], [[std.os.set_nonblocking]], [[std.sys.Net.set_nonblocking]], a
+/// prior exclusive one-shot [[std.os.detach_raw]] (no `std` wait before the raw mutation), or
+/// [[std.os.adopt_shared_raw]] (sticky `FD_SHARED_OFD`).
+@overflow(wrap) pub fn netpoll_opt_cache_clear(fd: i32, bits: u32) {
+    let clr = bits & FD_OPT_CACHE_MASK
+    if clr == 0 || !fd_valid(fd) || !poller_os_is_posix() { return }
+    std.sync.fence(.SeqCst)
+    if !fd_table_active() { return }
+    let slot = fd_slot_lookup(netpoll_get(), fd)
+    if slot == 0 { return }
+    let st = atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire)
+    if (st & (FD_SHARED_OFD | FD_CLOSING)) != 0 { return }
+    if (st & (clr | FD_INFLIGHT_MASK)) == 0 { return }
+    if !fd_mode_change_begin(slot, 0) { return }
+    let _ = fd_state_replace(slot, clr, 0)
+    fd_mode_change_end(slot)
+}
+
+/// Clears cached socket-option bits without entering `FD_MODE_CHANGING`. Safe while holding a
+/// `NetpollLease`, strictly for callers with exclusive ownership of a fresh or unshared socket and
+/// no concurrent [[netpoll_opt_cache_set]] probe. Zero allocations when no slot exists yet.
+@overflow(wrap) pub fn netpoll_opt_cache_clear_exclusive(fd: i32, bits: u32) {
+    let clr = bits & FD_OPT_CACHE_MASK
+    if clr == 0 || !fd_valid(fd) || !poller_os_is_posix() || !fd_table_active() { return }
+    let slot = fd_slot_lookup(netpoll_get(), fd)
+    if slot == 0 { return }
+    let _ = fd_state_replace(slot, clr, 0)
+}

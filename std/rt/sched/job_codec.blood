@@ -1,0 +1,293 @@
+/// Canonical tagged 64-byte `PoolJob` slot codec shared by `std/rt/sync.blood` and
+/// `std/rt/sched/seg_queue.blood`.
+///
+/// Ring-slot `JOB_PAY` (`+16`) layout:
+/// - bits `0..30`: `pay_bytes` (`JOB_PAY_BYTES_MASK`)
+/// - bit `31`: `JOB_FLAG_RESUME_TASK` (`1` iff [[JobKind.ResumeTask]])
+/// - bits `32..63`: `tag: u32` (inherited root scope-owner tag)
+///
+/// `ResumeTask` slots always store `pay_bytes == 16`, `e0 = Task*`, `e1 = Task.job_cell`, and
+/// `e2..e4 = 0`. Heap-spilled `Fresh` slots (`pay_bytes > JOB_INLINE`) store `e0 = heap_env`,
+/// `e1 = mirror_cell` (frozen first capture word), and `e2..e4 = 0`.
+namespace std.rt;
+
+/// Discriminant of a queued `PoolJob` slot.
+@derive(Copy)
+pub enum JobKind {
+    Fresh,
+    ResumeTask,
+}
+
+/// Mask of the 31-bit payload byte count in `JOB_PAY`.
+pub const JOB_PAY_BYTES_MASK: u64 = 0x7FFF_FFFFu64
+
+/// Bit 31 of `JOB_PAY`: marks a queued job that resumes a parked stackless `Task`.
+priv const JOB_FLAG_RESUME_TASK: u64 = 1u64 << 31
+
+/// Exact `pay_bytes` of every [[JobKind.ResumeTask]] slot (`e0 = Task*`, `e1 = job_cell`).
+priv const JOB_RESUME_PAY_BYTES: u64 = 16u64
+
+/// Packs `(kind, pay_bytes, tag)` into a 64-bit `JOB_PAY` word, setting bit 31 iff `ResumeTask`.
+@inline
+@overflow(wrap)
+pub fn job_pack_pay(kind: JobKind, pay_bytes: u64, tag: u32) -> u64 {
+    let flag: u64 = match kind {
+        .Fresh => 0u64
+        .ResumeTask => JOB_FLAG_RESUME_TASK
+    }
+    (pay_bytes & JOB_PAY_BYTES_MASK) | flag | (tag.to_u64() << 32)
+}
+
+/// Unpacks a raw 64-bit `JOB_PAY` word into `(kind, pay_bytes, tag)`.
+@inline
+@overflow(wrap)
+pub fn job_unpack_pay(raw: u64) -> (JobKind, u64, u32) {
+    let kind: JobKind = if (raw & JOB_FLAG_RESUME_TASK) != 0u64 {
+        .ResumeTask
+    } else {
+        .Fresh
+    }
+    (kind, raw & JOB_PAY_BYTES_MASK, (raw >> 32u64).to_u32())
+}
+
+@inline
+@overflow(wrap)
+priv fn job_pay_bytes(raw: u64) -> u64 { raw & JOB_PAY_BYTES_MASK }
+
+@inline
+@overflow(wrap)
+priv fn job_pay_tag(raw: u64) -> u32 { (raw >> 32u64).to_u32() }
+
+@inline
+@overflow(wrap)
+priv fn job_raw_is_resume(raw: u64) -> bool { (raw & JOB_FLAG_RESUME_TASK) != 0u64 }
+
+/// Whether `(kind, pay_bytes)` owns a heap-allocated spilled environment in `e0`.
+@inline
+pub fn job_is_heap_spill_raw(kind: JobKind, pay_bytes: u64) -> bool {
+    (kind is .Fresh) && pay_bytes > JOB_INLINE
+}
+
+/// Whether `job` owns a heap-allocated spilled environment in `job.e0`.
+@inline
+priv fn job_is_heap_spill(job: PoolJob) -> bool {
+    job_is_heap_spill_raw(job.kind, job.pay)
+}
+
+/// Validates an in-memory `PoolJob` before publishing it into a queue slot.
+@inline
+priv fn job_valid(job: PoolJob) -> bool {
+    if job.code == 0u64 || job.pay > JOB_PAY_BYTES_MASK { return false }
+    match job.kind {
+        .Fresh => true
+        .ResumeTask => job.pay == JOB_RESUME_PAY_BYTES
+    }
+}
+
+/// Empty sentinel `PoolJob` (`code == 0`).
+@inline
+priv fn job_empty() -> PoolJob {
+    PoolJob {
+        code: 0u64,
+        live: 0u64,
+        pay: 0u64,
+        tag: 0u32,
+        kind: .Fresh,
+        e0: 0u64,
+        e1: 0u64,
+        e2: 0u64,
+        e3: 0u64,
+        e4: 0u64,
+    }
+}
+
+/// Returns the frozen opaque outcome-cell key carried by `job` (without dereferencing `e0`).
+@inline
+@overflow(wrap)
+priv fn job_cell_of(job: PoolJob) -> u64 {
+    match job.kind {
+        .ResumeTask => {
+            let f = FrozenCell { word: job.e1 }
+            f.word
+        }
+        .Fresh => {
+            if job.pay < 8u64 {
+                0u64
+            } else if job.pay <= JOB_INLINE {
+                let f = FrozenCell { word: job.e0 }
+                f.word
+            } else {
+                let f = FrozenCell { word: job.e1 }
+                f.word
+            }
+        }
+    }
+}
+
+/// Returns the frozen opaque outcome-cell key of slot `slot_a` using its already-loaded `raw_pay`.
+@inline
+@overflow(wrap)
+priv fn job_slot_cell_with_pay(slot_a: u64, raw_pay: u64) -> u64 {
+    let (kind, pay_bytes, _) = job_unpack_pay(raw_pay)
+    match kind {
+        .ResumeTask => pool_freeze_word_at(slot_a + JOB_ENV + 8u64)
+        .Fresh => {
+            if pay_bytes < 8u64 {
+                0u64
+            } else if pay_bytes <= JOB_INLINE {
+                pool_freeze_word_at(slot_a + JOB_ENV)
+            } else {
+                pool_freeze_word_at(slot_a + JOB_ENV + 8u64)
+            }
+        }
+    }
+}
+
+/// Returns the frozen opaque outcome-cell key stored in 64-byte job slot `slot_a`, never
+/// dereferencing a heap-spilled environment pointer.
+@inline
+@overflow(wrap)
+pub fn job_slot_cell(slot_a: u64) -> u64 {
+    job_slot_cell_with_pay(slot_a, pool_ld(slot_a + JOB_PAY))
+}
+
+/// Writes an already-owned `PoolJob` into 64-byte slot `dst` using direct relaxed atomic stores
+/// on `JOB_ENV` (so unfrozen padding bytes never cross a `noundef i64` parameter boundary).
+/// Preserves `JOB_FLAG_RESUME_TASK` and writes `mirror_cell` into `JOB_ENV + 8` on heap spills.
+@inline
+@overflow(wrap)
+priv fn job_slot_write(dst: u64, job: PoolJob, mirror_cell: u64) {
+    let raw_pay: u64 = job_pack_pay(job.kind, job.pay, job.tag)
+    let is_spill: bool = job_is_heap_spill(job)
+    let is_resume: bool = job.kind is .ResumeTask
+    let w1: u64 = if is_spill { mirror_cell } else { job.e1 }
+    let w2: u64 = if is_spill || is_resume { 0u64 } else { job.e2 }
+    let w3: u64 = if is_spill || is_resume { 0u64 } else { job.e3 }
+    let w4: u64 = if is_spill || is_resume { 0u64 } else { job.e4 }
+    std.rt.atomic_store_at<u64>(dst + JOB_ENV, job.e0, .Relaxed)
+    std.rt.atomic_store_at<u64>(dst + JOB_ENV + 8u64, w1, .Relaxed)
+    std.rt.atomic_store_at<u64>(dst + JOB_ENV + 16u64, w2, .Relaxed)
+    std.rt.atomic_store_at<u64>(dst + JOB_ENV + 24u64, w3, .Relaxed)
+    std.rt.atomic_store_at<u64>(dst + JOB_ENV + 32u64, w4, .Relaxed)
+    pool_st(dst + JOB_CODE, job.code)
+    pool_st(dst + JOB_LIVE, job.live)
+    pool_st(dst + JOB_PAY, raw_pay)
+}
+
+/// Reads a 64-byte job slot into a typed `PoolJob`, loading `e1` for both heap-spilled `Fresh`
+/// jobs (the mirrored cell key) and `ResumeTask` jobs (`pay_bytes == 16`, `e1 = job_cell`), while
+/// keeping unused trailing words zeroed.
+@inline
+@overflow(wrap)
+priv fn job_slot_read(s: u64) -> PoolJob {
+    let raw_pay: u64 = pool_ld(s + JOB_PAY)
+    let (kind, pay_bytes, tag) = job_unpack_pay(raw_pay)
+    let is_spill: bool = job_is_heap_spill_raw(kind, pay_bytes)
+    let is_resume: bool = kind is .ResumeTask
+    let inline_fresh: bool = !is_spill && !is_resume
+    PoolJob {
+        code: pool_ld(s + JOB_CODE),
+        live: pool_ld(s + JOB_LIVE),
+        pay: pay_bytes,
+        tag,
+        kind,
+        e0: if pay_bytes > 0u64 {
+            std.rt.atomic_load_at<u64>(s + JOB_ENV, .Relaxed)
+        } else {
+            0u64
+        },
+        e1: if is_spill || pay_bytes > 8u64 {
+            std.rt.atomic_load_at<u64>(s + JOB_ENV + 8u64, .Relaxed)
+        } else {
+            0u64
+        },
+        e2: if inline_fresh && pay_bytes > 16u64 {
+            std.rt.atomic_load_at<u64>(s + JOB_ENV + 16u64, .Relaxed)
+        } else {
+            0u64
+        },
+        e3: if inline_fresh && pay_bytes > 24u64 {
+            std.rt.atomic_load_at<u64>(s + JOB_ENV + 24u64, .Relaxed)
+        } else {
+            0u64
+        },
+        e4: if inline_fresh && pay_bytes > 32u64 {
+            std.rt.atomic_load_at<u64>(s + JOB_ENV + 32u64, .Relaxed)
+        } else {
+            0u64
+        },
+    }
+}
+
+/// Builds a [[JobKind.ResumeTask]] descriptor for a `Runnable` stackless task `t`.
+@inline
+@overflow(wrap)
+priv fn job_from_resume_task(t: u64, code: u64) -> PoolJob {
+    PoolJob {
+        code,
+        live: rt_load_u64(t, TASK_OFF_LIVE),
+        pay: JOB_RESUME_PAY_BYTES,
+        tag: cell_load_at<u32>(t + TASK_OFF_ROOT_TAG),
+        kind: .ResumeTask,
+        e0: t,
+        e1: std.rt.atomic_load_at<u64>(t + TASK_OFF_JOB_CELL, .Acquire),
+        e2: 0u64,
+        e3: 0u64,
+        e4: 0u64,
+    }
+}
+
+/// Builds a [[JobKind.Fresh]] descriptor from a caller packet `(code, env, pay)` and optional
+/// already-allocated heap spill pointer `spill` (required when `pay > JOB_INLINE`).
+@inline
+@overflow(wrap)
+priv fn job_from_fresh_packet(
+    live: u64, code: u64, env: u64, pay: u64, tag: u32, spill: u64,
+) -> PoolJob {
+    if pay > JOB_INLINE {
+        let env0 = FrozenCell { word: rt_load_u64(env, 0u64) }
+        return PoolJob {
+            code,
+            live,
+            pay,
+            tag,
+            kind: .Fresh,
+            e0: spill,
+            e1: env0.word,
+            e2: 0u64,
+            e3: 0u64,
+            e4: 0u64,
+        }
+    }
+    if pay == 0u64 {
+        return PoolJob {
+            code,
+            live,
+            pay: 0u64,
+            tag,
+            kind: .Fresh,
+            e0: 0u64,
+            e1: 0u64,
+            e2: 0u64,
+            e3: 0u64,
+            e4: 0u64,
+        }
+    }
+    let tmp = JobEnv { cell: 0u64, w1: 0u64, w2: 0u64, w3: 0u64, w4: 0u64 }
+    let ta: u64 = job_env_addr(tmp)
+    rt_memcpy(ta, 0u64, env, 0u64, pay)
+    let out = PoolJob {
+        code,
+        live,
+        pay,
+        tag,
+        kind: .Fresh,
+        e0: std.rt.atomic_load_at<u64>(ta, .Relaxed),
+        e1: if pay > 8u64 { std.rt.atomic_load_at<u64>(ta + 8u64, .Relaxed) } else { 0u64 },
+        e2: if pay > 16u64 { std.rt.atomic_load_at<u64>(ta + 16u64, .Relaxed) } else { 0u64 },
+        e3: if pay > 24u64 { std.rt.atomic_load_at<u64>(ta + 24u64, .Relaxed) } else { 0u64 },
+        e4: if pay > 32u64 { std.rt.atomic_load_at<u64>(ta + 32u64, .Relaxed) } else { 0u64 },
+    }
+    let _ = std.u64.black_box(ta)
+    out
+}

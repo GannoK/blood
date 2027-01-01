@@ -8,30 +8,105 @@
 /// a binary calls `std.os.ExitCleanup.register` directly.
 namespace std.rt;
 
+/// Closes a private terminal-exit duplicate descriptor. When `raw_only` is `false` (normal
+/// teardown outside `te_begin..te_end`), pairs netpoll's close bracket so any `SHARED_OFD` bit set
+/// by [[terminal_exit_dup_cloexec]] is cleared before FD reuse. When `raw_only` is `true` (the
+/// `blood_restore_abnormal_exit` path via [[te_finish_locked]], right before `_exit`), skips the
+/// netpoll bracket so no allocation or futex wait occurs on abnormal exit.
 @overflow(wrap)
-priv fn te_release(st: u64, s: u64) needs { TermExitSigSys } {
+priv fn terminal_exit_close_fd(fd: i32, raw_only: bool) needs { TermExitSigSys } {
+    if raw_only {
+        let _ = TermExitSigSys.close(fd)
+        return
+    }
+    let had: bool = netpoll_close_begin(fd)
+    let _ = TermExitSigSys.close(fd)
+    if had { netpoll_close_end(fd) }
+}
+
+/// Duplicates `fd` with `F_DUPFD_CLOEXEC` (>= 3) inside a [[netpoll_dup_begin]] /
+/// [[netpoll_dup_end]] transaction, capturing `errno` before `netpoll_dup_end` can wake a futex.
+/// Callers MUST invoke this outside `te_begin..te_end` (`te_lock` / `TE_WRITING`) because the
+/// netpoll bracket can block on an in-flight lease or raise a recoverable OOM trap.
+@overflow(wrap)
+priv fn terminal_exit_dup_cloexec(fd: i32) -> (i32, i32) needs { TermExitSigSys } {
+    if fd < 0i32 { return (-1i32, std.os.EBADF) }
+    let guard = netpoll_dup_begin(fd, -1i32)
+    let tries: u32 = 0u32
+    while !guard.ok && tries < 3u32 {
+        tries += 1u32
+        guard = netpoll_dup_begin(fd, -1i32)
+    }
+    if !guard.ok { return (-1i32, std.os.EBADF) }
+    let dup_fd: i32 = TermExitSigSys.fcntl(fd, TE_F_DUPFD_CLOEXEC, 3i32)
+    let err: i32 = if dup_fd < 0i32 {
+        let e: i32 = te_get_errno()
+        if e != 0i32 { e } else { std.os.EIO }
+    } else {
+        0i32
+    }
+    netpoll_dup_end(guard, dup_fd)
+    (dup_fd, err)
+}
+
+/// Runs [[terminal_exit_dup_cloexec]] for the second (input) descriptor, catching any recoverable
+/// trap under a native export frame so `dup_out` is closed before re-trapping.
+@cold
+@overflow(wrap)
+priv fn terminal_exit_dup_second(
+    input: i32,
+    dup_out: i32,
+) -> (i32, i32) needs { TermExitSigSys } {
+    if !netpoll_in_export() {
+        return terminal_exit_dup_cloexec(input)
+    }
+    let pkt = TaskHookCall { a0: 0, a1: 0, r0: 0, r1: 0 }
+    let pa = task_hook_call_addr(pkt)
+    let trap = netpoll_try_guarded(rt_job_parts_fn(|| -> () {
+        let (d, e) = provide { TermExitSigSys } { terminal_exit_dup_cloexec(input) }
+        te_st_i32(pa, 0u64, d, std.sync.Ordering.Relaxed)
+        te_st_i32(pa, 4u64, e, std.sync.Ordering.Relaxed)
+    }))
+    if trap != 0u8 {
+        let raw_only = fd_slot_lookup(netpoll_get(), dup_out) == 0u64
+        terminal_exit_close_fd(dup_out, raw_only)
+        rt_trap(trap, 0)
+    }
+    let d = te_ld_i32(pa, 0u64, std.sync.Ordering.Relaxed)
+    let e = te_ld_i32(pa, 4u64, std.sync.Ordering.Relaxed)
+    (d, e)
+}
+
+@overflow(wrap)
+priv fn terminal_exit_release_mode(st: u64, s: u64, raw_only: bool) needs { TermExitSigSys } {
     if std.os.target_os() >= 2u8 { return }
     if s == 0u64 { return }
     if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 { return }
     let out_fd: i32 = te_get_fd(s, TE_CL_OUT_ENC)
-    if out_fd >= 0i32 { let _ = TermExitSigSys.close(out_fd) }
+    if out_fd >= 0i32 { terminal_exit_close_fd(out_fd, raw_only) }
     let tty_fd: i32 = te_get_fd(s, TE_CL_TTY_ENC)
-    if tty_fd >= 0i32 { let _ = TermExitSigSys.close(tty_fd) }
+    if tty_fd >= 0i32 { terminal_exit_close_fd(tty_fd, raw_only) }
     te_free(rt_load_u64(s, TE_CL_BYTES_PTR))
     te_free(rt_load_u64(s, TE_CL_ON_BYTES))
     te_free(rt_load_u64(s, TE_CL_PAL_BYTES))
     te_free(s)
 }
 
+priv fn te_release(st: u64, s: u64) needs { TermExitSigSys } {
+    terminal_exit_release_mode(st, s, false)
+}
+
 @overflow(wrap)
-priv fn te_capture(s: u64, fd: i32, input: i32) -> i32 needs { TermExitSigSys, TermExitAuxSys } {
+priv fn te_capture(
+    s: u64,
+    dup_out: i32,
+    dup_out_err: i32,
+    input: i32,
+    dup_tty: i32,
+    dup_tty_err: i32,
+) -> i32 needs { TermExitSigSys, TermExitAuxSys } {
     if std.os.target_os() >= 2u8 { return std.os.ENOSYS }
-    let dup_out: i32 = TermExitSigSys.fcntl(fd, TE_F_DUPFD_CLOEXEC, 3i32)
-    te_set_fd(s, TE_CL_OUT_ENC, dup_out)
-    if dup_out < 0i32 {
-        let e: i32 = te_get_errno()
-        return if e != 0i32 { e } else { std.os.EIO }
-    }
+    if dup_out < 0i32 { return dup_out_err }
     let out_fl: i32 = TermExitSigSys.fcntl(dup_out, std.os.F_GETFL, 0i32)
     te_st_i32(s, TE_CL_OUT_FLAGS, out_fl, std.sync.Ordering.Relaxed)
     if out_fl < 0i32 {
@@ -43,12 +118,7 @@ priv fn te_capture(s: u64, fd: i32, input: i32) -> i32 needs { TermExitSigSys, T
     let is_tty: u32 = if out_id.ok != 0u32 && TermExitAuxSys.isatty(dup_out) != 0i32 { 1u32 } else { 0u32 }
     te_st_u32(s, TE_CL_ORIG_OUT_IS_TTY, is_tty, std.sync.Ordering.Relaxed)
     if input != -1i32 {
-        let dup_tty: i32 = TermExitSigSys.fcntl(input, TE_F_DUPFD_CLOEXEC, 3i32)
-        te_set_fd(s, TE_CL_TTY_ENC, dup_tty)
-        if dup_tty < 0i32 {
-            let e: i32 = te_get_errno()
-            return if e != 0i32 { e } else { std.os.EIO }
-        }
+        if dup_tty < 0i32 { return dup_tty_err }
         let tty_fl: i32 = TermExitSigSys.fcntl(dup_tty, std.os.F_GETFL, 0i32)
         te_st_i32(s, TE_CL_TTY_FLAGS, tty_fl, std.sync.Ordering.Relaxed)
         if tty_fl < 0i32 {
@@ -89,14 +159,27 @@ priv fn te_register_cleanup(
 ) -> i32 needs { TermExitSigSys, TermExitAuxSys } {
     if std.os.target_os() >= 2u8 { return std.os.ENOSYS }
     if len > 0u64 && bytes_ptr == 0u64 { return std.os.EINVAL }
+    // Duplicate outside te_begin..te_end (and before the busy check) so netpoll_dup_begin/end
+    // never blocks or traps while te_lock and TE_WRITING are held; a later EBUSY/EINTR still ran
+    // the dup bracket. Run both dups before host allocation so a recoverable trap leaks no memory.
+    let (dup_out, dup_out_err) = terminal_exit_dup_cloexec(fd)
+    let (dup_tty, dup_tty_err) = if dup_out >= 0i32 && input != -1i32 {
+        terminal_exit_dup_second(input, dup_out)
+    } else {
+        (-1i32, 0i32)
+    }
     let s: u64 = te_alloc_zeroed(TE_CL_BYTES)
-    if s == 0u64 { return std.os.ENOMEM }
+    if s == 0u64 {
+        if dup_out >= 0i32 { terminal_exit_close_fd(dup_out, false) }
+        if dup_tty >= 0i32 { terminal_exit_close_fd(dup_tty, false) }
+        return std.os.ENOMEM
+    }
     te_st_u32(s, TE_CL_EXCLUSIVE, if exclusive { 1u32 } else { 0u32 }, std.sync.Ordering.Relaxed)
     te_st_u32(s, TE_CL_RAW_HOST, if raw { 1u32 } else { 0u32 }, std.sync.Ordering.Relaxed)
     te_set_fd(s, TE_CL_ORIG_OUT_ENC, fd)
     te_set_fd(s, TE_CL_ORIG_IN_ENC, input)
-    te_set_fd(s, TE_CL_OUT_ENC, -1i32)
-    te_set_fd(s, TE_CL_TTY_ENC, -1i32)
+    te_set_fd(s, TE_CL_OUT_ENC, dup_out)
+    te_set_fd(s, TE_CL_TTY_ENC, dup_tty)
     rt_store_u64(s, TE_CL_LEN, len)
     if len > 0u64 {
         let buf: u64 = rt_alloc_host(len)
@@ -115,7 +198,11 @@ priv fn te_register_cleanup(
     let cur_slot: u64 = rt_load_u64(st, TE_OFF_SLOT)
     let cur_excl: bool = cur != 0u64 && te_ld_u32(cur, TE_CL_EXCLUSIVE, std.sync.Ordering.Relaxed) != 0u32
     let busy: bool = cur != 0u64 && (cur != cur_slot || cur_excl || exclusive)
-    let err: i32 = if busy { std.os.EBUSY } else { te_capture(s, fd, input) }
+    let err: i32 = if busy {
+        std.os.EBUSY
+    } else {
+        te_capture(s, dup_out, dup_out_err, input, dup_tty, dup_tty_err)
+    }
     if err == 0i32 { err = te_ensure_snap_cap(st, len) }
     if err == 0i32 && te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
         err = std.os.EINTR
@@ -135,7 +222,6 @@ priv fn te_register_cleanup(
     }
     rt_store_u64(st, TE_OFF_SLOT, s)
     te_set_owned_fds(st, s)
-    te_release(st, old)
     if raw {
         let attrs: std.sys.TtyMode = te_load_termios(s, TE_CL_ATTRS)
         TermExitSigSys.cfmakeraw(mut attrs)
@@ -147,6 +233,7 @@ priv fn te_register_cleanup(
         te_tty_op_leave(st, op)
         if aborted {
             te_end(st)
+            te_release(st, old)
             return std.os.EINTR
         }
         if rc < 0i32 {
@@ -168,16 +255,19 @@ priv fn te_register_cleanup(
             te_unscope(st)
             if unpublished { te_release_snaps(st) }
             te_end(st)
+            te_release(st, old)
             te_release(st, s)
             return ret_err
         }
         if te_raw_entry_aborted(st) {
             te_cooked_force(s)
             te_end(st)
+            te_release(st, old)
             return std.os.EINTR
         }
     }
     te_end(st)
+    te_release(st, old)
     0i32
 }
 
@@ -573,8 +663,13 @@ priv fn te_cleanup_step_for(
     err
 }
 
+/// Restores and detaches the active cleanup slot under `te_lock`, returning `(errno, detached)`
+/// so callers release `detached` after `te_end` (or raw-only on abnormal exit).
 @overflow(wrap)
-priv fn te_finish_locked(st: u64, undo: i32) -> i32 needs { TermExitSigSys, TermExitAuxSys } {
+priv fn terminal_exit_finish_detach(
+    st: u64,
+    undo: i32,
+) -> (i32, u64) needs { TermExitSigSys, TermExitAuxSys } {
     let s: u64 = rt_load_u64(st, TE_OFF_SLOT)
     let err: i32 = 0i32
     if s != 0u64 {
@@ -589,11 +684,11 @@ priv fn te_finish_locked(st: u64, undo: i32) -> i32 needs { TermExitSigSys, Term
         }
         if undo != 0i32 && rerr != 0i32 && err == 0i32 { err = rerr }
         if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
-            return if err != 0i32 { err } else { std.os.EINTR }
+            return (if err != 0i32 { err } else { std.os.EINTR }, 0u64)
         }
         te_unpublish_snap(st)
         if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
-            return if err != 0i32 { err } else { std.os.EINTR }
+            return (if err != 0i32 { err } else { std.os.EINTR }, 0u64)
         }
         te_st_u64(st, TE_OFF_PUBLISHED, 0u64, std.sync.Ordering.SeqCst)
         te_clear_restore_flags(st)
@@ -601,8 +696,16 @@ priv fn te_finish_locked(st: u64, undo: i32) -> i32 needs { TermExitSigSys, Term
         te_set_owned_fds(st, 0u64)
         te_unscope(st)
         te_release_snaps(st)
-        te_release(st, s)
+        return (err, s)
     }
+    (err, 0u64)
+}
+
+/// Abnormal-exit finish called by `te_restore_abnormal_exit` (`blood_restore_abnormal_exit`) right
+/// before `_exit`. Closes duplicated descriptors directly without netpoll's close bracket.
+priv fn te_finish_locked(st: u64, undo: i32) -> i32 needs { TermExitSigSys, TermExitAuxSys } {
+    let (err, detached): (i32, u64) = terminal_exit_finish_detach(st, undo)
+    terminal_exit_release_mode(st, detached, true)
     err
 }
 
@@ -616,8 +719,9 @@ priv fn te_cleanup_finish(undo: i32, allow_raw: bool) -> i32 needs { TermExitSig
         te_end(st)
         return std.os.EBUSY
     }
-    let err: i32 = te_finish_locked(st, undo)
+    let (err, detached): (i32, u64) = terminal_exit_finish_detach(st, undo)
     te_end(st)
+    te_release(st, detached)
     err
 }
 
@@ -898,12 +1002,13 @@ priv fn term_exit_finish_for(fd: i32, allow_raw: i32) -> i32 needs { std.os.Libc
     provide { TermExitSigSys, TermExitAuxSys } {
         if !te_begin(st) { return std.os.EINTR }
         let s: u64 = rt_load_u64(st, TE_OFF_SLOT)
-        let err: i32 = if s != 0u64 && te_cleanup_allows_fd(s, fd, allow_raw) {
-            te_finish_locked(st, 1i32)
+        let (err, detached): (i32, u64) = if s != 0u64 && te_cleanup_allows_fd(s, fd, allow_raw) {
+            terminal_exit_finish_detach(st, 1i32)
         } else {
-            0i32
+            (0i32, 0u64)
         }
         te_end(st)
+        te_release(st, detached)
         err
     }
 }

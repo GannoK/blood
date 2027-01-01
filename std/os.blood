@@ -283,6 +283,7 @@ pub struct std.os.Kevent64 {
 pub shareable extern service std.os.Libc {
     fn open(path: str, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
     fn open_cstr(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    /// For `O_NONBLOCK` (`F_SETFL`) on managed descriptors, see [[std.os.fcntl_nonblocking]].
     @target(os: "linux", os: "macos", os: "wasm")
     fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
     /// `fcntl` with a pointer argument (`F_GETPATH` fills a `PATH_MAX` buffer with the kernel's
@@ -313,6 +314,7 @@ pub shareable extern service std.os.Libc {
     fn socket(domain: i32, ty: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket";
     @target(os: "linux", os: "macos", os: "wasm")
     fn connect(fd: i32, addr: std.os.SockAddrIn, len: u32) -> i32 fails { std.os.Errno } = "connect";
+    /// For cached socket options on managed descriptors, see [[std.os.set_option]].
     @target(os: "linux", os: "macos", os: "wasm")
     fn setsockopt(fd: i32, level: i32, name: i32, value: std.os.SockOpt, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
     @target(os: "linux", os: "macos", os: "wasm")
@@ -343,25 +345,87 @@ pub fn std.os.close(move fd: std.os.Fd) needs { std.os.Libc } fails { std.os.Err
             if std.os.target() is .Windows {
                 win_fd_close(raw)?
             } else {
-                provide { std.os.FdAtSys } { std.os.FdAtSys.close(raw)? };
+                let had = std.rt.netpoll_close_begin(raw)
+                defer {
+                    if had {
+                        std.rt.netpoll_close_end(raw)
+                    }
+                }
+                provide { std.os.FdAtSys } { std.os.FdAtSys.close(raw)? }
                 ()
             }
         }
     }
 }
 
-/// Gives up ownership of `fd` and returns its descriptor, still open. Whoever holds the integer
-/// must hand it back with `std.os.from_raw` before it is closed.
+/// Gives up ownership of `fd` and returns its descriptor, still open. Pure, zero-cost, and
+/// non-destructive so it is safe for in-process `i32` storage, one-operation lexical borrows, and
+/// virtual descriptors (`SimNet`, `SimFs`, `MemFs`, and mock layers). Whoever holds a real kernel
+/// descriptor must hand it back with [[std.os.from_raw]] and close it via [[std.os.close]]; before
+/// handing a real POSIX descriptor to foreign code that may close or duplicate it directly, call
+/// [[std.os.detach_raw]] first.
 pub fn std.os.into_raw(move fd: std.os.Fd) -> i32 {
     match fd {
         std.os.Fd { raw } => raw,
     }
 }
 
-/// Takes ownership of the open descriptor `raw`, as `std.os.into_raw` gave it up or as C or
-/// the parent process handed it over (`0` for standard input). The caller promises nothing else
-/// owns `raw`; two `Fd`s for one descriptor close it twice.
+/// Wraps `raw` as an owned `Fd` without touching stackless netpoll state, matching
+/// [[std.os.into_raw]] for in-process `i32` storage, one-operation lexical borrows, and virtual
+/// descriptors. The caller promises nothing else closes `raw`; two `Fd`s for one descriptor close
+/// it twice. To adopt a real POSIX descriptor of unknown or shared open-file-description
+/// provenance (from C FFI, `dup`, or a parent process), call [[std.os.adopt_shared_raw]] instead.
 pub fn std.os.from_raw(raw: i32) -> std.os.Fd {
+    std.os.Fd { raw }
+}
+
+priv fn detach_raw_posix(raw: i32) -> () fails { std.os.Errno } {
+    if !std.rt.netpoll_detach_raw(raw) {
+        if std.rt.netpoll_is_managed_nb(raw) {
+            fail std.os.Errno { code: std.os.EIO }
+        }
+        fail std.os.Errno { code: std.os.EBADF }
+    }
+}
+
+/// Detaches a real POSIX kernel descriptor from stackless netpoll before handing it to foreign
+/// code (such as C `close(2)` or raw `fcntl`/`setsockopt`), evicting any poller registration,
+/// clearing cached default socket options (`O_NONBLOCK`, `SO_RCVTIMEO`, `SO_SNDTIMEO`,
+/// `SO_RCVLOWAT <= 1`), and restoring blocking `O_NONBLOCK` if netpoll enabled managed mode.
+/// One-shot, not sticky: no `std` wait may run between `detach_raw` and a raw mutation (use
+/// [[std.os.adopt_shared_raw]] for sticky `FD_SHARED_OFD`).
+/// Leaves `fd` owned by the caller on error so it can still be closed via [[std.os.close]]; call
+/// [[std.os.into_raw]] afterward to extract the integer. Fails `EIO` if managed `O_NONBLOCK` could
+/// not be restored, or `EBADF` if a concurrent close raced (without retrying onto a replacement
+/// generation). No-op for negative descriptors, Windows, Wasm, and inactive non-stackless binaries.
+pub fn std.os.detach_raw(fd: std.os.Fd) -> () fails { std.os.Errno } {
+    let raw = fd.raw
+    if raw < 0 || !(std.os.target() is .Linux | .MacOs) {
+        return ()
+    }
+    detach_raw_posix(raw)?
+}
+
+/// Adopts a real POSIX kernel descriptor `raw` of unknown or shared open-file-description
+/// provenance (from C FFI, `dup`, or a parent process), evicting any stale netpoll registration
+/// and marking the OFD shared (`FD_SHARED_OFD`) so netpoll never toggles managed `O_NONBLOCK` or
+/// caches default socket options (`O_NONBLOCK`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_RCVLOWAT <= 1`)
+/// on it. Fails closed (`EBADF` when `raw < 0` or a concurrent close races; `EIO` if managed
+/// `O_NONBLOCK` could not be restored) so an in-range descriptor is never returned without
+/// `SHARED_OFD` in an active stackless binary.
+pub fn std.os.adopt_shared_raw(raw: i32) -> std.os.Fd fails { std.os.Errno } {
+    if raw < 0 {
+        fail std.os.Errno { code: std.os.EBADF }
+    }
+    if (std.os.target() is .Linux | .MacOs) && netpoll_fd_in_range(raw) {
+        detach_raw_posix(raw)?
+        if !std.rt.netpoll_mark_shared_ofd(raw) {
+            if std.rt.netpoll_is_managed_nb(raw) {
+                fail std.os.Errno { code: std.os.EIO }
+            }
+            fail std.os.Errno { code: std.os.EBADF }
+        }
+    }
     std.os.Fd { raw }
 }
 

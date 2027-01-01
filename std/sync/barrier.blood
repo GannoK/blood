@@ -11,11 +11,14 @@
 ///   a single inline wake word guarantees a recovered `@export` trap wakes every parked waiter
 ///   across all overlapping generations immediately (before `@__blood_scope_unwind` joins siblings)
 ///   with zero heap allocations and zero stack-node lifetime hazards.
-/// - Because 64-bit generations project onto a 32-bit futex word, natively (`!fibers_active()`)
-///   each individual park call is bounded to [[BARRIER_WRAP_SLICE_NS]] (50 ms via `park_point`).
-///   Normal generation completions and trap-unwind poisons still wake immediately via
-///   `wake_all_u32`; the bounded slice guarantees a waiter suspended between reading `gen` and
-///   entering `park_u32` across an exact `2^32`-generation wrap cannot sleep forever. Under VM
+/// - Parkable stackless tasks wait on the 64-bit `gen` counter via [[std.rt.task_futex_park_epoch]]
+///   (unbounded in `Program` mode; bounded to [[BARRIER_WRAP_SLICE_NS]] when
+///   `STACKLESS_CAP_CDYLIB` is active or `mutex_unwind_depth() != 0`, because
+///   `@__blood_mutex_unwind` currently wakes only the OS futex word). On the non-parkable native
+///   path (`!fibers_active()`), 64-bit generations project onto a 32-bit futex word, so each
+///   `park_point` call is bounded to [[BARRIER_WRAP_SLICE_NS]] (50 ms). Normal generation
+///   completions wake immediately via `wake_all_u32`; the bounded slice guards against an exact
+///   `2^32`-generation wrap or an OS-only poison wake. Under VM
 ///   fibers (`fibers_active()`), waits call `park_point` with `.None` without arming recurring
 ///   synthetic timers: in cooperative VM execution `2^32` generations cannot elapse between
 ///   reading `wake` and calling `park_point` within finite step budgets (and `@export` trap unwind
@@ -27,8 +30,9 @@
 ///   is stored, `wake` is incremented, and `wake_all_u32` completes. Any trap during leadership
 ///   poisons `poison` and bumps/wakes `wake`, so peers trap with [[mutex_trap_unrecoverable]].
 ///
-/// Blocking waits park via [[std.rt.park_point]] so `PoolTasks` hands off its runnable token
-/// instead of starving the worker pool, and cooperatively park on BIR VM fibers. Under native
+/// Blocking waits use [[std.rt.task_futex_park_epoch]] on parkable stackless tasks and
+/// [[std.rt.park_point]] otherwise so `PoolTasks` hands off its runnable token instead of starving
+/// the worker pool, and cooperatively park on BIR VM fibers. Under native
 /// `Tasks.Deterministic`, `fork` runs inline on the calling thread; fixed cooperating sets should
 /// use `PoolTasks` natively (which keeps forks off-thread and releases its runnable token on
 /// `park_point`, subject to the dynamic overflow carrier cap bounded by `POOL_MAX_SLOTS` and the shared OS-thread budget and inline fallback) or `Tasks.Deterministic`
@@ -79,23 +83,44 @@ pub fn Barrier.parties(b: Barrier) -> u64 {
 /// across an exact `2^32`-generation wrap re-checks `gen` and `poison`.
 priv fn barrier_park_once(wake_addr: u64, expected: u32, fibers: bool) {
     if fibers {
-        std.rt.park_point(wake_addr, expected, .None);
+        std.rt.park_point(wake_addr, expected, .None)
         return
     }
-    std.rt.park_point(wake_addr, expected, .Some(BARRIER_WRAP_SLICE_NS));
+    std.rt.park_point(wake_addr, expected, .Some(BARRIER_WRAP_SLICE_NS))
 }
 
 priv fn barrier_wait_until(b: Barrier, target_gen: u64) {
-    barrier_check_unpoisoned(b);
+    barrier_check_unpoisoned(b)
     if b.gen.load(Ordering.Acquire) >= target_gen { return }
-    let wake_addr: u64 = atomic_addr_of(b.wake);
-    let fibers: bool = std.rt.fibers_active();
+    let wake_addr: u64 = atomic_addr_of(b.wake)
+    let gen_addr: u64 = atomic_addr_of(b.gen)
+    let poison_addr: u64 = atomic_addr_of(b.poison)
+    let fibers: bool = std.rt.fibers_active()
     loop {
-        let w: u32 = b.wake.load(Ordering.Acquire);
-        fence(Ordering.SeqCst);
-        barrier_check_unpoisoned(b);
-        if b.gen.load(Ordering.Acquire) >= target_gen { return }
-        barrier_park_once(wake_addr, w, fibers);
+        let w: u32 = b.wake.load(Ordering.Acquire)
+        fence(Ordering.SeqCst)
+        barrier_check_unpoisoned(b)
+        let g: u64 = b.gen.load(Ordering.Acquire)
+        if g >= target_gen { return }
+        if !fibers && std.perf.steps() == 0 && std.rt.task_can_park() {
+            if sync_needs_poison_slice() {
+                let now0 = std.rt.sched_now_ns()
+                if std.os.target_os() == 3u8 || now0 != 0u64 {
+                    let dl = std.rt.sched_deadline_from(now0, BARRIER_WRAP_SLICE_NS)
+                    let _ = std.rt.task_futex_park_epoch(
+                        wake_addr, w, gen_addr, g, poison_addr, dl, false,
+                    )
+                } else {
+                    barrier_park_once(wake_addr, w, fibers)
+                }
+            } else {
+                let _ = std.rt.task_futex_park_epoch(
+                    wake_addr, w, gen_addr, g, poison_addr, std.u64.MAX, false,
+                )
+            }
+        } else {
+            barrier_park_once(wake_addr, w, fibers)
+        }
     }
 }
 
@@ -133,7 +158,7 @@ priv fn barrier_wait_multi(b: Barrier) -> bool {
         }
         b.gen.store(next_gen, Ordering.Release);
         fence(Ordering.SeqCst);
-        let _ = b.wake.fetch_add(1u32, Ordering.AcqRel);
+        let _ = b.wake.fetch_add(1u32, Ordering.SeqCst)
         std.rt.wake_all_u32(wake_addr);
         return true
     }

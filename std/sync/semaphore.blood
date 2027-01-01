@@ -9,14 +9,16 @@
 ///   `release` operate purely via lock-free atomic CAS on `permits` (no internal mutex), so a
 ///   descheduled peer can never park a non-blocking caller or stall a bounded timeout.
 /// - `seq` (`u32`) is updated solely via `fetch_add(1)` (never a plain `store`), so an
-///   `@__blood_mutex_unwind` bump can never be overwritten. Natively (`!fibers_active()`), each
-///   individual `park_point` call is bounded to [[SEM_WRAP_SLICE_NS]] (50 ms), and
-///   `acquire_timeout` captures its monotonic baseline before the first attempt, tracks remaining
-///   time with `WaitBudget` (debiting completed slices and bounding stalled-clock wake storms), and
-///   caps each park to `min(rem, SEM_WRAP_SLICE_NS)`. Normal releases and trap-unwind poisons still
-///   wake immediately via `wake_all_u32`; the bounded slice prevents indefinite sleep if a thread
-///   is suspended between reading `seq` and entering `park_point` across an exact `2^32` wrap (or
-///   if a poison `fetch_add(1)` collides with a wrapped `expected` value).
+///   `@__blood_mutex_unwind` bump can never be overwritten. Parkable stackless tasks wait on the
+///   64-bit `epoch` via [[std.rt.task_futex_park_epoch]] (unbounded in `Program` mode, avoiding
+///   `2^32` wrap without polling; bounded to [[SEM_WRAP_SLICE_NS]] when `STACKLESS_CAP_CDYLIB` is
+///   active or `mutex_unwind_depth() != 0`, since `@__blood_mutex_unwind` currently wakes only the
+///   OS futex word). On the non-parkable native path (`!fibers_active()`), each `park_point` call
+///   is bounded to [[SEM_WRAP_SLICE_NS]] (50 ms), and `acquire_timeout` captures its baseline
+///   before the first attempt, tracks remaining time with `WaitBudget` (preserving virtual time `0`
+///   on Wasm32), and caps each `park_point` to `min(rem, SEM_WRAP_SLICE_NS)`. Normal releases wake
+///   immediately via `wake_all_u32`; the bounded slice guards against an exact `2^32` `seq` wrap or
+///   an OS-only poison wake.
 /// - Under VM fibers (`fibers_active()`), unbounded `acquire` calls `park_point` with `.None`
 ///   without arming recurring synthetic timers, and `acquire_timeout` arms a single
 ///   [[std.rt.vm_wait_arm]] timer fiber for the full `timeout_ns` (never chunked into 50 ms
@@ -37,8 +39,9 @@
 ///   across arbitrary caller code; prefer `with_permit` or `try_with_permit` inside
 ///   trap-recoverable boundaries.
 ///
-/// Blocking waits go through [[std.rt.park_point]] so `PoolTasks` hands off its runnable token
-/// instead of starving the worker pool, and timed waits on the BIR VM race against a
+/// Blocking waits use [[std.rt.task_futex_park_epoch]] on parkable stackless tasks and
+/// [[std.rt.park_point]] otherwise so `PoolTasks` hands off its runnable token instead of starving
+/// the worker pool, and timed waits on the BIR VM race against a
 /// virtual-clock timer fiber via [[std.rt.vm_wait_arm]]. Under native `Tasks.Deterministic`,
 /// `fork` runs inline on the calling thread; fixed cooperating sets should use `PoolTasks` natively
 /// (which keeps forks off-thread and releases its runnable token on `park_point`, subject to the
@@ -53,6 +56,7 @@ priv const SEM_WRAP_SLICE_NS: u64 = 50_000_000u64;
 /// Unfair counting and weighted semaphore tracking available `u64` permits inline.
 pub struct Semaphore {
     priv permits: Atomic<u64>,
+    priv epoch: Atomic<u64>,
     priv seq: Atomic<u32>,
     priv waiters: Atomic<u64>,
     priv poison: Atomic<u32>,
@@ -70,6 +74,7 @@ priv fn sem_check_unpoisoned(s: Semaphore) {
 pub fn Semaphore.new(permits: u64) -> Semaphore {
     Semaphore {
         permits: Atomic.new<u64>(permits),
+        epoch: Atomic.new<u64>(0u64),
         seq: Atomic.new<u32>(0u32),
         waiters: Atomic.new<u64>(0u64),
         poison: Atomic.new<u32>(MUTEX_UNLOCKED),
@@ -145,39 +150,68 @@ pub fn Semaphore.try_acquire_one(s: Semaphore) -> bool {
 // smaller ones.
 priv fn sem_wake(s: Semaphore) {
     if s.waiters.load(Ordering.Acquire) == 0u64 { return }
-    let seq_addr: u64 = atomic_addr_of(s.seq);
-    let _ = s.seq.fetch_add(1u32, Ordering.SeqCst);
-    std.rt.wake_all_u32(seq_addr);
+    let seq_addr: u64 = atomic_addr_of(s.seq)
+    let _ = s.epoch.fetch_add(1u64, Ordering.SeqCst)
+    let _ = s.seq.fetch_add(1u32, Ordering.SeqCst)
+    std.rt.wake_all_u32(seq_addr)
 }
 
-/// Parks once on `seq_addr` while `*seq_addr == expected`. Under VM fibers (`fibers == true`),
-/// parks directly with `.None` instead of arming recurring synthetic timers (preserving VM
-/// deadlock detection and O(1) memory, matching `channel.blood` and `wait_flag.blood`). Natively,
-/// bounds each park to [[SEM_WRAP_SLICE_NS]] (50 ms) so a thread suspended across an exact `2^32`
-/// wrap of `seq` re-checks `permits` and `poison` instead of sleeping forever.
+/// Parks once on `seq_addr` while `*seq_addr == expected` for VM-fiber and pinned native callers.
+/// Under VM fibers (`fibers == true`), parks directly with `.None` instead of arming recurring
+/// synthetic timers. Pinned native callers bound each park to [[SEM_WRAP_SLICE_NS]] (50 ms) so an
+/// exact `2^32` wrap of `seq` cannot sleep forever.
 priv fn sem_park_once(seq_addr: u64, expected: u32, fibers: bool) {
     if fibers || std.perf.steps() != 0 {
         // Matches park_point's .None VM path; keeps the park_point edge native-only for vm_safe.
         std.rt.park_u32(seq_addr, expected)
         return
     }
-    std.rt.park_point(seq_addr, expected, .Some(SEM_WRAP_SLICE_NS));
+    std.rt.park_point(seq_addr, expected, .Some(SEM_WRAP_SLICE_NS))
+}
+
+/// Whether a cooperative `task_futex_park_epoch` wait must stay bounded to a 50 ms slice so it
+/// observes trap-unwind poison while `@__blood_mutex_unwind` wakes only the OS futex word.
+/// Deletion trigger: delete once `@__blood_mutex_unwind` calls `POOL_HOOK_FUTEX_WAKE_ALL`.
+@inline
+priv fn sync_needs_poison_slice() -> bool {
+    std.rt.stackless_has_cap(std.rt.STACKLESS_CAP_CDYLIB) || mutex_unwind_depth() != 0u64
 }
 
 @cold
 priv fn sem_acquire_slow(s: Semaphore, n: u64, node_a: u64, depth: u64) -> u64 {
-    let seq_addr: u64 = atomic_addr_of(s.seq);
-    let fibers: bool = std.rt.fibers_active();
-    let _ = s.waiters.fetch_add(1u64, Ordering.SeqCst);
+    let seq_addr: u64 = atomic_addr_of(s.seq)
+    let epoch_addr: u64 = atomic_addr_of(s.epoch)
+    let poison_addr: u64 = atomic_addr_of(s.poison)
+    let fibers: bool = std.rt.fibers_active()
+    let _ = s.waiters.fetch_add(1u64, Ordering.SeqCst)
     defer {
-        let _ = s.waiters.fetch_sub(1u64, Ordering.SeqCst);
+        let _ = s.waiters.fetch_sub(1u64, Ordering.SeqCst)
     }
     loop {
-        let seq: u32 = s.seq.load(Ordering.Acquire);
-        fence(Ordering.SeqCst);
-        let (got, tok) = sem_try_acquire_guarded(s, n, node_a, depth);
+        let ep: u64 = s.epoch.load(Ordering.Acquire)
+        let seq: u32 = s.seq.load(Ordering.Acquire)
+        fence(Ordering.SeqCst)
+        let (got, tok) = sem_try_acquire_guarded(s, n, node_a, depth)
         if got { break tok }
-        sem_park_once(seq_addr, seq, fibers);
+        if !fibers && std.perf.steps() == 0 && std.rt.task_can_park() {
+            if sync_needs_poison_slice() {
+                let now0 = std.rt.sched_now_ns()
+                if std.os.target_os() == 3u8 || now0 != 0u64 {
+                    let dl = std.rt.sched_deadline_from(now0, SEM_WRAP_SLICE_NS)
+                    let _ = std.rt.task_futex_park_epoch(
+                        seq_addr, seq, epoch_addr, ep, poison_addr, dl, false,
+                    )
+                } else {
+                    sem_park_once(seq_addr, seq, fibers)
+                }
+            } else {
+                let _ = std.rt.task_futex_park_epoch(
+                    seq_addr, seq, epoch_addr, ep, poison_addr, std.u64.MAX, false,
+                )
+            }
+        } else {
+            sem_park_once(seq_addr, seq, fibers)
+        }
     }
 }
 
@@ -225,18 +259,27 @@ priv fn sem_wait_next_step(budget: WaitBudget, now: u64, slept_ns: u64) -> (Wait
 @cold
 priv fn sem_wait_timed_native(s: Semaphore, n: u64, timeout_ns: u64, start: u64) -> bool {
     let seq_addr = atomic_addr_of(s.seq)
+    let epoch_addr = atomic_addr_of(s.epoch)
+    let poison_addr = atomic_addr_of(s.poison)
     let _ = s.waiters.fetch_add(1, .SeqCst)
     defer {
         let _ = s.waiters.fetch_sub(1, .SeqCst)
     }
-    loop (budget = wait_budget_start(timeout_ns, start), slept: u64 = 0, waited = false) {
+    let is_wasm = std.os.target_os() == 3u8
+    let init_budget = if is_wasm {
+        wait_budget_start_virtual(timeout_ns, start)
+    } else {
+        wait_budget_start(timeout_ns, start)
+    }
+    loop (budget = init_budget, slept: u64 = 0, waited = false) {
+        let ep = s.epoch.load(.Acquire)
         let seq = s.seq.load(.Acquire)
         fence(.SeqCst)
         if s.try_acquire(n) { break true }
-        let now = std.rt.monotonic_ns()
+        let now = std.rt.sched_now_ns()
         // Before the first park, debit only real forward clock progress from the initial attempt so
         // an unchanged reading does not count as a stalled zero-sleep return.
-        let (next, step, nap) = if waited || (start != 0 && now > start) {
+        let (next, step, nap) = if waited || ((is_wasm || start != 0) && now > start) {
             sem_wait_next_step(budget, now, slept)
         } else {
             (budget, std.num.min(wait_budget_rem(budget), SEM_WRAP_SLICE_NS), 0u64)
@@ -248,6 +291,22 @@ priv fn sem_wait_timed_native(s: Semaphore, n: u64, timeout_ns: u64, start: u64)
             let nap_word = Atomic.new<u32>(0)
             std.rt.park_point(atomic_addr_of(nap_word), 0, .Some(nap))
             continue(next, nap, true)
+        }
+        let rem = wait_budget_rem(next)
+        if std.perf.steps() == 0 && std.rt.task_can_park()
+            && (is_wasm || (now != 0 && now >= wait_budget_last_now(next)))
+        {
+            let park_ns = if sync_needs_poison_slice() {
+                std.num.min(rem, SEM_WRAP_SLICE_NS)
+            } else {
+                rem
+            }
+            let dl = std.rt.sched_deadline_from(now, park_ns)
+            let tag = std.rt.task_futex_park_epoch(
+                seq_addr, seq, epoch_addr, ep, poison_addr, dl, false,
+            )
+            let served = if tag == std.rt.WAIT_WON_TIMEOUT { park_ns } else { 0 }
+            continue(next, served, true)
         }
         std.rt.park_point(seq_addr, seq, .Some(step))
         // `park_point` returns with `seq` unchanged after serving `step` or observing a clock
@@ -288,7 +347,7 @@ pub fn Semaphore.acquire_timeout(s: Semaphore, n: u64, timeout: std.time.Duratio
     // On native targets, capture the monotonic baseline before the first lock-free attempt so
     // preemption or CAS contention during that attempt counts against the caller's budget.
     if std.perf.steps() == 0u64 && std.os.target_os() != 3u8 {
-        let start = std.rt.monotonic_ns()
+        let start = std.rt.sched_now_ns()
         if s.try_acquire(n) { return true }
         return sem_wait_timed_native(s, n, timeout_ns, start)
     }
@@ -296,9 +355,9 @@ pub fn Semaphore.acquire_timeout(s: Semaphore, n: u64, timeout: std.time.Duratio
     if std.rt.fibers_active() {
         return sem_wait_timed_vm(s, n, timeout_ns)
     }
-    // On WASM, `park_u32_timeout` returns immediately and `monotonic_ns` stays 0.
-    if std.os.target_os() == 3u8 { return false }
-    sem_wait_timed_native(s, n, timeout_ns, std.rt.monotonic_ns())
+    // On WASM, non-parkable callers cannot block; `park_u32_timeout` returns immediately.
+    if std.os.target_os() == 3u8 && !std.rt.task_can_park() { return false }
+    sem_wait_timed_native(s, n, timeout_ns, std.rt.sched_now_ns())
 }
 
 /// Releases `n` permits back to `s` (`n == 0` is a no-op) and wakes all waiting callers when at

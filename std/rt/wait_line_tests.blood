@@ -603,10 +603,15 @@ test "wait_line: retire handshake wakes immediately via RETIRE_WAIT -> DRAINING 
         let gate_a: u64 = cell_alloc_aligned(8u64, 8u64)
         assert gate_a != 0u64
         defer cell_free_aligned(gate_a, 8u64)
-        // Exercise both notify-only and exclusive pins, plus both NATIVE and CONT backends.
+        // Exercise notify-only and exclusive pins on NATIVE, plus notify-only pins on CONT
+        // (CONT rounds are strictly notify-only because WAIT_ROUND_TARGET holds the Task*).
         for iter in 0u64..40u64 {
-            let exclusive: bool = (iter & 1u64) == 1u64
-            let backend: u32 = if (iter & 2u64) == 0u64 { WAIT_BACKEND_NATIVE } else { WAIT_BACKEND_CONT }
+            let backend: u32 = if (iter & 2u64) == 0u64 {
+                WAIT_BACKEND_NATIVE
+            } else {
+                WAIT_BACKEND_CONT
+            }
+            let exclusive: bool = (iter & 1u64) == 1u64 && backend == WAIT_BACKEND_NATIVE
             let round_a: u64 = wait_round_alloc(1u32, backend, 0u64, WAIT_DEADLINE_NONE)
             assert round_a != 0u64
             let a0: u64 = wait_round_arm_at(round_a, 0u32)
@@ -1110,5 +1115,229 @@ test "wait_line: non-exclusive wait_pin_abort does not wake PUB_WAIT sleeper ear
         assert wait_ctl_refs(wait_round_ctl(round_a)) == 0u64
         wait_round_retire(round_a)
         wait_round_free(round_a)
+    }
+}
+
+priv fn wl_test_unlink_two(ctx_a: u64) {
+    let round_a: u64 = rt_load_u64(ctx_a, 0u64)
+    let line0: u64 = rt_load_u64(ctx_a, 8u64)
+    let line1: u64 = rt_load_u64(ctx_a, 16u64)
+    let a0: u64 = wait_round_arm_at(round_a, 0u32)
+    let a1: u64 = wait_round_arm_at(round_a, 1u32)
+    if !wait_arm_is_detached(a0) { let _ = wait_line_unlink(line0, a0) }
+    if !wait_arm_is_detached(a1) { let _ = wait_line_unlink(line1, a1) }
+    let _ = atomic_fetch_add_at<u64>(ctx_a + 24u64, 1u64, std.sync.Ordering.AcqRel)
+}
+
+test "wait_line: abort hook unlinks two still-linked arms before retire and balances Task ref" {
+    if std.perf.steps() != 0u64 { return }
+    let line0: u64 = cell_alloc_aligned(WAIT_LINE_BYTES, 8u64)
+    let line1: u64 = cell_alloc_aligned(WAIT_LINE_BYTES, 8u64)
+    let ctx_a: u64 = cell_alloc_aligned(32u64, 8u64)
+    let round_a: u64 = wait_round_alloc(2u32, WAIT_BACKEND_CONT, 0u64, WAIT_DEADLINE_NONE)
+    assert line0 != 0u64 && line1 != 0u64 && ctx_a != 0u64 && round_a != 0u64
+    defer cell_free_aligned(line0, 8u64)
+    defer cell_free_aligned(line1, 8u64)
+    defer cell_free_aligned(ctx_a, 8u64)
+    wait_line_init(line0)
+    wait_line_init(line1)
+    rt_store_u64(ctx_a, 0u64, round_a)
+    rt_store_u64(ctx_a, 8u64, line0)
+    rt_store_u64(ctx_a, 16u64, line1)
+    atomic_store_at<u64>(ctx_a + 24u64, 0u64, std.sync.Ordering.Relaxed)
+
+    let a0: u64 = wait_round_arm_at(round_a, 0u32)
+    let a1: u64 = wait_round_arm_at(round_a, 1u32)
+    wait_line_push_back(line0, a0)
+    wait_line_push_back(line1, a1)
+
+    let t: u64 = task_alloc()
+    atomic_store_at<u32>(t + TASK_OFF_STATE, TASK_STATE_RUNNING, std.sync.Ordering.Relaxed)
+    atomic_store_at<u32>(t + TASK_OFF_REFS, 1u32, std.sync.Ordering.Relaxed)
+    atomic_store_at<u32>(t + TASK_OFF_T_HEAP_IDX, TASK_TIMER_UNARMED, std.sync.Ordering.Relaxed)
+    let gen: u64 = task_arm_wait(t)
+    assert wait_round_begin_park_coop(round_a)
+    let target_a: u64 = wl_addr(round_a, WAIT_ROUND_TARGET)
+    let heap_bit: u64 = atomic_load_at<u64>(target_a, std.sync.Ordering.Relaxed)
+        & WAIT_TARGET_HEAP_OWNED
+    let packed: u64 = (t & WAIT_TARGET_ADDR_MASK) | heap_bit | WAIT_BACKEND_CONT.to_u64()
+    atomic_store_at<u64>(target_a, packed, std.sync.Ordering.Release)
+    task_retain_ref(t)
+    rt_store_u64(t, TASK_OFF_W_PREV, task_hook_code(wl_test_unlink_two))
+    rt_store_u64(t, TASK_OFF_W_NEXT, ctx_a)
+    task_set_waitline(t, round_a, gen)
+    assert wait_round_commit_park_coop(round_a)
+    assert atomic_load_at<u32>(t + TASK_OFF_REFS, std.sync.Ordering.Acquire) == 2u32
+
+    // Mirror task_abort_registrations: clear W_LINKED while w_key stays readable, then invoke hook.
+    let prev_fl: u32 = task_flags_replace(t, TASK_FLAG_W_LINKED, 0u32)
+    assert (prev_fl & TASK_FLAG_W_LINKED) != 0u32
+    wait_round_abort_hook(t)
+    let _ = task_flags_replace(t, TASK_W_KIND_MASK, 0u32)
+    rt_store_u64(t, TASK_OFF_W_KEY, 0u64)
+    let _ = task_disarm_wait(t, gen)
+
+    assert atomic_load_at<u64>(ctx_a + 24u64, std.sync.Ordering.Acquire) == 1u64
+    assert wait_ctl_state(wait_round_ctl(round_a)) == WAIT_STATE_IDLE
+    assert wait_ctl_refs(wait_round_ctl(round_a)) == 0u64
+    assert wait_round_target(round_a) == 0u64
+    assert rt_load_u64(t, TASK_OFF_W_PREV) == 0u64
+    assert rt_load_u64(t, TASK_OFF_W_NEXT) == 0u64
+    assert atomic_load_at<u32>(t + TASK_OFF_REFS, std.sync.Ordering.Acquire) == 1u32
+
+    // Free immediately (scrubbed under BLOOD_RT_SCRUB=1), then notify both sources: zero UAF.
+    wait_round_free(round_a)
+    assert wait_arm_fire_detached_chain(wait_line_take_all_pinned(line0, false)) == 0u64
+    assert wait_arm_fire_detached_chain(wait_line_take_all_pinned(line1, true)) == 0u64
+    assert wait_line_fire_chain_uc(wait_line_detach_all_uc(line0, false, 0u64)) == 0u64
+    assert wait_line_fire_chain_uc(wait_line_detach_all_uc(line1, true, 0u64)) == 0u64
+    task_drop_ref(t)
+}
+
+test "wait_line: coop status arbitration and finite deadline saturation" {
+    let r: u64 = wait_round_alloc(1u32, WAIT_BACKEND_CONT, 0u64, 0u64)
+    assert r != 0u64
+    let a0: u64 = wait_round_arm_at(r, 0u32)
+
+    // READY beats timed_out.
+    let .Some(wp) = wait_arm_try_wake(a0) else {
+        assert false
+        return
+    }
+    wl_assert_no_resume(move wait_notify_resume(move wp))
+    assert wl_resolve_coop_status(r, true) == WaitParkStatus.Woken
+    wait_round_retire(r)
+
+    // CANCELLED beats READY and timed_out.
+    let g2: u64 = wait_round_reset(r, 1u32, 0u64, 0u64)
+    let .Some(cp) = wait_round_try_cancel(r, g2) else {
+        assert false
+        return
+    }
+    wl_assert_no_resume(move wait_notify_resume(move cp))
+    assert wl_resolve_coop_status(r, true) == WaitParkStatus.Cancelled
+    wait_round_retire(r)
+
+    // Plain ARMING with timed_out yields TimedOut.
+    let _ = wait_round_reset(r, 1u32, 0u64, 0u64)
+    assert wl_resolve_coop_status(r, true) == WaitParkStatus.TimedOut
+    wait_round_retire(r)
+    wait_round_free(r)
+
+    // Finite deadline saturation never aliases the untimed u64.MAX sentinel.
+    assert sched_deadline_from(100u64, 50u64) == 150u64
+    assert sched_deadline_from(100u64, std.u64.MAX) == std.u64.MAX - 1u64
+    assert sched_deadline_from(std.u64.MAX - 10u64, 10u64) == std.u64.MAX - 1u64
+    assert sched_deadline_from(std.u64.MAX, 1u64) == std.u64.MAX - 1u64
+}
+
+priv fn wl_test_prepare_coop_fresh() -> CoopParkTask {
+    if !task_waitline_hook_ready() {
+        task_set_waitline_hooks(
+            task_hook_code(wait_round_commit_hook),
+            task_hook_code(wait_round_abort_hook),
+        )
+    }
+    atomic_store_at<u32>(
+        root_at(ROOT_STACKLESS_CAP), STACKLESS_CAP_LLVM, std.sync.Ordering.Release,
+    )
+    tls_set(TLS_PIN_DEPTH, 0u64)
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 0u64)
+    tls_set(TLS_JOB_BASE_EXPORT_DEPTH, 0u64)
+    tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+    wait_round_prepare_coop()
+}
+
+test "wait_line: prepare_coop materializes fresh task before linking and park_coop rejects fresh" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg) = std.test.child_report({ =>
+            if !task_waitline_hook_ready() {
+                task_set_waitline_hooks(
+                    task_hook_code(wait_round_commit_hook),
+                    task_hook_code(wait_round_abort_hook),
+                )
+            }
+            atomic_store_at<u32>(
+                root_at(ROOT_STACKLESS_CAP), STACKLESS_CAP_LLVM, std.sync.Ordering.Release,
+            )
+            tls_set(TLS_PIN_DEPTH, 0u64)
+            tls_set(std.sync.TLS_EXPORT_DEPTH, 0u64)
+            tls_set(TLS_JOB_BASE_EXPORT_DEPTH, 0u64)
+            tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+            assert task_current_ptr() == 0u64
+            assert task_can_park()
+
+            // Materialize strictly before publishing any arm.
+            let pt: CoopParkTask = wait_round_prepare_coop()
+            let t: u64 = task_current_ptr()
+            assert t > TASK_SENTINEL_FRESH && pt.task == t
+            assert wait_round_prepare_coop().task == t
+
+            let line0: u64 = cell_alloc_aligned(WAIT_LINE_BYTES, 8u64)
+            let line1: u64 = cell_alloc_aligned(WAIT_LINE_BYTES, 8u64)
+            let ctx_a: u64 = cell_alloc_aligned(32u64, 8u64)
+            let round_a: u64 = wait_round_alloc(
+                2u32, WAIT_BACKEND_CONT, 0u64, WAIT_DEADLINE_NONE,
+            )
+            assert line0 != 0u64 && line1 != 0u64 && ctx_a != 0u64 && round_a != 0u64
+            wait_line_init(line0)
+            wait_line_init(line1)
+            rt_store_u64(ctx_a, 0u64, round_a)
+            rt_store_u64(ctx_a, 8u64, line0)
+            rt_store_u64(ctx_a, 16u64, line1)
+            atomic_store_at<u64>(ctx_a + 24u64, 0u64, std.sync.Ordering.Relaxed)
+
+            let a0: u64 = wait_round_arm_at(round_a, 0u32)
+            let a1: u64 = wait_round_arm_at(round_a, 1u32)
+            wait_line_push_back(line0, a0)
+            wait_line_push_back(line1, a1)
+            let .Some(wp) = wait_arm_try_wake(a0) else {
+                assert false
+                return
+            }
+            wl_assert_no_resume(move wait_notify_resume(move wp))
+            let unlink_fn: u64 = task_hook_code(wl_test_unlink_two)
+            assert wait_round_park_coop(pt, round_a, unlink_fn, ctx_a) == WaitParkStatus.Woken
+            wl_test_unlink_two(ctx_a)
+            wait_round_retire(round_a)
+            assert atomic_load_at<u32>(t + TASK_OFF_REFS, std.sync.Ordering.Acquire) == 1u32
+
+            // Already-expired deadline resolves TimedOut without suspending.
+            let _ = wait_round_reset(round_a, 2u32, 0u64, 0u64)
+            assert wait_round_park_coop(pt, round_a, unlink_fn, ctx_a) == WaitParkStatus.TimedOut
+            wait_round_retire(round_a)
+            wait_round_free(round_a)
+            cell_free_aligned(ctx_a, 8u64)
+            cell_free_aligned(line1, 8u64)
+            cell_free_aligned(line0, 8u64)
+            tls_set(TLS_CUR_TASK, 0u64)
+            task_finish(t)
+        })?
+        std.test.assert_msg(
+            (status & 127) == 0 && ((status >> 8) & 255) == 0,
+            "child status=$status msg=$msg",
+        )
+
+        // Calling park_coop while TLS_CUR_TASK is still TASK_SENTINEL_FRESH traps fatally instead
+        // of lazily allocating a Task after arms are linked.
+        let (st2, msg2) = std.test.child_report({ =>
+            let pt: CoopParkTask = wl_test_prepare_coop_fresh()
+            let round_a: u64 = wait_round_alloc(1u32, WAIT_BACKEND_CONT, 0u64, 0u64)
+            tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+            let _ = wait_round_park_coop(pt, round_a, task_hook_code(wl_test_unlink_two), 0u64)
+        })?
+        assert (st2 & 127) == 0 && ((st2 >> 8) & 255) == 101 && msg2.contains("blood trap:")
+
+        // Calling park_coop with a token from a different real Task traps fatally.
+        let (st3, msg3) = std.test.child_report({ =>
+            let pt1: CoopParkTask = wl_test_prepare_coop_fresh()
+            let round_a: u64 = wait_round_alloc(1u32, WAIT_BACKEND_CONT, 0u64, 0u64)
+            tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+            let pt2: CoopParkTask = wait_round_prepare_coop()
+            assert pt2.task != pt1.task
+            let _ = wait_round_park_coop(pt1, round_a, task_hook_code(wl_test_unlink_two), 0u64)
+        })?
+        assert (st3 & 127) == 0 && ((st3 >> 8) & 255) == 101 && msg3.contains("blood trap:")
     }
 }

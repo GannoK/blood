@@ -68,6 +68,13 @@ pub linear struct IoSlot {
     /// The pool page and slot this `IoSlot` is bound to (`page == 0`: unbound).
     priv page: u64,
     priv pslot: u64,
+    /// Physical `current_tid` that bound this slot (`0` when unbound); checked on `unbind`.
+    priv binder_tid: u64,
+    /// Whether `core`'s `TLS_UNWIND_CLEANUP_HEAD` node was linked for the current binding.
+    priv unwind_linked: bool,
+    /// Keeps `IoSlot` `!Portable` and `!Shareable`: pool bindings and resource pins are
+    /// carrier-thread-affine.
+    priv _pin: std.Pinned,
 }
 
 /// A watched channel: the [[WaitSource]] to pass to [[wait_any]] plus this slot's own receiver
@@ -99,17 +106,36 @@ priv const INBOX_CLAIM_A: u64 = 32u64;
 priv const INBOX_POLL_CELL: u64 = 40
 priv const INBOX_BYTES: u64 = 48u64;
 
-/// An empty slot: no source, no readiness queue, no heap beyond its two waiter words.
+/// Trailing `TLS_UNWIND_CLEANUP_HEAD` record inside `IoSlot.core` (after `WAIT_CORE_BYTES = 24`)
+/// so [[std.rt.io_slot_bind]] registers recoverable-unwind cleanup with zero extra heap allocation
+/// and stays valid across `IoSlot` moves on the binding thread (including nested `rt_try_run`).
+priv const IOSLOT_UNWIND_NODE: u64 = 24
+priv const IOSLOT_UNWIND_PAGE: u64 = 56
+priv const IOSLOT_UNWIND_SLOT: u64 = 64
+priv const IOSLOT_UNWIND_ARMED: u64 = 72
+priv const IOSLOT_UNWIND_ENV: u64 = 80
+priv const IOSLOT_UNWIND_ENV_CAP: u64 = 32
+priv const IOSLOT_CORE_BYTES: u64 = 112
+
+@inline
+priv fn io_slot_memcpy(
+    dst: u64, doff: u64, src: u64, soff: u64, len: u64,
+) = @intrinsic("rt_memcpy")
+
+/// An empty slot: no source, no readiness queue, no heap beyond its waiter/unwind core cell.
 pub fn IoSlot.new() -> IoSlot {
-    let core = std.rt.cell_alloc(WAIT_CORE_BYTES);
+    let core = std.rt.cell_alloc(IOSLOT_CORE_BYTES)
     shared_check_live(core != 0u64);
     std.rt.atomic_store_at<u32>(core, 0u32, Ordering.Relaxed);
     std.rt.atomic_store_at<u32>(core + WAIT_CORE_ULOCK, MUTEX_UNLOCKED, Ordering.Relaxed);
     std.rt.atomic_store_at<u64>(core + WAIT_CORE_UOWNER, 0u64, Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(core + IOSLOT_UNWIND_ARMED, 0, Ordering.Relaxed)
     std.rt.atomic_store_at<u32>(core + WAIT_CORE_FIRING, 0u32, Ordering.Release);
     IoSlot {
-        rows: [], free: [], timers: std.sys.TimerHeap.new(), poller: std.sys.test_poller(), has_poller: false,
-        events: [], backlog: [], head: 0u64, qbase: 0u64, core, io_n: 0u64, inbox_n: 0u64, chan_n: 0u64, page: 0u64, pslot: 0u64,
+        rows: [], free: [], timers: std.sys.TimerHeap.new(), poller: std.sys.test_poller(),
+        has_poller: false, events: [], backlog: [], head: 0, qbase: 0, core, io_n: 0,
+        inbox_n: 0, chan_n: 0, page: 0, pslot: 0, binder_tid: 0, unwind_linked: false,
+        _pin: std.Pinned {},
     }
 }
 
@@ -383,37 +409,126 @@ pub fn IoSlot.close(move s: IoSlot) needs { std.sys.Poll } fails { std.sys.IoErr
         let r = s.rows[slot];
         if r.live && r.kind == WAIT_KIND_INBOX { inbox_close(r.cell) }
     }
-    let IoSlot { rows: _, free: _, timers: _, poller, has_poller, events: _, backlog: _, head: _, qbase: _, core, io_n: _, inbox_n: _, chan_n: _, page: _, pslot: _ } = move s;
+    let IoSlot {
+        rows: _, free: _, timers: _, poller, has_poller, events: _, backlog: _, head: _,
+        qbase: _, core, io_n: _, inbox_n: _, chan_n: _, page: _, pslot: _, binder_tid: _,
+        unwind_linked: _, _pin: _,
+    } = move s
     std.rt.cell_free(core);
     let p = poller;
     if has_poller { std.sys.Poll.close(mut p)? }
 }
 
+/// Returns `s.page` while the binding is still live, or `0` if unbound or already cleared by a
+/// nested recoverable unwind (`io_slot_bind_unwind`).
+@inline
+priv fn io_slot_live_page(s: IoSlot) -> u64 {
+    if s.page == 0 { return 0 }
+    if s.unwind_linked
+        && std.rt.atomic_load_at<u32>(s.core + IOSLOT_UNWIND_ARMED, .Acquire) == 0 {
+        return 0
+    }
+    s.page
+}
+
+/// Unwind callback invoked by `std.rt.scope_unwind` when a recoverable `_longjmp` skips
+/// [[IoSlot.unbind]]: clears `bind`, `ready`, and `parked` once and drops the resource pin.
+/// Leaves `core` allocated in case an enclosing frame still owns `s`; `IOSLOT_UNWIND_ARMED == 0`
+/// makes a later `unbind` or `close` on that outer `s` a no-op.
+@cold
+@overflow(wrap)
+priv fn io_slot_bind_unwind(core: u64) {
+    let armed_a = core + IOSLOT_UNWIND_ARMED
+    let (_, won) = std.rt.atomic_cas_at<u32>(armed_a, 1, 0, .AcqRel, .Acquire)
+    if !won { return }
+    let page = std.rt.atomic_load_at<u64>(core + IOSLOT_UNWIND_PAGE, .Relaxed)
+    let pslot = std.rt.atomic_load_at<u64>(core + IOSLOT_UNWIND_SLOT, .Relaxed)
+    let _ = std.rt.pool_ioslot_set_bind_on(page, pslot, false)
+    std.rt.task_res_pin_leave()
+}
+
 /// Binds `s` to slot `slot` of pool page `page` (`std.rt.pool_ioslot_set_bind_on`), unbinding any
 /// earlier binding first. `false` (left unbound) when that slot is already bound or out of range.
-pub fn std.rt.io_slot_bind(mut s: IoSlot, page: u64, slot: u64) -> bool { io_slot_bind_at(mut s, page, slot) }
+/// Holds one resource pin in `TLS_PIN_DEPTH[32..62]` (preserved across lexical boundary restores)
+/// and, inside an active export/firewall depth, links a depth-tagged cleanup node on
+/// `TLS_UNWIND_CLEANUP_HEAD` so a recoverable `_longjmp` clears `bind`/`ready`/`parked` and drops
+/// the resource pin while leaving enclosing bindings intact. On normal exit from the binding frame,
+/// `@__blood_export_leave` (mirrored by [[std.rt.unwind_cleanup_reparent]]) clamps surviving node
+/// depths down to the enclosing depth so an escaped binding survives later sibling traps and still
+/// drains if an enclosing frame traps. Conversely, an outer-bound slot moved into a deeper
+/// firewall that traps has `depth <= target_depth` (or no node at depth 0), so it stays bound and
+/// resource-pinned (fail-safe) until an enclosing unwind, `unbind`, or `CarrierTlsSnap` restore.
+pub fn std.rt.io_slot_bind(mut s: IoSlot, page: u64, slot: u64) -> bool {
+    io_slot_bind_at(mut s, page, slot)
+}
 
 priv fn io_slot_bind_at(mut s: IoSlot, page: u64, slot: u64) -> bool {
-    s.unbind();
+    s.unbind()
+    let depth = mutex_unwind_depth()
+    let core = s.core
+    let cleanup_code: u64 = 0
+    let cleanup_env: u64 = 0
+    if depth != 0 {
+        // Root the strong `blood_rt_scope_unwind` so `TLS_UNWIND_CLEANUP_HEAD` drains in native
+        // libraries even when `std.tasks` is not linked.
+        if !(std.os.target() is .Wasm) {
+            if false { std.rt.scope_unwind(0) }
+        }
+        let (ccode, cenv, cpay) = std.rt.rt_job_parts_fn(|| -> () { io_slot_bind_unwind(core) })
+        shared_check_live(cpay <= IOSLOT_UNWIND_ENV_CAP)
+        if ccode != 0 {
+            if cpay != 0 {
+                io_slot_memcpy(core, IOSLOT_UNWIND_ENV, cenv, 0, cpay)
+                cleanup_env = core + IOSLOT_UNWIND_ENV
+            }
+            cleanup_code = ccode
+        }
+        let _ = std.u64.black_box(cenv)
+    }
     if !std.rt.pool_ioslot_set_bind_on(page, slot, true) { return false }
-    s.page = page;
-    s.pslot = slot;
+    // Hold one resource pin while bound so the owning task cannot migrate off `slot`, even when
+    // the binding escapes an enclosing lexical pin boundary such as `@budget` or `@export`.
+    std.rt.task_res_pin_enter()
+    s.page = page
+    s.pslot = slot
+    s.binder_tid = mutex_os_tid()
+    if cleanup_code != 0 {
+        std.rt.atomic_store_at<u64>(core + IOSLOT_UNWIND_PAGE, page, .Relaxed)
+        std.rt.atomic_store_at<u64>(core + IOSLOT_UNWIND_SLOT, slot, .Relaxed)
+        std.rt.atomic_store_at<u32>(core + IOSLOT_UNWIND_ARMED, 1, .Release)
+        std.rt.unwind_cleanup_push(core + IOSLOT_UNWIND_NODE, cleanup_code, cleanup_env)
+        s.unwind_linked = true
+    }
     // A backlog left by earlier turns is work the new worker owns.
-    io_slot_settle(mut s);
+    io_slot_settle(mut s)
     true
 }
 
-/// Clears the pool binding (and with it the slot's `ready` and `parked` bits). A no-op when unbound.
+/// Clears the pool binding (and with it the slot's `ready` and `parked` bits), unlinks any unwind
+/// cleanup node, and drops the resource pin taken on bind. Traps if called off the binding OS
+/// thread. A no-op when unbound or already cleared by a nested recoverable unwind.
 pub fn IoSlot.unbind(mut s: IoSlot) {
-    if s.page != 0u64 {
-        let _ = std.rt.pool_ioslot_set_bind_on(s.page, s.pslot, false);
-        s.page = 0u64;
-        s.pslot = 0u64;
+    if s.page == 0 { return }
+    shared_check_live(s.binder_tid == mutex_os_tid())
+    let page = s.page
+    let pslot = s.pslot
+    let linked = s.unwind_linked
+    s.page = 0
+    s.pslot = 0
+    s.binder_tid = 0
+    s.unwind_linked = false
+    if linked {
+        let armed_a = s.core + IOSLOT_UNWIND_ARMED
+        if std.rt.atomic_load_at<u32>(armed_a, .Acquire) == 0 { return }
+        std.rt.unwind_cleanup_pop(s.core + IOSLOT_UNWIND_NODE)
+        std.rt.atomic_store_at<u32>(armed_a, 0, .Release)
     }
+    let _ = std.rt.pool_ioslot_set_bind_on(page, pslot, false)
+    std.rt.task_res_pin_leave()
 }
 
-/// Whether `s` is bound to a pool worker.
-pub fn IoSlot.is_bound(s: IoSlot) -> bool { s.page != 0u64 }
+/// Whether `s` is bound to a pool worker (and not yet cleared by a nested unwind).
+pub fn IoSlot.is_bound(s: IoSlot) -> bool { io_slot_live_page(s) != 0 }
 
 /// One bounded, non-blocking event-loop turn: clears the pool `ready` bit, then gathers what is
 /// ready in a fixed order (due timers earliest first, one zero-timeout poll of the descriptors,
@@ -426,7 +541,8 @@ pub fn IoSlot.is_bound(s: IoSlot) -> bool { s.page != 0u64 }
 /// is dropped from the backlog.
 pub fn IoSlot.turn(mut s: IoSlot, mut out: Vec<WaitSource>) -> u64 needs { std.sys.Poll } fails { std.sys.IoError } {
     out.clear();
-    if s.page != 0u64 { let _ = std.rt.pool_ioslot_set_ready_on(s.page, s.pslot, false); }
+    let live_page = io_slot_live_page(s)
+    if live_page != 0 { let _ = std.rt.pool_ioslot_set_ready_on(live_page, s.pslot, false) }
     if s.timers.len() > 0u64 {
         let now = wait_clock_ns();
         while s.timers.pop_due(now) is .Some(slot) { io_slot_enqueue(mut s, slot) }
@@ -551,7 +667,10 @@ priv fn io_slot_find_kind(s: IoSlot, src: WaitSource, kind: u8) -> Option<u64> {
 /// stale (a wait reporting it, a removal, a re-arming) and at the end of every turn.
 priv fn io_slot_settle(mut s: IoSlot) {
     while s.head < s.backlog.len() && !io_slot_entry_live(s, s.head) { s.head = s.head + 1u64 }
-    if s.page != 0u64 { let _ = std.rt.pool_ioslot_set_ready_on(s.page, s.pslot, s.head < s.backlog.len()); }
+    let live_page = io_slot_live_page(s)
+    if live_page != 0 {
+        let _ = std.rt.pool_ioslot_set_ready_on(live_page, s.pslot, s.head < s.backlog.len())
+    }
 }
 
 /// Whether backlog entry `at` is still its row's current one.
@@ -628,7 +747,7 @@ priv fn io_slot_poll(
     bound: Option<u64>,
 ) -> SlotPoll needs { std.sys.Poll } fails { std.sys.IoError } {
     let blocks = if bound is .Some(ns) { ns != 0u64 } else { true };
-    let page = if blocks { s.page } else { 0u64 };
+    let page = if blocks { io_slot_live_page(s) } else { 0 }
     let pslot = s.pslot;
     io_slot_set_parked_on(page, pslot, true);
     defer io_slot_set_parked_on(page, pslot, false);
@@ -665,7 +784,9 @@ priv fn io_slot_poll(
 /// Marks descriptor `fd` readable on the slot's [[std.sys.Poll.Test]] queue (`std.sync` tests only).
 priv fn io_slot_test_ready(mut s: IoSlot, fd: i32) fails { std.sys.IoError } { std.sys.test_poll_ready(mut s.poller, fd, std.sys.ReadySet.of(.Readable))? }
 
-priv fn io_slot_set_parked(s: IoSlot, on: bool) { io_slot_set_parked_on(s.page, s.pslot, on) }
+priv fn io_slot_set_parked(s: IoSlot, on: bool) {
+    io_slot_set_parked_on(io_slot_live_page(s), s.pslot, on)
+}
 
 priv fn io_slot_set_parked_on(page: u64, pslot: u64, on: bool) {
     if page != 0u64 { let _ = std.rt.pool_ioslot_set_parked_on(page, pslot, on); }

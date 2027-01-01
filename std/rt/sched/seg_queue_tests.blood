@@ -1,0 +1,1528 @@
+/// Tests for the unbounded segmented injector (`std/rt/sched/seg_queue.blood`): layout/ABI,
+/// 100k+ FIFO, canonical `PoolJob` codec, exact-ticket takes, root-tag/`allow_resume` filtering,
+/// rotating-cursor non-starvation, scope-isolated batching, 4-segment cache and excess reclaim,
+/// lock-drop revalidation, teardown, and multi-threaded concurrent push/pop/take/batch stress.
+namespace std.rt;
+
+priv fn sq_t_zero(bytes: u64) -> u64 {
+    let p: u64 = rt_alloc_host(bytes)
+    assert p != 0u64
+    let i: u64 = 0u64
+    while i + 8u64 <= bytes {
+        rt_store_u64(p, i, 0u64)
+        i += 8u64
+    }
+    while i < bytes {
+        rt_store_u8(p, i, 0u8)
+        i += 1u64
+    }
+    p
+}
+
+priv fn sq_t_page() -> u64 { sq_t_zero(POOL_PAGE_BYTES) }
+
+priv fn sq_t_job(code: u64, live: u64, pay: u64, tag: u32, e0: u64, e1: u64) -> PoolJob {
+    PoolJob { code, live, pay, tag, e0, e1, e2: 0u64, e3: 0u64, e4: 0u64 }
+}
+
+priv fn sq_t_resume(code: u64, live: u64, tag: u32, task: u64, cell: u64) -> PoolJob {
+    PoolJob {
+        code, live, pay: 16u64, tag, kind: .ResumeTask,
+        e0: task, e1: cell, e2: 0u64, e3: 0u64, e4: 0u64,
+    }
+}
+
+priv fn sq_t_cursor() -> InjCursor { InjCursor { seg_id: 0u64, idx: 0u64 } }
+
+priv fn sq_t_assert_unlocked(page: u64) {
+    assert std.rt.atomic_load_at<u32>(page + INJ_LOCK_OFF, .Acquire) == 0u32
+    assert std.rt.atomic_load_at<u64>(page + INJ_DIRTY_OFF, .Acquire) == 0u64
+}
+
+priv fn sq_t_assert_empty_clean(page: u64) {
+    assert seg_inj_len(page) == 0u64
+    assert seg_inj_oldest_ns(page) == 0u64
+    assert pool_ld(page + SEG_INJ_HEAD) == 0u64
+    assert pool_ld(page + SEG_INJ_TAIL) == 0u64
+    assert pool_ld(page + SQ_FIRST_LIVE_SEG) == 0u64
+    assert pool_ld(page + SQ_FIRST_LIVE_IDX) == 0u64
+    assert pool_ld(page + SEG_INJ_TOMBSTONES) == 0u64
+    sq_t_assert_unlocked(page)
+}
+
+priv fn sq_t_setup_deque(page: u64, me: u64) -> (u64, u64) {
+    let d: u64 = page_deque_at(page, me)
+    let block: u64 = sq_t_zero(RING_BLOCK_BYTES)
+    rt_store_u64(d, DQ_RING, block)
+    rt_store_u64(d, DQ_STAMPS, block + (RING_SLOTS << 6u64))
+    rt_store_u64(d, DQ_BOTTOM, 0u64)
+    rt_store_u64(d, DQ_TOP, 0u64)
+    (d, block)
+}
+
+priv fn sq_t_reset_deque(d: u64) {
+    rt_store_u64(d, DQ_BOTTOM, 0u64)
+    rt_store_u64(d, DQ_TOP, 0u64)
+}
+
+priv fn sq_t_push_ok(page: u64, job: PoolJob, now_ns: u64) -> InjTicket {
+    let .Some(tk) = seg_inj_push(page, job, now_ns) else {
+        assert false
+        return InjTicket { seg_id: 0u64, idx: 0u32, _pad: 0u32, gen: 0u64, seq: 0u64 }
+    }
+    tk
+}
+
+test "seg_queue: layout offsets, struct sizes, and invalid-argument rejection" {
+    assert std.mem.size_of<InjTicket>() == 32u64
+    assert std.mem.size_of<InjReserve>() == 32u64
+    assert std.mem.size_of<InjCursor>() == 16u64
+    assert SQ_SEG_SLOTS == 1024u64
+    assert SQ_SEG_JOBS_OFF == 64u64
+    assert SQ_SEG_STAMPS_OFF == 65600u64
+    assert SQ_SEG_BYTES == 73792u64
+    assert SQ_SEG_BYTES == 64u64 + 1024u64 * 64u64 + 1024u64 * 8u64
+    assert SEG_INJ_HEAD == 47360u64
+    assert SEG_INJ_TAIL == 47368u64
+    assert SEG_INJ_COUNT == 47376u64
+    assert SEG_INJ_FREE_SEG == 47384u64
+    assert SEG_INJ_FREE_CNT == 47392u64
+    assert SEG_INJ_OLDEST_NS == 47400u64
+    assert SEG_INJ_NEXT_ID == 47408u64
+    assert SEG_INJ_NEXT_SEQ == 47416u64
+    assert SEG_INJ_GEN == 47424u64
+    assert SEG_INJ_FIRST_LIVE_SEG == 47432u64
+    assert SEG_INJ_FIRST_LIVE_IDX == 47440u64
+    assert SEG_INJ_TOMBSTONES == 47448u64
+    assert SEG_INJ_TOMBSTONES + 8u64 <= POOL_PAGE_BYTES
+
+    assert seg_inj_len(0u64) == 0u64
+    assert seg_inj_oldest_ns(0u64) == 0u64
+    assert seg_inj_teardown(0u64)
+    let j = sq_t_job(1u64, 1u64, 0u64, 0u32, 0u64, 0u64)
+    assert seg_inj_push(0u64, j, 10u64) is .None
+    let cur = sq_t_cursor()
+    assert seg_inj_pop_matching(0u64, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .None
+    let bcur0 = InjCursor { seg_id: 9u64, idx: 3u64 }
+    let (b0, n0) = seg_inj_take_batch(0u64, 0u32, 1u64, true, mut bcur0)
+    assert b0 is .None && n0 == 0u64 && bcur0.seg_id == 0u64 && bcur0.idx == 0u64
+    assert seg_inj_reserve_one(0u64) is .None
+    let bad_r = InjReserve { seg_id: 0u64, idx: 0u32, _pad: 0u32, gen: 0u64, seq: 0u64 }
+    seg_inj_cancel_reserved(0u64, bad_r)
+
+    let page: u64 = sq_t_page()
+    defer {
+        let _ = seg_inj_teardown(page)
+        rt_free_host(page)
+    }
+    assert seg_inj_push(page, sq_t_job(0u64, 1u64, 0u64, 0u32, 0u64, 0u64), 1u64) is .None
+    let bad_pay: u64 = 1u64 << 32u64
+    assert seg_inj_push(page, sq_t_job(1u64, 1u64, bad_pay, 0u32, 0u64, 0u64), 1u64) is .None
+    sq_t_assert_empty_clean(page)
+}
+
+test "seg_queue: 105,000 FIFO items past 16,384 cap and oldest_ns progression" {
+    let page: u64 = sq_t_page()
+    defer {
+        let _ = seg_inj_teardown(page)
+        rt_free_host(page)
+    }
+    let total: u64 = 105_000u64
+    for i in 0u64..total {
+        let seg_no: u64 = i >> 10u64
+        let ts: u64 = 10_000u64 + seg_no * 100u64 + (i & 1023u64)
+        let job = sq_t_job(1000u64 + i, 0x100u64, 16u64, 0u32, i, i ^ 0xA5A5u64)
+        let tk: InjTicket = sq_t_push_ok(page, job, ts)
+        assert tk.seg_id == seg_no + 1u64
+        assert tk.idx == (i & 1023u64).to_u32()
+        assert tk.seq == i + 1u64
+    }
+    assert seg_inj_len(page) == total
+    assert seg_inj_oldest_ns(page) == 10_000u64
+    let cur = sq_t_cursor()
+    for i in 0u64..total {
+        if (i & 1023u64) == 0u64 {
+            assert seg_inj_oldest_ns(page) == 10_000u64 + (i >> 10u64) * 100u64
+        }
+        let .Some(got) = seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) else {
+            assert false
+            return
+        }
+        assert got.code == 1000u64 + i
+        assert got.live == 0x100u64
+        assert got.pay == 16u64
+        assert got.e0 == i && got.e1 == (i ^ 0xA5A5u64)
+    }
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .None
+    sq_t_assert_empty_clean(page)
+    if sq_bypass_cache() {
+        assert pool_ld(page + SEG_INJ_FREE_CNT) == 0u64
+    } else {
+        assert pool_ld(page + SEG_INJ_FREE_CNT) == 4u64
+    }
+}
+
+test "seg_queue: canonical PoolJob codec, ResumeTask bit 31, and cell matching" {
+    let page: u64 = sq_t_page()
+    defer {
+        let _ = seg_inj_teardown(page)
+        rt_free_host(page)
+    }
+    let j_empty = sq_t_job(1u64, 10u64, 0u64, 0u32, 0x11u64, 0x22u64)
+    let j_small = sq_t_job(2u64, 10u64, 4u64, 0u32, 0x33u64, 0x44u64)
+    let j_full = PoolJob {
+        code: 3u64, live: 10u64, pay: 40u64, tag: 7u32,
+        e0: 0xC0u64, e1: 0xC1u64, e2: 0xC2u64, e3: 0xC3u64, e4: 0xC4u64,
+    }
+    let j_spill = PoolJob {
+        code: 4u64, live: 10u64, pay: 128u64, tag: 9u32,
+        e0: 0xDEAD_BEEFu64, e1: 0x5555u64, e2: 0x99u64, e3: 0x88u64, e4: 0x77u64,
+    }
+    let j_res = PoolJob {
+        code: 5u64, live: 10u64, pay: 16u64, tag: 3u32, kind: .ResumeTask,
+        e0: 0x7A5Cu64, e1: 0x6666u64, e2: 0xAAu64, e3: 0xBBu64, e4: 0xCCu64,
+    }
+    let _ = sq_t_push_ok(page, j_empty, 1u64)
+    let _ = sq_t_push_ok(page, j_small, 2u64)
+    let _ = sq_t_push_ok(page, j_full, 3u64)
+    let _ = sq_t_push_ok(page, j_spill, 4u64)
+    let _ = sq_t_push_ok(page, j_res, 5u64)
+
+    let cur = sq_t_cursor()
+    assert seg_inj_pop_matching(page, 0u64, 0x33u64, 0u32, true, 0u64, mut cur) is .None
+    assert seg_inj_pop_matching(page, 0u64, 0x7A5Cu64, 0u32, true, 0u64, mut cur) is .None
+    assert seg_inj_pop_matching(page, 0u64, 0x6666u64, 0u32, false, 0u64, mut cur) is .None
+
+    let .Some(r_res) = seg_inj_pop_matching(page, 0u64, 0x6666u64, 0u32, true, 0u64, mut cur) else {
+        assert false
+        return
+    }
+    assert r_res.code == 5u64 && (r_res.kind is .ResumeTask) && r_res.pay == 16u64
+    assert r_res.tag == 3u32 && r_res.e0 == 0x7A5Cu64 && r_res.e1 == 0x6666u64
+    assert r_res.e2 == 0u64 && r_res.e3 == 0u64 && r_res.e4 == 0u64
+
+    // Re-queue the popped ResumeTask and ensure bit 31 survives round-trip.
+    let _ = sq_t_push_ok(page, r_res, 6u64)
+
+    let .Some(r_sp) = seg_inj_pop_matching(page, 0u64, 0x5555u64, 0u32, false, 0u64, mut cur) else {
+        assert false
+        return
+    }
+    assert r_sp.code == 4u64 && r_sp.pay == 128u64 && r_sp.tag == 9u32
+    assert r_sp.e0 == 0xDEAD_BEEFu64 && r_sp.e1 == 0x5555u64
+    assert r_sp.e2 == 0u64 && r_sp.e3 == 0u64 && r_sp.e4 == 0u64
+
+    cur = sq_t_cursor()
+    let .Some(r_fl) = seg_inj_pop_matching(page, 0u64, 0xC0u64, 0u32, false, 0u64, mut cur) else {
+        assert false
+        return
+    }
+    assert r_fl.code == 3u64 && r_fl.pay == 40u64 && r_fl.tag == 7u32
+    assert r_fl.e0 == 0xC0u64 && r_fl.e1 == 0xC1u64 && r_fl.e2 == 0xC2u64
+    assert r_fl.e3 == 0xC3u64 && r_fl.e4 == 0xC4u64
+
+    let .Some(r_em) = seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) else {
+        assert false
+        return
+    }
+    assert r_em.code == 1u64 && r_em.e0 == 0u64 && r_em.e1 == 0u64
+    let .Some(r_sm) = seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) else {
+        assert false
+        return
+    }
+    assert r_sm.code == 2u64 && r_sm.e0 == 0x33u64 && r_sm.e1 == 0u64
+    let .Some(r_rq) = seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) else {
+        assert false
+        return
+    }
+    assert r_rq.code == 5u64 && (r_rq.kind is .ResumeTask) && r_rq.pay == 16u64
+    assert (job_pack_pay(r_rq.kind, r_rq.pay, r_rq.tag) & JOB_FLAG_RESUME_TASK) != 0u64
+    sq_t_assert_empty_clean(page)
+}
+
+test "seg_queue: exact-ticket take, stale-gen after recycle, and middle unlink" {
+    let page: u64 = sq_t_page()
+    defer {
+        let _ = seg_inj_teardown(page)
+        rt_free_host(page)
+    }
+    let bad_zero = InjTicket { seg_id: 0u64, idx: 0u32, _pad: 0u32, gen: 1u64, seq: 1u64 }
+    let bad_seq = InjTicket { seg_id: 1u64, idx: 0u32, _pad: 0u32, gen: 1u64, seq: 0u64 }
+    let bad_idx = InjTicket { seg_id: 1u64, idx: 1024u32, _pad: 0u32, gen: 1u64, seq: 1u64 }
+    assert seg_inj_take_exact(page, 10u64, bad_zero) is .None
+    assert seg_inj_take_exact(page, 10u64, bad_seq) is .None
+    assert seg_inj_take_exact(page, 10u64, bad_idx) is .None
+
+    // Fill 3 segments (3072 items), keep exact ticket of every middle-segment item and one in tail.
+    let mid_tks: Vec<InjTicket> = Vec.with_capacity(SQ_SEG_SLOTS)
+    let tail_tk = bad_zero
+    let first_tk = bad_zero
+    for i in 0u64..(SQ_SEG_SLOTS * 3u64) {
+        let tk: InjTicket = sq_t_push_ok(page, sq_t_job(50u64 + i, 42u64, 8u64, 0u32, i, 0u64), i)
+        if i == 0u64 { first_tk = tk }
+        if i >= SQ_SEG_SLOTS && i < SQ_SEG_SLOTS * 2u64 { mid_tks.push(tk) }
+        if i == SQ_SEG_SLOTS * 2u64 + 17u64 { tail_tk = tk }
+    }
+    let first_seg_ptr: u64 = pool_ld(page + SEG_INJ_HEAD)
+
+    // Wrong live, wrong gen, and wrong seq are rejected without removing the job.
+    assert seg_inj_take_exact(page, 99u64, tail_tk) is .None
+    assert seg_inj_take_exact(page, 0u64, tail_tk) is .None
+    let wrong_gen = InjTicket {
+        seg_id: tail_tk.seg_id, idx: tail_tk.idx, _pad: 0u32,
+        gen: tail_tk.gen + 1u64, seq: tail_tk.seq,
+    }
+    let wrong_seq = InjTicket {
+        seg_id: tail_tk.seg_id, idx: tail_tk.idx, _pad: 0u32,
+        gen: tail_tk.gen, seq: tail_tk.seq + 1u64,
+    }
+    assert seg_inj_take_exact(page, 42u64, wrong_gen) is .None
+    assert seg_inj_take_exact(page, 42u64, wrong_seq) is .None
+
+    // Valid take in tail segment creates 1 tombstone; second take fails.
+    let .Some(gt) = seg_inj_take_exact(page, 42u64, tail_tk) else {
+        assert false
+        return
+    }
+    assert gt.code == 50u64 + SQ_SEG_SLOTS * 2u64 + 17u64
+    assert seg_inj_take_exact(page, 42u64, tail_tk) is .None
+    assert pool_ld(page + SEG_INJ_TOMBSTONES) == 1u64
+
+    // Drain the entire middle segment via exact tickets in reverse order -> unlinks cleanly.
+    let k: u64 = SQ_SEG_SLOTS
+    while k > 0u64 {
+        k -= 1u64
+        let .Some(gm) = seg_inj_take_exact(page, 42u64, mid_tks[k]) else {
+            assert false
+            return
+        }
+        assert gm.code == 50u64 + SQ_SEG_SLOTS + k
+    }
+    assert seg_inj_len(page) == SQ_SEG_SLOTS * 2u64 - 1u64
+    assert pool_ld(page + SEG_INJ_TOMBSTONES) == 1u64
+    assert pool_ld(first_seg_ptr + SQ_OFF_NEXT) == pool_ld(page + SEG_INJ_TAIL)
+
+    // Drain remaining items so segment 1 is recycled (or freed under NOCACHE/SCRUB).
+    let cur = sq_t_cursor()
+    let rem: u64 = 0u64
+    while seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(_) {
+        rem += 1u64
+    }
+    assert rem == SQ_SEG_SLOTS * 2u64 - 1u64
+    sq_t_assert_empty_clean(page)
+
+    // Even if SEG_INJ_NEXT_ID and SEG_INJ_NEXT_SEQ are rewound to simulate collision after recycle,
+    // seg_gen changed so the stale `first_tk` is rejected.
+    pool_st(page + SEG_INJ_NEXT_ID, first_tk.seg_id - 1u64)
+    pool_st(page + SEG_INJ_NEXT_SEQ, first_tk.seq - 1u64)
+    let reused_job = sq_t_job(9999u64, 42u64, 0u64, 0u32, 0u64, 0u64)
+    let reused_tk: InjTicket = sq_t_push_ok(page, reused_job, 1u64)
+    assert reused_tk.seg_id == first_tk.seg_id
+    assert reused_tk.idx == first_tk.idx
+    assert reused_tk.seq == first_tk.seq
+    assert reused_tk.gen != first_tk.gen
+    assert seg_inj_take_exact(page, 42u64, first_tk) is .None
+    let .Some(gr) = seg_inj_take_exact(page, 42u64, reused_tk) else {
+        assert false
+        return
+    }
+    assert gr.code == 9999u64
+    sq_t_assert_empty_clean(page)
+
+    // Draining a 1-item tail segment via exact ticket rewinds SEG_INJ_TAIL to SEG_INJ_HEAD.
+    for i in 0u64..SQ_SEG_SLOTS {
+        let _ = sq_t_push_ok(page, sq_t_job(1u64 + i, 55u64, 0u64, 0u32, 0u64, 0u64), i)
+    }
+    let solo_tk = sq_t_push_ok(page, sq_t_job(7777u64, 55u64, 0u64, 0u32, 0u64, 0u64), 9u64)
+    assert pool_ld(page + SEG_INJ_HEAD) != pool_ld(page + SEG_INJ_TAIL)
+    assert seg_inj_take_exact(page, 55u64, solo_tk) is .Some(gs) && gs.code == 7777u64
+    assert pool_ld(page + SEG_INJ_HEAD) == pool_ld(page + SEG_INJ_TAIL)
+    assert seg_inj_len(page) == SQ_SEG_SLOTS
+    let after_tk = sq_t_push_ok(page, sq_t_job(7778u64, 55u64, 0u64, 0u32, 0u64, 0u64), 10u64)
+    assert after_tk.seg_id > solo_tk.seg_id && after_tk.idx == 0u32
+    assert seg_inj_teardown(page)
+    sq_t_assert_empty_clean(page)
+}
+
+test "seg_queue: rotating cursor avoids 256-head starvation across 1500+ items" {
+    let page: u64 = sq_t_page()
+    defer {
+        let _ = seg_inj_teardown(page)
+        rt_free_host(page)
+    }
+    let live_other: u64 = 0x1111u64
+    let live_want: u64 = 0x2222u64
+    for i in 0u64..1600u64 {
+        let is_target: bool = i == 300u64 || i == 1000u64 || i == 1500u64
+        let lv: u64 = if is_target { live_want } else { live_other }
+        let tg: u32 = if is_target { JOB_ROOT_SLOT0_TAG } else { 7u32 }
+        let _ = sq_t_push_ok(page, sq_t_job(2000u64 + i, lv, 8u64, tg, i, 0u64), i)
+    }
+    let cur = sq_t_cursor()
+    // Call 1 scans 0..256 -> misses target at 300 and advances cursor.
+    assert seg_inj_pop_matching(page, live_want, 0u64, JOB_ROOT_SLOT0_TAG, true, 256u64, mut cur)
+        is .None
+    assert cur.seg_id != 0u64 && cur.idx == 256u64
+
+    // Call 2 scans 256.. -> finds item 300.
+    let .Some(g300) = seg_inj_pop_matching(page, live_want, 0u64, 1u32, true, 256u64, mut cur)
+    else {
+        assert false
+        return
+    }
+    assert g300.code == 2300u64
+
+    // Repeated calls with max_scan = 0 (defaults to 256) find 1000 then 1500 (in segment 2).
+    let tries_1000: u64 = 0u64
+    let found_1000: u64 = 0u64
+    while tries_1000 < 8u64 {
+        tries_1000 += 1u64
+        if seg_inj_pop_matching(page, 0u64, 0u64, 1u32, true, 0u64, mut cur) is .Some(j) {
+            found_1000 = j.code
+            break
+        }
+    }
+    assert found_1000 == 3000u64 && tries_1000 <= 4u64
+
+    let tries_1500: u64 = 0u64
+    let found_1500: u64 = 0u64
+    while tries_1500 < 8u64 {
+        tries_1500 += 1u64
+        if seg_inj_pop_matching(page, live_want, 0u64, 0u32, true, 256u64, mut cur) is .Some(j) {
+            found_1500 = j.code
+            break
+        }
+    }
+    assert found_1500 == 3500u64 && tries_1500 <= 4u64
+
+    // Reaching tail after item 1500 resets cursor to (0, 0); a full sweep finishes in 7 calls.
+    assert seg_inj_pop_matching(page, live_want, 0u64, 0u32, true, 256u64, mut cur) is .None
+    assert cur.seg_id == 0u64 && cur.idx == 0u64
+    let sweep_tries: u64 = 0u64
+    while sweep_tries < 16u64 {
+        sweep_tries += 1u64
+        assert seg_inj_pop_matching(page, live_want, 0u64, 0u32, true, 256u64, mut cur) is .None
+        if cur.seg_id == 0u64 && cur.idx == 0u64 { break }
+    }
+    assert sweep_tries == 7u64 && cur.seg_id == 0u64 && cur.idx == 0u64
+
+    // Starting mid-queue sweeps to tail -> resets to (0, 0) -> next call finds match near head.
+    let mid_cur = InjCursor { seg_id: 2u64, idx: 400u64 }
+    assert seg_inj_pop_matching(page, live_other, 1u64, 7u32, true, 256u64, mut mid_cur) is .None
+    assert mid_cur.seg_id == 0u64 && mid_cur.idx == 0u64
+    let .Some(g_head) =
+        seg_inj_pop_matching(page, live_other, 1u64, 7u32, true, 256u64, mut mid_cur)
+    else {
+        assert false
+        return
+    }
+    assert g_head.code == 2001u64
+    let .Some(g0) = seg_inj_pop_matching(page, live_other, 0u64, 7u32, true, 256u64, mut mid_cur)
+    else {
+        assert false
+        return
+    }
+    assert g0.code == 2002u64
+
+    // Stale cursor pointing at a retired head segment safely advances to segment 2.
+    let stale_cur = InjCursor { seg_id: 1u64, idx: 50u64 }
+    let ucur = sq_t_cursor()
+    for _ in 0u64..1020u64 {
+        assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut ucur) is .Some(_)
+    }
+    assert pool_ld(pool_ld(page + SEG_INJ_HEAD) + SQ_OFF_SEG_ID) == 2u64
+    let .Some(gs) = seg_inj_pop_matching(page, live_other, 0u64, 7u32, true, 256u64, mut stale_cur)
+    else {
+        assert false
+        return
+    }
+    assert gs.code == 2000u64 + 1024u64
+
+    // Exact-multiple queue (256 unrelated items, max_scan = 256) resets cursor in 1 call.
+    assert seg_inj_teardown(page)
+    for i in 0u64..256u64 {
+        let _ = sq_t_push_ok(page, sq_t_job(1u64 + i, live_other, 0u64, 7u32, 0u64, 0u64), i)
+    }
+    let ecur = sq_t_cursor()
+    assert seg_inj_pop_matching(page, live_want, 0u64, 0u32, true, 256u64, mut ecur) is .None
+    assert ecur.seg_id == 0u64 && ecur.idx == 0u64
+}
+
+test "seg_queue: batch claim scope isolation, LIVE_META_BIT, tombstones, tags, resume, boundary" {
+    let page: u64 = sq_t_page()
+    let live_a: u64 = sq_t_zero(8u64)
+    let live_b: u64 = sq_t_zero(8u64)
+    let live_meta: u64 = sq_t_zero(8u64)
+    let (d1, d1_blk) = sq_t_setup_deque(page, 1u64)
+    defer {
+        let _ = seg_inj_teardown(page)
+        rt_free_host(d1_blk)
+        rt_free_host(live_meta)
+        rt_free_host(live_b)
+        rt_free_host(live_a)
+        rt_free_host(page)
+    }
+    std.rt.atomic_store_at<u64>(live_a, 10u64, .Release)
+    std.rt.atomic_store_at<u64>(live_b, 10u64, .Release)
+    std.rt.atomic_store_at<u64>(live_meta, LIVE_META_BIT | 1u64, .Release)
+
+    // 1. Stops at scope boundary (live_b).
+    for k in 0u64..3u64 {
+        let _ = sq_t_push_ok(page, sq_t_job(100u64 + k, live_a, 8u64, 0u32, k, 0u64), k)
+    }
+    let _ = sq_t_push_ok(page, sq_t_job(200u64, live_b, 8u64, 0u32, 0u64, 0u64), 3u64)
+    for k in 0u64..4u64 {
+        let _ = sq_t_push_ok(page, sq_t_job(300u64 + k, live_a, 8u64, 0u32, k, 0u64), 4u64 + k)
+    }
+    let bcur = sq_t_cursor()
+    let (f1, p1) = seg_inj_take_batch(page, 0u32, 1u64, true, mut bcur)
+    assert f1 is .Some(j1) && j1.code == 100u64 && p1 == 2u64
+    assert pool_ld(d1 + DQ_BOTTOM) == 2u64
+    assert pool_read(d1_blk).code == 101u64 && pool_read(d1_blk + 64u64).code == 102u64
+    let cur = sq_t_cursor()
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(jb)
+        && jb.code == 200u64
+
+    // 2. Non-empty deque prevents batching; me == 0 and tag != 0 also prevent batching.
+    let (f_ne, p_ne) = seg_inj_take_batch(page, 0u32, 1u64, true, mut bcur)
+    assert f_ne is .Some(_) && p_ne == 0u64
+    sq_t_reset_deque(d1)
+    let (f_m0, p_m0) = seg_inj_take_batch(page, 0u32, 0u64, true, mut bcur)
+    assert f_m0 is .Some(_) && p_m0 == 0u64
+    assert seg_inj_teardown(page)
+
+    // 3. LIVE_META_BIT scope is never batch-migrated.
+    for k in 0u64..6u64 {
+        let _ = sq_t_push_ok(page, sq_t_job(400u64 + k, live_meta, 8u64, 0u32, k, 0u64), k)
+    }
+    let (fm, pm) = seg_inj_take_batch(page, 0u32, 1u64, true, mut bcur)
+    assert fm is .Some(jm) && jm.code == 400u64 && pm == 0u64
+    assert seg_inj_teardown(page)
+
+    // 4. Tombstone stops batch migration and settles head past it.
+    let _ = sq_t_push_ok(page, sq_t_job(500u64, live_a, 8u64, 0u32, 0u64, 0u64), 0u64)
+    let _ = sq_t_push_ok(page, sq_t_job(501u64, live_a, 8u64, 0u32, 1u64, 0u64), 1u64)
+    let tk2 = sq_t_push_ok(page, sq_t_job(502u64, live_a, 8u64, 0u32, 2u64, 0u64), 2u64)
+    let _ = sq_t_push_ok(page, sq_t_job(503u64, live_a, 8u64, 0u32, 3u64, 0u64), 3u64)
+    let _ = sq_t_push_ok(page, sq_t_job(504u64, live_a, 8u64, 0u32, 4u64, 0u64), 4u64)
+    assert seg_inj_take_exact(page, live_a, tk2) is .Some(_)
+    let (ft, pt) = seg_inj_take_batch(page, 0u32, 1u64, true, mut bcur)
+    assert ft is .Some(jt) && jt.code == 500u64 && pt == 1u64
+    assert pool_ld(page + SEG_INJ_TOMBSTONES) == 0u64
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(j503)
+        && j503.code == 503u64
+    sq_t_reset_deque(d1)
+    assert seg_inj_teardown(page)
+
+    // 5. Foreign tags block migration; slot-0 tag is blocked when slot 0 is busy/deep-parked.
+    let _ = sq_t_push_ok(page, sq_t_job(600u64, live_a, 8u64, 0u32, 0u64, 0u64), 0u64)
+    let _ = sq_t_push_ok(page, sq_t_job(601u64, live_a, 8u64, 5u32, 1u64, 0u64), 1u64)
+    let _ = sq_t_push_ok(page, sq_t_job(602u64, live_a, 8u64, 0u32, 2u64, 0u64), 2u64)
+    let (ff, pf) = seg_inj_take_batch(page, 0u32, 1u64, true, mut bcur)
+    assert ff is .Some(jf) && jf.code == 600u64 && pf == 0u64
+    let t5_cur = sq_t_cursor()
+    let (ftag, ptag) = seg_inj_take_batch(page, 5u32, 1u64, true, mut t5_cur)
+    assert ftag is .Some(jtg) && jtg.code == 601u64 && ptag == 0u64
+    assert seg_inj_teardown(page)
+
+    for k in 0u64..4u64 {
+        let _ = sq_t_push_ok(
+            page, sq_t_job(610u64 + k, live_a, 8u64, JOB_ROOT_SLOT0_TAG, k, 0u64), k,
+        )
+    }
+    pool_st(page_deque_at(page, 0u64) + DQ_HELP, 1u64)
+    let (_, ps0_a) = seg_inj_take_batch(page, 0u32, 1u64, true, mut bcur)
+    assert ps0_a == 0u64
+    pool_st(page_deque_at(page, 0u64) + DQ_HELP, 0u64)
+    let (_, ps0_b) = seg_inj_take_batch(page, 0u32, 1u64, true, mut bcur)
+    assert ps0_b == 1u64
+    sq_t_reset_deque(d1)
+    assert seg_inj_teardown(page)
+
+    // 6. allow_resume=false skips ResumeTask via caller-owned cursor; true preserves bit 31.
+    for k in 0u64..300u64 {
+        let _ = sq_t_push_ok(page, sq_t_resume(7000u64 + k, live_a, 0u32, 0x10u64 + k, 0x99u64), k)
+    }
+    let _ = sq_t_push_ok(page, sq_t_job(8888u64, live_a, 8u64, 0u32, 1u64, 0u64), 300u64)
+    let nr_cur = sq_t_cursor()
+    let (fr0, pr0) = seg_inj_take_batch(page, 0u32, 1u64, false, mut nr_cur)
+    assert fr0 is .None && pr0 == 0u64
+    let (fr1, pr1) = seg_inj_take_batch(page, 0u32, 1u64, false, mut nr_cur)
+    assert fr1 is .Some(j8888) && j8888.code == 8888u64 && pr1 == 0u64
+    let (fr2, pr2) = seg_inj_take_batch(page, 0u32, 1u64, true, mut bcur)
+    assert fr2 is .Some(j7000) && j7000.code == 7000u64 && pr2 == INJ_BATCH_MAX
+    assert (pool_ld(d1_blk + JOB_PAY) & JOB_FLAG_RESUME_TASK) != 0u64
+    // Verify ResumeTask batch migration directly through `dq_read_stamped` and `job_slot_cell`.
+    for mk in 0u64..pr2 {
+        let ms = d1_blk + (mk << 6u64)
+        let mst_a = dq_stamp_addr(d1, mk)
+        let (mj, mst, mcell) = dq_read_stamped(ms, mst_a)
+        assert mst != 0u64 && (mst & (STAMP_WRITING | STAMP_CLAIMED)) == 0u64
+        assert (mj.kind is .ResumeTask) && mj.pay == 16u64 && mj.code == 7001u64 + mk
+        assert mj.e0 == 0x11u64 + mk && mj.e1 == 0x99u64 && mcell == 0x99u64
+        assert job_slot_cell(ms) == 0x99u64
+        assert (pool_ld(ms + JOB_PAY) & JOB_FLAG_RESUME_TASK) != 0u64
+    }
+    sq_t_reset_deque(d1)
+    assert seg_inj_teardown(page)
+
+    // 7. Batch crosses a 1,024-slot segment boundary and preserves spilled mirror cell.
+    for k in 0u64..1200u64 {
+        let pay: u64 = if k == 1020u64 { 128u64 } else { 8u64 }
+        let e1: u64 = if k == 1020u64 { 0xBEEFu64 } else { 0u64 }
+        let _ = sq_t_push_ok(page, sq_t_job(9000u64 + k, live_a, pay, 0u32, k, e1), k)
+    }
+    for _ in 0u64..1010u64 {
+        assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(_)
+    }
+    let seg1_id: u64 = pool_ld(pool_ld(page + SEG_INJ_HEAD) + SQ_OFF_SEG_ID)
+    let (fb, pb) = seg_inj_take_batch(page, 0u32, 1u64, true, mut bcur)
+    assert fb is .Some(jb0) && jb0.code == 10010u64 && pb == INJ_BATCH_MAX
+    let sp_slot: u64 = d1_blk + 9u64 * 64u64
+    assert job_slot_read(sp_slot).code == 10020u64
+    assert job_slot_read(sp_slot).e1 == 0xBEEFu64
+    assert pool_ld(pool_ld(page + SEG_INJ_HEAD) + SQ_OFF_SEG_ID) == seg1_id + 1u64
+}
+
+test "seg_queue: 4-segment cache, excess reclaim, teardown, and lock-drop revalidation" {
+    let page: u64 = sq_t_page()
+    defer {
+        let _ = seg_inj_teardown(page)
+        rt_free_host(page)
+    }
+    // 1. Push 8 segments, drain all 8 -> at most 4 cached (0 under SCRUB/NOCACHE).
+    for i in 0u64..(SQ_SEG_SLOTS * 8u64) {
+        let _ = sq_t_push_ok(page, sq_t_job(1u64 + i, 1u64, 0u64, 0u32, 0u64, 0u64), i)
+    }
+    let cur = sq_t_cursor()
+    for _ in 0u64..(SQ_SEG_SLOTS * 8u64) {
+        assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(_)
+    }
+    sq_t_assert_empty_clean(page)
+    let bypass: bool = sq_bypass_cache()
+    if bypass {
+        assert pool_ld(page + SEG_INJ_FREE_CNT) == 0u64
+        assert pool_ld(page + SEG_INJ_FREE_SEG) == 0u64
+    } else {
+        assert pool_ld(page + SEG_INJ_FREE_CNT) == 4u64
+        assert pool_ld(page + SEG_INJ_FREE_SEG) != 0u64
+        // Re-pushing 4 segments drains the cache cleanly without new allocations.
+        for i in 0u64..(SQ_SEG_SLOTS * 4u64) {
+            let tk = sq_t_push_ok(page, sq_t_job(1u64 + i, 1u64, 0u64, 0u32, 0u64, 0u64), i)
+            assert tk.seg_id > 8u64
+        }
+        assert pool_ld(page + SEG_INJ_FREE_CNT) == 0u64
+        for _ in 0u64..(SQ_SEG_SLOTS * 4u64) {
+            assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(_)
+        }
+        assert pool_ld(page + SEG_INJ_FREE_CNT) == 4u64
+    }
+
+    // Teardown drains both live and cached segments and preserves NEXT_ID/NEXT_SEQ.
+    let _ = sq_t_push_ok(page, sq_t_job(77u64, 1u64, 0u64, 0u32, 0u64, 0u64), 50u64)
+    let id_before: u64 = pool_ld(page + SEG_INJ_NEXT_ID)
+    let seq_before: u64 = pool_ld(page + SEG_INJ_NEXT_SEQ)
+    let gen_before: u64 = pool_ld(page + SEG_INJ_GEN)
+    assert seg_inj_teardown(page)
+    sq_t_assert_empty_clean(page)
+    assert pool_ld(page + SEG_INJ_FREE_CNT) == 0u64
+    assert pool_ld(page + SEG_INJ_FREE_SEG) == 0u64
+    assert pool_ld(page + SEG_INJ_NEXT_ID) == id_before
+    assert pool_ld(page + SEG_INJ_NEXT_SEQ) == seq_before
+    assert pool_ld(page + SEG_INJ_GEN) != gen_before
+
+    // 2. Lock-drop revalidation: racer installs tail with room -> cand cached or returned to free.
+    sq_lock(page)
+    let (fast1, ex1) = sq_push_try_locked(
+        page, sq_t_job(10u64, 1u64, 0u64, 0u32, 0u64, 0u64), 100u64,
+    )
+    assert fast1 is .None && pool_ld(page + SEG_INJ_TAIL) == 0u64 && !ex1
+    sq_unlock(page)
+    sq_t_assert_unlocked(page)
+    let cand1: u64 = sq_alloc_seg()
+    assert cand1 != 0u64
+    let _ = sq_t_push_ok(page, sq_t_job(11u64, 1u64, 0u64, 0u32, 0u64, 0u64), 101u64)
+    sq_lock(page)
+    let (tk1_o, free1) = sq_push_commit_cand_locked(
+        page, sq_t_job(10u64, 1u64, 0u64, 0u32, 0u64, 0u64), 100u64, cand1, true,
+    )
+    sq_unlock(page)
+    assert tk1_o is .Some(tk1) && tk1.idx == 1u32 && free1 == cand1
+    sq_free_chain(free1)
+    assert seg_inj_len(page) == 2u64
+
+    // 3. Lock-drop revalidation: racer fills the rest of the segment AND another full segment.
+    for i in 0u64..(SQ_SEG_SLOTS - 2u64) {
+        let _ = sq_t_push_ok(page, sq_t_job(20u64 + i, 1u64, 0u64, 0u32, 0u64, 0u64), i)
+    }
+    sq_lock(page)
+    let (fast2, ex2) = sq_push_try_locked(
+        page, sq_t_job(999u64, 1u64, 0u64, 0u32, 0u64, 0u64), 200u64,
+    )
+    assert fast2 is .None && pool_ld(page + SEG_INJ_TAIL) != 0u64 && !ex2
+    sq_unlock(page)
+    let cand2: u64 = sq_alloc_seg()
+    assert cand2 != 0u64
+    for i in 0u64..SQ_SEG_SLOTS {
+        let _ = sq_t_push_ok(page, sq_t_job(3000u64 + i, 1u64, 0u64, 0u32, 0u64, 0u64), i)
+    }
+    sq_lock(page)
+    let (tk2_o, free2) = sq_push_commit_cand_locked(
+        page, sq_t_job(999u64, 1u64, 0u64, 0u32, 0u64, 0u64), 200u64, cand2, false,
+    )
+    sq_unlock(page)
+    assert free2 == 0u64 && tk2_o is .Some(tk2) && tk2.idx == 0u32
+        && pool_ld(page + SEG_INJ_TAIL) == cand2
+    assert seg_inj_len(page) == SQ_SEG_SLOTS * 2u64 + 1u64
+
+    // 4. Lock-drop revalidation: racer drains entire queue while lock is dropped (cur_tail == 0).
+    for i in 0u64..(SQ_SEG_SLOTS - 1u64) {
+        let _ = sq_t_push_ok(page, sq_t_job(4000u64 + i, 1u64, 0u64, 0u32, 0u64, 0u64), i)
+    }
+    sq_lock(page)
+    let (fast3, ex3) = sq_push_try_locked(
+        page, sq_t_job(5555u64, 1u64, 0u64, 0u32, 0u64, 0u64), 300u64,
+    )
+    assert fast3 is .None && !ex3
+    sq_unlock(page)
+    let cand3: u64 = sq_alloc_seg()
+    assert cand3 != 0u64
+    assert seg_inj_teardown(page)
+    sq_lock(page)
+    let (tk3_o, free3) = sq_push_commit_cand_locked(
+        page, sq_t_job(5555u64, 1u64, 0u64, 0u32, 0u64, 0u64), 300u64, cand3, false,
+    )
+    sq_unlock(page)
+    assert free3 == 0u64 && tk3_o is .Some(tk3) && tk3.idx == 0u32 && seg_inj_len(page) == 1u64
+    assert seg_inj_oldest_ns(page) == 300u64
+
+    // 5. Lock-drop ABA: same tail pointer recycled with room -> reuses tail and retires cand.
+    let cand4: u64 = sq_alloc_seg()
+    assert cand4 != 0u64
+    sq_lock(page)
+    let (tk4_o, free4) = sq_push_commit_cand_locked(
+        page, sq_t_job(5556u64, 1u64, 0u64, 0u32, 0u64, 0u64), 301u64, cand4, true,
+    )
+    sq_unlock(page)
+    assert free4 == cand4 && tk4_o is .Some(tk4) && tk4.idx == 1u32
+    sq_free_chain(free4)
+}
+
+test "seg_queue: alternating-filter take_batch avoids 512-item cursor starvation" {
+    let page: u64 = sq_t_page()
+    let live: u64 = sq_t_zero(8u64)
+    defer {
+        let _ = seg_inj_teardown(page)
+        rt_free_host(live)
+        rt_free_host(page)
+    }
+    std.rt.atomic_store_at<u64>(live, 1u64, .Release)
+    let tag_a: u32 = 1u32
+    let tag_b: u32 = 2u32
+    for i in 0u64..512u64 {
+        let tg: u32 = if i == 100u64 { tag_b } else if i == 300u64 { tag_a } else { 99u32 }
+        let _ = sq_t_push_ok(page, sq_t_job(1000u64 + i, live, 8u64, tg, i, 0u64), i)
+    }
+    let cur_a = sq_t_cursor()
+    let cur_b = sq_t_cursor()
+    let got_a: bool = false
+    let got_b: bool = false
+    for _round in 0u64..4u64 {
+        if !got_a {
+            let (fa, pa) = seg_inj_take_batch(page, tag_a, 1u64, true, mut cur_a)
+            assert pa == 0u64
+            if fa is .Some(ja) {
+                assert ja.code == 1300u64
+                got_a = true
+            }
+        }
+        if !got_b {
+            let (fb, pb) = seg_inj_take_batch(page, tag_b, 1u64, true, mut cur_b)
+            assert pb == 0u64
+            if fb is .Some(jb) {
+                assert jb.code == 1100u64
+                got_b = true
+            }
+        }
+    }
+    assert got_a && got_b
+    assert seg_inj_len(page) == 510u64
+    sq_t_assert_unlocked(page)
+}
+
+test "seg_queue: InjReserve competing pushes, cancel, segment boundary, and exhaustion" {
+    let page: u64 = sq_t_page()
+    defer {
+        let _ = seg_inj_teardown(page)
+        rt_free_host(page)
+    }
+    let cur = sq_t_cursor()
+
+    // 1. Reserve on empty queue, then cancel -> segment unlinked and queue stays clean.
+    let .Some(r0) = seg_inj_reserve_one(page) else { assert false; return }
+    assert seg_inj_len(page) == 0u64 && seg_inj_oldest_ns(page) == 0u64
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .None
+    seg_inj_cancel_reserved(page, r0)
+    seg_inj_cancel_reserved(page, r0)
+    sq_t_assert_empty_clean(page)
+
+    // 2. Reserve at head, 1,500 competing pushes across segment boundary, pop live past reserved
+    //    head, then commit with all ID counters pinned at u64.MAX (zero alloc, zero new IDs).
+    let .Some(rh) = seg_inj_reserve_one(page) else { assert false; return }
+    let fake_tk = InjTicket {
+        seg_id: rh.seg_id, idx: rh.idx, _pad: 0u32, gen: rh.gen, seq: rh.seq,
+    }
+    assert seg_inj_take_exact(page, 7u64, fake_tk) is .None
+    for i in 0u64..1500u64 {
+        let _ = sq_t_push_ok(page, sq_t_job(2000u64 + i, 7u64, 8u64, 0u32, i, 0u64), 500u64 + i)
+    }
+    assert seg_inj_len(page) == 1500u64 && seg_inj_oldest_ns(page) == 500u64
+    // Unfiltered pop skips uncommitted head reservation and claims slot 1 (code 2000).
+    let .Some(p0) = seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) else {
+        assert false; return
+    }
+    assert p0.code == 2000u64 && seg_inj_len(page) == 1499u64
+    let saved_id = pool_ld(page + SEG_INJ_NEXT_ID)
+    let saved_seq = pool_ld(page + SEG_INJ_NEXT_SEQ)
+    let saved_gen = pool_ld(page + SEG_INJ_GEN)
+    pool_st(page + SEG_INJ_NEXT_ID, SQ_U64_MAX)
+    pool_st(page + SEG_INJ_NEXT_SEQ, SQ_U64_MAX)
+    pool_st(page + SEG_INJ_GEN, SQ_U64_MAX)
+    assert seg_inj_reserve_one(page) is .None
+    let tk_h = seg_inj_commit_reserved(
+        page, rh, sq_t_job(9999u64, 7u64, 8u64, 0u32, 42u64, 0u64), 777u64,
+    )
+    assert tk_h.seg_id == rh.seg_id && tk_h.idx == rh.idx && tk_h.seq == rh.seq
+    assert seg_inj_len(page) == 1500u64
+    pool_st(page + SEG_INJ_NEXT_ID, saved_id)
+    pool_st(page + SEG_INJ_NEXT_SEQ, saved_seq)
+    pool_st(page + SEG_INJ_GEN, saved_gen)
+    let .Some(gh) = seg_inj_take_exact(page, 7u64, tk_h) else { assert false; return }
+    assert gh.code == 9999u64 && gh.e0 == 42u64
+    assert seg_inj_teardown(page)
+
+    // 3. Cancel at tail rewinds tail with zero tombstones; cancel in middle accounts tombstones.
+    let _ = sq_t_push_ok(page, sq_t_job(1u64, 7u64, 0u64, 0u32, 0u64, 0u64), 10u64)
+    let .Some(rt) = seg_inj_reserve_one(page) else { assert false; return }
+    let tseg = pool_ld(page + SEG_INJ_TAIL)
+    assert pool_ld(tseg + SQ_OFF_TAIL) == 2u64
+    seg_inj_cancel_reserved(page, rt)
+    assert pool_ld(tseg + SQ_OFF_TAIL) == 1u64 && pool_ld(page + SEG_INJ_TOMBSTONES) == 0u64
+    let .Some(rm) = seg_inj_reserve_one(page) else { assert false; return }
+    let _ = sq_t_push_ok(page, sq_t_job(2u64, 7u64, 0u64, 0u32, 0u64, 0u64), 20u64)
+    seg_inj_cancel_reserved(page, rm)
+    assert pool_ld(page + SEG_INJ_TOMBSTONES) == 1u64
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(j1)
+        && j1.code == 1u64
+    assert pool_ld(page + SEG_INJ_TOMBSTONES) == 0u64
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(j2)
+        && j2.code == 2u64
+    sq_t_assert_empty_clean(page)
+
+    // 4. Multi-reserve across 1,024-slot segment boundary.
+    for i in 0u64..(SQ_SEG_SLOTS - 2u64) {
+        let _ = sq_t_push_ok(page, sq_t_job(100u64 + i, 9u64, 0u64, 0u32, 0u64, 0u64), 50u64)
+    }
+    let .Some(rb1) = seg_inj_reserve_one(page) else { assert false; return }
+    let .Some(rb2) = seg_inj_reserve_one(page) else { assert false; return }
+    let .Some(rb3) = seg_inj_reserve_one(page) else { assert false; return }
+    let .Some(rb4) = seg_inj_reserve_one(page) else { assert false; return }
+    assert rb1.seg_id == rb2.seg_id && rb1.idx == 1022u32 && rb2.idx == 1023u32
+    assert rb3.seg_id == rb1.seg_id + 1u64 && rb3.idx == 0u32 && rb4.idx == 1u32
+    // Cancel both reserves on seg 2 -> seg 2 unlinks immediately.
+    seg_inj_cancel_reserved(page, rb3)
+    seg_inj_cancel_reserved(page, rb4)
+    assert pool_ld(pool_ld(page + SEG_INJ_TAIL) + SQ_OFF_SEG_ID) == rb1.seg_id
+    // Drain all 1,022 live items while rb1/rb2 remain held -> seg 1 stays linked, oldest_ns == 0.
+    for _ in 0u64..(SQ_SEG_SLOTS - 2u64) {
+        assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(_)
+    }
+    assert seg_inj_len(page) == 0u64 && seg_inj_oldest_ns(page) == 0u64
+    assert pool_ld(page + SEG_INJ_HEAD) != 0u64
+    seg_inj_cancel_reserved(page, rb1)
+    let _ = seg_inj_commit_reserved(
+        page, rb2, sq_t_job(8888u64, 9u64, 0u64, 0u32, 0u64, 0u64), 909u64,
+    )
+    assert seg_inj_len(page) == 1u64 && seg_inj_oldest_ns(page) == 909u64
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(jl)
+        && jl.code == 8888u64
+    sq_t_assert_empty_clean(page)
+
+    // 5. Double-commit / stale reservation traps requires_violation.
+    if std.os.target_os() < 2u8 {
+        provide { std.test.TrapChild } {
+            std.test.expect_trap_msg("requires_violation", || -> () {
+                let _ = seg_inj_commit_reserved(
+                    page, rb2, sq_t_job(1u64, 9u64, 0u64, 0u32, 0u64, 0u64), 1u64,
+                )
+            })
+        }
+    }
+}
+
+test "seg_queue: fail closed before u64 seg_id, seq, and gen exhaustion" {
+    let page: u64 = sq_t_page()
+    defer {
+        let _ = seg_inj_teardown(page)
+        rt_free_host(page)
+    }
+    let cur = sq_t_cursor()
+    let j = sq_t_job(1u64, 1u64, 0u64, 0u32, 0u64, 0u64)
+
+    // 1. seq exhaustion: last slot gets u64.MAX, next push/reserve fails closed without wrap.
+    pool_st(page + SEG_INJ_NEXT_SEQ, SQ_U64_MAX - 1u64)
+    let tk_seq = sq_t_push_ok(page, j, 1u64)
+    assert tk_seq.seq == SQ_U64_MAX
+    assert seg_inj_push(page, j, 2u64) is .None
+    assert seg_inj_reserve_one(page) is .None
+    assert pool_ld(page + SEG_INJ_NEXT_SEQ) == SQ_U64_MAX
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(_)
+    assert pool_ld(page + SEG_INJ_FREE_CNT) == 0u64
+    sq_t_assert_empty_clean(page)
+
+    // 2. seg_id exhaustion: segment u64.MAX attaches and fills, next segment fails closed.
+    pool_st(page + SEG_INJ_NEXT_SEQ, 0u64)
+    pool_st(page + SEG_INJ_NEXT_ID, SQ_U64_MAX - 1u64)
+    let tk_id = sq_t_push_ok(page, j, 10u64)
+    assert tk_id.seg_id == SQ_U64_MAX
+    for i in 1u64..SQ_SEG_SLOTS {
+        let _ = sq_t_push_ok(page, j, 10u64 + i)
+    }
+    assert seg_inj_push(page, j, 99u64) is .None
+    assert seg_inj_reserve_one(page) is .None
+    assert pool_ld(page + SEG_INJ_NEXT_ID) == SQ_U64_MAX
+    // Mid-flight candidate commit also fails closed and refuses to cache cand.
+    let cand: u64 = sq_alloc_seg()
+    assert cand != 0u64
+    sq_lock(page)
+    let (co, cfree) = sq_push_commit_cand_locked(page, j, 100u64, cand, false)
+    sq_unlock(page)
+    assert co is .None && cfree == cand
+    sq_free_chain(cfree)
+    while seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(_) {}
+    assert pool_ld(page + SEG_INJ_FREE_CNT) == 0u64
+    sq_t_assert_empty_clean(page)
+
+    // 3. gen exhaustion: unlink and teardown never wrap and refuse to recycle into FREE_SEG.
+    pool_st(page + SEG_INJ_NEXT_ID, 10u64)
+    pool_st(page + SEG_INJ_GEN, SQ_U64_MAX - 1u64)
+    let tk_g = sq_t_push_ok(page, j, 20u64)
+    assert tk_g.gen == SQ_U64_MAX
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(_)
+    assert pool_ld(page + SEG_INJ_GEN) == SQ_U64_MAX
+    assert pool_ld(page + SEG_INJ_FREE_CNT) == 0u64
+    assert seg_inj_push(page, j, 21u64) is .None
+    assert seg_inj_reserve_one(page) is .None
+    assert seg_inj_teardown(page)
+    assert pool_ld(page + SEG_INJ_GEN) == SQ_U64_MAX
+    sq_t_assert_empty_clean(page)
+}
+
+// --- Multi-threaded concurrent push/pop/take/batch stress ---
+
+priv const SQ_W_BYTES: u64 = 64u64
+priv const SQ_W_ROLE: u64 = 0u64
+priv const SQ_W_ID: u64 = 8u64
+priv const SQ_W_PAGE: u64 = 16u64
+priv const SQ_W_SEEN: u64 = 24u64
+priv const SQ_W_DONE: u64 = 32u64
+priv const SQ_W_LIVE: u64 = 40u64
+priv const SQ_W_BAR: u64 = 48u64
+priv const SQ_W_COUNT: u64 = 56u64
+
+priv fn sq_t_barrier(bar: u64, total: u32) {
+    let g: u32 = std.rt.atomic_load_at<u32>(bar + 4u64, .Acquire)
+    if std.rt.atomic_fetch_add_at<u32>(bar, 1u32, .AcqRel) + 1u32 == total {
+        std.rt.atomic_store_at<u32>(bar, 0u32, .Relaxed)
+        std.rt.atomic_store_at<u32>(bar + 4u64, g + 1u32, .Release)
+        std.rt.wake_all_u32_raw(bar + 4u64)
+        return
+    }
+    while std.rt.atomic_load_at<u32>(bar + 4u64, .Acquire) == g {
+        std.rt.park_u32_raw(bar + 4u64, g)
+    }
+}
+
+priv fn sq_t_mark_seen(seen: u64, done: u64, code: u64) {
+    let idx: u64 = code - 1u64
+    let prev: u32 = std.rt.atomic_fetch_add_at<u32>(seen + (idx << 2u64), 1u32, .AcqRel)
+    assert prev == 0u32
+    let _ = std.rt.atomic_fetch_add_at<u64>(done, 1u64, .AcqRel)
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service SqTestThreadSym {
+    @c_symbol("sq_test_pthread_entry") fn entry() -> std.ffi.CFn<u64>;
+}
+
+@target(os: "linux", os: "macos")
+@c_fn("sq_test_pthread_entry")
+priv fn sq_test_pthread_entry(arg: u64) -> u64 {
+    let role: u64 = rt_load_u64(arg, SQ_W_ROLE)
+    let id: u64 = rt_load_u64(arg, SQ_W_ID)
+    let page: u64 = rt_load_u64(arg, SQ_W_PAGE)
+    let seen: u64 = rt_load_u64(arg, SQ_W_SEEN)
+    let done: u64 = rt_load_u64(arg, SQ_W_DONE)
+    let live: u64 = rt_load_u64(arg, SQ_W_LIVE)
+    let bar: u64 = rt_load_u64(arg, SQ_W_BAR)
+    let n: u64 = rt_load_u64(arg, SQ_W_COUNT)
+    if role == 1u64 {
+        // Producer: pushes `n` unique jobs, racing `seg_inj_take_exact` on every 7th.
+        let base: u64 = id * n
+        for i in 0u64..n {
+            let code: u64 = base + i + 1u64
+            let tg: u32 = if (i & 3u64) == 0u64 { JOB_ROOT_SLOT0_TAG } else { 0u32 }
+            let job = sq_t_job(code, live, 8u64, tg, code, 0u64)
+            let tk: InjTicket = sq_t_push_ok(page, job, code)
+            if (i % 7u64) == 0u64 {
+                if seg_inj_take_exact(page, live, tk) is .Some(g) {
+                    sq_t_mark_seen(seen, done, g.code)
+                }
+            }
+        }
+    } else if role == 2u64 {
+        // Consumer: unfiltered rotating-cursor pop (or tag=1 for first half on id==0).
+        let cur = sq_t_cursor()
+        while std.rt.atomic_load_at<u64>(done, .Acquire) < n {
+            let tg: u32 = if id == 0u64 && seg_inj_len(page) > 64u64 {
+                JOB_ROOT_SLOT0_TAG
+            } else { 0u32 }
+            if seg_inj_pop_matching(page, 0u64, 0u64, tg, true, 128u64, mut cur) is .Some(g) {
+                sq_t_mark_seen(seen, done, g.code)
+            } else {
+                pool_yield()
+            }
+        }
+    } else if role == 3u64 {
+        // Batch consumer owning worker deque slot `id`.
+        let d: u64 = page_deque_at(page, id)
+        let ring: u64 = rt_load_u64(d, DQ_RING)
+        let bcur = sq_t_cursor()
+        while std.rt.atomic_load_at<u64>(done, .Acquire) < n {
+            let (first_opt, pushed) = seg_inj_take_batch(page, 0u32, id, true, mut bcur)
+            if first_opt is .Some(first) {
+                sq_t_mark_seen(seen, done, first.code)
+                for k in 0u64..pushed {
+                    let j: PoolJob = job_slot_read(ring + (k << 6u64))
+                    sq_t_mark_seen(seen, done, j.code)
+                }
+                sq_t_reset_deque(d)
+            } else {
+                pool_yield()
+            }
+        }
+    } else if role == 4u64 {
+        // Lock-drop barrier burst: 4 threads simultaneously push into an empty/filling queue.
+        for r in 0u64..16u64 {
+            sq_t_barrier(bar, 4u32)
+            for i in 0u64..32u64 {
+                let code: u64 = r * 128u64 + id * 32u64 + i + 1u64
+                let _ = sq_t_push_ok(page, sq_t_job(code, live, 8u64, 0u32, code, 0u64), code)
+            }
+            sq_t_barrier(bar, 4u32)
+            if id == 0u64 {
+                assert seg_inj_len(page) == 128u64
+                assert seg_inj_teardown(page)
+                sq_t_assert_empty_clean(page)
+            }
+            sq_t_barrier(bar, 4u32)
+        }
+    } else if role == 5u64 {
+        // Reserve producer: commits `n` unique jobs (holding some across subsequent pushes so
+        // commits land behind `first_live`), cancels extra reservations, and verifies teardown
+        // refuses while a reservation is held.
+        let base: u64 = id * n
+        let i: u64 = 0u64
+        while i < n {
+            if (i % 3u64) == 0u64 {
+                let .Some(rc) = seg_inj_reserve_one(page) else { assert false; break }
+                if (i % 60u64) == 0u64 { assert !seg_inj_teardown(page) }
+                seg_inj_cancel_reserved(page, rc)
+                seg_inj_cancel_reserved(page, rc)
+            }
+            if i + 1u64 < n && (i % 4u64) == 0u64 {
+                let .Some(r_early) = seg_inj_reserve_one(page) else { assert false; break }
+                let c2: u64 = base + i + 2u64
+                let _ = sq_t_push_ok(page, sq_t_job(c2, live, 8u64, 0u32, c2, 0u64), c2)
+                let c1: u64 = base + i + 1u64
+                let tk1 = seg_inj_commit_reserved(
+                    page, r_early, sq_t_job(c1, live, 8u64, 0u32, c1, 0u64), c1,
+                )
+                assert tk1.seg_id == r_early.seg_id && tk1.idx == r_early.idx
+                    && tk1.gen == r_early.gen && tk1.seq == r_early.seq
+                if (i % 8u64) == 0u64 {
+                    if seg_inj_take_exact(page, live, tk1) is .Some(g) {
+                        sq_t_mark_seen(seen, done, g.code)
+                    }
+                }
+                i += 2u64
+            } else {
+                let .Some(r) = seg_inj_reserve_one(page) else { assert false; break }
+                let code: u64 = base + i + 1u64
+                let tk = seg_inj_commit_reserved(
+                    page, r, sq_t_job(code, live, 8u64, 0u32, code, 0u64), code,
+                )
+                assert tk.seq == r.seq
+                if (i % 5u64) == 0u64 {
+                    if seg_inj_take_exact(page, live, tk) is .Some(g) {
+                        sq_t_mark_seen(seen, done, g.code)
+                    }
+                }
+                i += 1u64
+            }
+        }
+    } else if role == 6u64 {
+        // Competing cancel helper for 2-thread commit/cancel race (`seen` holds InjReserve fields).
+        let r = InjReserve {
+            seg_id: rt_load_u64(seen, 0u64),
+            idx: rt_load_u64(seen, 8u64).to_u32(),
+            _pad: 0u32,
+            gen: rt_load_u64(seen, 16u64),
+            seq: rt_load_u64(seen, 24u64),
+        }
+        sq_t_barrier(bar, 2u32)
+        seg_inj_cancel_reserved(page, r)
+    }
+    buf_flush()
+    0u64
+}
+
+priv fn sq_t_spawn(arg: u64) -> u64 {
+    if false { let _ = sq_test_pthread_entry(0u64) }
+    let entry: u64 = std.ffi.CFn.raw(provide { SqTestThreadSym } { SqTestThreadSym.entry() })
+    let tid: u64 = 0u64
+    let rc: i32 = provide { ThreadSys } {
+        ThreadSys.create(mut tid, std.Option.None, thread_ptr(entry), thread_ptr(arg))
+    }
+    assert rc == 0i32
+    tid
+}
+
+priv fn sq_t_join(tid: u64) {
+    let rc: i32 = provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) }
+    assert rc == 0i32
+}
+
+priv fn sq_t_set_w(
+    args: u64, slot: u64, role: u64, id: u64, page: u64,
+    seen: u64, done: u64, live: u64, bar: u64, cnt: u64,
+) {
+    let a: u64 = args + slot * SQ_W_BYTES
+    rt_store_u64(a, SQ_W_ROLE, role)
+    rt_store_u64(a, SQ_W_ID, id)
+    rt_store_u64(a, SQ_W_PAGE, page)
+    rt_store_u64(a, SQ_W_SEEN, seen)
+    rt_store_u64(a, SQ_W_DONE, done)
+    rt_store_u64(a, SQ_W_LIVE, live)
+    rt_store_u64(a, SQ_W_BAR, bar)
+    rt_store_u64(a, SQ_W_COUNT, cnt)
+}
+
+test "seg_queue: concurrent 4-producer 4-consumer push/pop/exact/batch and lock-drop stress" {
+    if std.perf.steps() != 0u64 || std.os.target_os() >= 2u8 { return }
+    let per_prod: u64 = 4000u64
+    let total: u64 = per_prod * 4u64
+    let page: u64 = sq_t_page()
+    let seen: u64 = sq_t_zero(total << 2u64)
+    let done: u64 = sq_t_zero(8u64)
+    let live: u64 = sq_t_zero(8u64)
+    let bar: u64 = sq_t_zero(16u64)
+    let args: u64 = sq_t_zero(8u64 * SQ_W_BYTES)
+    let tids: u64 = sq_t_zero(8u64 << 3u64)
+    let (_, d1_blk) = sq_t_setup_deque(page, 1u64)
+    defer {
+        let _ = seg_inj_teardown(page)
+        rt_free_host(d1_blk)
+        rt_free_host(tids)
+        rt_free_host(args)
+        rt_free_host(bar)
+        rt_free_host(live)
+        rt_free_host(done)
+        rt_free_host(seen)
+        rt_free_host(page)
+    }
+    std.rt.atomic_store_at<u64>(live, total, .Release)
+    for p in 0u64..4u64 {
+        sq_t_set_w(args, p, 1u64, p, page, seen, done, live, bar, per_prod)
+    }
+    for c in 0u64..3u64 {
+        sq_t_set_w(args, 4u64 + c, 2u64, c, page, seen, done, live, bar, total)
+    }
+    sq_t_set_w(args, 7u64, 3u64, 1u64, page, seen, done, live, bar, total)
+    for i in 0u64..8u64 {
+        rt_store_u64(tids, i << 3u64, sq_t_spawn(args + i * SQ_W_BYTES))
+    }
+    for i in 0u64..8u64 { sq_t_join(rt_load_u64(tids, i << 3u64)) }
+    assert std.rt.atomic_load_at<u64>(done, .Acquire) == total
+    for i in 0u64..total {
+        assert std.rt.atomic_load_at<u32>(seen + (i << 2u64), .Acquire) == 1u32
+    }
+    sq_t_assert_empty_clean(page)
+    assert seg_inj_teardown(page)
+
+    // 16 rounds of 4-thread barrier-synchronized lock-drop allocation + teardown.
+    for i in 0u64..4u64 {
+        sq_t_set_w(args, i, 4u64, i, page, seen, done, live, bar, 0u64)
+    }
+    for i in 0u64..4u64 {
+        rt_store_u64(tids, i << 3u64, sq_t_spawn(args + i * SQ_W_BYTES))
+    }
+    for i in 0u64..4u64 { sq_t_join(rt_load_u64(tids, i << 3u64)) }
+    sq_t_assert_empty_clean(page)
+    assert pool_ld(page + SEG_INJ_FREE_CNT) == 0u64
+
+    // Concurrent reserve/commit/cancel + push/pop/exact/batch stress (2 rsv + 2 push + 4 cons).
+    zero_bytes(seen, total << 2u64)
+    std.rt.atomic_store_at<u64>(done, 0u64, .Release)
+    sq_t_reset_deque(page_deque_at(page, 1u64))
+    sq_t_set_w(args, 0u64, 5u64, 0u64, page, seen, done, live, bar, per_prod)
+    sq_t_set_w(args, 1u64, 5u64, 1u64, page, seen, done, live, bar, per_prod)
+    sq_t_set_w(args, 2u64, 1u64, 2u64, page, seen, done, live, bar, per_prod)
+    sq_t_set_w(args, 3u64, 1u64, 3u64, page, seen, done, live, bar, per_prod)
+    for c in 0u64..3u64 {
+        sq_t_set_w(args, 4u64 + c, 2u64, c, page, seen, done, live, bar, total)
+    }
+    sq_t_set_w(args, 7u64, 3u64, 1u64, page, seen, done, live, bar, total)
+    for i in 0u64..8u64 {
+        rt_store_u64(tids, i << 3u64, sq_t_spawn(args + i * SQ_W_BYTES))
+    }
+    for i in 0u64..8u64 { sq_t_join(rt_load_u64(tids, i << 3u64)) }
+    assert std.rt.atomic_load_at<u64>(done, .Acquire) == total
+    for i in 0u64..total {
+        assert std.rt.atomic_load_at<u32>(seen + (i << 2u64), .Acquire) == 1u32
+    }
+    sq_t_assert_empty_clean(page)
+    assert seg_inj_teardown(page)
+    assert pool_ld(page + SEG_INJ_FREE_CNT) == 0u64
+}
+
+test "seg_queue: teardown quiescence, non-head unlink oldest_ns, and first_live tracking" {
+    let page: u64 = sq_t_page()
+    defer {
+        let _ = seg_inj_teardown(page)
+        rt_free_host(page)
+    }
+    let cur = sq_t_cursor()
+
+    // 1. Teardown refuses without mutation while a reservation is outstanding.
+    let .Some(rt0) = seg_inj_reserve_one(page) else { assert false; return }
+    assert seg_inj_len(page) == 0u64
+    let hd0 = pool_ld(page + SEG_INJ_HEAD)
+    let tl0 = pool_ld(page + SEG_INJ_TAIL)
+    let gen0 = pool_ld(page + SEG_INJ_GEN)
+    let fc0 = pool_ld(page + SEG_INJ_FREE_CNT)
+    assert !seg_inj_teardown(page)
+    assert pool_ld(page + SEG_INJ_HEAD) == hd0 && pool_ld(page + SEG_INJ_TAIL) == tl0
+    assert pool_ld(page + SEG_INJ_GEN) == gen0 && pool_ld(page + SEG_INJ_FREE_CNT) == fc0
+    sq_t_assert_unlocked(page)
+    let tk0 = seg_inj_commit_reserved(
+        page, rt0, sq_t_job(42u64, 1u64, 0u64, 0u32, 0u64, 0u64), 123u64,
+    )
+    assert tk0.seq == rt0.seq && seg_inj_len(page) == 1u64 && seg_inj_oldest_ns(page) == 123u64
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(j0)
+        && j0.code == 42u64
+    assert seg_inj_teardown(page)
+    sq_t_assert_empty_clean(page)
+
+    // 2. Non-head unlink A(reserved) -> B: popping B clears oldest_ns to 0.
+    for i in 0u64..(SQ_SEG_SLOTS - 1u64) {
+        let _ = sq_t_push_ok(page, sq_t_job(1u64 + i, 2u64, 0u64, 0u32, 0u64, 0u64), 50u64)
+    }
+    let .Some(ra1) = seg_inj_reserve_one(page) else { assert false; return }
+    assert ra1.idx == 1023u32
+    let _ = sq_t_push_ok(page, sq_t_job(9001u64, 2u64, 0u64, 0u32, 0u64, 0u64), 60u64)
+    for _ in 0u64..(SQ_SEG_SLOTS - 1u64) {
+        assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(_)
+    }
+    assert seg_inj_len(page) == 1u64 && seg_inj_oldest_ns(page) == 60u64
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(jb1)
+        && jb1.code == 9001u64
+    assert seg_inj_len(page) == 0u64 && seg_inj_oldest_ns(page) == 0u64
+    assert pool_ld(page + SQ_FIRST_LIVE_SEG) == 0u64 && pool_ld(page + SQ_FIRST_LIVE_IDX) == 0u64
+    assert !seg_inj_teardown(page)
+    seg_inj_cancel_reserved(page, ra1)
+    sq_t_assert_empty_clean(page)
+
+    // 3. Non-head unlink A(reserved) -> B -> C: popping B updates oldest_ns to C.enq_ns (70).
+    for i in 0u64..(SQ_SEG_SLOTS - 1u64) {
+        let _ = sq_t_push_ok(page, sq_t_job(1u64 + i, 3u64, 0u64, 0u32, 0u64, 0u64), 50u64)
+    }
+    let .Some(ra2) = seg_inj_reserve_one(page) else { assert false; return }
+    for i in 0u64..SQ_SEG_SLOTS {
+        let _ = sq_t_push_ok(page, sq_t_job(2000u64 + i, 3u64, 0u64, 0u32, 0u64, 0u64), 60u64)
+    }
+    let _ = sq_t_push_ok(page, sq_t_job(9002u64, 3u64, 0u64, 0u32, 0u64, 0u64), 70u64)
+    for _ in 0u64..(SQ_SEG_SLOTS - 1u64) {
+        assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(_)
+    }
+    assert seg_inj_oldest_ns(page) == 60u64
+    for _ in 0u64..SQ_SEG_SLOTS {
+        assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(_)
+    }
+    assert seg_inj_len(page) == 1u64 && seg_inj_oldest_ns(page) == 70u64
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(jc)
+        && jc.code == 9002u64
+    assert seg_inj_len(page) == 0u64 && seg_inj_oldest_ns(page) == 0u64
+    seg_inj_cancel_reserved(page, ra2)
+    sq_t_assert_empty_clean(page)
+
+    // 4. Reservation-heavy multi-segment first_live: A, B, C reservation-only, D live at ts=400.
+    //    Build 3 reservation-only segments (A has 1 rsv, B has 2 rsvs, C has 1 rsv).
+    let held: Vec<InjReserve> = []
+    let seg_b: u64 = 0u64
+    for s in 0u64..3u64 {
+        let keep: u64 = if s == 1u64 { 2u64 } else { 1u64 }
+        for i in 0u64..(SQ_SEG_SLOTS - keep) {
+            let _ = sq_t_push_ok(page, sq_t_job(1u64 + i, 4u64, 0u64, 0u32, 0u64, 0u64), 10u64)
+        }
+        for _k in 0u64..keep {
+            let .Some(rk) = seg_inj_reserve_one(page) else { assert false; return }
+            held.push(rk)
+        }
+        if s == 1u64 { seg_b = pool_ld(page + SEG_INJ_TAIL) }
+        for _ in 0u64..(SQ_SEG_SLOTS - keep) {
+            assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(_)
+        }
+    }
+    assert seg_inj_len(page) == 0u64 && pool_ld(page + SQ_FIRST_LIVE_SEG) == 0u64
+    let _ = sq_t_push_ok(page, sq_t_job(4001u64, 4u64, 0u64, 0u32, 0u64, 0u64), 400u64)
+    let _ = sq_t_push_ok(page, sq_t_job(4002u64, 4u64, 0u64, 0u32, 0u64, 0u64), 401u64)
+    let seg_d = pool_ld(page + SEG_INJ_TAIL)
+    assert pool_ld(page + SQ_FIRST_LIVE_SEG) == seg_d && pool_ld(page + SQ_FIRST_LIVE_IDX) == 0u64
+    assert seg_inj_oldest_ns(page) == 400u64
+
+    // Commit B's later slot (idx 1023) behind first_live -> first_live rewinds to (B, 1023).
+    let rb_lo = held[1]
+    let rb_hi = held[2]
+    let _ = seg_inj_commit_reserved(
+        page, rb_hi, sq_t_job(2002u64, 4u64, 0u64, 0u32, 0u64, 0u64), 200u64,
+    )
+    assert pool_ld(page + SQ_FIRST_LIVE_SEG) == seg_b
+    assert pool_ld(page + SQ_FIRST_LIVE_IDX) == rb_hi.idx.to_u64()
+    assert seg_inj_oldest_ns(page) == 200u64
+
+    // Commit B's earlier slot (idx 1022) in the same segment -> first_live_idx rewinds to 1022.
+    let _ = seg_inj_commit_reserved(
+        page, rb_lo, sq_t_job(2001u64, 4u64, 0u64, 0u32, 0u64, 0u64), 250u64,
+    )
+    assert pool_ld(page + SQ_FIRST_LIVE_SEG) == seg_b
+    assert pool_ld(page + SQ_FIRST_LIVE_IDX) == rb_lo.idx.to_u64()
+
+    // Exact FIFO order: 2001, 2002 (unlinks B, skips C, lands on D), 4001, 4002.
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(o1)
+        && o1.code == 2001u64
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(o2)
+        && o2.code == 2002u64
+    assert pool_ld(page + SQ_FIRST_LIVE_SEG) == seg_d && seg_inj_oldest_ns(page) == 400u64
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(o3)
+        && o3.code == 4001u64
+    assert pool_ld(page + SQ_FIRST_LIVE_SEG) == seg_d && pool_ld(page + SQ_FIRST_LIVE_IDX) == 1u64
+    // Filtered (0, 0) scan with max_scan=1 starts at first_live and unlinks non-head seg_d.
+    let fcur = sq_t_cursor()
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, false, 1u64, mut fcur) is .Some(o4)
+        && o4.code == 4002u64
+    assert seg_inj_len(page) == 0u64 && seg_inj_oldest_ns(page) == 0u64
+    seg_inj_cancel_reserved(page, held[0])
+    seg_inj_cancel_reserved(page, held[3])
+    sq_t_assert_empty_clean(page)
+}
+
+test "seg_queue: ResumeTask codec totality and reservation interleavings" {
+    let page: u64 = sq_t_page()
+    defer {
+        let _ = seg_inj_teardown(page)
+        rt_free_host(page)
+    }
+    let cur = sq_t_cursor()
+
+    // 1. ResumeTask requires pay_bytes == 16, and raw bit 31 in `job.pay` is rejected.
+    for bad_pay in [0u64, 8u64, 15u64, 17u64, 24u64, 64u64] {
+        let bj = PoolJob {
+            code: 1u64, live: 1u64, pay: bad_pay, tag: 0u32, kind: .ResumeTask,
+            e0: 0xAAu64, e1: 0xBBu64, e2: 0u64, e3: 0u64, e4: 0u64,
+        }
+        assert seg_inj_push(page, bj, 1u64) is .None
+    }
+    let raw_bit = sq_t_job(1u64, 1u64, 16u64 | JOB_FLAG_RESUME_TASK, 0u32, 0xAAu64, 0xBBu64)
+    assert seg_inj_push(page, raw_bit, 1u64) is .None
+    assert seg_inj_len(page) == 0u64
+    let ok_tk = sq_t_push_ok(page, sq_t_resume(7u64, 1u64, 0u32, 0xAAu64, 0xBBu64), 10u64)
+    assert seg_inj_take_exact(page, 1u64, ok_tk) is .Some(rj)
+        && rj.e0 == 0xAAu64 && rj.e1 == 0xBBu64
+    sq_t_assert_empty_clean(page)
+
+    // 2. Stale cancel after tail-slot reuse (both by a new reservation and by a push).
+    let _ = sq_t_push_ok(page, sq_t_job(10u64, 5u64, 0u64, 0u32, 0u64, 0u64), 10u64)
+    let .Some(r1) = seg_inj_reserve_one(page) else { assert false; return }
+    seg_inj_cancel_reserved(page, r1)
+    let .Some(r2) = seg_inj_reserve_one(page) else { assert false; return }
+    assert r2.seg_id == r1.seg_id && r2.idx == r1.idx && r2.gen == r1.gen && r2.seq != r1.seq
+    seg_inj_cancel_reserved(page, r1)
+    assert pool_ld(page + SEG_INJ_TOMBSTONES) == 0u64
+    let tk2 = seg_inj_commit_reserved(
+        page, r2, sq_t_job(20u64, 5u64, 0u64, 0u32, 0u64, 0u64), 20u64,
+    )
+    // Commit-then-cancel is a no-op; original job stays live with exact ticket and zero tombstones.
+    seg_inj_cancel_reserved(page, r2)
+    assert seg_inj_len(page) == 2u64 && pool_ld(page + SEG_INJ_TOMBSTONES) == 0u64
+
+    // 3. Duplicate commit while the original committed job is STILL LIVE traps fatally.
+    if std.os.target_os() < 2u8 {
+        provide { std.test.TrapChild } {
+            std.test.expect_trap_msg("requires_violation", || -> () {
+                let _ = seg_inj_commit_reserved(
+                    page, r2, sq_t_job(21u64, 5u64, 0u64, 0u32, 0u64, 0u64), 21u64,
+                )
+            })
+            // Invalid ResumeTask pay_bytes in commit_reserved traps fatally.
+            std.test.expect_trap_msg("requires_violation", || -> () {
+                let .Some(rb) = seg_inj_reserve_one(page) else { assert false; return }
+                let bad = PoolJob {
+                    code: 99u64, live: 5u64, pay: 8u64, tag: 0u32, kind: .ResumeTask,
+                    e0: 1u64, e1: 2u64, e2: 0u64, e3: 0u64, e4: 0u64,
+                }
+                let _ = seg_inj_commit_reserved(page, rb, bad, 30u64)
+            })
+        }
+    }
+    // Original committed job in parent is untouched.
+    assert seg_inj_take_exact(page, 5u64, tk2) is .Some(g2) && g2.code == 20u64
+    assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(g1)
+        && g1.code == 10u64
+    sq_t_assert_empty_clean(page)
+
+    // Stale cancel after tail-slot reuse by push.
+    let _ = sq_t_push_ok(page, sq_t_job(30u64, 5u64, 0u64, 0u32, 0u64, 0u64), 30u64)
+    let .Some(r3) = seg_inj_reserve_one(page) else { assert false; return }
+    seg_inj_cancel_reserved(page, r3)
+    let tk_p = sq_t_push_ok(page, sq_t_job(31u64, 5u64, 0u64, 0u32, 0u64, 0u64), 31u64)
+    assert tk_p.seg_id == r3.seg_id && tk_p.idx == r3.idx && tk_p.seq != r3.seq
+    seg_inj_cancel_reserved(page, r3)
+    assert seg_inj_len(page) == 2u64 && pool_ld(page + SEG_INJ_TOMBSTONES) == 0u64
+    assert seg_inj_take_exact(page, 5u64, tk_p) is .Some(gp) && gp.code == 31u64
+    assert seg_inj_teardown(page)
+    sq_t_assert_empty_clean(page)
+
+    // 4. Competing commit vs cancel (2-thread barrier race; commit-wins checks exact invariants,
+    //    cancel-wins traps requires_violation; final cancel-then-commit guarantees trap exit).
+    if std.os.target_os() < 2u8 && std.perf.steps() == 0u64 {
+        provide { std.test.TrapChild } {
+            std.test.expect_trap_msg("requires_violation", || -> () {
+                let rbuf = sq_t_zero(32u64)
+                let bar = sq_t_zero(16u64)
+                let warg = sq_t_zero(SQ_W_BYTES)
+                for round in 0u64..32u64 {
+                    let .Some(rr) = seg_inj_reserve_one(page) else { assert false; return }
+                    rt_store_u64(rbuf, 0u64, rr.seg_id)
+                    rt_store_u64(rbuf, 8u64, rr.idx.to_u64())
+                    rt_store_u64(rbuf, 16u64, rr.gen)
+                    rt_store_u64(rbuf, 24u64, rr.seq)
+                    sq_t_set_w(warg, 0u64, 6u64, 0u64, page, rbuf, 0u64, 5u64, bar, 0u64)
+                    let tid = sq_t_spawn(warg)
+                    sq_t_barrier(bar, 2u32)
+                    let tk = seg_inj_commit_reserved(
+                        page, rr, sq_t_job(500u64 + round, 5u64, 0u64, 0u32, 0u64, 0u64), 99u64,
+                    )
+                    sq_t_join(tid)
+                    assert seg_inj_len(page) == 1u64 && pool_ld(page + SEG_INJ_TOMBSTONES) == 0u64
+                    assert seg_inj_take_exact(page, 5u64, tk) is .Some(gr)
+                        && gr.code == 500u64 + round
+                    sq_t_assert_empty_clean(page)
+                }
+                let .Some(rf) = seg_inj_reserve_one(page) else { assert false; return }
+                seg_inj_cancel_reserved(page, rf)
+                let _ = seg_inj_commit_reserved(
+                    page, rf, sq_t_job(999u64, 5u64, 0u64, 0u32, 0u64, 0u64), 1u64,
+                )
+            })
+        }
+    }
+}
+
+test "seg_inj_push_resume_batch: segment crossing, fresh count, and partial exhaustion" {
+    if std.perf.steps() != 0 { return }
+    let page = sq_t_page()
+    let total: u64 = SQ_SEG_SLOTS + 5u64
+    let tasks_a = sq_t_zero(total * 8u64)
+    let live_buf = sq_t_zero(16u64)
+    let t0 = task_alloc()
+    let t1 = task_alloc()
+    let t2 = task_alloc()
+    let t3 = task_alloc()
+    let pool_ts = [t0, t1, t2, t3]
+    for k in 0..4u64 {
+        let tk = pool_ts[k]
+        rt_store_u64(tk, TASK_OFF_LIVE, live_buf)
+        atomic_store_at<u64>(tk + TASK_OFF_JOB_CELL, 0x100u64 + k, .Release)
+        atomic_store_at<u32>(tk + TASK_OFF_ROOT_TAG, (k + 1u64).to_u32(), .Release)
+        atomic_store_at<u32>(tk + TASK_OFF_STATE, TASK_STATE_RUNNING, .Relaxed)
+        atomic_store_at<u32>(tk + TASK_OFF_REFS, 1u32, .Relaxed)
+    }
+    defer {
+        assert seg_inj_teardown(page)
+        for k in 0..4u64 { task_finish(pool_ts[k]) }
+        rt_free_host(live_buf)
+        rt_free_host(tasks_a)
+        rt_free_host(page)
+    }
+    for i in 0..total {
+        rt_store_u64(tasks_a, i << 3u64, pool_ts[i & 3u64])
+    }
+
+    // Invalid / empty arguments return 0 without touching counts or locks.
+    assert seg_inj_push_resume_batch(0u64, tasks_a, 2u64, 0xCAFEu64, 1u64) == 0u64
+    assert seg_inj_push_resume_batch(page, 0u64, 2u64, 0xCAFEu64, 1u64) == 0u64
+    assert seg_inj_push_resume_batch(page, tasks_a, 0u64, 0xCAFEu64, 1u64) == 0u64
+    assert seg_inj_push_resume_batch(page, tasks_a, 2u64, 0u64, 1u64) == 0u64
+    sq_t_assert_empty_clean(page)
+
+    // Seed one Fresh job so we confirm POOL_INJ_FRESH_COUNT stays untouched at 1.
+    assert seg_inj_push(page, sq_t_job(77u64, live_buf, 0u64, 0u32, 0u64, 0u64), 1u64) is .Some(_)
+    assert atomic_load_at<u64>(page + POOL_INJ_FRESH_COUNT, .Acquire) == 1u64
+
+    // Multi-item batch crossing the SQ_SEG_SLOTS boundary.
+    assert seg_inj_push_resume_batch(page, tasks_a, total, 0xCAFEu64, 10u64) == total
+    assert seg_inj_len(page) == total + 1u64
+    assert atomic_load_at<u64>(page + SEG_INJ_COUNT, .Acquire) == total + 1u64
+    assert atomic_load_at<u64>(page + POOL_INJ_FRESH_COUNT, .Acquire) == 1u64
+    assert pool_ld(page + SEG_INJ_HEAD) != pool_ld(page + SEG_INJ_TAIL)
+    sq_t_assert_unlocked(page)
+
+    // Drain in FIFO order: seeded Fresh job first, then all total ResumeTask jobs.
+    let cur = sq_t_cursor()
+    let .Some(jf) = seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 16u64, mut cur) else {
+        assert false
+        return
+    }
+    assert jf.kind is .Fresh && jf.code == 77u64
+    assert atomic_load_at<u64>(page + POOL_INJ_FRESH_COUNT, .Acquire) == 0u64
+    for i in 0..total {
+        let c = sq_t_cursor()
+        let .Some(jr) = seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 16u64, mut c) else {
+            assert false
+            return
+        }
+        let k = i & 3u64
+        assert jr.kind is .ResumeTask && jr.code == 0xCAFEu64
+        assert jr.e0 == pool_ts[k] && jr.e1 == 0x100u64 + k && jr.tag == (k + 1u64).to_u32()
+    }
+    sq_t_assert_empty_clean(page)
+
+    // Partial push on SEG_INJ_NEXT_SEQ exhaustion returns exact prefix count and leaves unlocked.
+    let saved_seq = pool_ld(page + SEG_INJ_NEXT_SEQ)
+    pool_st(page + SEG_INJ_NEXT_SEQ, SQ_U64_MAX - 2u64)
+    assert seg_inj_push_resume_batch(page, tasks_a, 5u64, 0xBEEFu64, 20u64) == 2u64
+    assert seg_inj_len(page) == 2u64
+    assert atomic_load_at<u64>(page + POOL_INJ_FRESH_COUNT, .Acquire) == 0u64
+    sq_t_assert_unlocked(page)
+    pool_st(page + SEG_INJ_NEXT_SEQ, saved_seq)
+    for i in 0..2u64 {
+        let c = sq_t_cursor()
+        let .Some(jp) = seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 16u64, mut c) else {
+            assert false
+            return
+        }
+        assert jp.kind is .ResumeTask && jp.code == 0xBEEFu64 && jp.e0 == pool_ts[i]
+    }
+    sq_t_assert_empty_clean(page)
+}

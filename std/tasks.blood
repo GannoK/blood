@@ -127,6 +127,10 @@ priv struct CancelHub {
     /// Separate head for cooperative continuation waiters so they never mix with stack-intrusive
     /// `CancelWaitCore` nodes on `waiters` or require pointer tagging.
     coop_waiters: ScopeCell,
+    /// Doubly-linked head of stackless `Task` waiters (`Task.{c_prev, c_next}`), guarded by `lock`.
+    task_waiters: ScopeCell,
+    /// Lazily allocated 16 x 64 B cache-line-padded task-waiter stripes (0 until `lock` contends).
+    task_stripes: ScopeCell,
     recovery: ScopeNode,
     saved_cell: ScopeCell,
     saved_hub: ScopeCell,
@@ -153,6 +157,8 @@ priv struct CancelHubAddrs {
     children_a: u64,
     waiters_a: u64,
     coop_waiters_a: u64,
+    task_waiters_a: u64,
+    task_stripes_a: u64,
 }
 
 @inline
@@ -169,6 +175,8 @@ priv fn cancel_hub_addrs_of(h: CancelHub) -> CancelHubAddrs {
         children_a: cell_addr(h.children),
         waiters_a: cell_addr(h.waiters),
         coop_waiters_a: cell_addr(h.coop_waiters),
+        task_waiters_a: cell_addr(h.task_waiters),
+        task_stripes_a: cell_addr(h.task_stripes),
     }
 }
 
@@ -222,6 +230,8 @@ priv fn cancel_hub_new(parent_hub_addr: u64) -> CancelHub {
         children: ScopeCell { cell: 0u64 },
         waiters: ScopeCell { cell: 0u64 },
         coop_waiters: ScopeCell { cell: 0u64 },
+        task_waiters: ScopeCell { cell: 0u64 },
+        task_stripes: ScopeCell { cell: 0u64 },
         recovery: ScopeNode { prev: ScopeCell { cell: SCOPE_UNLINKED }, cancel_at: 0, live_at: 0 },
         saved_cell: ScopeCell { cell: 0 },
         saved_hub: ScopeCell { cell: 0 },
@@ -440,15 +450,17 @@ priv fn next_native_task_id(tag: u64) -> u64 {
     id | tag
 }
 /// Routes a scheduler-tagged native scope `live` address (`PoolTasks` or `std.rt.OffPoolTasks`) to
-/// its spawning scheduler across the closed-bundle VM purity barrier ([[std.rt.pool_block_hint]])
+/// its spawning scheduler across the closed-bundle VM purity barrier
+/// ([[std.rt.pool_join_dispatch]], keeping [[std.rt.pool_block_hint]] strictly non-suspending)
 /// without pulling `pool_wait`/`blocking_wait` or `CCall` edges into pure `Tasks.Deterministic`
 /// cones. Returns `true` when handled natively.
 @inline
 priv fn try_native_join(live_key: u64, cell_addr: u64) -> bool {
-    if (live_key & std.rt.TASK_ID_SCHED_MASK) != 0 && !std.rt.fibers_active() {
-        std.rt.task_tls_write(std.rt.TLS_NATIVE_JOIN_CELL, cell_addr)
-        std.rt.task_tls_write(std.rt.TLS_NATIVE_JOIN_LIVE, live_key)
-        std.rt.pool_block_hint()
+    if (live_key & std.rt.TASK_ID_SCHED_MASK) != 0
+        && std.perf.steps() == 0
+        && !std.rt.fibers_active()
+    {
+        std.rt.pool_join_dispatch(live_key, cell_addr)
         true
     } else {
         false
@@ -612,7 +624,10 @@ priv fn det_scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>, s
     ScopeFrame {
         outer_mask, parent_cancel_addr: parent_cancel, max_concurrency,
         cancel_cell: ScopeCell { cell: parent_cancel },
-        task_seq: ScopeCell { cell: 0u64 }, rng_cell: ScopeCell { cell: seed }, live: ScopeCell { cell: 0u64 }, owner: task_tid(),
+        task_seq: ScopeCell { cell: 0u64 },
+        rng_cell: ScopeCell { cell: seed },
+        live: ScopeCell { cell: 0u64 },
+        owner: std.rt.current_task_owner_id(),
         node: ScopeNode { prev: ScopeCell { cell: SCOPE_UNLINKED }, cancel_at: 0u64, live_at: 0u64 },
         hub: CancelHubSlot { inner: cancel_hub_new(parent_hub) },
         _pin: std.Pinned {},
@@ -645,7 +660,9 @@ priv fn scope_hub_deferred(f: ScopeFrame) -> u64 {
 /// Lifts the mask `f` was opened under for its owner, until the exit.
 @inline
 priv fn scope_shield_begin(f: ScopeFrame) {
-    if f.outer_mask != 0u64 && task_tid() == f.owner { std.rt.interrupt_shield_enter(f.outer_mask) }
+    if f.outer_mask != 0u64 && std.rt.current_task_owner_id() == f.owner {
+        std.rt.interrupt_shield_enter(f.outer_mask)
+    }
 }
 
 /// Prepares `f.hub` once `f` sits at its final stack slot (`linked`: `0` uninit/retired, `1`
@@ -660,7 +677,9 @@ priv fn scope_hub_ready(f: ScopeFrame) -> u64 {
     let ca = cell_addr(f.cancel_cell)
     // A host trap skips both restoration and unlink defers, even when no fork
     // was issued. Only the owner may put this pinned hub on its own unwind list.
-    if std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0 && task_tid() == f.owner {
+    if std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0
+        && std.rt.current_task_owner_id() == f.owner
+    {
         let depth = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH)
         cell_store(f.hub.inner.saved_cell, std.rt.task_tls_read(std.rt.TLS_CANCEL_CELL), std.sync.Ordering.Relaxed)
         cell_store(f.hub.inner.saved_hub, std.rt.task_tls_read(std.rt.TLS_CANCEL_HUB), std.sync.Ordering.Relaxed)
@@ -840,26 +859,67 @@ priv fn pool_task_cancel_key(f: ScopeFrame) -> u64 {
 /// inherits a hub lock a trap left held by this thread ([[std.rt.recover_hub_slot]]); every lock is
 /// released on the way out. Every hub lock here is taken with the non-allocating, non-spawning
 /// `mutex_lock_no_hint_at`.
-priv fn cancel_hub_detach_tree(hub_a: u64, recovering_tid: u64, acc: u64, keep_poll: bool) -> u64 {
-    if hub_a == 0u64 { return acc }
+@inline
+@overflow(wrap)
+priv fn cancel_task_flags_replace(t: u64, mask: u32, val: u32) -> u32 {
+    let at = t + std.rt.TASK_OFF_FLAGS
+    let cur = std.rt.atomic_load_at<u32>(at, std.sync.Ordering.Acquire)
+    loop {
+        let next = (cur & (mask ^ std.u32.MAX)) | (val & mask)
+        if next == cur { return cur }
+        let (seen, won) = std.rt.atomic_cas_at<u32>(
+            at, cur, next, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        )
+        if won { return cur }
+        cur = seen
+    }
+}
+
+priv fn cancel_hub_detach_tree(
+    hub_a: u64,
+    recovering_tid: u64,
+    futex_acc: u64,
+    coop_acc: u64,
+    task_acc: u64,
+    keep_poll: bool,
+) -> (u64, u64, u64) {
+    if hub_a == 0u64 { return (futex_acc, coop_acc, task_acc) }
     let ha = cancel_hub_addrs(hub_a)
     let inherited = cancel_hub_held_by(ha, recovering_tid)
     // Always the no-hint runtime lock: a contended `mutex_lock_at` enters the scheduler (it may
-    // wake or spawn a carrier, which can trap) while this walk's detached nodes live only in `acc`,
-    // unreachable from any hub, so a trap there would strand their waiters forever.
+    // wake or spawn a carrier, which can trap) while this walk's detached nodes live only in the
+    // accumulators, unreachable from any hub, so a trap there would strand their waiters forever.
     if !inherited { std.rt.mutex_lock_no_hint_at(ha.lock_a, ha.owner_a) }
     defer std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
     if inherited { cancel_hub_rollback_half_link(ha) }
     std.rt.atomic_store_at<u32>(ha.fired_a, 1u32, std.sync.Ordering.Release)
     let head = std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Relaxed)
     std.rt.atomic_store_at<u64>(ha.waiters_a, 0u64, std.sync.Ordering.Relaxed)
-    // Detach, pin, and fire the cooperative WaitLine inside one step-uncounted boundary so
-    // a recoverable step trap cannot split detach from fire (ha.fired_a is already 1 and every
-    // detached arm carries WAIT_ARM_DETACHED_BIT, so unregister skips the hub lock).
-    if std.rt.atomic_load_at<u64>(ha.coop_waiters_a, std.sync.Ordering.Relaxed) != 0u64 {
-        std.rt.wait_line_drain_and_fire_uc(ha.coop_waiters_a, true)
+    // Detach cooperative WaitLine arms and stackless Task waiters under `ha.lock`, firing them
+    // strictly after every hub lock in the subtree is released (never enqueueing under a hub lock).
+    let coop_chain = if std.rt.atomic_load_at<u64>(
+        ha.coop_waiters_a, std.sync.Ordering.Relaxed,
+    ) != 0u64 {
+        std.rt.wait_line_detach_all_uc(ha.coop_waiters_a, true, coop_acc)
+    } else {
+        coop_acc
     }
-    let chain = loop (cur: u64 = head, kept: u64 = 0u64, out: u64 = acc) {
+    let task_chain = cancel_detach_task_list(ha.task_waiters_a, task_acc)
+    let stripes_raw = std.rt.atomic_load_at<u64>(ha.task_stripes_a, std.sync.Ordering.Acquire)
+    if stripes_raw != 0u64 {
+        // Stripe locks have no trap-recovery inheritance; see [[std.rt.recover_hub_slot]].
+        if recovering_tid != 0u64 { std.rt.task_invariant_fatal() }
+        // Lock order is strictly `ha.lock < stripe[i].lock`. Because `ha.fired` is already 1
+        // above, any arm acquiring `stripe[i].lock` after our unlock observes `fired == 1`.
+        let base = cancel_stripes_base(stripes_raw)
+        for si in 0u64..CANCEL_TASK_STRIPES {
+            let s = base + (si << 6u64)
+            std.rt.mutex_lock_raw(s)
+            task_chain = cancel_detach_task_list(s + CANCEL_TASK_STRIPE_HEAD_OFF, task_chain)
+            std.rt.mutex_unlock_raw(s)
+        }
+    }
+    let chain = loop (cur: u64 = head, kept: u64 = 0u64, out: u64 = futex_acc) {
         if cur == 0u64 { break out }
         let wn = cancel_wait_node_addrs(cur)
         let next = std.rt.atomic_load_at<u64>(wn.next_a, std.sync.Ordering.Relaxed)
@@ -869,20 +929,67 @@ priv fn cancel_hub_detach_tree(hub_a: u64, recovering_tid: u64, acc: u64, keep_p
             if kept == 0u64 {
                 std.rt.atomic_store_at<u64>(ha.waiters_a, cur, std.sync.Ordering.Relaxed)
             } else {
-                std.rt.atomic_store_at<u64>(cancel_wait_node_addrs(kept).next_a, cur, std.sync.Ordering.Relaxed)
+                std.rt.atomic_store_at<u64>(
+                    cancel_wait_node_addrs(kept).next_a, cur, std.sync.Ordering.Relaxed,
+                )
             }
             continue(next, cur, out)
         }
         std.rt.atomic_store_at<u32>(wn.firing_a, 1u32, std.sync.Ordering.Relaxed)
         std.rt.atomic_store_at<u64>(wn.prev_a, 0u64, std.sync.Ordering.Relaxed)
         std.rt.atomic_store_at<u64>(wn.next_a, out, std.sync.Ordering.Relaxed)
-        std.rt.atomic_store_at<u64>(wn.linked_hub_a, hub_a | CANCEL_WAIT_DETACHED_BIT, std.sync.Ordering.Release)
+        std.rt.atomic_store_at<u64>(
+            wn.linked_hub_a, hub_a | CANCEL_WAIT_DETACHED_BIT, std.sync.Ordering.Release,
+        )
         continue(next, kept, cur)
     }
-    loop (cur_c: u64 = std.rt.atomic_load_at<u64>(ha.children_a, std.sync.Ordering.Acquire), out: u64 = chain) {
-        if cur_c == 0u64 { break out }
-        let next_c = std.rt.atomic_load_at<u64>(cancel_hub_addrs(cur_c).sibling_next_a, std.sync.Ordering.Acquire)
-        continue(next_c, cancel_hub_detach_tree(cur_c, recovering_tid, out, keep_poll))
+    let first_c = std.rt.atomic_load_at<u64>(ha.children_a, std.sync.Ordering.Acquire)
+    loop (cur_c: u64 = first_c, fo: u64 = chain, co: u64 = coop_chain, to: u64 = task_chain) {
+        if cur_c == 0u64 { break (fo, co, to) }
+        let next_c = std.rt.atomic_load_at<u64>(
+            cancel_hub_addrs(cur_c).sibling_next_a, std.sync.Ordering.Acquire,
+        )
+        let (nf, nc, nt) = cancel_hub_detach_tree(cur_c, recovering_tid, fo, co, to, keep_poll)
+        continue(next_c, nf, nc, nt)
+    }
+}
+
+/// Fires detached `WaitLine` and stackless `Task` cancel chains strictly after every `CancelHub`
+/// lock is released. Clears `C_FIRING` (and `C_HUB_IN_EXT` / `C_DRAIN_WAIT`) only after 3-phase
+/// [[std.rt.task_wake]] completes, waking any `cancel_task_unregister` waiter via raw futex.
+@cold
+@overflow(wrap)
+pub fn std.rt.cancel_fire_detached_chains(coop_chain: u64, task_chain: u64) {
+    if coop_chain != 0u64 {
+        let _ = std.rt.wait_line_fire_chain_uc(coop_chain)
+    }
+    if task_chain == 0u64 { return }
+    if std.perf.steps() != 0u64 {
+        std.rt.task_invariant_fatal()
+        return
+    }
+    let clear_mask = std.rt.TASK_FLAG_C_FIRING
+        | std.rt.TASK_FLAG_C_DRAIN_WAIT
+        | std.rt.TASK_FLAG_C_HUB_IN_EXT
+    loop (t: u64 = task_chain) {
+        if t == 0u64 { break }
+        let next = std.rt.atomic_load_at<u64>(
+            t + std.rt.TASK_OFF_C_NEXT, std.sync.Ordering.Relaxed,
+        )
+        let gen = std.rt.atomic_load_at<u64>(
+            t + std.rt.TASK_OFF_W_EXTRA, std.sync.Ordering.Relaxed,
+        ) >> 8u64
+        std.rt.atomic_store_at<u64>(t + std.rt.TASK_OFF_C_NEXT, 0u64, std.sync.Ordering.Relaxed)
+        let res = std.rt.task_wake(t, gen, std.rt.WAIT_WON_CANCEL)
+        let prev = cancel_task_flags_replace(t, clear_mask, 0u32)
+        if (prev & std.rt.TASK_FLAG_C_DRAIN_WAIT) != 0u32 {
+            std.rt.wake_all_u32_raw(t + std.rt.TASK_OFF_FLAGS)
+        }
+        if res is .WonEnqueue {
+            std.rt.task_enqueue_resume_hook(t)
+        }
+        std.rt.task_drop_ref(t)
+        continue(next)
     }
 }
 
@@ -932,15 +1039,21 @@ priv fn cancel_wait_wake_native_chain(head: u64) {
 /// [[std.sys.Poll.Live]] waits promptly (with zero extra calls when no poll node is present).
 priv fn det_cancel_hub_fire_at(hub_a: u64) {
     if std.perf.steps() != 0u64 {
-        cancel_wait_wake_futex_chain(cancel_hub_detach_tree(hub_a, 0u64, 0u64, true))
+        let (fchain, cchain, tchain) = cancel_hub_detach_tree(hub_a, 0u64, 0u64, 0u64, 0u64, true)
+        cancel_wait_wake_futex_chain(fchain)
+        if cchain != 0u64 { let _ = std.rt.wait_line_fire_chain_uc(cchain) }
+        if tchain != 0u64 { std.rt.task_invariant_fatal() }
         return
     }
-    loop (node_a: u64 = cancel_hub_detach_tree(hub_a, 0u64, 0u64, false)) {
+    let (fchain, cchain, tchain) = cancel_hub_detach_tree(hub_a, 0u64, 0u64, 0u64, 0u64, false)
+    loop (node_a: u64 = fchain) {
         if node_a == 0u64 { break }
         let wn = cancel_wait_node_addrs(node_a)
         let next = std.rt.atomic_load_at<u64>(wn.next_a, std.sync.Ordering.Relaxed)
         if wn.futex_u32_addr != 0u64 {
-            let _ = std.rt.atomic_fetch_add_at<u32>(wn.futex_u32_addr, 1u32, std.sync.Ordering.SeqCst)
+            let _ = std.rt.atomic_fetch_add_at<u32>(
+                wn.futex_u32_addr, 1u32, std.sync.Ordering.SeqCst,
+            )
             std.rt.wake_all_u32(wn.futex_u32_addr)
         }
         if wn.wake_cell != 0u64 {
@@ -950,6 +1063,9 @@ priv fn det_cancel_hub_fire_at(hub_a: u64) {
         std.rt.atomic_store_at<u32>(wn.firing_a, 0u32, std.sync.Ordering.Release)
         continue(next)
     }
+    if cchain != 0u64 || tchain != 0u64 {
+        std.rt.cancel_fire_detached_chains(cchain, tchain)
+    }
 }
 
 /// Fires all futex and poll waiters on `hub_a` and its active child scopes.
@@ -958,8 +1074,14 @@ priv fn native_cancel_hub_fire_at(hub_a: u64) { std.rt.fire_native_tree(hub_a, 0
 /// A trap may have interrupted this thread inside the same top-down walk. Inherit
 /// its locks rather than recursively acquiring them, then release on the way out.
 /// Waiters are detached under the locks and woken after all of them are released.
+@cold
 pub fn std.rt.fire_native_tree(hub_a: u64, recovering_tid: u64) {
-    cancel_wait_wake_native_chain(cancel_hub_detach_tree(hub_a, recovering_tid, 0u64, false))
+    let (fchain, cchain, tchain) =
+        cancel_hub_detach_tree(hub_a, recovering_tid, 0u64, 0u64, 0u64, false)
+    cancel_wait_wake_native_chain(fchain)
+    if cchain != 0u64 || tchain != 0u64 {
+        std.rt.cancel_fire_detached_chains(cchain, tchain)
+    }
 }
 
 /// Recovering a trap skips every normal defer in the jumped-over stack. Signal the
@@ -987,6 +1109,15 @@ fn std.rt.recover_hub_slot(hs: CancelHubSlot) {
     if std.rt.task_tls_read(std.rt.TLS_CANCEL_WAIT) != 0u64 {
         cancel_wait_unwind_locking(0u64, tid)
     }
+    // Trap recovery precedes Pass-2 child draining in `scope_unwind` and has no stripe-lock
+    // inheritance. At promotion time, `cancel_task_arm` allocates `task_stripes` only on non-Wasm
+    // when `TLS_EXPORT_DEPTH == 0` and `!STACKLESS_CAP_CDYLIB`, while recoverable hubs are linked
+    // only when readied under an export frame (and recoverable stackless builds set
+    // `STACKLESS_CAP_CDYLIB`). At recovery time `TLS_EXPORT_DEPTH` may already be decremented or
+    // cleared to 0, so fail closed on any non-zero `task_stripes` regardless of current depth.
+    if cell_load(hs.inner.task_stripes, std.sync.Ordering.Acquire) != 0u64 {
+        std.rt.task_invariant_fatal()
+    }
     let self_a = cancel_hub_slot_addr(hs)
     std.rt.fire_native_tree(self_a, tid)
     std.rt.tls_set(std.rt.TLS_CANCEL_CELL, cell_load(hs.inner.saved_cell, std.sync.Ordering.Relaxed))
@@ -994,14 +1125,17 @@ fn std.rt.recover_hub_slot(hs: CancelHubSlot) {
     if std.perf.steps() == 0u64 { std.rt.interrupt_shield_leave(cell_load(hs.inner.saved_mask, std.sync.Ordering.Relaxed)) }
     cancel_hub_unlink_parent_with(hs, true, tid)
     cancel_hub_unlock_ancestors(self_a, tid)
-    cancel_hub_retire_lockdep(hs)
+    cancel_hub_retire_lockdep(hs, false)
 }
 
 /// Retires `hs`'s raw stack-allocated hub lock from lockdep after it is unlocked and unlinked
 /// (including the root-hub and deferred-hub early returns of [[cancel_hub_unlink_parent_with]])
 /// so reusing the stack slot with reversed parent/child roles never triggers a false cycle.
+/// Normal post-drain exits pass `check_empty = true` to verify and free any promoted stripes;
+/// [[std.rt.recover_hub_slot]] passes `false`, which traps if `task_stripes != 0`.
 @inline
-priv fn cancel_hub_retire_lockdep(hs: CancelHubSlot) {
+priv fn cancel_hub_retire_lockdep(hs: CancelHubSlot, check_empty: bool) {
+    cancel_stripes_free_at(cell_addr(hs.inner.task_stripes), check_empty)
     if std.rt.lockdep_maybe_retire() {
         std.rt.lockdep_retire_if_ready(cell32_addr(hs.inner.lock))
     }
@@ -1010,7 +1144,7 @@ priv fn cancel_hub_retire_lockdep(hs: CancelHubSlot) {
 @inline
 pub fn std.rt.retire_cancel_hub(hs: CancelHubSlot) {
     cancel_hub_unlink_parent_with(hs, false, 0u64)
-    cancel_hub_retire_lockdep(hs)
+    cancel_hub_retire_lockdep(hs, true)
     if std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0 {
         std.rt.scope_unlink_linked(node_addr(hs.inner.recovery))
     }
@@ -1246,7 +1380,7 @@ priv fn cancel_wait_drain(firing_a: u64) {
         if std.rt.atomic_load_at<u32>(firing_a, std.sync.Ordering.Acquire) == 0u32 { break }
         fiber_yield()
         if spin < CANCEL_DRAIN_SPINS { continue(spin + 1u32) }
-        std.rt.park_u32_timeout(firing_a, 1u32, CANCEL_DRAIN_NS)
+        std.rt.park_u32_timeout_raw(firing_a, 1u32, CANCEL_DRAIN_NS)
         continue(spin)
     }
 }
@@ -1460,10 +1594,35 @@ priv fn park_cancel_inner(
     .Parked(timeout_ns)
 }
 
-/// [[std.rt.park_point]] for a wait that a cancel may end. Returns `false`, without parking, once the
-/// calling thread's scope (or an enclosing one) is cancelled. A cancel that comes during the park adds
-/// one to the word at `addr` and wakes everyone parked there, so callers look again after each return.
+/// Cold non-stackless fallback for [[std.rt.park_cancel_u32]] (VM, `@export`, pinned, OS thread).
+@cold
+priv fn park_cancel_untimed_slow(addr: u64, expect: u32) -> bool {
+    park_cancel_inner(addr, expect, .None, 0) is .Parked
+}
+
+/// Untimed [[std.rt.park_cancel]] without an `Option<u64>` argument so stackless callers avoid
+/// `RefPtr` staging and suspend directly through `Task`'s embedded cancel link.
+@inline
+pub fn std.rt.park_cancel_u32(addr: u64, expect: u32) -> bool {
+    if std.perf.steps() == 0 && std.rt.task_can_park() {
+        let st = std.rt.futex_park_cancel_arm_u32(addr, expect)
+        if st == std.rt.FUTEX_PARK_SUSPEND {
+            std.rt.task_suspend_now()
+            return std.rt.futex_park_cancel_finish_u32()
+        }
+        return st == std.rt.FUTEX_PARK_OK
+    }
+    park_cancel_untimed_slow(addr, expect)
+}
+
+/// [[std.rt.park_point]] for a wait that a cancel may end. Returns `false`, without parking, once
+/// the calling thread's scope (or an enclosing one) is cancelled. A cancel that comes during the
+/// park wakes the waiter (on the non-stackless path by adding one to `addr` and waking everyone
+/// parked there), so callers look again after each return.
 pub fn std.rt.park_cancel(addr: u64, expect: u32, timeout_ns: std.Option<u64>) -> bool {
+    if timeout_ns is .None {
+        return std.rt.park_cancel_u32(addr, expect)
+    }
     park_cancel_inner(addr, expect, timeout_ns, 0) is .Parked
 }
 
@@ -1539,7 +1698,317 @@ pub fn std.rt.cancel_coop_unregister(hub_a: u64, arm_a: u64) {
     std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
 }
 
-/// Parks without spinning until `tok` (or an enclosing parent scope) is cancelled. Zero heap allocation.
+/// Byte offset of `CancelHub.cancel_at` inside `CancelHubSlot`, passed as
+/// `TaskRegHooks.cancel_hub_cell_off` so stackless TLS mount/unmount reads it with zero indirect
+/// calls. Always strictly positive (`owner` precedes `cancel_at` with identical alignment).
+@overflow(wrap)
+pub fn std.rt.cancel_hub_cell_offset() -> u64 {
+    let slot = CancelHubSlot { inner: cancel_hub_new(0u64) }
+    let base = cancel_hub_slot_addr(slot)
+    let off = cell_addr(slot.inner.cancel_at) - base
+    let _ = std.u64.black_box(base)
+    off
+}
+
+priv const CANCEL_TASK_STRIPES: u64 = 16u64
+priv const CANCEL_TASK_STRIPE_MASK: u64 = 15u64
+priv const CANCEL_TASK_STRIPES_ALLOC: u64 = 16u64 * 64u64 + 64u64
+priv const CANCEL_TASK_STRIPE_HEAD_OFF: u64 = 8u64
+/// Low-bit tag stored in `Task.c_prev` (every `Task*` is 64 B-aligned) while linked in a stripe.
+priv const CANCEL_TASK_STRIPED_BIT: u64 = 1u64
+
+@inline
+@overflow(wrap)
+priv fn cancel_stripes_base(raw: u64) -> u64 {
+    (raw + 63u64) & 0xFFFF_FFFF_FFFF_FFC0u64
+}
+
+@inline
+@overflow(wrap)
+priv fn cancel_stripe_for(raw: u64, t: u64) -> u64 {
+    let idx = ((t >> 7u64) ^ (t >> 13u64)) & CANCEL_TASK_STRIPE_MASK
+    cancel_stripes_base(raw) + (idx << 6u64)
+}
+
+@cold
+@overflow(wrap)
+priv fn cancel_stripes_alloc() -> u64 {
+    let raw = std.rt.cell_alloc(CANCEL_TASK_STRIPES_ALLOC)
+    if raw == 0u64 { return 0u64 }
+    let base = cancel_stripes_base(raw)
+    for i in 0u64..CANCEL_TASK_STRIPES {
+        let s = base + (i << 6u64)
+        std.rt.atomic_store_at<u32>(s, 0u32, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(
+            s + CANCEL_TASK_STRIPE_HEAD_OFF, 0u64, std.sync.Ordering.Relaxed,
+        )
+    }
+    raw
+}
+
+@cold
+@overflow(wrap)
+priv fn cancel_stripes_free_cold(stripes_a: u64, check_empty: bool) {
+    let raw = std.rt.atomic_swap_at<u64>(stripes_a, 0u64, std.sync.Ordering.AcqRel)
+    if raw == 0u64 { return }
+    if !check_empty {
+        // Only `recover_hub_slot` passes `false`, before children drain; a promoted hub must
+        // never reach trap recovery (see `recover_hub_slot`).
+        std.rt.task_invariant_fatal()
+    }
+    let base = cancel_stripes_base(raw)
+    for i in 0u64..CANCEL_TASK_STRIPES {
+        let s = base + (i << 6u64)
+        let lk = std.rt.atomic_load_at<u32>(s, std.sync.Ordering.Acquire)
+        let hd = std.rt.atomic_load_at<u64>(
+            s + CANCEL_TASK_STRIPE_HEAD_OFF, std.sync.Ordering.Acquire,
+        )
+        cancel_source_check(lk == 0u32 && hd == 0u64)
+    }
+    std.rt.cell_free(raw)
+}
+
+@inline
+priv fn cancel_stripes_free_at(stripes_a: u64, check_empty: bool) {
+    if std.rt.atomic_load_at<u64>(stripes_a, std.sync.Ordering.Relaxed) != 0u64 {
+        cancel_stripes_free_cold(stripes_a, check_empty)
+    }
+}
+
+@overflow(wrap)
+priv fn cancel_detach_task_list(head_a: u64, task_acc: u64) -> u64 {
+    let thead = std.rt.atomic_load_at<u64>(head_a, std.sync.Ordering.Relaxed)
+    if thead == 0u64 { return task_acc }
+    std.rt.atomic_store_at<u64>(head_a, 0u64, std.sync.Ordering.Relaxed)
+    let flip_mask = std.rt.TASK_FLAG_C_LINKED | std.rt.TASK_FLAG_C_FIRING
+    loop (cur_t: u64 = thead, out_t: u64 = task_acc) {
+        if cur_t == 0u64 { break out_t }
+        let next_t = std.rt.atomic_load_at<u64>(
+            cur_t + std.rt.TASK_OFF_C_NEXT, std.sync.Ordering.Relaxed,
+        )
+        std.rt.atomic_store_at<u64>(
+            cur_t + std.rt.TASK_OFF_C_PREV, 0u64, std.sync.Ordering.Release,
+        )
+        std.rt.atomic_store_at<u64>(
+            cur_t + std.rt.TASK_OFF_C_NEXT, out_t, std.sync.Ordering.Relaxed,
+        )
+        // Flip C_LINKED -> 0 and C_FIRING -> 1 in one atomic RMW so unregister never sees both
+        // clear while the detached fire is still in flight.
+        let _ = cancel_task_flags_replace(cur_t, flip_mask, std.rt.TASK_FLAG_C_FIRING)
+        continue(next_t, cur_t)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn cancel_task_link_locked(
+    head_a: u64, t: u64, hub_a: u64, need_ext: bool, ext: u64, tag: u64,
+) {
+    std.rt.task_retain_ref(t)
+    let arm_mask = std.rt.TASK_FLAG_C_LINKED | std.rt.TASK_FLAG_C_HUB_IN_EXT
+    if need_ext {
+        std.rt.atomic_store_at<u64>(
+            ext + std.rt.TASK_EXT_OFF_C_HUB_OVERRIDE, hub_a, std.sync.Ordering.Relaxed,
+        )
+        let _ = cancel_task_flags_replace(t, arm_mask, arm_mask)
+    } else {
+        let _ = cancel_task_flags_replace(t, arm_mask, std.rt.TASK_FLAG_C_LINKED)
+    }
+    let head = std.rt.atomic_load_at<u64>(head_a, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(t + std.rt.TASK_OFF_C_PREV, tag, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(t + std.rt.TASK_OFF_C_NEXT, head, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(head_a, t, std.sync.Ordering.Release)
+    if head != 0u64 {
+        std.rt.atomic_store_at<u64>(
+            head + std.rt.TASK_OFF_C_PREV, t | tag, std.sync.Ordering.Release,
+        )
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn cancel_task_unlink_locked(head_a: u64, t: u64, tag: u64) {
+    let prev = std.rt.atomic_load_at<u64>(
+        t + std.rt.TASK_OFF_C_PREV, std.sync.Ordering.Relaxed,
+    ) & (CANCEL_TASK_STRIPED_BIT ^ std.u64.MAX)
+    let next = std.rt.atomic_load_at<u64>(
+        t + std.rt.TASK_OFF_C_NEXT, std.sync.Ordering.Relaxed,
+    )
+    if next != 0u64 {
+        std.rt.atomic_store_at<u64>(
+            next + std.rt.TASK_OFF_C_PREV, prev | tag, std.sync.Ordering.Release,
+        )
+    }
+    if prev != 0u64 {
+        std.rt.atomic_store_at<u64>(
+            prev + std.rt.TASK_OFF_C_NEXT, next, std.sync.Ordering.Relaxed,
+        )
+    } else {
+        std.rt.atomic_store_at<u64>(head_a, next, std.sync.Ordering.Release)
+    }
+    std.rt.atomic_store_at<u64>(t + std.rt.TASK_OFF_C_PREV, 0u64, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(t + std.rt.TASK_OFF_C_NEXT, 0u64, std.sync.Ordering.Relaxed)
+    let _ = cancel_task_flags_replace(
+        t, std.rt.TASK_FLAG_C_LINKED | std.rt.TASK_FLAG_C_HUB_IN_EXT, 0u32,
+    )
+}
+
+/// Arms stackless task `t` (whose wait generation `gen` is already recorded in `t.w_extra`) on
+/// the calling task's active `CancelHub`, honoring `TLS_MASK_DEPTH`. Allocates `TaskExt` strictly
+/// outside `hub.lock` only when `hub_a != t.saved_cancel_hub`, and explicitly clears
+/// `TASK_FLAG_C_HUB_IN_EXT` when `hub_a == t.saved_cancel_hub`. On non-Wasm, lazily promotes a
+/// contended hub (only when `TLS_EXPORT_DEPTH == 0` and `!STACKLESS_CAP_CDYLIB`) to 16
+/// cache-line-padded stripes so uncontended scopes pay 0 B.
+@overflow(wrap)
+pub fn std.rt.cancel_task_arm(t: u64, gen: u64) -> (u8, u64) {
+    let _ = gen
+    if t <= std.rt.TASK_SENTINEL_FRESH || (t & 63u64) != 0u64 {
+        std.rt.task_invariant_fatal()
+    }
+    let f0 = std.rt.atomic_load_at<u32>(t + std.rt.TASK_OFF_FLAGS, std.sync.Ordering.Acquire)
+    if (f0 & (std.rt.TASK_FLAG_C_LINKED | std.rt.TASK_FLAG_C_FIRING)) != 0u32 {
+        std.rt.task_invariant_fatal()
+    }
+    if std.perf.steps() != 0u64 || std.rt.interrupt_masked() {
+        return (std.rt.TASK_CANCEL_NONE, 0u64)
+    }
+    let tok = make_cancel_token(
+        std.rt.task_tls_read(std.rt.TLS_CANCEL_CELL),
+        std.rt.task_tls_read(std.rt.TLS_CANCEL_HUB),
+    )
+    if tok.cancel_addr == 0u64 && tok.parent_addr == 0u64 {
+        return (std.rt.TASK_CANCEL_NONE, 0u64)
+    }
+    let hub_a = cancel_token_hub(tok)
+    if hub_a == 0u64 {
+        return if det_is_cancelled(tok) {
+            (std.rt.TASK_CANCEL_CANCELLED, 0u64)
+        } else {
+            (std.rt.TASK_CANCEL_NONE, 0u64)
+        }
+    }
+    let ha = cancel_hub_addrs(hub_a)
+    let lst = std.rt.atomic_load_at<u32>(ha.linked_a, std.sync.Ordering.Acquire)
+    if lst != HUB_LINKED && lst != HUB_UNINIT {
+        cancel_hub_ensure_linked(hub_a)
+    }
+    let saved_hub = std.rt.atomic_load_at<u64>(
+        t + std.rt.TASK_OFF_SAVED_CANCEL_HUB, std.sync.Ordering.Relaxed,
+    )
+    let need_ext = hub_a != saved_hub
+    let ext: u64 = if need_ext { std.rt.task_ensure_ext(t) } else { 0u64 }
+    let raw = std.rt.atomic_load_at<u64>(ha.task_stripes_a, std.sync.Ordering.Acquire)
+    if raw != 0u64 {
+        let s = cancel_stripe_for(raw, t)
+        std.rt.mutex_lock_raw(s)
+        let already = std.rt.atomic_load_at<u32>(ha.fired_a, std.sync.Ordering.Acquire) != 0u32
+            || det_is_cancelled(tok)
+        if already {
+            std.rt.mutex_unlock_raw(s)
+            return (std.rt.TASK_CANCEL_CANCELLED, 0u64)
+        }
+        cancel_task_link_locked(
+            s + CANCEL_TASK_STRIPE_HEAD_OFF, t, hub_a, need_ext, ext, CANCEL_TASK_STRIPED_BIT,
+        )
+        std.rt.mutex_unlock_raw(s)
+        return (std.rt.TASK_CANCEL_LINKED, hub_a)
+    }
+    let cand: u64 = if std.os.target_os() != 3u8
+        && std.rt.atomic_load_at<u32>(ha.lock_a, std.sync.Ordering.Relaxed) != 0u32
+        && std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) == 0u64
+        && !std.rt.stackless_has_cap(std.rt.STACKLESS_CAP_CDYLIB)
+    {
+        cancel_stripes_alloc()
+    } else {
+        0u64
+    }
+    std.rt.mutex_lock_no_hint_at(ha.lock_a, ha.owner_a)
+    let already = std.rt.atomic_load_at<u32>(ha.fired_a, std.sync.Ordering.Acquire) != 0u32
+        || det_is_cancelled(tok)
+    if already {
+        std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
+        if cand != 0u64 { std.rt.cell_free(cand) }
+        return (std.rt.TASK_CANCEL_CANCELLED, 0u64)
+    }
+    if cand != 0u64
+        && std.rt.atomic_load_at<u64>(ha.task_stripes_a, std.sync.Ordering.Relaxed) == 0u64
+    {
+        std.rt.atomic_store_at<u64>(ha.task_stripes_a, cand, std.sync.Ordering.Release)
+        cand = 0u64
+    }
+    cancel_task_link_locked(ha.task_waiters_a, t, hub_a, need_ext, ext, 0u64)
+    std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
+    if cand != 0u64 { std.rt.cell_free(cand) }
+    (std.rt.TASK_CANCEL_LINKED, hub_a)
+}
+
+/// Unlinks stackless task `t` from `hub_a`'s `task_waiters` (or stripe) list, or waits (bounded
+/// spin then raw futex on `t.flags` with `TASK_FLAG_C_DRAIN_WAIT`) until an in-flight cancel fire
+/// clears `TASK_FLAG_C_FIRING`. Always clears `TASK_FLAG_C_HUB_IN_EXT` before returning.
+@overflow(wrap)
+pub fn std.rt.cancel_task_unregister(t: u64, hub_a: u64) {
+    if t <= std.rt.TASK_SENTINEL_FRESH || (t & 63u64) != 0u64 {
+        std.rt.task_invariant_fatal()
+    }
+    let flags_a = t + std.rt.TASK_OFF_FLAGS
+    let f0 = std.rt.atomic_load_at<u32>(flags_a, std.sync.Ordering.Acquire)
+    if (f0 & std.rt.TASK_FLAG_C_LINKED) != 0u32 && hub_a != 0u64 {
+        let ha = cancel_hub_addrs(hub_a)
+        let raw = std.rt.atomic_load_at<u64>(ha.task_stripes_a, std.sync.Ordering.Acquire)
+        let cp = if raw != 0u64 {
+            std.rt.atomic_load_at<u64>(t + std.rt.TASK_OFF_C_PREV, std.sync.Ordering.Acquire)
+        } else {
+            0u64
+        }
+        if raw != 0u64 && (cp & CANCEL_TASK_STRIPED_BIT) != 0u64 {
+            let s = cancel_stripe_for(raw, t)
+            std.rt.mutex_lock_raw(s)
+            let f1 = std.rt.atomic_load_at<u32>(flags_a, std.sync.Ordering.Acquire)
+            if (f1 & std.rt.TASK_FLAG_C_LINKED) != 0u32 {
+                cancel_task_unlink_locked(
+                    s + CANCEL_TASK_STRIPE_HEAD_OFF, t, CANCEL_TASK_STRIPED_BIT,
+                )
+                std.rt.mutex_unlock_raw(s)
+                std.rt.task_drop_ref(t)
+                return
+            }
+            std.rt.mutex_unlock_raw(s)
+        } else {
+            // If `t` was striped and a concurrent `cancel_hub_detach_tree` cleared `c_prev` to 0,
+            // it holds `ha.lock` until after flipping `C_LINKED -> 0`, so `f1` below sees it clear.
+            std.rt.mutex_lock_no_hint_at(ha.lock_a, ha.owner_a)
+            let f1 = std.rt.atomic_load_at<u32>(flags_a, std.sync.Ordering.Acquire)
+            if (f1 & std.rt.TASK_FLAG_C_LINKED) != 0u32 {
+                cancel_task_unlink_locked(ha.task_waiters_a, t, 0u64)
+                std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
+                std.rt.task_drop_ref(t)
+                return
+            }
+            std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
+        }
+    }
+    let spins: u32 = 0u32
+    loop {
+        let f = std.rt.atomic_load_at<u32>(flags_a, std.sync.Ordering.Acquire)
+        if (f & std.rt.TASK_FLAG_C_FIRING) == 0u32 { break }
+        if spins < 64u32 {
+            std.rt.spin_loop_hint()
+            spins += 1u32
+        } else {
+            let want = f | std.rt.TASK_FLAG_C_DRAIN_WAIT
+            if f == want || std.rt.atomic_cas_at<u32>(
+                flags_a, f, want, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+            ).1 {
+                std.rt.park_u32_raw(flags_a, want)
+            }
+        }
+    }
+    let _ = cancel_task_flags_replace(
+        t, std.rt.TASK_FLAG_C_HUB_IN_EXT | std.rt.TASK_FLAG_C_DRAIN_WAIT, 0u32,
+    )
+}
+
+/// Parks without spinning until `tok` (or an enclosing parent scope) is cancelled. Zero heap alloc.
 pub fn CancelToken.wait(tok: CancelToken) needs { Tasks } {
     if Tasks.is_cancelled(tok) { return }
     let wake_word = ScopeCell32 { cell: 0u32 }
@@ -1592,8 +2061,17 @@ pub fn CancelToken.wait_timeout(tok: CancelToken, timeout_ns: u64) -> bool needs
 pub fn sleep(d: std.time.Duration) needs { Tasks } fails { Cancelled } {
     if std.perf.steps() == 0 && std.rt.interrupt_masked() {
         if d.ns > 0 {
-            let wake_word = ScopeCell32 { cell: 0 }
-            std.rt.park_point(cell32_addr(wake_word), 0, .Some(d.ns.to_u64()))
+            let ns = d.ns.to_u64()
+            if std.rt.task_can_park() {
+                let now0 = std.rt.sched_now_ns()
+                if std.os.target_os() == 3u8 || now0 != 0u64 {
+                    std.rt.task_sleep_until(std.rt.sched_deadline_from(now0, ns))
+                } else {
+                    sleep_masked_os(ns)
+                }
+            } else {
+                sleep_masked_os(ns)
+            }
         }
         return
     }
@@ -1602,7 +2080,32 @@ pub fn sleep(d: std.time.Duration) needs { Tasks } fails { Cancelled } {
         if Tasks.is_cancelled(tok) { fail Cancelled {} }
         return
     }
-    if CancelToken.wait_timeout(tok, d.ns.to_u64()) { fail Cancelled {} }
+    let ns = d.ns.to_u64()
+    if std.perf.steps() == 0 && std.rt.task_can_park()
+        && tok == std.rt.exchange_scope(.None)
+    {
+        let now0 = std.rt.sched_now_ns()
+        if std.os.target_os() == 3u8 || now0 != 0u64 {
+            if Tasks.is_cancelled(tok) { fail Cancelled {} }
+            let due = std.rt.sched_deadline_from(now0, ns)
+            if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_NONE {
+                std.rt.task_sleep_until(due)
+                if Tasks.is_cancelled(tok) { fail Cancelled {} }
+                return
+            }
+            if std.rt.task_sleep_cancel_until(due) || Tasks.is_cancelled(tok) {
+                fail Cancelled {}
+            }
+            return
+        }
+    }
+    if CancelToken.wait_timeout(tok, ns) { fail Cancelled {} }
+}
+
+@cold
+priv fn sleep_masked_os(ns: u64) {
+    let wake_word = ScopeCell32 { cell: 0 }
+    std.rt.park_point(cell32_addr(wake_word), 0, .Some(ns))
 }
 
 /// Byte offset of `CancelSource`'s inline cancel cell (`0` until cancelled, then `SCOPE_CANCELLED`).
@@ -1720,8 +2223,10 @@ pub fn CancelSource.close(move s: CancelSource) {
             std.rt.atomic_load_at<u32>(ha.lock_a, std.sync.Ordering.Acquire) == 0u32
                 && std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Acquire) == 0u64
                 && std.rt.atomic_load_at<u64>(ha.coop_waiters_a, std.sync.Ordering.Acquire) == 0u64
+                && std.rt.atomic_load_at<u64>(ha.task_waiters_a, .Acquire) == 0u64
                 && std.rt.atomic_load_at<u64>(ha.children_a, std.sync.Ordering.Acquire) == 0u64,
         )
+        cancel_stripes_free_at(ha.task_stripes_a, true)
         std.rt.atomic_store_at<u32>(ha.linked_a, HUB_UNINIT, std.sync.Ordering.Release)
         if std.rt.lockdep_maybe_retire() { std.rt.lockdep_retire_if_ready(ha.lock_a) }
         std.rt.cell_free_aligned(ptr, align)
@@ -1733,7 +2238,7 @@ pub fn CancelSource.close(move s: CancelSource) {
 /// only fork that waits for a slot, so no fork can be waiting here; the contract traps a scope exited
 /// from another fiber. Natively `live` is already 0.
 priv fn det_scope_exit(frame: ScopeFrame) {
-    det_owner_check(task_tid() == frame.owner)
+    det_owner_check(std.rt.current_task_owner_id() == frame.owner)
     if frame.outer_mask != 0u64 { std.rt.interrupt_shield_leave(frame.outer_mask) }
     if frame.on_exit is .Cancel {
         cell_store(frame.cancel_cell, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
@@ -1769,7 +2274,7 @@ priv fn det_scope_closed(frame: ScopeFrame) -> bool { cell_load(frame.cancel_cel
 /// cap rather than deadlock, as does a fork into a cancelled scope. The cap therefore bounds the
 /// owner's children; a child's own forks onto the scope run beside it, past the cap.
 priv fn det_take_slot(frame: ScopeFrame, cap: u64) {
-    let waits = std.rt.fibers_active() && task_tid() == frame.owner
+    let waits = std.rt.fibers_active() && std.rt.current_task_owner_id() == frame.owner
     loop {
         let cur = cell_load(frame.live, std.sync.Ordering.SeqCst)
         if (cur & POOL_LIVE_COUNT) < cap || !waits || det_scope_closed(frame) {
@@ -1813,15 +2318,20 @@ priv fn det_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
         let prev_mask = std.rt.tls_get(std.rt.TLS_MASK_DEPTH)
         let prev_cont = std.rt.tls_get(std.rt.TLS_CONT_STATE)
         let prev_job_id = std.rt.tls_get(std.rt.TLS_JOB_ID)
+        let prev_pin = std.rt.task_pin_save()
         let cleanup_node = par_cleanup_blank()
         let cleanup_at = par_cleanup_addr(cleanup_node)
         let cleanup_env = 0u64
         let cleanup_pushed = false
         if tracked {
             let (ccode, cenv, cpay) = job_parts(|| -> () {
-                let kept = std.rt.tls_get(std.rt.TLS_MASK_DEPTH) & (std.rt.TLS_MASK_PENDING_BIT ^ 0xFFFF_FFFF_FFFF_FFFFu64)
-                std.rt.interrupt_restore(kept | (prev_mask & std.rt.TLS_MASK_PENDING_BIT), prev_cont)
+                let kept = std.rt.tls_get(std.rt.TLS_MASK_DEPTH)
+                    & (std.rt.TLS_MASK_PENDING_BIT ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+                std.rt.interrupt_restore(
+                    kept | (prev_mask & std.rt.TLS_MASK_PENDING_BIT), prev_cont,
+                )
                 std.rt.job_id_restore(prev_job_id)
+                std.rt.task_pin_restore(prev_pin)
             })
             if ccode != 0u64 {
                 cleanup_env = if cpay == 0u64 { 0u64 } else { cenv }
@@ -1836,6 +2346,10 @@ priv fn det_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
                 let _ = std.u64.black_box(cleanup_env)
             }
         }
+        // Pin across the synchronous native inline `fiber_spawn` so `job()` cannot park and have
+        // `interrupt_restore` overwrite `TLS_CONT_STATE`.
+        std.rt.task_pin_enter()
+        defer std.rt.task_pin_restore(prev_pin)
         let _ = std.rt.interrupt_save_clear()
         let _ = std.rt.job_id_enter(true)
         let fib = fiber_spawn(job)
@@ -1915,7 +2429,13 @@ priv fn det_yield(frame: ScopeFrame) -> u64 {
 }
 /// The VM's cooperative fibers (`src/eval/vm_fibers.blood`) serve these calls in place of their
 /// bodies, which are what a native run does: `fiber_spawn` runs `job` to the end and answers 0.
-pub fn fiber_spawn(job: || -> ()) -> u64 { job(); 0u64 }
+pub fn fiber_spawn(job: || -> ()) -> u64 {
+    let prev_pin = std.rt.task_pin_save()
+    std.rt.task_pin_enter()
+    defer std.rt.task_pin_restore(prev_pin)
+    job()
+    0u64
+}
 /// Whether execution runs on the BIR VM's cooperative fiber scheduler.
 /// Natively `std.perf.steps()` lowers to `0`, skipping the probe closure; under the VM,
 /// `fiber_spawn` returns a non-zero fiber id when cooperative fibers are active (and initializes
@@ -2209,7 +2729,7 @@ priv fn native_take_slot(frame: ScopeFrame, cap: u64, wait: NativeWait) {
     // An owner already running one of this scope's `Blocking` jobs inline (an `.Overloaded` fork or
     // a starved wait's own child) holds the slot it would wait for, so it takes one like any child.
     let inline_child = wait is .Blocking && std.rt.blocking_runs_job_on(cell_addr(frame.live))
-    let waits = task_tid() == frame.owner && !inline_child
+    let waits = std.rt.current_task_owner_id() == frame.owner && !inline_child
     loop {
         let cur = cell_load(frame.live, std.sync.Ordering.SeqCst)
         if (cur & POOL_LIVE_COUNT) < cap || !waits || det_scope_closed(frame) {
@@ -2249,15 +2769,18 @@ priv fn pool_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     // Every catchable trap boundary (`@export` wrappers and cdylib `run_job`) increments
     // `TLS_EXPORT_DEPTH`; at depth 0 a trap aborts the process so `STATE_ACTIVE_SCOPE` is never unwound.
     let tracked = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64
+    let tracked_box: u64 = 0u64
     if tracked {
         let (pending_box, pending_drop) = std.rt.scope_take_pending_box_for(cancel_addr, env, pay)
-        if task_tid() == frame.owner {
+        if std.rt.current_task_owner_id() == frame.owner {
             let hub_a = scope_hub_ready(frame)
             let node = node_addr(frame.node)
             if std.rt.atomic_load_at<u64>(node, std.sync.Ordering.Relaxed) == SCOPE_UNLINKED {
                 std.rt.pool_scope_link(node, cancel_addr, live_addr)
             }
-            if !std.rt.scope_meta_register(scope_meta_addr(frame.hub.inner.meta), live_addr, cancel_addr, hub_a) {
+            if !std.rt.scope_meta_register(
+                scope_meta_addr(frame.hub.inner.meta), live_addr, cancel_addr, hub_a,
+            ) {
                 if pending_box != 0u64 { std.rt.scope_discard_pending_box(pending_box) }
                 std.rt.scope_oom_trap()
             }
@@ -2266,23 +2789,37 @@ priv fn pool_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
             std.rt.scope_discard_pending_box(pending_box)
             std.rt.scope_oom_trap()
         }
+        tracked_box = pending_box
     }
     let cap: u64 = frame.max_concurrency ?? 0u64
     if cap > 0u64 {
         native_take_slot(frame, cap, .Pool)
-    } else if cell_load(frame.live, std.sync.Ordering.Acquire) == 0u64 && task_tid() == frame.owner {
+    } else if cell_load(frame.live, std.sync.Ordering.Acquire) == 0u64
+        && std.rt.current_task_owner_id() == frame.owner
+    {
         // No child is live and no tag/trap/meta bit is set; only the owner can lift `live` from 0,
         // and `pool_fork` issues `SeqCst` before publishing the job.
         cell_store(frame.live, 1u64, std.sync.Ordering.Relaxed)
     } else {
         let _ = cell_add(frame.live, 1u64, std.sync.Ordering.AcqRel)
     }
-    if !std.rt.pool_fork(live_addr, code, env, pay) { std.rt.pool_run_inline(live_addr, code, env, pay) }
+    match std.rt.pool_fork(live_addr, code, env, pay) {
+        .Queued => ()
+        .InlineSafe => std.rt.pool_run_inline(live_addr, code, env, pay)
+        .Failed { .. } => {
+            std.rt.pool_done(live_addr)
+            if tracked_box != 0u64 {
+                std.rt.scope_box_unlink(live_addr, tracked_box)
+                std.rt.scope_discard_pending_box(tracked_box)
+            }
+            std.rt.scope_oom_trap()
+        }
+    }
     task_id
 }
 /// [[det_scope_exit]] for the pool: cancel, run jobs until no child is live, then unlink the node.
 priv fn pool_scope_exit(frame: ScopeFrame) {
-    det_owner_check(task_tid() == frame.owner)
+    det_owner_check(std.rt.current_task_owner_id() == frame.owner)
     if frame.outer_mask != 0u64 { std.rt.interrupt_shield_leave(frame.outer_mask) }
     let tracked = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64
     let live_addr = cell_addr(frame.live)
@@ -2318,7 +2855,7 @@ priv fn pool_scope_exit(frame: ScopeFrame) {
     if tracked || cell32_load(frame.hub.inner.linked, std.sync.Ordering.Acquire) != HUB_UNINIT {
         std.rt.retire_cancel_hub(frame.hub)
     } else {
-        cancel_hub_retire_lockdep(frame.hub)
+        cancel_hub_retire_lockdep(frame.hub, true)
     }
     if tracked { std.rt.task_box_reap_tls() }
 }
@@ -2422,7 +2959,7 @@ priv fn blocking_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     let cancel_addr = cell_addr(frame.cancel_cell)
     let (code, env, pay) = job_parts(job)
     let (pending_box, pending_drop) = std.rt.scope_take_pending_box_for(cancel_addr, env, pay)
-    if task_tid() == frame.owner {
+    if std.rt.current_task_owner_id() == frame.owner {
         let tracked = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64
         let hub_a = if tracked { scope_hub_ready(frame) } else { 0u64 }
         std.rt.blocking_scope_link(node_addr(frame.node), cancel_addr, live_addr)
@@ -2453,7 +2990,7 @@ priv fn blocking_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
 }
 
 priv fn blocking_scope_exit(frame: ScopeFrame) {
-    det_owner_check(task_tid() == frame.owner)
+    det_owner_check(std.rt.current_task_owner_id() == frame.owner)
     if frame.outer_mask != 0u64 { std.rt.interrupt_shield_leave(frame.outer_mask) }
     if frame.on_exit is .Cancel {
         cell_store(frame.cancel_cell, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)

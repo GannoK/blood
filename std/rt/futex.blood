@@ -291,6 +291,21 @@ priv fn std.sync.wait_budget_start(timeout_ns: u64, now: u64) -> std.sync.WaitBu
     std.sync.WaitBudget { inner: std.rt.wait_budget_start(timeout_ns, now, 0) }
 }
 
+/// Seeds a [[WaitBudget]] for a virtual clock (such as Wasm32 `WasmSched.now_ns`) where `0` is a
+/// valid initial timestamp rather than a failed native `monotonic_ns` read.
+@inline
+@overflow(trap)
+pub fn wait_budget_start_virtual(timeout_ns: u64, now: u64) -> WaitBudget {
+    WaitBudget { rem: timeout_ns, last_now: now, stalled_retries: 0 }
+}
+
+/// [[wait_budget_start_virtual]] for `std.sync` virtual-clock timed-wait callers.
+@inline
+@overflow(trap)
+priv fn std.sync.wait_budget_start_virtual(timeout_ns: u64, now: u64) -> std.sync.WaitBudget {
+    std.sync.WaitBudget { inner: std.rt.wait_budget_start_virtual(timeout_ns, now) }
+}
+
 /// [[wait_budget_charge]] for `std.sync` native timed-wait callers.
 @inline
 @overflow(trap)
@@ -431,6 +446,13 @@ priv fn park_u32_timeout_since(addr: u64, expected: u32, timeout_ns: u64, min_la
     if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expected { return }
     if std.os.target_os() == 3u8 { return }
     let start: WaitBudget = wait_budget_start(timeout_ns, std.rt.monotonic_ns(), min_last_now);
+    park_u32_timeout_budget(addr, expected, start)
+}
+
+/// Runs the raw native timed-wait loop from an already-seeded [[WaitBudget]], preserving its
+/// `last_now` watermark (including `std.u64.MAX` sleep-only pinning) and `stalled_retries`.
+@overflow(trap)
+priv fn park_u32_timeout_budget(addr: u64, expected: u32, start: WaitBudget) {
     loop (fallback: bool = false, backoff_ns: u64 = WAIT_FALLBACK_INIT_NS, budget: WaitBudget = start) {
         if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expected { break }
         if budget.rem == 0u64 { break }
@@ -467,18 +489,311 @@ priv fn park_u32_timeout_since(addr: u64, expected: u32, timeout_ns: u64, min_la
 /// bounded exponential backoff sleeps (`100 us`..`10 ms`) instead of tight-looping. When the
 /// monotonic clock fails or stops, each sleep is charged as requested, so the wait still ends.
 @overflow(trap)
-pub fn park_u32_timeout_raw(addr: u64, expected: u32, timeout_ns: u64) {
-    park_u32_timeout_since(addr, expected, timeout_ns, 0u64)
+pub fn park_u32_timeout_raw(
+    addr: u64, expected: u32, timeout_ns: u64, min_last_now: u64 = 0u64,
+) {
+    park_u32_timeout_since(addr, expected, timeout_ns, min_last_now)
 }
 
-/// Hookable timed futex wait; calls [[park_u32_timeout_since]] directly (sharing it with
-/// [[park_u32_timeout_raw]]) with an optional `min_last_now` watermark floor so outer callers
-/// sharing a `WaitBudget` (such as [[park_point]]) do not double-charge a catch-up jump after a
-/// stall or backward clock step. Passing `std.u64.MAX` as `min_last_now` disables clock-based
-/// charging (pure sleep-only accounting, since no `u64` reading is strictly greater than
-/// `std.u64.MAX`) for callers without a baseline clock reading.
+/// Issues a single platform-native timed wait on `addr` while `*addr == expected` for up to
+/// `timeout_ns` nanoseconds, returning immediately on wake even when `*addr == expected` is
+/// unchanged (so a 0-worker root woken via `POOL_ROOT_WAIT_ADDR` re-pumps at once). Returns the
+/// nanoseconds known to have elapsed from the wait outcome alone for frozen-clock accounting.
+@overflow(trap)
+priv fn park_u32_wait_once_raw(addr: u64, expected: u32, timeout_ns: u64) -> u64 {
+    if timeout_ns == 0u64 || std.os.target_os() == 3u8 { return 0u64 }
+    if std.rt.atomic_load_at<u32>(addr, .Acquire) != expected { return 0u64 }
+    let chunk_ns: u64 = native_wait_chunk_ns(std.os.target_os(), timeout_ns)
+    let outcome: WaitOutcome = native_wait_once(addr, expected, chunk_ns)
+    if outcome is WaitOutcome.Unsupported {
+        let nap_ns: u64 = if timeout_ns < WAIT_FALLBACK_INIT_NS {
+            timeout_ns
+        } else {
+            WAIT_FALLBACK_INIT_NS
+        }
+        fallback_sleep_ns(nap_ns)
+        return nap_ns
+    }
+    wait_outcome_slept_ns(outcome, chunk_ns)
+}
+
+/// Returns `true` when this binary was compiled without stackless capability and neither
+/// `ROOT_STACKLESS_CAP` (`u32`) nor `ROOT_FUTEX_TAB` (`u64`) is active, letting hooked `park_*`
+/// and `wake_*` skip `ROOT_OS_WAITERS_PREINIT` `SeqCst` RMWs and `task_futex_wake_*` fences.
+///
+/// When `stackless_compiler_cap() != 0`, this is unconditionally `false` and the full `SeqCst`
+/// Dekker handshake runs from process entry. When `stackless_compiler_cap() == 0`, both root slots
+/// stay permanently `0` in production (no non-test writer executes). The `Acquire` loads below are
+/// NOT a `SeqCst` Dekker against a waker's prior predicate store: `cap == 0` tests that manually
+/// activate `ROOT_STACKLESS_CAP` or `ROOT_FUTEX_TAB` MUST synchronize activation before spawning
+/// concurrent `std.rt.wake_*_u32` callers or registering task waiters (tests racing activation
+/// itself must call `task_futex_wake_*` directly, which always fences). The unconditional raw OS
+/// wake in `wake_*_u32` covers pre-activation OS waiters only.
+@inline(always)
+@overflow(wrap)
+pub fn futex_hooks_dormant() -> bool {
+    stackless_compiler_cap() == 0u32
+        && std.rt.atomic_load_at<u32>(root_at(ROOT_STACKLESS_CAP), .Acquire) == 0u32
+        && std.rt.atomic_load_at<u64>(root_at(ROOT_FUTEX_TAB), .Acquire) == 0u64
+}
+
+/// Decision returned by [[task_park_u32_timeout_entry]] and [[task_park_u32_timeout_step]].
+@derive(Copy)
+priv enum TaskParkStep {
+    /// Wait is complete (non-signal tag, deadline reached, or budget drained).
+    Done,
+    /// Park or re-park on the stackless futex with the updated budget.
+    Retry { budget: WaitBudget },
+    /// Complete the remaining budget on the caller's OS-thread relative-timeout wait path.
+    FallbackOs { budget: WaitBudget },
+}
+
+/// Seeds a timed stackless park from `timeout_ns` (`> 0`), initial `sched_now_ns()` reading `now0`,
+/// and caller watermark `min_last_now`. Returns `(dl, .Retry { budget })` when `timeout_ns` is
+/// `std.u64.MAX` or `now0` is a valid baseline at or above `min_last_now` (non-zero on native;
+/// `0` is accepted via [[wait_budget_start_virtual]] when `allow_zero_clock` is true for Wasm32
+/// virtual time); otherwise returns `(0, .FallbackOs { budget })` so sleep-only mode
+/// (`min_last_now == std.u64.MAX`), a failed native `now0 == 0` read, or a backward
+/// `now0 < min_last_now` read never arms a bogus absolute deadline in [[task_futex_park_u32]].
+@inline
+@overflow(trap)
+priv fn task_park_u32_timeout_entry(
+    timeout_ns: u64,
+    now0: u64,
+    min_last_now: u64,
+    allow_zero_clock: bool = false,
+) -> (u64, TaskParkStep) {
+    if timeout_ns == std.u64.MAX {
+        let b = WaitBudget { rem: std.u64.MAX, last_now: std.u64.MAX, stalled_retries: 0u32 }
+        return (std.u64.MAX, .Retry { budget: b })
+    }
+    if min_last_now == std.u64.MAX {
+        let b = wait_budget_start(timeout_ns, 0u64, std.u64.MAX)
+        return (0u64, .FallbackOs { budget: b })
+    }
+    if allow_zero_clock {
+        let base = if now0 > min_last_now { now0 } else { min_last_now }
+        let b = wait_budget_start_virtual(timeout_ns, base)
+        if now0 < min_last_now {
+            return (0u64, .FallbackOs { budget: b })
+        }
+        return (add_sat_u64(now0, timeout_ns), .Retry { budget: b })
+    }
+    let b = wait_budget_start(timeout_ns, now0, min_last_now)
+    if now0 == 0u64 || now0 < min_last_now {
+        return (0u64, .FallbackOs { budget: b })
+    }
+    (add_sat_u64(now0, timeout_ns), .Retry { budget: b })
+}
+
+/// Decides whether a timed stackless futex park finishes, retries, or falls back to the OS-thread
+/// relative-timeout wait after [[task_futex_park_u32]] returns `tag` with `*addr == expected`.
+/// Every tag other than [[WAIT_WON_SIGNAL]] finishes at once. For a finite `dl`, stops once
+/// `now >= dl` or `budget` drains, and returns `.FallbackOs` when `!can_park`. On native clocks
+/// (`!allow_zero_clock`), a failed, backward, or stalled reading (`now == 0 || now <= last_now`)
+/// falls back immediately. On Wasm32 virtual clocks (`allow_zero_clock`), `0` and same-tick
+/// spurious wakes retry against `dl` while `stalled_retries < WAIT_STALLED_RETRY_LIMIT` (since the
+/// OS fallback is a no-op on Wasm), falling back only on a backward read or sustained stall.
+@inline
+@overflow(trap)
+priv fn task_park_u32_timeout_step(
+    tag: u8,
+    can_park: bool,
+    dl: u64,
+    now: u64,
+    budget: WaitBudget,
+    allow_zero_clock: bool = false,
+) -> TaskParkStep {
+    if tag != WAIT_WON_SIGNAL { return .Done }
+    if dl == std.u64.MAX {
+        return if can_park { .Retry { budget } } else { .FallbackOs { budget } }
+    }
+    if now >= dl { return .Done }
+    let next: WaitBudget = wait_budget_charge(budget, now, 0u64)
+    if next.rem == 0u64 { return .Done }
+    if !can_park { return .FallbackOs { budget: next } }
+    if allow_zero_clock {
+        if now < budget.last_now
+            || (now == budget.last_now && next.stalled_retries >= WAIT_STALLED_RETRY_LIMIT)
+        {
+            return .FallbackOs { budget: next }
+        }
+        return .Retry { budget: next }
+    }
+    if now == 0u64 || now <= budget.last_now {
+        return .FallbackOs { budget: next }
+    }
+    .Retry { budget: next }
+}
+
+/// Suspends the current stackless task on `addr` while `*addr == expected` for up to `timeout_ns`
+/// (`> 0`), re-parking on spurious [[WAIT_WON_SIGNAL]] while `*addr == expected`,
+/// [[task_can_park]] holds, and [[sched_now_ns]] strictly advances toward the deadline (on Wasm,
+/// `target_os() == 3`, `now0 == 0` is accepted when `min_last_now == 0` and same-tick spurious
+/// wakes retry while `stalled_retries < WAIT_STALLED_RETRY_LIMIT`). Returns `.None` when the wait
+/// is finished, or `.Some(budget)` to hand the remaining budget off to the caller's OS-thread
+/// relative-timeout wait (sleep-only `min_last_now == std.u64.MAX`, failed or backward baseline,
+/// `!task_can_park()` after a spurious wake, or a failed/backward/stalled clock across a park and
+/// wake; on Wasm, only a backward read or hitting [[WAIT_STALLED_RETRY_LIMIT]]).
+/// `timeout_ns == std.u64.MAX` (or saturating overflow) maps to `dl = std.u64.MAX` (unbounded in
+/// [[task_futex_park_u32]]).
+///
+/// Clock domain and precondition: `last_now` is stamped from [[sched_now_ns]], whereas the native
+/// OS fallback charges against [[std.rt.monotonic_ns]] (identical in production; a test clock hook
+/// returning small virtual values drains `rem` on the first native charge). Because the scheduler
+/// timer heap compares against [[sched_now_ns]] directly, a single finite park entered with
+/// `now0 >= min_last_now` (non-zero natively; `0` allowed on Wasm when `min_last_now == 0`) assumes
+/// [[sched_now_ns]] advances if zero signals arrive; an already-frozen clock cannot be detected
+/// from one read before suspending.
+@overflow(trap)
+priv fn task_park_u32_timeout(
+    addr: u64,
+    expected: u32,
+    timeout_ns: u64,
+    min_last_now: u64,
+) -> std.Option<WaitBudget> {
+    let now0: u64 = if timeout_ns == std.u64.MAX || min_last_now == std.u64.MAX {
+        0u64
+    } else {
+        sched_now_ns()
+    }
+    let allow_zero_clock: bool = std.os.target_os() == 3u8
+    let (dl, init) = task_park_u32_timeout_entry(timeout_ns, now0, min_last_now, allow_zero_clock)
+    let start: WaitBudget = match init {
+        .Done => return .None
+        .FallbackOs { budget } => return .Some(budget)
+        .Retry { budget } => budget
+    }
+    loop (budget: WaitBudget = start) {
+        let tag: u8 = task_futex_park_u32(addr, expected, dl)
+        if tag != WAIT_WON_SIGNAL { return .None }
+        if std.rt.atomic_load_at<u32>(addr, .Acquire) != expected { return .None }
+        let can_park: bool = task_can_park()
+        let now: u64 = if dl == std.u64.MAX { 0u64 } else { sched_now_ns() }
+        match task_park_u32_timeout_step(tag, can_park, dl, now, budget, allow_zero_clock) {
+            .Done => return .None
+            .Retry { budget: next } => continue(next)
+            .FallbackOs { budget: next } => return .Some(next)
+        }
+    }
+}
+
+/// Hookable timed futex wait: suspends via [[task_park_u32_timeout]] when [[task_can_park]] holds
+/// (falling through with its preserved [[WaitBudget]] on sleep-only, failed/backward/stalled clock,
+/// or lost park eligibility), pumps eligible slices on a 0-worker stackless root (carrying
+/// remaining budget even when `min_last_now == std.u64.MAX`), and otherwise tracks the OS waiter
+/// via [[futex_os_waiter_enter]] / [[futex_os_waiter_leave]] around [[park_u32_timeout_budget]] or
+/// [[park_u32_timeout_since]] unless [[futex_hooks_dormant]] holds (with optional `min_last_now`
+/// watermark floor; `std.u64.MAX` selects pure sleep-only accounting for the inner OS wait).
+/// Task-originated OS fallbacks surrender `P` via [[enter_blocking]] / [[exit_blocking]] inside the
+/// OS-waiter registration (matching [[park_point]]). Carried budgets stamp `last_now` from
+/// [[sched_now_ns]] and charge against [[std.rt.monotonic_ns]] (identical in production).
 @inline
 @overflow(trap)
 pub fn park_u32_timeout(addr: u64, expected: u32, timeout_ns: u64, min_last_now: u64 = 0u64) {
-    park_u32_timeout_since(addr, expected, timeout_ns, min_last_now)
+    if timeout_ns == 0u64 { return }
+    if std.perf.steps() != 0u64 {
+        park_u32_timeout_since(addr, expected, timeout_ns, min_last_now)
+        return
+    }
+    let pumped_budget: std.Option<WaitBudget> = .None
+    let from_task: bool = false
+    if task_can_park() {
+        match task_park_u32_timeout(addr, expected, timeout_ns, min_last_now) {
+            .None => return
+            .Some(b) => {
+                if b.rem == 0u64 { return }
+                pumped_budget = .Some(b)
+                from_task = true
+            }
+        }
+    }
+    if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expected { return }
+    if stackless_active() {
+        let (done, out) = pool_root_pump_u32_rem(
+            addr, expected, timeout_ns, min_last_now, pumped_budget,
+        )
+        if done { return }
+        if out is .Some(b) {
+            if b.rem == 0u64 { return }
+            pumped_budget = .Some(b)
+        }
+        if std.rt.atomic_load_at<u32>(addr, .Acquire) != expected { return }
+    }
+    let track_os: bool = !futex_hooks_dormant()
+    let os_tok: u64 = if track_os { futex_os_waiter_enter(addr) } else { 0u64 }
+    match pumped_budget {
+        .Some(b) => {
+            if from_task {
+                let blk_tok = enter_blocking(.Readiness)
+                park_u32_timeout_budget(addr, expected, b)
+                exit_blocking(blk_tok)
+            } else {
+                park_u32_timeout_budget(addr, expected, b)
+            }
+        }
+        .None => park_u32_timeout_since(addr, expected, timeout_ns, min_last_now),
+    }
+    if track_os { futex_os_waiter_leave(os_tok) }
+}
+
+/// Computes an absolute finite deadline `now + ns` from one authoritative [[sched_now_ns]] sample,
+/// clamping overflow to `std.u64.MAX - 1` so a finite duration never aliases the untimed
+/// `std.u64.MAX` sentinel and always registers a timer.
+@inline
+@overflow(wrap)
+pub fn sched_deadline_from(now: u64, ns: u64) -> u64 {
+    let max_fin = std.u64.MAX - 1u64
+    if now >= max_fin || ns >= max_fin - now { max_fin } else { now + ns }
+}
+
+/// Uncancellable cooperative sleep until absolute `due_ns` using the global `Netpoll` timer heap.
+/// Clamps `std.u64.MAX` to `std.u64.MAX - 1` so a timer is always registered. Caller must verify
+/// `task_can_park()` and compute `due_ns` from a validated [[sched_now_ns]] sample; no-op under the
+/// BIR VM (`std.perf.steps() != 0`).
+@overflow(wrap)
+pub fn task_sleep_until(due_ns: u64) {
+    if std.perf.steps() != 0u64 { return }
+    let due = if due_ns == std.u64.MAX { std.u64.MAX - 1u64 } else { due_ns }
+    let t = task_ensure_current()
+    let gen = task_arm_wait(t)
+    let _ = netpoll_timer_arm(t, gen, due)
+    if wait_state_tag(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire)) == WAIT_ARMED {
+        task_set_park_reason(t, PARK_PARK)
+        task_suspend_now()
+    }
+    netpoll_timer_cancel(t)
+    let _ = task_disarm_wait(t, gen)
+}
+
+/// Cancellable cooperative sleep until absolute `due_ns` using the global `Netpoll` timer heap and
+/// the calling task's active `CancelHub` (embedded `Task.c_*` links, no `FutexBucket` or stack
+/// node). Clamps `std.u64.MAX` to `std.u64.MAX - 1` so a timer is always registered even on finite
+/// saturation. Caller must verify `task_can_park()` and compute `due_ns` from a validated
+/// [[sched_now_ns]] sample; under the BIR VM (`std.perf.steps() != 0`) returns the current cancel
+/// state without parking. Returns `true` iff woken by cancellation (or already cancelled on entry),
+/// `false` once `due_ns` elapses.
+@overflow(wrap)
+pub fn task_sleep_cancel_until(due_ns: u64) -> bool {
+    if std.perf.steps() != 0u64 { return cancel_scope_state() == CANCEL_SCOPE_CANCELLED }
+    let due = if due_ns == std.u64.MAX { std.u64.MAX - 1u64 } else { due_ns }
+    let t = task_ensure_current()
+    let gen = task_arm_wait(t)
+    let (c_st, c_hub) = task_cancel_arm_hook(t, gen)
+    if c_st == TASK_CANCEL_CANCELLED {
+        futex_clear_cancel_override(t)
+        let _ = task_disarm_wait(t, gen)
+        return true
+    }
+    let _ = netpoll_timer_arm(t, gen, due)
+    if wait_state_tag(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire)) == WAIT_ARMED {
+        task_set_park_reason(t, PARK_PARK)
+        task_suspend_now()
+    }
+    netpoll_timer_cancel(t)
+    if c_st == TASK_CANCEL_LINKED {
+        task_cancel_unreg_hook(t, c_hub)
+        futex_clear_cancel_override(t)
+    }
+    task_disarm_wait(t, gen) == WAIT_WON_CANCEL
 }

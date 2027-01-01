@@ -1,0 +1,1433 @@
+/// Unit tests and shared helpers for `std/rt/sched/futex_tab.blood`: 16,384/256 x 64 B layout,
+/// scratch-slot bounds, hash spread, pre-init and cap-gated OS waiter tracking, zero-allocation
+/// fast-path mismatch and contended `failed_reg` accounting, FIFO `wake_one` with collision
+/// isolation and `futex_reoffer_signal`, `wake_one` re-offer past `LostAlreadyWon` / `LostStale` /
+/// `Done` and `> 32` losers, exact 32/64 `wake_all` batch boundaries and O(1) `b.count`-bounded
+/// re-link termination, colliding-key OS-waiter no-starvation, exact-width `task_futex_park_epoch`
+/// with poison/cancel/timer/early-rollback winner preservation and `netpoll_wake_leader`,
+/// `Task.join` sticky `LIVE_TASK_WAIT_BIT` / `sole_join_cell` / `cap` / `is_trap` / opaque keys /
+/// `futex_abort_task` (including ignoring `W_IO` and `W_WAITLINE`), and direct `WaitFlag`
+/// untimed/timed waits with single clock read and `T.w_key` reload.
+/// Pre-init/cap tests mutate process-global `ROOT_FUTEX_TAB` and `ROOT_STACKLESS_CAP` and must not
+/// share a process with concurrent OS waiters.
+namespace std.rt
+
+// Disjoint from TASK_ROOT_END (3584) and sibling test scratch: netpoll (4048..4064),
+// timer (4064..4080), task (4080..4096).
+priv const FUTEX_TEST_SCRATCH_OFF: u64 = 4032
+priv const FUTEX_TEST_CLOCK_OFF: u64 = 4040
+
+// Per-test hook state buffer (144 bytes).
+priv const FUTEX_STATE_ENQ_CNT: u64 = 0
+priv const FUTEX_STATE_ENQ_MODE: u64 = 8
+priv const FUTEX_STATE_BUCKET: u64 = 16
+priv const FUTEX_STATE_ERR: u64 = 24
+priv const FUTEX_STATE_LAST_TASK: u64 = 32
+priv const FUTEX_STATE_RELINK_LEFT: u64 = 40
+priv const FUTEX_STATE_RELINK_ADDR: u64 = 48
+priv const FUTEX_STATE_RELINK_CNT: u64 = 56
+priv const FUTEX_STATE_RELINK_BUF: u64 = 64
+priv const FUTEX_STATE_CANCEL_MODE: u64 = 72
+priv const FUTEX_STATE_CANCEL_UNREG_CNT: u64 = 80
+priv const FUTEX_STATE_CANCEL_UNREG_HUB: u64 = 88
+priv const FUTEX_STATE_CANCEL_HUB_VAL: u64 = 96
+priv const FUTEX_STATE_ENQ_BUF: u64 = 104
+priv const FUTEX_STATE_ENQ_CAP: u64 = 112
+priv const FUTEX_STATE_CLOCK_CALLS: u64 = 120
+priv const FUTEX_STATE_FLAG_ADDR: u64 = 128
+priv const FUTEX_STATE_BYTES: u64 = 144
+
+// Worker thread argument block (64 bytes).
+priv const FUTEX_WORKER_ROLE: u64 = 0
+priv const FUTEX_WORKER_ARG0: u64 = 8
+priv const FUTEX_WORKER_ARG1: u64 = 16
+priv const FUTEX_WORKER_OUT: u64 = 40
+priv const FUTEX_WORKER_ERR: u64 = 48
+priv const FUTEX_WORKER_DONE: u64 = 56
+priv const FUTEX_WORKER_BYTES: u64 = 64
+
+// Shared state block for MT stress (160 bytes).
+priv const FUTEX_STRESS_WORD: u64 = 0
+priv const FUTEX_STRESS_DUMMY: u64 = 4
+priv const FUTEX_STRESS_ROUNDS: u64 = 8
+priv const FUTEX_STRESS_GO: u64 = 16
+priv const FUTEX_STRESS_READY_A: u64 = 24
+priv const FUTEX_STRESS_READY_B: u64 = 32
+priv const FUTEX_STRESS_DONE_A: u64 = 40
+priv const FUTEX_STRESS_DONE_B: u64 = 48
+priv const FUTEX_STRESS_TASK0: u64 = 56
+priv const FUTEX_STRESS_GEN0: u64 = 64
+priv const FUTEX_STRESS_LIVE: u64 = 72
+priv const FUTEX_STRESS_CELL_A: u64 = 80
+priv const FUTEX_STRESS_CELL_B: u64 = 88
+priv const FUTEX_STRESS_DONE_C: u64 = 96
+priv const FUTEX_STRESS_OS_WOKE: u64 = 104
+priv const FUTEX_STRESS_TASK_WOKE: u64 = 112
+priv const FUTEX_STRESS_PHASE: u64 = 120
+priv const FUTEX_STRESS_MODE: u64 = 128
+priv const FUTEX_STRESS_PREINIT_SEEN: u64 = 136
+priv const FUTEX_STRESS_BYTES: u64 = 160
+
+// ---- Small test helpers ----
+
+priv fn futex_test_zero(bytes: u64) -> u64 {
+    let p = rt_alloc_host(bytes)
+    assert p != 0
+    zero_bytes(p, bytes)
+    p
+}
+
+priv fn futex_test_page() -> u64 {
+    let p = futex_test_zero(POOL_PAGE_BYTES)
+    atomic_store_at<u64>(p + POLL_NEXT_DUE_NS, std.u64.MAX, .Release)
+    p
+}
+
+priv fn futex_test_set_scratch(ptr: u64) {
+    let r = fs_root_ensure()
+    atomic_store_at<u64>(r + FUTEX_TEST_SCRATCH_OFF, ptr, .Release)
+}
+
+priv fn futex_test_scratch() -> u64 {
+    let r = atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    if r == 0 { 0 } else { atomic_load_at<u64>(r + FUTEX_TEST_SCRATCH_OFF, .Acquire) }
+}
+
+priv fn futex_test_set_clock(now_ns: u64) {
+    let r = fs_root_ensure()
+    atomic_store_at<u64>(r + FUTEX_TEST_CLOCK_OFF, now_ns, .Release)
+}
+
+priv fn futex_test_reset() {
+    netpoll_set_hooks(NetpollHooks {})
+    netpoll_bind_page(0)
+    task_test_reset_hooks()
+    let r = atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    if r != 0 {
+        atomic_store_at<u64>(r + FUTEX_TEST_SCRATCH_OFF, 0, .Release)
+        atomic_store_at<u64>(r + FUTEX_TEST_CLOCK_OFF, 0, .Release)
+    }
+}
+
+priv fn futex_test_new_running() -> u64 {
+    let t = task_alloc()
+    atomic_store_at<u32>(t + TASK_OFF_STATE, TASK_STATE_RUNNING, .Relaxed)
+    atomic_store_at<u32>(t + TASK_OFF_REFS, 1, .Relaxed)
+    atomic_store_at<u32>(t + TASK_OFF_T_HEAP_IDX, TASK_TIMER_UNARMED, .Relaxed)
+    t
+}
+
+priv fn futex_test_refs(t: u64) -> u32 { atomic_load_at<u32>(t + TASK_OFF_REFS, .Acquire) }
+
+priv fn futex_test_w_linked(t: u64) -> bool {
+    (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_W_LINKED) != 0
+}
+
+priv fn futex_test_bucket_count(b: u64) -> u32 {
+    atomic_load_at<u32>(b + FUTEX_OFF_COUNT, .Acquire)
+}
+
+priv fn futex_test_sole_join(b: u64) -> u64 {
+    atomic_load_at<u64>(b + FUTEX_OFF_SOLE_JOIN, .Acquire)
+}
+
+priv fn futex_test_install_hooks(s: u64) {
+    futex_test_set_scratch(s)
+    task_test_replace_reg_hooks(TaskRegHooks {
+        enqueue_resume: task_hook_code(futex_test_hook_enqueue),
+        cancel_arm: task_hook_code(futex_test_hook_cancel_arm),
+        cancel_unreg: task_hook_code(futex_test_hook_cancel_unreg),
+        abort_futex: task_hook_code(futex_abort_task),
+        abort_timer: task_hook_code(netpoll_timer_cancel),
+    })
+}
+
+priv fn futex_test_colliding_buf_bytes() -> u64 { (futex_bucket_count() + 1) * 4 }
+
+/// Finds two distinct 4-byte-aligned addresses inside `buf` (at least
+/// `futex_test_colliding_buf_bytes()`) that hash to the exact same `FutexBucket` (pigeonhole).
+@overflow(wrap)
+priv fn futex_test_colliding_pair(buf: u64, bytes: u64) -> (u64, u64) {
+    let n = futex_bucket_count()
+    let seen = futex_test_zero(n * 4)
+    defer rt_free_host(seen)
+    let off: u64 = 0
+    while off + 4 <= bytes {
+        let cand = buf + off
+        let idx = futex_bucket_index(cand)
+        let prev = atomic_load_at<u32>(seen + (idx << 2), .Relaxed)
+        if prev != 0 { return (buf + (prev - 1).to_u64(), cand) }
+        atomic_store_at<u32>(seen + (idx << 2), (off + 1).to_u32(), .Relaxed)
+        off += 4
+    }
+    assert false
+    (buf, buf + 4)
+}
+
+@overflow(wrap)
+priv fn futex_test_non_colliding(buf: u64, bytes: u64, avoid: u64) -> u64 {
+    let bad = futex_bucket_index(avoid)
+    let off: u64 = 0
+    while off + 4 <= bytes {
+        let cand = buf + off
+        if futex_bucket_index(cand) != bad { return cand }
+        off += 4
+    }
+    assert false
+    buf
+}
+
+priv fn futex_test_arm_u32(tab: u64, t: u64, gen: u64, addr: u64, expect: u32) -> FutexArmed {
+    futex_arm_pred(tab, t, gen, addr, FutexPred.U32 { addr, expect }, FutexArmOpts {})
+}
+
+priv fn futex_test_park_u32(tab: u64, addr: u64, expect: u32) -> (u64, u64, FutexArmed) {
+    let t = futex_test_new_running()
+    let gen = task_arm_wait(t)
+    let a = futex_test_arm_u32(tab, t, gen, addr, expect)
+    assert a.armed
+    assert task_commit_park_with(t, PARK_PARK) is .Parked
+    (t, gen, a)
+}
+
+priv fn futex_test_park_join(tab: u64, live: u64, cell: u64, cap: u64) -> (u64, u64) {
+    let t = futex_test_new_running()
+    let ext = task_ensure_ext(t)
+    rt_store_u64(ext, TASK_EXT_OFF_JOIN_CELL, cell)
+    rt_store_u64(ext, TASK_EXT_OFF_JOIN_CAP, cap)
+    let gen = task_arm_wait(t)
+    let (armed, _) = futex_arm_join(tab, t, gen, false, live, cell, cap)
+    assert armed
+    assert task_commit_park_with(t, PARK_PARK) is .Parked
+    (t, gen)
+}
+
+priv fn futex_test_wait_u64_eq(addr: u64, want: u64, timeout_ns: u64) -> bool {
+    let dl = monotonic_ns() + timeout_ns
+    let spins: u32 = 0
+    loop () {
+        if atomic_load_at<u64>(addr, .Acquire) == want { return true }
+        if monotonic_ns() >= dl { return false }
+        if spins < 128 {
+            spin_loop_hint()
+            spins += 1
+        } else {
+            pool_yield()
+        }
+        continue()
+    }
+}
+
+priv fn futex_test_wait_runnable(t: u64, timeout_ns: u64) -> bool {
+    let dl = monotonic_ns() + timeout_ns
+    let spins: u32 = 0
+    loop () {
+        if atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire) == TASK_STATE_RUNNABLE {
+            return true
+        }
+        if monotonic_ns() >= dl { return false }
+        if spins < 128 {
+            spin_loop_hint()
+            spins += 1
+        } else {
+            pool_yield()
+        }
+        continue()
+    }
+}
+
+priv fn futex_test_unmap_temp_tab(tab: u64) {
+    // On POSIX/Windows fs_os_map returns raw == base; on Wasm32 raw may differ from aligned base.
+    if tab != 0 && std.os.target_os() != 3 { fs_os_unmap(tab, futex_tab_bytes()) }
+}
+
+// ---- Non-capturing hook callbacks ----
+
+priv fn futex_test_hook_clock(pa: u64) {
+    let r = atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    let now = if r == 0 { 0 } else { atomic_load_at<u64>(r + FUTEX_TEST_CLOCK_OFF, .Acquire) }
+    let s = futex_test_scratch()
+    if s != 0 { let _ = atomic_fetch_add_at<u64>(s + FUTEX_STATE_CLOCK_CALLS, 1, .Relaxed) }
+    rt_store_u64(pa, 16, now)
+}
+
+@overflow(wrap)
+priv fn futex_test_hook_enqueue(t: u64) {
+    let s = futex_test_scratch()
+    if s == 0 { return }
+    let idx = atomic_fetch_add_at<u64>(s + FUTEX_STATE_ENQ_CNT, 1, .AcqRel)
+    atomic_store_at<u64>(s + FUTEX_STATE_LAST_TASK, t, .Release)
+    let ebuf = rt_load_u64(s, FUTEX_STATE_ENQ_BUF)
+    let ecap = rt_load_u64(s, FUTEX_STATE_ENQ_CAP)
+    if ebuf != 0 && idx < ecap { rt_store_u64(ebuf, idx << 3, t) }
+    let mode = atomic_load_at<u64>(s + FUTEX_STATE_ENQ_MODE, .Acquire)
+    if mode == 1 {
+        let b = rt_load_u64(s, FUTEX_STATE_BUCKET)
+        if b != 0 && atomic_load_at<u32>(b + FUTEX_OFF_LOCK, .Acquire) != 0 {
+            let _ = atomic_fetch_add_at<u64>(s + FUTEX_STATE_ERR, 1, .Relaxed)
+        }
+        if futex_test_w_linked(t) || task_w_kind(t) != W_NONE {
+            let _ = atomic_fetch_add_at<u64>(s + FUTEX_STATE_ERR, 1, .Relaxed)
+        }
+        // Clobber intrusive links to catch any unlocked traversal after unlock.
+        rt_store_u64(t, TASK_OFF_W_PREV, 0xDEAD_BEEF_0000_0001)
+        rt_store_u64(t, TASK_OFF_W_NEXT, 0xDEAD_BEEF_0000_0002)
+        let left = atomic_load_at<u64>(s + FUTEX_STATE_RELINK_LEFT, .Relaxed)
+        if left > 0 {
+            atomic_store_at<u64>(s + FUTEX_STATE_RELINK_LEFT, left - 1, .Relaxed)
+            let addr = rt_load_u64(s, FUTEX_STATE_RELINK_ADDR)
+            let tab = futex_tab_ensure()
+            task_mount_state(t)
+            let old_g = wait_state_gen(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire))
+            let _ = task_disarm_wait(t, old_g)
+            rt_store_u64(t, TASK_OFF_W_KEY, 0)
+            let ng = task_arm_wait(t)
+            let a = futex_test_arm_u32(tab, t, ng, addr, atomic_load_at<u32>(addr, .Acquire))
+            if !a.armed {
+                let _ = atomic_fetch_add_at<u64>(s + FUTEX_STATE_ERR, 1, .Relaxed)
+                return
+            }
+            if !(task_commit_park_with(t, PARK_PARK) is .Parked) {
+                let _ = atomic_fetch_add_at<u64>(s + FUTEX_STATE_ERR, 1, .Relaxed)
+            }
+            let ridx = atomic_fetch_add_at<u64>(s + FUTEX_STATE_RELINK_CNT, 1, .Relaxed)
+            let rbuf = rt_load_u64(s, FUTEX_STATE_RELINK_BUF)
+            if rbuf != 0 { rt_store_u64(rbuf, ridx << 3, t) }
+        }
+    }
+}
+
+priv fn futex_test_hook_cancel_arm(pa: u64) {
+    let t = rt_load_u64(pa, 0)
+    let gen = rt_load_u64(pa, 8)
+    let s = futex_test_scratch()
+    let mode = if s == 0 { 0 } else { rt_load_u64(s, FUTEX_STATE_CANCEL_MODE) }
+    let hub = if s == 0 { 0 } else { rt_load_u64(s, FUTEX_STATE_CANCEL_HUB_VAL) }
+    if mode == 1 {
+        rt_store_u64(pa, 16, TASK_CANCEL_CANCELLED.to_u64())
+        rt_store_u64(pa, 24, 0)
+    } else if mode == 2 {
+        // Simulate WAIT_WON_SIGNAL winning concurrently before cancel_arm returns CANCELLED.
+        let _ = task_wake(t, gen, WAIT_WON_SIGNAL)
+        rt_store_u64(pa, 16, TASK_CANCEL_CANCELLED.to_u64())
+        rt_store_u64(pa, 24, 0)
+    } else if mode == 3 {
+        let _ = task_flags_set(t, TASK_FLAG_C_LINKED)
+        rt_store_u64(pa, 16, TASK_CANCEL_LINKED.to_u64())
+        rt_store_u64(pa, 24, hub)
+    } else if mode == 5 {
+        let ext = task_ensure_ext(t)
+        rt_store_u64(ext, TASK_EXT_OFF_C_HUB_OVERRIDE, hub)
+        let _ = task_flags_set(t, TASK_FLAG_C_LINKED | TASK_FLAG_C_HUB_IN_EXT)
+        rt_store_u64(pa, 16, TASK_CANCEL_LINKED.to_u64())
+        rt_store_u64(pa, 24, hub)
+    } else if mode == 6 {
+        // Set WaitFlag and wake concurrently while returning LINKED (skips task_suspend_now).
+        let flag = rt_load_u64(s, FUTEX_STATE_FLAG_ADDR)
+        let _ = atomic_fetch_or_at<u32>(flag, WAIT_FLAG_STATE_SET, .SeqCst)
+        let _ = task_flags_set(t, TASK_FLAG_C_LINKED)
+        let _ = task_wake(t, gen, WAIT_WON_SIGNAL)
+        rt_store_u64(pa, 16, TASK_CANCEL_LINKED.to_u64())
+        rt_store_u64(pa, 24, hub)
+    } else if mode == 7 {
+        // Override-hub cancel fires and clears C_LINKED|C_FIRING before suspend, leaving override.
+        let ext = task_ensure_ext(t)
+        rt_store_u64(ext, TASK_EXT_OFF_C_HUB_OVERRIDE, hub)
+        let _ = task_flags_set(t, TASK_FLAG_C_HUB_IN_EXT)
+        let _ = task_wake(t, gen, WAIT_WON_CANCEL)
+        rt_store_u64(pa, 16, TASK_CANCEL_LINKED.to_u64())
+        rt_store_u64(pa, 24, hub)
+    } else if mode == 9 {
+        // Link receiver B behind already-linked A, deliver one wake_one (won by A as WonPending),
+        // then report CANCELLED to exercise the simultaneous signal+cancel rollback race.
+        let addr = rt_load_u64(s, FUTEX_STATE_RELINK_ADDR)
+        let rbuf = rt_load_u64(s, FUTEX_STATE_RELINK_BUF)
+        let tb = rt_load_u64(rbuf, 0)
+        let gb = rt_load_u64(rbuf, 8)
+        let ab = futex_test_arm_u32(futex_tab_ensure(), tb, gb, addr, 0)
+        if !ab.armed || !(task_commit_park_with(tb, PARK_PARK) is .Parked) {
+            let _ = atomic_fetch_add_at<u64>(s + FUTEX_STATE_ERR, 1, .Relaxed)
+        }
+        let _ = task_futex_wake_one(addr)
+        rt_store_u64(pa, 16, TASK_CANCEL_CANCELLED.to_u64())
+        rt_store_u64(pa, 24, 0)
+    } else {
+        rt_store_u64(pa, 16, TASK_CANCEL_NONE.to_u64())
+        rt_store_u64(pa, 24, 0)
+    }
+}
+
+priv fn futex_test_hook_cancel_unreg(pa: u64) {
+    let t = rt_load_u64(pa, 0)
+    let hub = rt_load_u64(pa, 8)
+    let s = futex_test_scratch()
+    let keep_ext = s != 0 && rt_load_u64(s, FUTEX_STATE_CANCEL_MODE) == 8
+    let base = TASK_FLAG_C_LINKED | TASK_FLAG_C_FIRING
+    let mask = if keep_ext { base } else { base | TASK_FLAG_C_HUB_IN_EXT }
+    let _ = task_flags_replace(t, mask, 0)
+    if s != 0 {
+        let _ = atomic_fetch_add_at<u64>(s + FUTEX_STATE_CANCEL_UNREG_CNT, 1, .AcqRel)
+        atomic_store_at<u64>(s + FUTEX_STATE_CANCEL_UNREG_HUB, hub, .Release)
+    }
+}
+
+@overflow(wrap)
+priv fn futex_test_run_wake_all_boundary(tab: u64, s: u64, addr: u64, n: u64, relink_n: u64) {
+    let b = futex_bucket_at(tab, addr)
+    let tasks = futex_test_zero(n * 8)
+    let rbuf = futex_test_zero(8 * 8)
+    defer {
+        rt_free_host(rbuf)
+        rt_free_host(tasks)
+    }
+    atomic_store_at<u64>(s + FUTEX_STATE_ENQ_CNT, 0, .Release)
+    atomic_store_at<u64>(s + FUTEX_STATE_ERR, 0, .Release)
+    atomic_store_at<u64>(s + FUTEX_STATE_RELINK_CNT, 0, .Release)
+    rt_store_u64(s, FUTEX_STATE_RELINK_LEFT, relink_n)
+    rt_store_u64(s, FUTEX_STATE_RELINK_ADDR, addr)
+    rt_store_u64(s, FUTEX_STATE_RELINK_BUF, rbuf)
+
+    for i in 0..n {
+        let (t, _, _) = futex_test_park_u32(tab, addr, 0)
+        rt_store_u64(tasks, i << 3, t)
+    }
+    assert futex_test_bucket_count(b).to_u64() == n
+    assert !task_futex_wake_all(addr)
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ENQ_CNT, .Acquire) == n
+    assert atomic_load_at<u64>(s + FUTEX_STATE_RELINK_CNT, .Acquire) == relink_n
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ERR, .Acquire) == 0
+    assert futex_test_bucket_count(b).to_u64() == relink_n
+
+    if relink_n > 0 {
+        assert !task_futex_wake_all(addr)
+        assert futex_test_bucket_count(b) == 0
+        assert atomic_load_at<u64>(s + FUTEX_STATE_ENQ_CNT, .Acquire) == n + relink_n
+    }
+    for i in 0..n {
+        let t = rt_load_u64(tasks, i << 3)
+        task_mount_state(t)
+        let g = wait_state_gen(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire))
+        assert task_disarm_wait(t, g) == WAIT_WON_SIGNAL
+        assert task_w_kind(t) == W_NONE
+        rt_store_u64(t, TASK_OFF_W_KEY, 0)
+        assert futex_test_refs(t) == 1
+        task_finish(t)
+    }
+}
+
+// ---- Unit tests ----
+
+test "futex_tab: layout, offsets, alignment, scratch bounds, and hash" {
+    let is_wasm = std.os.target_os() == 3
+    let want_cnt: u64 = if is_wasm { 256 } else { 16384 }
+    let want_shift: u64 = if is_wasm { 56 } else { 50 }
+    assert FUTEX_BUCKET_BITS_WASM == 8 && FUTEX_BUCKET_BITS_NATIVE == 14
+    assert futex_bucket_count() == want_cnt
+    assert futex_hash_shift() == want_shift
+    assert (1u64 << (64 - futex_hash_shift())) == futex_bucket_count()
+    assert FUTEX_BUCKET_BYTES == 64
+    assert futex_tab_bytes() == want_cnt * 64
+    assert FUTEX_WAKE_BATCH_CAP == 32
+    assert std.mem.size_of<FutexBucket>() == 64
+    assert std.mem.align_of<FutexBucket>() == 64
+    assert std.mem.size_of<FutexWakeBatch>() == 288
+    assert std.mem.size_of<FutexDropBatch>() == 256
+    assert ROOT_FUTEX_TAB == 240
+    assert ROOT_OS_WAITERS_PREINIT == 436
+    assert LIVE_TASK_WAIT_BIT == (1u64 << 33)
+
+    // Test scratch [4032, 4048) sits strictly above TASK_ROOT_END (3584) and below 4048.
+    assert TASK_ROOT_BASE == 2304 && TASK_ROOT_END == 3584
+    assert FUTEX_TEST_SCRATCH_OFF > TASK_ROOT_END
+    assert FUTEX_TEST_SCRATCH_OFF == 4032
+    assert FUTEX_TEST_CLOCK_OFF == 4040
+    assert FUTEX_TEST_SCRATCH_OFF + 8 == FUTEX_TEST_CLOCK_OFF
+    assert FUTEX_TEST_CLOCK_OFF < 4048
+    assert FUTEX_TEST_CLOCK_OFF + 8 == 4048
+    assert 4096 <= FS_ROOT_BYTES
+
+    // Low 2 bits ignored; values stay in 0..want_cnt and cover every bucket.
+    let h0 = futex_bucket_index(0x1000)
+    assert h0 < want_cnt
+    assert futex_bucket_index(0x1001) == h0
+    assert futex_bucket_index(0x1003) == h0
+    let seen = futex_test_zero(want_cnt)
+    defer rt_free_host(seen)
+    for i in 0..(want_cnt * 4) {
+        let idx = futex_bucket_index(0x10000 + i * 4)
+        assert idx < want_cnt
+        rt_store_u8(seen, idx, 1)
+    }
+    let distinct: u64 = 0
+    for i in 0..want_cnt {
+        if rt_load_u8(seen, i) != 0 { distinct += 1 }
+    }
+    assert distinct == want_cnt
+
+    let tab1 = futex_tab_ensure()
+    let tab2 = futex_tab_ensure()
+    assert tab1 != 0 && (tab1 & 63) == 0 && tab1 == tab2
+}
+
+test "futex_tab: pre-init OS waiter, cap-gated init, and zero-alloc fast-path mismatch" {
+    defer futex_test_reset()
+    let buf = futex_test_zero(64)
+    defer rt_free_host(buf)
+    let word = buf
+    let epoch = buf + 8
+    let poison = buf + 16
+    let live = buf + 24
+    let cell = buf + 32
+    let flag = buf + 40
+    let other = futex_test_non_colliding(buf + 44, 20, word)
+
+    let saved_tab = atomic_swap_at<u64>(root_at(ROOT_FUTEX_TAB), 0, .SeqCst)
+    let saved_cap = atomic_load_at<u32>(root_at(ROOT_STACKLESS_CAP), .Acquire)
+    let saved_cur = tls_get(TLS_CUR_TASK)
+    atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), 0, .SeqCst)
+    tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+    defer {
+        tls_set(TLS_CUR_TASK, saved_cur)
+        atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), saved_cap, .SeqCst)
+        let cur_tab = atomic_load_at<u64>(root_at(ROOT_FUTEX_TAB), .SeqCst)
+        if saved_tab != 0 && cur_tab != saved_tab {
+            let old = atomic_swap_at<u64>(root_at(ROOT_FUTEX_TAB), saved_tab, .SeqCst)
+            if old != saved_tab { futex_test_unmap_temp_tab(old) }
+        }
+    }
+
+    // Pre-init wakes conservatively request OS wake; wake_join is a no-op.
+    assert futex_failed_reg_count() == 0
+    assert task_futex_wake_one(word)
+    assert task_futex_wake_all(word)
+    task_futex_wake_join(0xDEAD_0000, 0xBEEF_0000, 0, true)
+
+    // Every fast-path mismatch / expired deadline returns before futex_tab_ensure & Task alloc.
+    atomic_store_at<u32>(word, 7, .Release)
+    assert task_futex_park_u32(word, 6, std.u64.MAX) == WAIT_IDLE
+    assert task_futex_park_u32(word, 7, 0) == WAIT_WON_TIMEOUT
+
+    atomic_store_at<u64>(epoch, 0x2_0000_0005, .Release)
+    atomic_store_at<u32>(poison, 0, .Release)
+    assert task_futex_park_epoch(word, 6, epoch, 0x2_0000_0005, poison, std.u64.MAX, false)
+        == WAIT_IDLE
+    assert task_futex_park_epoch(word, 7, epoch, 0x1_0000_0005, poison, std.u64.MAX, false)
+        == WAIT_IDLE
+    atomic_store_at<u32>(poison, std.sync.MUTEX_POISONED, .Release)
+    assert task_futex_park_epoch(word, 7, epoch, 0x2_0000_0005, poison, std.u64.MAX, false)
+        == WAIT_IDLE
+    assert task_futex_park_epoch(word, 7, epoch, 0x2_0000_0005, 0, 0, false) == WAIT_WON_TIMEOUT
+
+    atomic_store_at<u64>(live, 2, .Release)
+    atomic_store_at<u64>(cell, TASK_BOX_DONE_MARK, .Release)
+    assert task_join_park(live, cell, 1) == WAIT_IDLE
+    atomic_store_at<u64>(cell, 0, .Release)
+    assert task_join_park(live, 0, 3) == WAIT_IDLE
+    atomic_store_at<u64>(live, 5 | (1u64 << LIVE_TRAP_SHIFT), .Release)
+    assert task_join_park(live, cell, 1) == WAIT_IDLE
+    assert task_join_park(live, 0, 1) == WAIT_IDLE
+
+    atomic_store_at<u32>(flag, WAIT_FLAG_STATE_SET, .Release)
+    assert task_wait_flag_cancel_untimed(flag)
+    assert task_wait_flag_cancel(flag, 1_000_000)
+    atomic_store_at<u32>(flag, 0, .Release)
+    assert !task_wait_flag_cancel(flag, 0)
+
+    assert tls_get(TLS_CUR_TASK) == TASK_SENTINEL_FRESH
+    assert atomic_load_at<u64>(root_at(ROOT_FUTEX_TAB), .Acquire) == 0
+
+    // With ROOT_STACKLESS_CAP != 0, futex_os_waiter_enter initializes the table and lands in a
+    // single bucket instead of pinning ROOT_OS_WAITERS_PREINIT > 0 process-wide.
+    atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), STACKLESS_CAP_LLVM, .SeqCst)
+    let cap_tok = futex_os_waiter_enter(word)
+    let cap_tab = atomic_load_at<u64>(root_at(ROOT_FUTEX_TAB), .SeqCst)
+    assert cap_tab != 0 && cap_tok == futex_bucket_at(cap_tab, word)
+    assert atomic_load_at<u32>(root_at(ROOT_OS_WAITERS_PREINIT), .Acquire) == 0
+    assert atomic_load_at<u32>(cap_tok + FUTEX_OFF_OS_WAITERS, .Acquire) == 1
+    assert task_futex_wake_one(word)
+    assert !task_futex_wake_one(other)
+    assert !task_futex_wake_all(other)
+    futex_os_waiter_leave(cap_tok)
+    assert atomic_load_at<u32>(cap_tok + FUTEX_OFF_OS_WAITERS, .Acquire) == 0
+    assert !task_futex_wake_one(word)
+    // OOM fallback path (futex_tab_try_init() == 0): counts in ROOT_OS_WAITERS_PREINIT (token 0).
+    let oom_tok = futex_os_waiter_enter_tab(0, word)
+    assert oom_tok == 0
+    assert atomic_load_at<u32>(root_at(ROOT_OS_WAITERS_PREINIT), .Acquire) == 1
+    assert atomic_load_at<u32>(cap_tok + FUTEX_OFF_OS_WAITERS, .Acquire) == 0
+    assert task_futex_wake_one(word) && task_futex_wake_one(other)
+    futex_os_waiter_leave(oom_tok)
+    assert atomic_load_at<u32>(root_at(ROOT_OS_WAITERS_PREINIT), .Acquire) == 0
+    assert !task_futex_wake_one(word) && !task_futex_wake_one(other)
+    atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), 0, .SeqCst)
+    let tmp_tab = atomic_swap_at<u64>(root_at(ROOT_FUTEX_TAB), 0, .SeqCst)
+    futex_test_unmap_temp_tab(tmp_tab)
+
+    // With cap == 0, pre-init OS waiter stays pinned to ROOT_OS_WAITERS_PREINIT across init.
+    let pre_tok = if stackless_compiler_cap() == 0 {
+        let tok = futex_os_waiter_enter(word)
+        assert tok == 0
+        assert atomic_load_at<u32>(root_at(ROOT_OS_WAITERS_PREINIT), .Acquire) == 1
+        tok
+    } else {
+        0
+    }
+
+    let tab = if saved_tab != 0 {
+        atomic_store_at<u64>(root_at(ROOT_FUTEX_TAB), saved_tab, .SeqCst)
+        saved_tab
+    } else {
+        futex_tab_ensure()
+    }
+    let b = futex_bucket_at(tab, word)
+    if stackless_compiler_cap() == 0 {
+        assert atomic_load_at<u32>(b + FUTEX_OFF_OS_WAITERS, .Acquire) == 0
+        assert task_futex_wake_one(word)
+        assert task_futex_wake_all(word)
+        futex_os_waiter_leave(pre_tok)
+        assert atomic_load_at<u32>(root_at(ROOT_OS_WAITERS_PREINIT), .Acquire) == 0
+        assert !task_futex_wake_one(word)
+        assert !task_futex_wake_all(word)
+    }
+
+    // Narrow-race failed registration charges failed_reg iff was_fresh == true.
+    let before_fr = futex_failed_reg_count()
+    let t = futex_test_new_running()
+    let g1 = task_arm_wait(t)
+    let a1 = futex_arm_pred(
+        tab, t, g1, word, FutexPred.U32 { addr: word, expect: 999 },
+        FutexArmOpts { was_fresh: true },
+    )
+    assert !a1.armed && a1.tag == WAIT_IDLE
+    assert futex_failed_reg_count() == before_fr + 1
+    assert futex_test_bucket_count(b) == 0
+
+    let g2 = task_arm_wait(t)
+    let a2 = futex_test_arm_u32(tab, t, g2, word, 999)
+    assert !a2.armed && a2.tag == WAIT_IDLE
+    assert futex_failed_reg_count() == before_fr + 1
+
+    let ext = task_ensure_ext(t)
+    rt_store_u64(ext, TASK_EXT_OFF_JOIN_CELL, 0)
+    rt_store_u64(ext, TASK_EXT_OFF_JOIN_CAP, 1)
+    let g3 = task_arm_wait(t)
+    let (ja, jt) = futex_arm_join(tab, t, g3, true, live, 0, 1)
+    assert !ja && jt == WAIT_IDLE
+    assert futex_failed_reg_count() == before_fr + 2
+    assert futex_test_refs(t) == 1
+    task_finish(t)
+}
+
+test "futex_tab: FIFO wake_one, collision isolation, reoffer, WonPending, and unlocked enqueue" {
+    defer futex_test_reset()
+    let tab = futex_tab_ensure()
+    let s = futex_test_zero(FUTEX_STATE_BYTES)
+    let ebuf = futex_test_zero(64)
+    let cbytes = futex_test_colliding_buf_bytes()
+    let buf = futex_test_zero(cbytes)
+    defer {
+        rt_free_host(buf)
+        rt_free_host(ebuf)
+        rt_free_host(s)
+    }
+    let (a1, a2) = futex_test_colliding_pair(buf, cbytes)
+    let b = futex_bucket_at(tab, a1)
+    assert b == futex_bucket_at(tab, a2)
+    rt_store_u64(s, FUTEX_STATE_ENQ_MODE, 1)
+    rt_store_u64(s, FUTEX_STATE_BUCKET, b)
+    rt_store_u64(s, FUTEX_STATE_ENQ_BUF, ebuf)
+    rt_store_u64(s, FUTEX_STATE_ENQ_CAP, 8)
+    futex_test_install_hooks(s)
+
+    let (t0, g0, r0) = futex_test_park_u32(tab, a1, 0)
+    let (o0, og0, or0) = futex_test_park_u32(tab, a2, 0)
+    let (t1, g1, r1) = futex_test_park_u32(tab, a1, 0)
+    let (o1, og1, or1) = futex_test_park_u32(tab, a2, 0)
+    let (t2, g2, r2) = futex_test_park_u32(tab, a1, 0)
+    assert futex_test_bucket_count(b) == 5
+
+    assert !task_futex_wake_one(a1)
+    // Folded unlink CAS cleared w_kind to W_NONE while preserving w_key for resume/re-offer.
+    assert task_w_kind(t0) == W_NONE && rt_load_u64(t0, TASK_OFF_W_KEY) == a1
+    // futex_reoffer_signal(0) is a no-op; futex_reoffer_signal(a1) wakes t1.
+    futex_reoffer_signal(0)
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ENQ_CNT, .Acquire) == 1
+    futex_reoffer_signal(a1)
+    assert !task_futex_wake_one(a1)
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ENQ_CNT, .Acquire) == 3
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ERR, .Acquire) == 0
+    assert rt_load_u64(ebuf, 0) == t0
+    assert rt_load_u64(ebuf, 8) == t1
+    assert rt_load_u64(ebuf, 16) == t2
+    assert futex_test_bucket_count(b) == 2
+    assert futex_test_w_linked(o0) && futex_test_w_linked(o1)
+
+    // Extra wake_one on a1 leaves a2 untouched.
+    assert !task_futex_wake_one(a1)
+    assert futex_test_bucket_count(b) == 2
+
+    assert !task_futex_wake_all(a2)
+    assert futex_test_bucket_count(b) == 0
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ENQ_CNT, .Acquire) == 5
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ERR, .Acquire) == 0
+
+    let ts = [
+        (t0, g0, r0, a1),
+        (t1, g1, r1, a1),
+        (t2, g2, r2, a1),
+        (o0, og0, or0, a2),
+        (o1, og1, or1, a2),
+    ]
+    for i in 0..5u64 {
+        let (t, g, r, k) = ts[i]
+        task_mount_state(t)
+        assert futex_finish_wait(t, g, k, r) == WAIT_WON_SIGNAL
+        assert futex_test_refs(t) == 1 && task_w_kind(t) == W_NONE
+        task_finish(t)
+    }
+
+    // WonPending: task is still Running when woken (no enqueue; disarm restores Running).
+    let tp = futex_test_new_running()
+    let gp = task_arm_wait(tp)
+    let ap = futex_test_arm_u32(tab, tp, gp, a1, 0)
+    assert ap.armed
+    assert !task_futex_wake_one(a1)
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ENQ_CNT, .Acquire) == 5
+    assert atomic_load_at<u32>(tp + TASK_OFF_STATE, .Acquire) == TASK_STATE_RUNNING_NOTIFIED
+    assert futex_finish_wait(tp, gp, a1, ap) == WAIT_WON_SIGNAL
+    assert atomic_load_at<u32>(tp + TASK_OFF_STATE, .Acquire) == TASK_STATE_RUNNING
+    assert futex_test_refs(tp) == 1
+    task_finish(tp)
+}
+
+test "futex_tab: wake_one re-offer past LostAlreadyWon, LostStale, Done, and >32 losers" {
+    defer futex_test_reset()
+    let tab = futex_tab_ensure()
+    let s = futex_test_zero(FUTEX_STATE_BYTES)
+    let word = futex_test_zero(16)
+    let tasks = futex_test_zero(40 * 8)
+    let gens = futex_test_zero(40 * 8)
+    defer {
+        rt_free_host(gens)
+        rt_free_host(tasks)
+        rt_free_host(word)
+        rt_free_host(s)
+    }
+    let b = futex_bucket_at(tab, word)
+    rt_store_u64(s, FUTEX_STATE_ENQ_MODE, 1)
+    rt_store_u64(s, FUTEX_STATE_BUCKET, b)
+    futex_test_install_hooks(s)
+
+    for i in 0..40u64 {
+        let (t, g, _) = futex_test_park_u32(tab, word, 0)
+        rt_store_u64(tasks, i << 3, t)
+        rt_store_u64(gens, i << 3, g)
+    }
+    // Turn first 35 into losers (> 32-slot FutexDropBatch):
+    // 0: timeout (LostAlreadyWon), 1: cancel (LostAlreadyWon),
+    // 2: stale wait_gen (LostStale), 3: DONE while WAIT_ARMED (Done).
+    for i in 0..35u64 {
+        let t = rt_load_u64(tasks, i << 3)
+        let g = rt_load_u64(gens, i << 3)
+        let kind = i & 3
+        if kind == 0 {
+            assert task_wake(t, g, WAIT_WON_TIMEOUT) is .WonEnqueue
+        } else if kind == 1 {
+            assert task_wake(t, g, WAIT_WON_CANCEL) is .WonEnqueue
+        } else if kind == 2 {
+            fs_lock(b + FUTEX_OFF_LOCK)
+            atomic_store_at<u64>(t + TASK_OFF_W_EXTRA, 0, .Relaxed)
+            fs_unlock(b + FUTEX_OFF_LOCK)
+        } else {
+            task_parked_dec()
+            atomic_store_at<u32>(t + TASK_OFF_STATE, TASK_STATE_DONE, .Release)
+        }
+    }
+
+    assert !task_futex_wake_one(word)
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ENQ_CNT, .Acquire) == 1
+    assert atomic_load_at<u64>(s + FUTEX_STATE_LAST_TASK, .Acquire) == rt_load_u64(tasks, 35 << 3)
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ERR, .Acquire) == 0
+    assert futex_test_bucket_count(b) == 4
+
+    for i in 0..35u64 {
+        let t = rt_load_u64(tasks, i << 3)
+        let g = rt_load_u64(gens, i << 3)
+        assert !futex_test_w_linked(t) && task_w_kind(t) == W_NONE && futex_test_refs(t) == 1
+        let kind = i & 3
+        if kind == 0 || kind == 1 {
+            task_mount_state(t)
+            let won = task_disarm_wait(t, g)
+            assert won == (if kind == 0 { WAIT_WON_TIMEOUT } else { WAIT_WON_CANCEL })
+            rt_store_u64(t, TASK_OFF_W_KEY, 0)
+            task_finish(t)
+        } else if kind == 2 {
+            assert task_wake(t, g, WAIT_WON_ABORT) is .WonEnqueue
+            task_mount_state(t)
+            assert task_disarm_wait(t, g) == WAIT_WON_ABORT
+            rt_store_u64(t, TASK_OFF_W_KEY, 0)
+            task_finish(t)
+        } else {
+            task_drop_ref(t)
+        }
+    }
+
+    let tw = rt_load_u64(tasks, 35 << 3)
+    let gw = rt_load_u64(gens, 35 << 3)
+    task_mount_state(tw)
+    assert task_disarm_wait(tw, gw) == WAIT_WON_SIGNAL
+    assert task_w_kind(tw) == W_NONE && futex_test_refs(tw) == 1
+    rt_store_u64(tw, TASK_OFF_W_KEY, 0)
+    task_finish(tw)
+
+    // Remaining 4 all timed-out + OS waiter: wake_one returns true for raw OS wake.
+    for i in 36..40u64 {
+        let t = rt_load_u64(tasks, i << 3)
+        let g = rt_load_u64(gens, i << 3)
+        assert task_wake(t, g, WAIT_WON_TIMEOUT) is .WonEnqueue
+    }
+    let os_tok = futex_os_waiter_enter(word)
+    assert task_futex_wake_one(word)
+    futex_os_waiter_leave(os_tok)
+    assert futex_test_bucket_count(b) == 0
+    for i in 36..40u64 {
+        let t = rt_load_u64(tasks, i << 3)
+        let g = rt_load_u64(gens, i << 3)
+        task_mount_state(t)
+        assert task_disarm_wait(t, g) == WAIT_WON_TIMEOUT
+        rt_store_u64(t, TASK_OFF_W_KEY, 0)
+        assert futex_test_refs(t) == 1
+        task_finish(t)
+    }
+}
+
+test "futex_tab: wake_all exact 32/64 boundaries and O(1) bounded re-link termination" {
+    defer futex_test_reset()
+    let tab = futex_tab_ensure()
+    let s = futex_test_zero(FUTEX_STATE_BYTES)
+    let cbytes = futex_test_colliding_buf_bytes()
+    let buf = futex_test_zero(cbytes)
+    let tasks = futex_test_zero(80 * 8)
+    let rbuf = futex_test_zero(8 * 8)
+    defer {
+        rt_free_host(rbuf)
+        rt_free_host(tasks)
+        rt_free_host(buf)
+        rt_free_host(s)
+    }
+    let (addr, other) = futex_test_colliding_pair(buf, cbytes)
+    let b = futex_bucket_at(tab, addr)
+    rt_store_u64(s, FUTEX_STATE_ENQ_MODE, 1)
+    rt_store_u64(s, FUTEX_STATE_BUCKET, b)
+    futex_test_install_hooks(s)
+
+    // Exact 32 and 64 batch boundaries, with and without tail re-linking during enqueue.
+    futex_test_run_wake_all_boundary(tab, s, addr, 32, 0)
+    futex_test_run_wake_all_boundary(tab, s, addr, 32, 4)
+    futex_test_run_wake_all_boundary(tab, s, addr, 64, 0)
+    futex_test_run_wake_all_boundary(tab, s, addr, 64, 4)
+
+    // Exact 32 matching + 1 colliding tail waiter (rem_cap = 1, second scan skips other cleanly).
+    atomic_store_at<u64>(s + FUTEX_STATE_ENQ_CNT, 0, .Release)
+    rt_store_u64(s, FUTEX_STATE_RELINK_LEFT, 0)
+    for i in 0..32u64 {
+        let (t, _, _) = futex_test_park_u32(tab, addr, 0)
+        rt_store_u64(tasks, i << 3, t)
+    }
+    let (ot0, og0, oa0) = futex_test_park_u32(tab, other, 0)
+    assert !task_futex_wake_all(addr)
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ENQ_CNT, .Acquire) == 32
+    assert futex_test_bucket_count(b) == 1 && futex_test_w_linked(ot0)
+    assert !task_futex_wake_all(other)
+    for i in 0..32u64 {
+        let t = rt_load_u64(tasks, i << 3)
+        task_mount_state(t)
+        let g = wait_state_gen(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire))
+        assert task_disarm_wait(t, g) == WAIT_WON_SIGNAL
+        rt_store_u64(t, TASK_OFF_W_KEY, 0)
+        task_finish(t)
+    }
+    task_mount_state(ot0)
+    assert futex_finish_wait(ot0, og0, other, oa0) == WAIT_WON_SIGNAL
+    task_finish(ot0)
+
+    // 80 matching + 1 colliding + 4 re-linked: O(1) b.count snapshot after batch 1 is 49
+    // (48 matching + 1 other), so wake_all wakes all 80 original + at most 1 advisory newcomer.
+    atomic_store_at<u64>(s + FUTEX_STATE_ENQ_CNT, 0, .Release)
+    atomic_store_at<u64>(s + FUTEX_STATE_RELINK_CNT, 0, .Release)
+    rt_store_u64(s, FUTEX_STATE_RELINK_LEFT, 4)
+    rt_store_u64(s, FUTEX_STATE_RELINK_ADDR, addr)
+    rt_store_u64(s, FUTEX_STATE_RELINK_BUF, rbuf)
+    for i in 0..80u64 {
+        let (t, _, _) = futex_test_park_u32(tab, addr, 0)
+        rt_store_u64(tasks, i << 3, t)
+    }
+    let (ot, og, oa) = futex_test_park_u32(tab, other, 0)
+    assert futex_test_bucket_count(b) == 81
+
+    assert !task_futex_wake_all(addr)
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ENQ_CNT, .Acquire) == 81
+    assert atomic_load_at<u64>(s + FUTEX_STATE_RELINK_CNT, .Acquire) == 4
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ERR, .Acquire) == 0
+    assert futex_test_bucket_count(b) == 4
+    assert futex_test_w_linked(ot)
+    assert !futex_test_w_linked(rt_load_u64(rbuf, 0))
+    for i in 1..4u64 { assert futex_test_w_linked(rt_load_u64(rbuf, i << 3)) }
+
+    // Drain remaining 3 re-linked tasks and the colliding waiter.
+    assert !task_futex_wake_all(addr)
+    assert !task_futex_wake_all(other)
+    assert futex_test_bucket_count(b) == 0
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ENQ_CNT, .Acquire) == 85
+
+    for i in 0..80u64 {
+        let t = rt_load_u64(tasks, i << 3)
+        task_mount_state(t)
+        let g = wait_state_gen(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire))
+        assert task_disarm_wait(t, g) == WAIT_WON_SIGNAL
+        rt_store_u64(t, TASK_OFF_W_KEY, 0)
+        assert futex_test_refs(t) == 1
+        task_finish(t)
+    }
+    task_mount_state(ot)
+    assert futex_finish_wait(ot, og, other, oa) == WAIT_WON_SIGNAL
+    task_finish(ot)
+}
+
+test "futex_tab: OS waiter tracking and colliding-key B, A, B, A no-starvation" {
+    defer futex_test_reset()
+    let tab = futex_tab_ensure()
+    let s = futex_test_zero(FUTEX_STATE_BYTES)
+    let cbytes = futex_test_colliding_buf_bytes()
+    let buf = futex_test_zero(cbytes)
+    defer {
+        rt_free_host(buf)
+        rt_free_host(s)
+    }
+    futex_test_install_hooks(s)
+    let (key_a, key_b) = futex_test_colliding_pair(buf, cbytes)
+    let key_c = futex_test_non_colliding(buf, cbytes, key_a)
+    let b = futex_bucket_at(tab, key_a)
+    let tok = futex_os_waiter_enter(key_a)
+    assert tok == b
+    assert atomic_load_at<u32>(b + FUTEX_OFF_OS_WAITERS, .Acquire) == 1
+    assert task_futex_wake_one(key_a)
+    assert task_futex_wake_all(key_a)
+    assert !task_futex_wake_one(key_c)
+
+    // Alternating B, A, B, A with task waiters on both always returns need_os_wake = true for A.
+    let (tb0, gb0, ab0) = futex_test_park_u32(tab, key_b, 0)
+    let (ta0, ga0, aa0) = futex_test_park_u32(tab, key_a, 0)
+    let (tb1, gb1, ab1) = futex_test_park_u32(tab, key_b, 0)
+    let (ta1, ga1, aa1) = futex_test_park_u32(tab, key_a, 0)
+    assert task_futex_wake_one(key_b)
+    assert task_futex_wake_one(key_a)
+    assert task_futex_wake_one(key_b)
+    assert task_futex_wake_one(key_a)
+
+    futex_os_waiter_leave(tok)
+    assert atomic_load_at<u32>(b + FUTEX_OFF_OS_WAITERS, .Acquire) == 0
+    assert !task_futex_wake_one(key_a)
+    assert !task_futex_wake_all(key_a)
+
+    let ts = [
+        (tb0, gb0, ab0, key_b),
+        (ta0, ga0, aa0, key_a),
+        (tb1, gb1, ab1, key_b),
+        (ta1, ga1, aa1, key_a),
+    ]
+    for i in 0..4u64 {
+        let (t, g, a, k) = ts[i]
+        task_mount_state(t)
+        assert futex_finish_wait(t, g, k, a) == WAIT_WON_SIGNAL
+        task_finish(t)
+    }
+}
+
+test "futex_tab: epoch wait, early-rollback winner, timer, and netpoll wake-leader" {
+    defer futex_test_reset()
+    let tab = futex_tab_ensure()
+    let s = futex_test_zero(FUTEX_STATE_BYTES)
+    let buf = futex_test_zero(64)
+    defer {
+        rt_free_host(buf)
+        rt_free_host(s)
+    }
+    let wake_a = buf
+    let epoch_a = buf + 8
+    let poison_a = buf + 16
+    atomic_store_at<u32>(wake_a, 11, .Release)
+    atomic_store_at<u64>(epoch_a, 0x1_0000_0005, .Release)
+    atomic_store_at<u32>(poison_a, 0, .Release)
+    rt_store_u64(s, FUTEX_STATE_CANCEL_HUB_VAL, 0xCAFE_1230)
+    futex_test_install_hooks(s)
+    futex_test_set_clock(1_000_000)
+    sched_set_clock_hook(task_hook_code(futex_test_hook_clock))
+
+    let b = futex_bucket_at(tab, wake_a)
+    let t = futex_test_new_running()
+    let pred = FutexPred.Epoch {
+        wake_addr: wake_a, expect_u32: 11, epoch_addr: epoch_a, expect_u64: 0x1_0000_0005,
+        poison_addr: poison_a,
+    }
+
+    // Early rollback: cancel_arm returns CANCELLED (no concurrent winner).
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 1)
+    let g1 = task_arm_wait(t)
+    let a1 = futex_arm_pred(tab, t, g1, wake_a, pred, FutexArmOpts { cancellable: true })
+    assert !a1.armed && a1.tag == WAIT_WON_CANCEL
+    assert futex_test_bucket_count(b) == 0 && futex_test_refs(t) == 1 && task_w_kind(t) == W_NONE
+
+    // Early rollback: WAIT_WON_SIGNAL wins before cancel_arm returns CANCELLED -> honor SIGNAL.
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 2)
+    let g2 = task_arm_wait(t)
+    let a2 = futex_arm_pred(tab, t, g2, wake_a, pred, FutexArmOpts { cancellable: true })
+    assert !a2.armed && a2.tag == WAIT_WON_SIGNAL
+    assert futex_test_bucket_count(b) == 0 && futex_test_refs(t) == 1 && task_w_kind(t) == W_NONE
+
+    // Timed wait: timeout fires via timer heap, finish unlinks from bucket and drops refs.
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 3)
+    let g5 = task_arm_wait(t)
+    let o5 = FutexArmOpts { cancellable: true, deadline_ns: 2_000_000 }
+    let a5 = futex_arm_pred(tab, t, g5, wake_a, pred, o5)
+    assert a5.armed && a5.has_timer
+    assert task_commit_park_with(t, PARK_PARK) is .Parked
+    let np = netpoll_ensure()
+    assert timer_len(np) == 1
+    futex_test_set_clock(2_000_000)
+    assert timer_drain_due(np, sched_now_ns(), 16) == 1
+    task_mount_state(t)
+    assert futex_finish_wait(t, g5, wake_a, a5) == WAIT_WON_TIMEOUT
+    assert futex_test_bucket_count(b) == 0 && timer_len(np) == 0 && futex_test_refs(t) == 1
+
+    // Signal before timeout cancels the armed timer cleanly.
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 0)
+    let g6 = task_arm_wait(t)
+    let o6 = FutexArmOpts { deadline_ns: 9_000_000 }
+    let a6 = futex_arm_pred(tab, t, g6, wake_a, pred, o6)
+    assert a6.armed && a6.has_timer
+    assert task_commit_park_with(t, PARK_PARK) is .Parked
+    assert !task_futex_wake_all(wake_a)
+    task_mount_state(t)
+    assert futex_finish_wait(t, g6, wake_a, a6) == WAIT_WON_SIGNAL
+    assert timer_len(np) == 0 && futex_test_refs(t) == 1
+
+    // Real-clock netpoll_wake_leader: arming an earlier timed futex wait wakes a sleeping leader.
+    sched_set_clock_hook(0)
+    if poller_os_is_posix() && std.perf.steps() == 0 {
+        let page = futex_test_page()
+        let warg = futex_test_zero(FUTEX_WORKER_BYTES)
+        defer {
+            netpoll_bind_page(0)
+            rt_free_host(warg)
+            rt_free_host(page)
+        }
+        netpoll_bind_page(page)
+        let leader_a = np + NETPOLL_OFF_CTL + NETPOLL_CTL_LEADER
+        let tid = futex_test_spawn(warg, 1, page, 5_000_000_000)
+        let dl = monotonic_ns() + 2_000_000_000
+        while (atomic_load_at<u64>(leader_a, .Acquire) & POLL_ST_MASK) != POLL_ST_POLLING {
+            assert monotonic_ns() < dl
+            pool_yield()
+        }
+        let t_start = monotonic_ns()
+        let g7 = task_arm_wait(t)
+        let now7 = sched_now_ns()
+        let due = now7 + 1_000_000_000
+        let a7 = futex_arm_pred(tab, t, g7, wake_a, pred, FutexArmOpts { deadline_ns: due })
+        assert a7.armed && a7.has_timer
+        futex_test_join(tid, warg)
+        assert monotonic_ns() - t_start < 2_000_000_000
+        assert futex_finish_wait(t, g7, wake_a, a7) == WAIT_IDLE
+        assert timer_len(np) == 0
+    }
+    task_finish(t)
+}
+
+test "futex_tab: join sticky bit, sole_join_cell, cap, trap, opaque, and abort guards" {
+    defer futex_test_reset()
+    let tab = futex_tab_ensure()
+    let s = futex_test_zero(FUTEX_STATE_BYTES)
+    let buf = futex_test_zero(64)
+    defer {
+        rt_free_host(buf)
+        rt_free_host(s)
+    }
+    futex_test_install_hooks(s)
+    let live = buf
+    let cell_a = buf + 8
+    let cell_b = buf + 16
+    let b = futex_bucket_at(tab, live)
+    atomic_store_at<u64>(live, 5, .Release)
+
+    // b.count == 0 fast-skip does not acquire b.lock even on is_trap && rem == 0.
+    fs_lock(b + FUTEX_OFF_LOCK)
+    task_futex_wake_join(live, cell_a, 0, true)
+    fs_unlock(b + FUTEX_OFF_LOCK)
+
+    // First joiner sets sticky LIVE_TASK_WAIT_BIT and sole_join_cell = cell_a.
+    let (ta, ga) = futex_test_park_join(tab, live, cell_a, 0)
+    assert (atomic_load_at<u64>(live, .Acquire) & LIVE_TASK_WAIT_BIT) != 0
+    assert futex_test_sole_join(b) == cell_a
+
+    // Sibling completion fast-skips without locking b.lock.
+    fs_lock(b + FUTEX_OFF_LOCK)
+    task_futex_wake_join(live, cell_b, 4, false)
+    fs_unlock(b + FUTEX_OFF_LOCK)
+    assert futex_test_w_linked(ta)
+
+    // Mismatching second waiter rolls back and restores sole_join_cell == cell_a.
+    let tm = futex_test_new_running()
+    let gm = task_arm_wait(tm)
+    let am = futex_test_arm_u32(tab, tm, gm, live, 999)
+    assert !am.armed && futex_test_sole_join(b) == cell_a
+    task_finish(tm)
+
+    // Second joiner clears sole_join_cell; unlinking it restores sole_join_cell == cell_a.
+    let (tb, gb) = futex_test_park_join(tab, live, cell_b, 0)
+    assert futex_test_sole_join(b) == 0
+    task_futex_wake_join(live, cell_b, 4, false)
+    assert !futex_test_w_linked(tb) && futex_test_w_linked(ta)
+    assert futex_test_sole_join(b) == cell_a
+    task_mount_state(tb)
+    assert futex_finish_bucket(tb, gb, live) == WAIT_WON_SIGNAL
+    task_finish(tb)
+
+    // W_FUTEX and W_JOIN on the same live address do not cross-wake.
+    let (tf, gf, af) = futex_test_park_u32(tab, live, 5)
+    assert futex_test_sole_join(b) == 0
+    task_futex_wake_join(live, cell_a, 3, false)
+    assert !futex_test_w_linked(ta) && futex_test_w_linked(tf)
+    task_mount_state(ta)
+    assert futex_finish_bucket(ta, ga, live) == WAIT_WON_SIGNAL
+    task_finish(ta)
+
+    let (tc, gc) = futex_test_park_join(tab, live, 0, 3)
+    assert !task_futex_wake_one(live)
+    assert !futex_test_w_linked(tf) && futex_test_w_linked(tc)
+    task_mount_state(tf)
+    assert futex_finish_wait(tf, gf, live, af) == WAIT_WON_SIGNAL
+    task_finish(tf)
+
+    // cap waiter: rem == 3 does not wake; rem == 2 wakes.
+    task_futex_wake_join(live, 0, 3, false)
+    assert futex_test_w_linked(tc)
+    task_futex_wake_join(live, 0, 2, false)
+    assert !futex_test_w_linked(tc)
+    task_mount_state(tc)
+    assert futex_finish_bucket(tc, gc, live) == WAIT_WON_SIGNAL
+    task_finish(tc)
+
+    // is_trap wakes both cell and cap joiners with WAIT_WON_TRAP.
+    let (t1, g1) = futex_test_park_join(tab, live, cell_a, 0)
+    let (t2, g2) = futex_test_park_join(tab, live, 0, 1)
+    task_futex_wake_join(live, 0xBAD0_0000_0000_0010, 5, true)
+    task_mount_state(t1)
+    task_mount_state(t2)
+    assert futex_finish_bucket(t1, g1, live) == WAIT_WON_TRAP
+    assert futex_finish_bucket(t2, g2, live) == WAIT_WON_TRAP
+    task_finish(t1)
+    task_finish(t2)
+
+    assert (atomic_load_at<u64>(live, .Acquire) & LIVE_TASK_WAIT_BIT) != 0
+    assert futex_test_bucket_count(b) == 0 && futex_test_sole_join(b) == 0
+
+    // Opaque unmapped keys are never dereferenced (even when bucket has a waiter).
+    let (tabort_j, _) = futex_test_park_join(tab, live, cell_a, 0)
+    let (tabort_f, _, _) = futex_test_park_u32(tab, live, 5)
+    task_futex_wake_join(0xDEAD_BEEF_0000_0008, 0xBAD0_0000_0000_0010, 0, true)
+    task_futex_wake_join(live, 0xBAD0_0000_0000_0010, 5, false)
+
+    // futex_abort_task ignores W_IO, W_WAITLINE, and W_WASM_WAITABLE without touching links/bucket.
+    let foreign = [W_IO, W_WAITLINE, W_WASM_WAITABLE]
+    for i in 0..3u64 {
+        let kind = foreign[i]
+        let t_io = futex_test_new_running()
+        let g_io = task_arm_wait(t_io)
+        task_retain_ref(t_io)
+        rt_store_u64(t_io, TASK_OFF_W_KEY, live)
+        rt_store_u64(t_io, TASK_OFF_W_PREV, 0xDEAD_0000_0000_0001)
+        rt_store_u64(t_io, TASK_OFF_W_NEXT, 0xDEAD_0000_0000_0002)
+        let mask = TASK_FLAG_W_LINKED | TASK_W_KIND_MASK
+        let _ = task_flags_replace(t_io, mask, TASK_FLAG_W_LINKED | (kind << TASK_W_KIND_SHIFT))
+        futex_abort_task(t_io)
+        futex_unlink_task(t_io, live)
+        assert futex_test_w_linked(t_io) && task_w_kind(t_io) == kind
+        assert rt_load_u64(t_io, TASK_OFF_W_PREV) == 0xDEAD_0000_0000_0001
+        assert rt_load_u64(t_io, TASK_OFF_W_NEXT) == 0xDEAD_0000_0000_0002
+        assert futex_test_refs(t_io) == 2 && futex_test_bucket_count(b) == 2
+        let _ = task_flags_replace(t_io, mask, 0)
+        rt_store_u64(t_io, TASK_OFF_W_KEY, 0)
+        rt_store_u64(t_io, TASK_OFF_W_PREV, 0)
+        rt_store_u64(t_io, TASK_OFF_W_NEXT, 0)
+        assert task_disarm_wait(t_io, g_io) == WAIT_IDLE
+        task_drop_ref(t_io)
+        task_finish(t_io)
+    }
+
+    // futex_abort_task via task_abort_registrations unlinks both W_JOIN and W_FUTEX.
+    task_abort_registrations(tabort_j)
+    task_abort_registrations(tabort_f)
+    assert futex_test_bucket_count(b) == 0 && futex_test_sole_join(b) == 0
+    assert futex_test_refs(tabort_j) == 1 && futex_test_refs(tabort_f) == 1
+    task_parked_dec()
+    task_parked_dec()
+    atomic_store_at<u32>(tabort_j + TASK_OFF_STATE, TASK_STATE_RUNNING, .Release)
+    atomic_store_at<u32>(tabort_f + TASK_OFF_STATE, TASK_STATE_RUNNING, .Release)
+    task_finish(tabort_j)
+    task_finish(tabort_f)
+
+    // task_join_park fails closed on live == 0 (idle-carrier parks stay on raw OS path).
+    if std.os.target_os() < 2 {
+        provide { std.test.TrapChild } {
+            std.test.expect_trap_msg("requires_violation", || { let _ = task_join_park(0, 0, 1) })
+        }
+    }
+}
+
+test "futex_tab: direct WaitFlag cancel untimed/timed, single clock read, and w_key reload" {
+    defer futex_test_reset()
+    let tab = futex_tab_ensure()
+    let s = futex_test_zero(FUTEX_STATE_BYTES)
+    let flag = futex_test_zero(16)
+    defer {
+        rt_free_host(flag)
+        rt_free_host(s)
+    }
+    let saved_cur = tls_get(TLS_CUR_TASK)
+    let saved_hub = tls_get(TLS_CANCEL_HUB)
+    defer {
+        tls_set(TLS_CUR_TASK, saved_cur)
+        tls_set(TLS_CANCEL_HUB, saved_hub)
+    }
+    let hub1: u64 = 0xBEEF_1000
+    let hub2: u64 = 0xBEEF_2000
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 3)
+    rt_store_u64(s, FUTEX_STATE_CANCEL_HUB_VAL, hub1)
+    rt_store_u64(s, FUTEX_STATE_FLAG_ADDR, flag)
+    futex_test_install_hooks(s)
+
+    // Non-SET sticky bits (HAS_WAKE | HAS_LINE) do NOT stop parking; 0 B TaskExt when hub matches.
+    atomic_store_at<u32>(flag, WAIT_FLAG_STATE_HAS_WAKE | WAIT_FLAG_STATE_HAS_LINE, .Release)
+    tls_set(TLS_CANCEL_HUB, hub1)
+    tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+    assert futex_wait_flag_arm_untimed(flag) == FUTEX_FLAG_SUSPEND
+    let t = task_current_ptr()
+    assert t != 0 && rt_load_u64(t, TASK_OFF_SAVED_EXT) == 0
+    assert rt_load_u64(t, TASK_OFF_W_KEY) == flag
+    assert task_commit_park(t) is .Parked
+
+    // Spurious wake without SET: finish reloads state_a from T.w_key and asks to retry.
+    assert !task_futex_wake_all(flag)
+    assert !futex_test_w_linked(t) && task_w_kind(t) == W_NONE
+    assert rt_load_u64(t, TASK_OFF_W_KEY) == flag
+    task_mount_state(t)
+    let (r_sp, reloaded) = futex_wait_flag_finish_untimed()
+    assert r_sp == FUTEX_FLAG_RETRY && reloaded == flag
+    assert atomic_load_at<u64>(s + FUTEX_STATE_CANCEL_UNREG_HUB, .Acquire) == hub1
+    assert rt_load_u64(t, TASK_OFF_W_KEY) == 0
+
+    // Real SET wake: finish reloads state_a from T.w_key and returns SET.
+    assert futex_wait_flag_arm_untimed(flag) == FUTEX_FLAG_SUSPEND
+    assert task_commit_park(t) is .Parked
+    let _ = atomic_fetch_or_at<u32>(flag, WAIT_FLAG_STATE_SET, .SeqCst)
+    assert !task_futex_wake_all(flag)
+    task_mount_state(t)
+    assert futex_wait_flag_finish_untimed().0 == FUTEX_FLAG_SET
+    assert rt_load_u64(t, TASK_OFF_SAVED_EXT) == 0
+
+    // Cancel wake with C_HUB_IN_EXT: unset -> UNSET; set concurrently -> SET wins.
+    atomic_store_at<u32>(flag, 0, .Release)
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 5)
+    rt_store_u64(s, FUTEX_STATE_CANCEL_HUB_VAL, hub2)
+    assert futex_wait_flag_arm_untimed(flag) == FUTEX_FLAG_SUSPEND
+    let gc = wait_state_gen(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire))
+    assert task_commit_park(t) is .Parked
+    assert task_wake_enqueue(t, gc, WAIT_WON_CANCEL)
+    task_mount_state(t)
+    assert futex_wait_flag_finish_untimed().0 == FUTEX_FLAG_UNSET
+    assert atomic_load_at<u64>(s + FUTEX_STATE_CANCEL_UNREG_HUB, .Acquire) == hub2
+    assert futex_test_bucket_count(futex_bucket_at(tab, flag)) == 0
+
+    assert futex_wait_flag_arm_untimed(flag) == FUTEX_FLAG_SUSPEND
+    let gc2 = wait_state_gen(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire))
+    assert task_commit_park(t) is .Parked
+    assert task_wake_enqueue(t, gc2, WAIT_WON_CANCEL)
+    let _ = atomic_fetch_or_at<u32>(flag, WAIT_FLAG_STATE_SET, .SeqCst)
+    task_mount_state(t)
+    // Mode 8: cancel_unreg forgets to clear C_HUB_IN_EXT; cleanup clears it and the override.
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 8)
+    assert futex_wait_flag_finish_untimed().0 == FUTEX_FLAG_SET
+    let ext = rt_load_u64(t, TASK_OFF_SAVED_EXT)
+    assert (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_C_HUB_IN_EXT) == 0
+    assert rt_load_u64(ext, TASK_EXT_OFF_C_HUB_OVERRIDE) == 0
+
+    // Override-hub cancel fires and clears C_LINKED|C_FIRING before suspend: cleanup must clear
+    // C_HUB_IN_EXT so the next saved-hub wait (setting only C_LINKED) unregisters hub1, not hub2.
+    atomic_store_at<u32>(flag, 0, .Release)
+    let unreg_before = atomic_load_at<u64>(s + FUTEX_STATE_CANCEL_UNREG_CNT, .Acquire)
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 7)
+    rt_store_u64(s, FUTEX_STATE_CANCEL_HUB_VAL, hub2)
+    assert futex_wait_flag_arm_untimed(flag) == FUTEX_FLAG_UNSET
+    assert atomic_load_at<u64>(s + FUTEX_STATE_CANCEL_UNREG_CNT, .Acquire) == unreg_before
+    assert (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_C_HUB_IN_EXT) == 0
+    assert rt_load_u64(ext, TASK_EXT_OFF_C_HUB_OVERRIDE) == 0
+    assert futex_test_bucket_count(futex_bucket_at(tab, flag)) == 0
+
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 3)
+    rt_store_u64(s, FUTEX_STATE_CANCEL_HUB_VAL, hub1)
+    assert futex_wait_flag_arm_untimed(flag) == FUTEX_FLAG_SUSPEND
+    let gc3 = wait_state_gen(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire))
+    assert task_commit_park(t) is .Parked
+    assert task_wake_enqueue(t, gc3, WAIT_WON_CANCEL)
+    task_mount_state(t)
+    assert futex_wait_flag_finish_untimed().0 == FUTEX_FLAG_UNSET
+    assert atomic_load_at<u64>(s + FUTEX_STATE_CANCEL_UNREG_CNT, .Acquire) == unreg_before + 1
+    assert atomic_load_at<u64>(s + FUTEX_STATE_CANCEL_UNREG_HUB, .Acquire) == hub1
+
+    // Public entry points: already-cancelled and immediate-signal timed path read clock ONCE.
+    futex_test_set_clock(10_000_000)
+    sched_set_clock_hook(task_hook_code(futex_test_hook_clock))
+    atomic_store_at<u32>(flag, 0, .Release)
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 1)
+    assert !task_wait_flag_cancel_untimed(flag)
+    atomic_store_at<u64>(s + FUTEX_STATE_CLOCK_CALLS, 0, .Release)
+    assert !task_wait_flag_cancel(flag, 50_000_000)
+    assert atomic_load_at<u64>(s + FUTEX_STATE_CLOCK_CALLS, .Acquire) == 1
+
+    atomic_store_at<u32>(flag, 0, .Release)
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 6)
+    atomic_store_at<u64>(s + FUTEX_STATE_CLOCK_CALLS, 0, .Release)
+    assert task_wait_flag_cancel(flag, 50_000_000)
+    assert atomic_load_at<u64>(s + FUTEX_STATE_CLOCK_CALLS, .Acquire) == 1
+    assert timer_len(netpoll_ensure()) == 0
+    assert futex_test_bucket_count(futex_bucket_at(tab, flag)) == 0
+
+    // Cross-path: timed/epoch futex_finish_wait with override hub2 and mode 8 (hook leaves
+    // C_HUB_IN_EXT) must clear the override so a later untimed saved-hub wait unregisters hub1.
+    atomic_store_at<u32>(flag, 0, .Release)
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 5)
+    rt_store_u64(s, FUTEX_STATE_CANCEL_HUB_VAL, hub2)
+    let g_td = task_arm_wait(t)
+    let td_pred = FutexPred.WaitFlagUnset { state_addr: flag }
+    let td_opts = FutexArmOpts { cancellable: true, deadline_ns: 60_000_000 }
+    let a_td = futex_arm_pred(tab, t, g_td, flag, td_pred, td_opts)
+    assert a_td.armed && a_td.has_timer && a_td.c_st == TASK_CANCEL_LINKED
+    assert task_wake(t, g_td, WAIT_WON_SIGNAL) is .WonPending
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 8)
+    let u_td = atomic_load_at<u64>(s + FUTEX_STATE_CANCEL_UNREG_CNT, .Acquire)
+    assert futex_finish_wait(t, g_td, flag, a_td) == WAIT_WON_SIGNAL
+    assert atomic_load_at<u64>(s + FUTEX_STATE_CANCEL_UNREG_CNT, .Acquire) == u_td + 1
+    assert atomic_load_at<u64>(s + FUTEX_STATE_CANCEL_UNREG_HUB, .Acquire) == hub2
+    assert (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_C_HUB_IN_EXT) == 0
+    assert rt_load_u64(ext, TASK_EXT_OFF_C_HUB_OVERRIDE) == 0
+    assert timer_len(netpoll_ensure()) == 0
+    assert futex_test_bucket_count(futex_bucket_at(tab, flag)) == 0
+
+    // Also verify CANCELLED early rollback clears a leftover override bit.
+    rt_store_u64(ext, TASK_EXT_OFF_C_HUB_OVERRIDE, hub2)
+    let _ = task_flags_set(t, TASK_FLAG_C_HUB_IN_EXT)
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 1)
+    let g_cc = task_arm_wait(t)
+    let a_cc = futex_arm_pred(tab, t, g_cc, flag, td_pred, FutexArmOpts { cancellable: true })
+    assert !a_cc.armed && a_cc.tag == WAIT_WON_CANCEL
+    assert (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_C_HUB_IN_EXT) == 0
+    assert rt_load_u64(ext, TASK_EXT_OFF_C_HUB_OVERRIDE) == 0
+
+    // Follow-up untimed saved-hub wait (mode 3 sets only C_LINKED) unregisters hub1, not hub2.
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 3)
+    rt_store_u64(s, FUTEX_STATE_CANCEL_HUB_VAL, hub1)
+    assert futex_wait_flag_arm_untimed(flag) == FUTEX_FLAG_SUSPEND
+    let gc4 = wait_state_gen(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire))
+    assert task_commit_park(t) is .Parked
+    assert task_wake_enqueue(t, gc4, WAIT_WON_CANCEL)
+    task_mount_state(t)
+    assert futex_wait_flag_finish_untimed().0 == FUTEX_FLAG_UNSET
+    assert atomic_load_at<u64>(s + FUTEX_STATE_CANCEL_UNREG_CNT, .Acquire) == u_td + 2
+    assert atomic_load_at<u64>(s + FUTEX_STATE_CANCEL_UNREG_HUB, .Acquire) == hub1
+
+    assert futex_test_refs(t) == 1
+    tls_set(TLS_CUR_TASK, saved_cur)
+    task_finish(t)
+}
+
+test "futex_tab: futex_park_cancel_arm_u32 honors WAIT_WON_SIGNAL and re-offers on cancel race" {
+    if std.perf.steps() != 0 { return }
+    defer futex_test_reset()
+    let tab = futex_tab_ensure()
+    let s = futex_test_zero(FUTEX_STATE_BYTES)
+    let ebuf = futex_test_zero(32)
+    let rbuf = futex_test_zero(16)
+    let word = futex_test_zero(16)
+    let ccell = futex_test_zero(8)
+    let saved_cur = tls_get(TLS_CUR_TASK)
+    let saved_cc = tls_get(TLS_CANCEL_CELL)
+    let saved_ch = tls_get(TLS_CANCEL_HUB)
+    defer {
+        tls_set(TLS_CUR_TASK, saved_cur)
+        tls_set(TLS_CANCEL_CELL, saved_cc)
+        tls_set(TLS_CANCEL_HUB, saved_ch)
+        rt_free_host(ccell)
+        rt_free_host(word)
+        rt_free_host(rbuf)
+        rt_free_host(ebuf)
+        rt_free_host(s)
+    }
+    let b = futex_bucket_at(tab, word)
+    rt_store_u64(s, FUTEX_STATE_ENQ_MODE, 1)
+    rt_store_u64(s, FUTEX_STATE_BUCKET, b)
+    rt_store_u64(s, FUTEX_STATE_ENQ_BUF, ebuf)
+    rt_store_u64(s, FUTEX_STATE_ENQ_CAP, 4)
+    rt_store_u64(s, FUTEX_STATE_RELINK_ADDR, word)
+    rt_store_u64(s, FUTEX_STATE_RELINK_BUF, rbuf)
+    futex_test_install_hooks(s)
+
+    // Install a live (uncancelled) dynamic cancel scope so futex_park_cancel_arm_u32 arms cancel.
+    tls_set(TLS_CANCEL_CELL, ccell)
+    tls_set(TLS_CANCEL_HUB, 0)
+    assert cancel_scope_state() == CANCEL_SCOPE_LIVE
+
+    let ta = futex_test_new_running()
+    let tb = futex_test_new_running()
+    let gb = task_arm_wait(tb)
+    rt_store_u64(rbuf, 0, tb)
+    rt_store_u64(rbuf, 8, gb)
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 9)
+    tls_set(TLS_CUR_TASK, ta)
+
+    // A wins wake_one while cancel_arm returns CANCELLED: A must get OK and B must be re-offered.
+    assert futex_park_cancel_arm_u32(word, 0) == FUTEX_PARK_OK
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ERR, .Acquire) == 0
+    assert !futex_test_w_linked(ta) && rt_load_u64(ta, TASK_OFF_W_KEY) == 0
+    assert atomic_load_at<u32>(ta + TASK_OFF_STATE, .Acquire) == TASK_STATE_RUNNING
+    assert futex_test_refs(ta) == 1
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ENQ_CNT, .Acquire) == 1
+    assert rt_load_u64(ebuf, 0) == tb
+    assert atomic_load_at<u32>(tb + TASK_OFF_STATE, .Acquire) == TASK_STATE_RUNNABLE
+    assert futex_test_bucket_count(b) == 0
+
+    task_mount_state(tb)
+    let ab_done = FutexArmed {
+        armed: true, tag: WAIT_ARMED, c_st: TASK_CANCEL_NONE, has_timer: false, c_hub: 0,
+    }
+    assert futex_finish_wait(tb, gb, word, ab_done) == WAIT_WON_SIGNAL
+    assert futex_test_refs(tb) == 1
+
+    // Pure cancel without a concurrent signal still returns CANCELLED and leaves B parked.
+    let gb2 = task_arm_wait(tb)
+    let ab2 = futex_test_arm_u32(tab, tb, gb2, word, 0)
+    assert ab2.armed && task_commit_park_with(tb, PARK_PARK) is .Parked
+    rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 1)
+    assert futex_park_cancel_arm_u32(word, 0) == FUTEX_PARK_CANCELLED
+    assert atomic_load_at<u64>(s + FUTEX_STATE_ENQ_CNT, .Acquire) == 1
+    assert atomic_load_at<u32>(tb + TASK_OFF_STATE, .Acquire) == TASK_STATE_PARKED
+    assert futex_test_bucket_count(b) == 1
+
+    assert !task_futex_wake_one(word)
+    task_mount_state(tb)
+    assert futex_finish_wait(tb, gb2, word, ab2) == WAIT_WON_SIGNAL
+    assert futex_test_refs(ta) == 1 && futex_test_refs(tb) == 1
+    tls_set(TLS_CUR_TASK, saved_cur)
+    task_finish(ta)
+    task_finish(tb)
+}

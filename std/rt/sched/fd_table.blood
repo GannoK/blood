@@ -1,0 +1,999 @@
+/// ABA-safe 2-level lazy `FdSlot` table (`L1[16384] -> L2[1024]`, `fd < 2^24`), generation-bearing
+/// [[NetpollLease]], `CLOSING` and `MODE_CHANGING` protocols, serialized `dup*` transactions, and
+/// bounded O(1) 64-entry locked snapshot waiter delivery for stackless netpoll.
+///
+/// Key invariants:
+/// - `FdSlot` is 64 bytes (one cache line), allocated in process-lifetime 64 KiB `L2` slabs with
+///   every slot's 64-bit `gen` initialized to `1`. `gen` skips values whose low 40 bits are `0` or
+///   `0xFF_FFFF_FFFF`, so kernel `udata = ((gen & 0xFF_FFFF_FFFF) << 24) | fd` never collides with
+///   `NETPOLL_WAKE_TOKEN` (`0xFFFF_FFFF_FFFF_FF00`).
+/// - Every mutation of `slot.state` uses atomic RMW because `in_flight` (bits `11..31`) and
+///   `FD_HAS_WAITER` (bit 6) are updated lock-free. `wake_all_u32_raw` on `slot.state` runs
+///   strictly outside `slot.lock` and ONLY when `FD_HAS_WAITER` was set (zero futex syscalls on
+///   uncontended close or mode change).
+/// - `w_prev`, `w_next`, and `w_extra` are read/written strictly under `slot.lock`. `w_extra`
+///   packs `(wait_gen:56 << 8) | (seq_tag:6 << 2) | dir:2`, where `seq_tag = slot.{r,w}_seq & 0x3F`
+///   at link time. Under `K=1` delivery, bumping `seq` once gives an exact O(1) FIFO boundary with
+///   zero pre-walk and exact handling of concurrent unlinks and tail re-links: each critical
+///   section pops at most 64 waiters and unlocks before waking/enqueueing/dropping refs.
+/// - Once `ROOT_STACKLESS_CAP != 0`, `ROOT_NETPOLL != 0`, or `stackless_compiler_cap() != 0`,
+///   `netpoll_close_begin`, `netpoll_set_user_nb`, and `netpoll_detach_raw` ALWAYS materialize the
+///   slot (never skipping on `L1 == 0`) so first-use closes cannot race `netpoll_lease_begin`.
+/// - Zero `@derive(std.Eq)`.
+namespace std.rt
+
+/// Representational descriptor ceiling (`1 << 24 = 16,777,216`).
+priv const NETPOLL_FD_LIMIT: i32 = 16_777_216
+/// Reserved kernel `udata` identifying the poller's own wake source.
+priv const NETPOLL_WAKE_TOKEN: u64 = 0xFFFF_FFFF_FFFF_FF00
+/// Low 40-bit generation mask packed into kernel `udata` bits `24..63`.
+priv const NETPOLL_GEN_LOW_MASK: u64 = 0x0000_00FF_FFFF_FFFF
+/// Byte size of one `FdSlot` (one 64-byte cache line).
+priv const FD_SLOT_BYTES: u64 = 64
+
+/// `FdSlot.state` bit flags (bits `0..6` = lifecycle/waiter, bits `7..10` = cached default socket
+/// options for unshared FDs, bits `11..31` = 21-bit `in_flight` lease count).
+priv const FD_IN_KERN_R: u32 = 1
+priv const FD_IN_KERN_W: u32 = 2
+priv const FD_IN_KERN_MASK: u32 = 3
+priv const FD_MANAGED_NB: u32 = 4
+priv const FD_CLOSING: u32 = 8
+priv const FD_SHARED_OFD: u32 = 16
+priv const FD_MODE_CHANGING: u32 = 32
+priv const FD_HAS_WAITER: u32 = 64
+priv const FD_INFLIGHT_SHIFT: u32 = 11
+priv const FD_INFLIGHT_ONE: u32 = 2048
+priv const FD_INFLIGHT_MASK: u32 = 0xFFFF_F800
+priv const FD_OFD_FLAGS_MASK: u32 = FD_MANAGED_NB | FD_SHARED_OFD
+
+// ---- FdSlot byte offsets, 2-level directory geometry, and w_extra packing ----
+priv const FD_OFF_LOCK: u64 = 0
+priv const FD_OFF_STATE: u64 = 4
+priv const FD_OFF_GEN: u64 = 8
+priv const FD_OFF_R_SEQ: u64 = 16
+priv const FD_OFF_W_SEQ: u64 = 24
+priv const FD_OFF_R_HEAD: u64 = 32
+priv const FD_OFF_R_TAIL: u64 = 40
+priv const FD_OFF_W_HEAD: u64 = 48
+priv const FD_OFF_W_TAIL: u64 = 56
+
+priv const FD_INDEX_MASK: u64 = 0x00FF_FFFF
+priv const FD_L1_LEN: u64 = 16384
+priv const FD_L1_BYTES: u64 = FD_L1_LEN * 8
+priv const FD_L2_SHIFT: u64 = 10
+priv const FD_L2_LEN: u64 = 1024
+priv const FD_L2_MASK: u64 = 1023
+priv const FD_L2_BYTES: u64 = FD_L2_LEN * FD_SLOT_BYTES
+
+priv const FD_W_DIR_MASK: u64 = 3
+priv const FD_W_TAG_SHIFT: u64 = 2
+priv const FD_W_TAG_MASK: u64 = 0x3F
+priv const FD_W_TAG_NONE: u64 = 0xFF
+
+priv const FD_BATCH_CAP: u64 = 64
+priv const FD_BATCH_GENS_OFF: u64 = FD_BATCH_CAP * 8
+priv const FD_BATCH_EVS_OFF: u64 = FD_BATCH_CAP * 16
+priv const FD_BATCH_BYTES: u64 = FD_BATCH_CAP * 17
+priv const FD_WAIT_SPINS: u32 = 64
+
+/// Exact 64-byte, 64-byte-aligned layout mirror of one descriptor slot (accessed by address).
+@repr(C) @align(64) @interior_mut priv struct FdSlot {
+    priv lock: u32,
+    priv state: u32,
+    priv gen: u64,
+    priv r_seq: u64,
+    priv w_seq: u64,
+    priv r_head: u64,
+    priv r_tail: u64,
+    priv w_head: u64,
+    priv w_tail: u64,
+}
+
+/// Generation-bearing 24-byte lease guarding `prepare -> syscall -> wait/fallback -> retry`.
+/// Acquired via [[netpoll_lease_begin]] before the first syscall; released by [[netpoll_lease_end]]
+/// (or consumed by [[netpoll_wait]] on every return except [[NETPOLL_IO_UNSUPPORTED]]).
+@repr(C) @derive(Copy) pub struct NetpollLease {
+    pub fd: i32,
+    pub dir: u32,
+    pub gen: u64,
+    pub seq: u64,
+}
+
+/// Outcome of [[netpoll_lease_begin]].
+@derive(Copy) pub enum LeaseResult { Ok(NetpollLease), Closed, OutOfRange }
+
+/// Bracket token returned by [[netpoll_dup_begin]] and passed to [[netpoll_dup_end]] to serialize
+/// `dup(old_fd)` (`target_fd < 0`) and `dup2`/`dup3(old_fd, target_fd)` across the OS syscall.
+/// Target reservation is reversible: on Linux, a registered `target_fd` is detached before the
+/// syscall and restored on failure (or its waiters are woken spuriously ready if restore fails).
+@repr(C) @derive(Copy) pub struct NetpollDupGuard {
+    priv old_fd: i32,
+    priv target_fd: i32,
+    priv old_gen: u64,
+    priv target_gen: u64,
+    priv target_saved_kern: u32,
+    priv old_held: bool,
+    priv target_held: bool,
+    pub ok: bool,
+}
+
+/// Bounded 64-entry snapshot of `(task, wait_gen, ev)` popped under `slot.lock` (1,088 bytes).
+@repr(C) @interior_mut priv struct FdBatch {
+    priv tasks: [u64; 64],
+    priv gens: [u64; 64],
+    priv evs: [u8; 64],
+}
+
+priv fn fd_batch_addr(b: FdBatch) -> u64 = @intrinsic("atomic_addr")
+
+// ---- Pure identity, generation, and udata helpers ----
+
+@inline(always) priv fn fd_valid(fd: i32) -> bool { fd >= 0 && fd < NETPOLL_FD_LIMIT }
+
+@inline(always)
+priv fn fd_dir_valid(dir: u32) -> bool { dir == NETPOLL_READ || dir == NETPOLL_WRITE }
+
+/// Returns `true` when any stackless lease could exist or start concurrently. Non-stackless
+/// binaries see `false` permanently and pay zero allocations on `close`/`set_user_nb`/`detach_raw`.
+@inline(always) priv fn fd_table_active() -> bool {
+    atomic_load_at<u32>(root_at(ROOT_STACKLESS_CAP), .Acquire) != 0
+        || atomic_load_at<u64>(root_at(ROOT_NETPOLL), .Acquire) != 0
+        || stackless_compiler_cap() != 0
+}
+
+@inline(always) priv fn fd_seq_off(dir: u32) -> u64 {
+    if dir == NETPOLL_READ { FD_OFF_R_SEQ } else { FD_OFF_W_SEQ }
+}
+
+@inline(always) priv fn fd_list_offs(dir: u32) -> (u64, u64) {
+    if dir == NETPOLL_READ { return (FD_OFF_R_HEAD, FD_OFF_R_TAIL) }
+    (FD_OFF_W_HEAD, FD_OFF_W_TAIL)
+}
+
+/// Advances a 64-bit monotonic slot generation, skipping values whose low 40 bits are `0` or
+/// `0xFF_FFFF_FFFF`. Returns `(next_gen, wrapped_40bit)`.
+@inline @overflow(wrap) priv fn fd_next_gen(cur: u64) -> (u64, bool) {
+    if cur >= std.u64.MAX - 2 { rt_trap(TRAP_INTEGER_OVERFLOW | TRAP_FLAG_FATAL, 0) }
+    let old_hi = cur >> 40
+    let next = cur + 1
+    while (next & NETPOLL_GEN_LOW_MASK) == 0
+        || (next & NETPOLL_GEN_LOW_MASK) == NETPOLL_GEN_LOW_MASK {
+        next += 1
+    }
+    (next, (next >> 40) != old_hi)
+}
+
+/// Packs `(gen, fd)` into kernel `udata`: `((gen & 0xFF_FFFF_FFFF) << 24) | fd`.
+@inline(always) @overflow(wrap) priv fn fd_pack_udata(gen: u64, fd: i32) -> u64 {
+    ((gen & NETPOLL_GEN_LOW_MASK) << 24) | (fd.to_u64() & FD_INDEX_MASK)
+}
+
+/// Unpacks kernel `udata` into `(fd, gen_low40)`.
+@inline(always) @overflow(wrap)
+priv fn fd_unpack_udata(udata: u64) -> (i32, u64) {
+    ((udata & FD_INDEX_MASK).to_i32(), udata >> 24)
+}
+
+// ---- 2-level lazy FdSlot directory ----
+
+@inline @overflow(wrap) priv fn fd_slot_lookup(np: u64, fd: i32) -> u64 {
+    if np == 0 || !fd_valid(fd) { return 0 }
+    let l1 = atomic_load_at<u64>(np + NETPOLL_OFF_L1, .Acquire)
+    if l1 == 0 { return 0 }
+    let u = fd.to_u64()
+    let l2 = atomic_load_at<u64>(l1 + ((u >> FD_L2_SHIFT) << 3), .Acquire)
+    if l2 == 0 { return 0 }
+    l2 + ((u & FD_L2_MASK) << 6)
+}
+
+@cold @overflow(wrap) priv fn fd_l1_init(np: u64) -> u64 {
+    let (base, raw) = fs_os_map(FD_L1_BYTES, true)
+    if base == 0 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0) }
+    let (old, won) = atomic_cas_at<u64>(np + NETPOLL_OFF_L1, 0, base, .AcqRel, .Acquire)
+    if won { return base }
+    fs_os_unmap(raw, FD_L1_BYTES)
+    old
+}
+
+@cold @overflow(wrap) priv fn fd_l2_init(l1: u64, l1_idx: u64) -> u64 {
+    let (base, raw) = fs_os_map(FD_L2_BYTES, true)
+    if base == 0 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0) }
+    for i in 0..FD_L2_LEN {
+        rt_store_u64(base + (i << 6), FD_OFF_GEN, 1)
+    }
+    let at = l1 + (l1_idx << 3)
+    let (old, won) = atomic_cas_at<u64>(at, 0, base, .AcqRel, .Acquire)
+    if won { return base }
+    fs_os_unmap(raw, FD_L2_BYTES)
+    old
+}
+
+@overflow(wrap) priv fn fd_slot_ensure(np: u64, fd: i32) -> u64 {
+    let l1 = atomic_load_at<u64>(np + NETPOLL_OFF_L1, .Acquire)
+    if l1 == 0 { l1 = fd_l1_init(np) }
+    let u = fd.to_u64()
+    let l1_idx = u >> FD_L2_SHIFT
+    let l2 = atomic_load_at<u64>(l1 + (l1_idx << 3), .Acquire)
+    if l2 == 0 { l2 = fd_l2_init(l1, l1_idx) }
+    l2 + ((u & FD_L2_MASK) << 6)
+}
+
+// ---- Atomic slot.state helpers ----
+
+@inline @overflow(wrap) priv fn fd_state_replace(slot: u64, mask: u32, val: u32) -> (u32, u32) {
+    let at = slot + FD_OFF_STATE
+    let cur = atomic_load_at<u32>(at, .Acquire)
+    let keep = mask ^ std.u32.MAX
+    loop () {
+        let next = (cur & keep) | (val & mask)
+        if next == cur { return (cur, next) }
+        let (seen, won) = atomic_cas_at<u32>(at, cur, next, .AcqRel, .Acquire)
+        if won { return (cur, next) }
+        cur = seen
+        continue()
+    }
+}
+
+/// Decrements `in_flight` by 1 (`AcqRel`). Returns `true` iff the caller must call
+/// `wake_all_u32_raw(slot + FD_OFF_STATE)` strictly outside `slot.lock` (only when `in_flight`
+/// reached 0 with `CLOSING | MODE_CHANGING` and a parked waiter set `FD_HAS_WAITER`).
+@inline @overflow(wrap) priv fn fd_state_drop_inflight(slot: u64) -> bool {
+    let prev = atomic_fetch_sub_at<u32>(slot + FD_OFF_STATE, FD_INFLIGHT_ONE, .AcqRel)
+    if (prev & FD_INFLIGHT_MASK) == 0 { netpoll_fatal() }
+    let now = prev - FD_INFLIGHT_ONE
+    if (now & (FD_CLOSING | FD_MODE_CHANGING)) != 0
+        && (now & FD_INFLIGHT_MASK) == 0
+        && (now & FD_HAS_WAITER) != 0 {
+        let _ = fd_state_replace(slot, FD_HAS_WAITER, 0)
+        return true
+    }
+    false
+}
+
+/// Spins briefly, then sets `FD_HAS_WAITER` and parks on raw futex until `(state & mask) == 0`
+/// (or `FD_CLOSING` when `stop_on_closing` is true). Caller must NOT hold `slot.lock`.
+@overflow(wrap) priv fn fd_wait_state_clear(slot: u64, mask: u32, stop_on_closing: bool) {
+    let at = slot + FD_OFF_STATE
+    let spins: u32 = 0
+    loop () {
+        let st = atomic_load_at<u32>(at, .Acquire)
+        if (st & mask) == 0 || (stop_on_closing && (st & FD_CLOSING) != 0) { return }
+        if spins < FD_WAIT_SPINS {
+            spin_loop_hint()
+            spins += 1
+            continue()
+        }
+        let want = st | FD_HAS_WAITER
+        if want != st {
+            let (_, won) = atomic_cas_at<u32>(at, st, want, .AcqRel, .Acquire)
+            if !won { continue() }
+        }
+        park_u32_raw(at, want)
+        continue()
+    }
+}
+
+// ---- Intrusive waiter lists and bounded O(1) 64-entry snapshot delivery ----
+
+@inline @overflow(wrap) priv fn fd_link_waiter_locked(slot: u64, dir: u32, t: u64, gen: u64) {
+    let (h_off, t_off) = fd_list_offs(dir)
+    let tail = rt_load_u64(slot, t_off)
+    let tag = atomic_load_at<u64>(slot + fd_seq_off(dir), .Relaxed) & FD_W_TAG_MASK
+    task_retain_ref(t)
+    rt_store_u64(t, TASK_OFF_W_KEY, slot)
+    let extra = (gen << 8) | (tag << FD_W_TAG_SHIFT) | (dir.to_u64() & FD_W_DIR_MASK)
+    atomic_store_at<u64>(t + TASK_OFF_W_EXTRA, extra, .Relaxed)
+    rt_store_u64(t, TASK_OFF_W_PREV, tail)
+    rt_store_u64(t, TASK_OFF_W_NEXT, 0)
+    let mask = TASK_FLAG_W_LINKED | TASK_W_KIND_MASK
+    let val = TASK_FLAG_W_LINKED | (W_IO << TASK_W_KIND_SHIFT)
+    let _ = task_flags_replace(t, mask, val)
+    if tail == 0 {
+        rt_store_u64(slot, h_off, t)
+    } else {
+        rt_store_u64(tail, TASK_OFF_W_NEXT, t)
+    }
+    rt_store_u64(slot, t_off, t)
+}
+
+@inline(always) @overflow(wrap)
+priv fn fd_list_has_pending_locked(slot: u64, h_off: u64, stop_tag: u64) -> bool {
+    let head = rt_load_u64(slot, h_off)
+    if head == 0 { return false }
+    if stop_tag == FD_W_TAG_NONE { return true }
+    let extra = atomic_load_at<u64>(head + TASK_OFF_W_EXTRA, .Relaxed)
+    ((extra >> FD_W_TAG_SHIFT) & FD_W_TAG_MASK) != stop_tag
+}
+
+/// Pops up to `FD_BATCH_CAP - cnt` waiters from one FIFO list into `ba`, stopping in O(1) when
+/// `head` carries `stop_tag` (pass `FD_W_TAG_NONE` to drain unconditionally on close/detach).
+/// Reads `w_extra` and clears `w_prev`/`w_next` strictly BEFORE atomically clearing both
+/// `TASK_FLAG_W_LINKED` and `TASK_W_KIND_MASK` (`AcqRel`). Transfers `Task.refs` into `ba`.
+@overflow(wrap) priv fn fd_pop_list_locked(
+    slot: u64, h_off: u64, t_off: u64, ev: u8, ba: u64, cnt: u64, stop_tag: u64,
+) -> u64 {
+    let out = cnt
+    let head = rt_load_u64(slot, h_off)
+    let clr_mask = TASK_FLAG_W_LINKED | TASK_W_KIND_MASK
+    while head != 0 && out < FD_BATCH_CAP {
+        let extra = atomic_load_at<u64>(head + TASK_OFF_W_EXTRA, .Relaxed)
+        if stop_tag != FD_W_TAG_NONE && ((extra >> FD_W_TAG_SHIFT) & FD_W_TAG_MASK) == stop_tag {
+            break
+        }
+        let t = head
+        let nxt = rt_load_u64(t, TASK_OFF_W_NEXT)
+        rt_store_u64(t, TASK_OFF_W_PREV, 0)
+        rt_store_u64(t, TASK_OFF_W_NEXT, 0)
+        if nxt != 0 {
+            rt_store_u64(nxt, TASK_OFF_W_PREV, 0)
+        } else {
+            rt_store_u64(slot, t_off, 0)
+        }
+        head = nxt
+        rt_store_u64(slot, h_off, head)
+        // Clear W_LINKED | W_KIND last so a concurrently resumed task never races w_* clears.
+        let prev = task_flags_replace(t, clr_mask, 0)
+        if (prev & TASK_FLAG_W_LINKED) == 0 { netpoll_fatal() }
+        rt_store_u64(ba, out << 3, t)
+        rt_store_u64(ba, FD_BATCH_GENS_OFF + (out << 3), extra >> 8)
+        rt_store_u8(ba, FD_BATCH_EVS_OFF + out, ev)
+        out += 1
+    }
+    out
+}
+
+@overflow(wrap) priv fn fd_fire_batch_raw(ba: u64, cnt: u64, closed: bool) -> u64 {
+    let won: u64 = 0
+    for i in 0..cnt {
+        let t = rt_load_u64(ba, i << 3)
+        let wgen = rt_load_u64(ba, FD_BATCH_GENS_OFF + (i << 3))
+        let reason = if closed {
+            WAIT_WON_CLOSED
+        } else {
+            wait_won_io(rt_load_u8(ba, FD_BATCH_EVS_OFF + i))
+        }
+        if task_wake_enqueue(t, wgen, reason) { won += 1 }
+        task_drop_ref(t)
+    }
+    won
+}
+
+@cold priv fn fd_fire_batch_guarded(ba: u64, cnt: u64, closed: bool) -> u64 {
+    let out = TaskHookCall { a0: 0, a1: 0, r0: 0, r1: 0 }
+    let oa = task_hook_call_addr(out)
+    let trap = netpoll_try_guarded(rt_job_parts_fn(|| -> () {
+        rt_store_u64(oa, 0, fd_fire_batch_raw(ba, cnt, closed))
+    }))
+    if trap != 0 { rt_trap(trap | TRAP_FLAG_FATAL, 0) }
+    rt_load_u64(oa, 0)
+}
+
+/// Fires a popped snapshot batch strictly outside `slot.lock`. Under native
+/// `TLS_EXPORT_DEPTH != 0`, escalates any recoverable trap to `TRAP_FLAG_FATAL` so leadership,
+/// `FD_CLOSING`, and detached `Task.refs` are never stranded. Returns number of winning wakes.
+@inline priv fn fd_fire_batch(ba: u64, cnt: u64, closed: bool) -> u64 {
+    if netpoll_in_export() {
+        fd_fire_batch_guarded(ba, cnt, closed)
+    } else {
+        fd_fire_batch_raw(ba, cnt, closed)
+    }
+}
+
+/// Delivers one decoded kernel event into caller-provided `ba` (`FD_BATCH_BYTES`) using bounded
+/// 64-entry locked snapshots. Precondition: at most one active deliverer (`K=1` leader).
+/// Never walks `w_next`/`w_extra` unlocked and never pre-walks the queue: bumping `r_seq`/`w_seq`
+/// once under `slot.lock` (plain load + `Release` store) separates pre-existing waiters from any
+/// waiters linked at the tail while unlocked via their 6-bit `seq_tag` in `w_extra`.
+@overflow(wrap) priv fn fd_deliver_event_with(np: u64, udata: u64, ev: u8, ba: u64) -> u64 {
+    let (fd, ev_gen) = fd_unpack_udata(udata)
+    if ev_gen == 0 || ev_gen == NETPOLL_GEN_LOW_MASK || ev == 0 { return 0 }
+    let slot = fd_slot_lookup(np, fd)
+    if slot == 0 { return 0 }
+    let ev32 = ev.to_u32()
+    let wake_r = (ev32 & (NETPOLL_IO_R | NETPOLL_IO_RDHUP | NETPOLL_IO_HUP | NETPOLL_IO_ERR)) != 0
+    let wake_w = (ev32 & (NETPOLL_IO_W | NETPOLL_IO_HUP | NETPOLL_IO_ERR)) != 0
+    if !wake_r && !wake_w { return 0 }
+    fs_lock(slot + FD_OFF_LOCK)
+    let full_gen = atomic_load_at<u64>(slot + FD_OFF_GEN, .Acquire)
+    let st = atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire)
+    if (full_gen & NETPOLL_GEN_LOW_MASK) != ev_gen || (st & FD_CLOSING) != 0 {
+        fs_unlock(slot + FD_OFF_LOCK)
+        return 0
+    }
+    let stop_r: u64 = 0
+    let stop_w: u64 = 0
+    if wake_r {
+        let nr = atomic_load_at<u64>(slot + FD_OFF_R_SEQ, .Relaxed) + 1
+        atomic_store_at<u64>(slot + FD_OFF_R_SEQ, nr, .Release)
+        stop_r = nr & FD_W_TAG_MASK
+    }
+    if wake_w {
+        let nw = atomic_load_at<u64>(slot + FD_OFF_W_SEQ, .Relaxed) + 1
+        atomic_store_at<u64>(slot + FD_OFF_W_SEQ, nw, .Release)
+        stop_w = nw & FD_W_TAG_MASK
+    }
+    let do_r = wake_r && fd_list_has_pending_locked(slot, FD_OFF_R_HEAD, stop_r)
+    let do_w = wake_w && fd_list_has_pending_locked(slot, FD_OFF_W_HEAD, stop_w)
+    if !do_r && !do_w {
+        fs_unlock(slot + FD_OFF_LOCK)
+        return 0
+    }
+    let total: u64 = 0
+    loop () {
+        let cnt: u64 = 0
+        if do_r {
+            cnt = fd_pop_list_locked(slot, FD_OFF_R_HEAD, FD_OFF_R_TAIL, ev, ba, cnt, stop_r)
+            do_r = fd_list_has_pending_locked(slot, FD_OFF_R_HEAD, stop_r)
+        }
+        if do_w && cnt < FD_BATCH_CAP {
+            cnt = fd_pop_list_locked(slot, FD_OFF_W_HEAD, FD_OFF_W_TAIL, ev, ba, cnt, stop_w)
+            do_w = fd_list_has_pending_locked(slot, FD_OFF_W_HEAD, stop_w)
+        }
+        let more = do_r || do_w
+        fs_unlock(slot + FD_OFF_LOCK)
+        if cnt > 0 { total += fd_fire_batch(ba, cnt, false) }
+        if !more { break }
+        fs_lock(slot + FD_OFF_LOCK)
+        let g2 = atomic_load_at<u64>(slot + FD_OFF_GEN, .Acquire)
+        let s2 = atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire)
+        if g2 != full_gen || (s2 & FD_CLOSING) != 0 {
+            fs_unlock(slot + FD_OFF_LOCK)
+            break
+        }
+        continue()
+    }
+    total
+}
+
+/// Drains all `r` and `w` waiters in bounded 64-entry locked snapshots (`WAIT_WON_CLOSED` when
+/// `closed`, else spurious `NETPOLL_IO_R`/`NETPOLL_IO_W` readiness). Enters with `slot.lock` HELD
+/// and returns with `slot.lock` RELEASED; skips the 1,088 B stack batch when both lists are empty.
+@overflow(wrap) priv fn fd_drain_waiters_locked(slot: u64, closed: bool) {
+    if rt_load_u64(slot, FD_OFF_R_HEAD) == 0 && rt_load_u64(slot, FD_OFF_W_HEAD) == 0 {
+        fs_unlock(slot + FD_OFF_LOCK)
+        return
+    }
+    let batch = FdBatch { tasks: [0; 64], gens: [0; 64], evs: [0; 64] }
+    let ba = fd_batch_addr(batch)
+    let r_ev = (if closed { NETPOLL_IO_CLOSED } else { NETPOLL_IO_R }).to_u8()
+    let w_ev = (if closed { NETPOLL_IO_CLOSED } else { NETPOLL_IO_W }).to_u8()
+    loop () {
+        let c1 = fd_pop_list_locked(slot, FD_OFF_R_HEAD, FD_OFF_R_TAIL, r_ev, ba, 0, FD_W_TAG_NONE)
+        let cnt = if c1 < FD_BATCH_CAP {
+            fd_pop_list_locked(slot, FD_OFF_W_HEAD, FD_OFF_W_TAIL, w_ev, ba, c1, FD_W_TAG_NONE)
+        } else {
+            c1
+        }
+        let more = rt_load_u64(slot, FD_OFF_R_HEAD) != 0 || rt_load_u64(slot, FD_OFF_W_HEAD) != 0
+        fs_unlock(slot + FD_OFF_LOCK)
+        if cnt > 0 { let _ = fd_fire_batch(ba, cnt, closed) }
+        if !more { return }
+        fs_lock(slot + FD_OFF_LOCK)
+        if !closed && (atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire) & FD_CLOSING) != 0 {
+            fs_unlock(slot + FD_OFF_LOCK)
+            return
+        }
+        continue()
+    }
+}
+
+/// Unlinks `t` from `slot` if still `TASK_FLAG_W_LINKED`, reading its direction from `w_extra`
+/// strictly under `slot.lock`, clearing `W_LINKED | W_KIND` in one CAS, and dropping its
+/// `Task.refs` strictly outside `slot.lock`. Idempotent and lock-free when already popped.
+@overflow(wrap) priv fn fd_unlink_task(t: u64, slot: u64) {
+    if (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_W_LINKED) == 0 { return }
+    if slot == 0 { netpoll_fatal() }
+    fs_lock(slot + FD_OFF_LOCK)
+    if (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_W_LINKED) == 0 {
+        fs_unlock(slot + FD_OFF_LOCK)
+        return
+    }
+    let dir = (atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Relaxed) & FD_W_DIR_MASK).to_u32()
+    if rt_load_u64(t, TASK_OFF_W_KEY) != slot || !fd_dir_valid(dir) {
+        fs_unlock(slot + FD_OFF_LOCK)
+        netpoll_fatal()
+    }
+    let (h_off, t_off) = fd_list_offs(dir)
+    let prev = rt_load_u64(t, TASK_OFF_W_PREV)
+    let nxt = rt_load_u64(t, TASK_OFF_W_NEXT)
+    if prev != 0 {
+        rt_store_u64(prev, TASK_OFF_W_NEXT, nxt)
+    } else {
+        rt_store_u64(slot, h_off, nxt)
+    }
+    if nxt != 0 {
+        rt_store_u64(nxt, TASK_OFF_W_PREV, prev)
+    } else {
+        rt_store_u64(slot, t_off, prev)
+    }
+    rt_store_u64(t, TASK_OFF_W_PREV, 0)
+    rt_store_u64(t, TASK_OFF_W_NEXT, 0)
+    let _ = task_flags_replace(t, TASK_FLAG_W_LINKED | TASK_W_KIND_MASK, 0)
+    fs_unlock(slot + FD_OFF_LOCK)
+    task_drop_ref(t)
+}
+
+/// Clears owner-only `w_key` after `W_LINKED | W_KIND` were already cleared by pop or unlink.
+@inline(always) priv fn fd_clear_task_w_meta(t: u64) {
+    rt_store_u64(t, TASK_OFF_W_KEY, 0)
+}
+
+/// `TaskRegHooks.abort_io` callback: unlinks `t` from its `FdSlot` if still linked (`w_extra` is
+/// read strictly under `slot.lock` inside `fd_unlink_task`).
+priv fn netpoll_abort_task(t: u64) {
+    task_check_ptr(t)
+    if (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_W_LINKED) == 0 { return }
+    fd_unlink_task(t, rt_load_u64(t, TASK_OFF_W_KEY))
+}
+
+// ---- NetpollLease lifecycle ----
+
+/// Shared lock-free `in_flight` acquisition. Fresh entrants (`want_gen == 0`) wait out
+/// `CLOSING | MODE_CHANGING` and bind the post-CAS `gen` (rejecting only if `FD_CLOSING` is set
+/// while `in_flight` is held), so `close(2)..close_end` reuse and arrivals across a successful
+/// `dup2` succeed on `G + 1`. `lease_reacquire` (`want_gen != 0`) rejects `gen != want_gen`.
+@overflow(wrap)
+priv fn fd_lease_acquire(slot: u64, fd: i32, dir: u32, want_gen: u64) -> Option<NetpollLease> {
+    let at = slot + FD_OFF_STATE
+    let seq_off = fd_seq_off(dir)
+    loop () {
+        let st = atomic_load_at<u32>(at, .Acquire)
+        let wait_bit = if (st & FD_CLOSING) != 0 { FD_CLOSING } else { st & FD_MODE_CHANGING }
+        if wait_bit != 0 {
+            if want_gen != 0 && atomic_load_at<u64>(slot + FD_OFF_GEN, .Acquire) != want_gen {
+                return .None
+            }
+            fd_wait_state_clear(slot, wait_bit, wait_bit == FD_MODE_CHANGING)
+            continue()
+        }
+        if (st & FD_INFLIGHT_MASK) == FD_INFLIGHT_MASK { netpoll_fatal() }
+        let (_, won) = atomic_cas_at<u32>(at, st, st + FD_INFLIGHT_ONE, .AcqRel, .Acquire)
+        if !won { continue() }
+        let gen = atomic_load_at<u64>(slot + FD_OFF_GEN, .Acquire)
+        let seq = atomic_load_at<u64>(slot + seq_off, .Acquire)
+        // close_begin sets FD_CLOSING before bumping gen and cannot clear it while in_flight > 0;
+        // dup2 commit and detach_raw hold MODE_CHANGING with in_flight drained before bumping gen.
+        let closing = (atomic_load_at<u32>(at, .Acquire) & FD_CLOSING) != 0
+        if (want_gen != 0 && gen != want_gen) || closing {
+            if fd_state_drop_inflight(slot) { wake_all_u32_raw(at) }
+            return .None
+        }
+        return .Some(NetpollLease { fd, dir, gen, seq })
+    }
+}
+
+/// Acquires a generation-bearing lease on `(fd, dir)` strictly before the first syscall, lazily
+/// initializing `ROOT_NETPOLL` so there is no unleased first-syscall bypass.
+pub fn netpoll_lease_begin(fd: i32, dir: u32) -> LeaseResult {
+    if !fd_valid(fd) || std.os.target_os() == 3 { return .OutOfRange }
+    if !fd_dir_valid(dir) { netpoll_fatal() }
+    let slot = fd_slot_ensure(netpoll_ensure(), fd)
+    match fd_lease_acquire(slot, fd, dir, 0) {
+        .Some(lease) => .Ok(lease),
+        .None => .Closed,
+    }
+}
+
+/// Reacquires `in_flight` after [[netpoll_wait]] returned readiness, verifying `slot.gen` still
+/// matches `lease.gen` and returning an updated `seq` (or `.None` if closing/reused).
+pub fn netpoll_lease_reacquire(lease: NetpollLease) -> Option<NetpollLease> {
+    if !fd_valid(lease.fd) || !fd_dir_valid(lease.dir) || lease.gen == 0 { return .None }
+    let slot = fd_slot_lookup(netpoll_get(), lease.fd)
+    if slot == 0 { return .None }
+    fd_lease_acquire(slot, lease.fd, lease.dir, lease.gen)
+}
+
+/// Releases an active `in_flight` lease, waking any parked closer or mode changer when `0`.
+pub fn netpoll_lease_end(lease: NetpollLease) {
+    let slot = fd_slot_lookup(netpoll_get(), lease.fd)
+    if slot == 0 { netpoll_fatal() }
+    if fd_state_drop_inflight(slot) { wake_all_u32_raw(slot + FD_OFF_STATE) }
+}
+
+// ---- Close / detach, serialized OFD mode changes, and dup* transactions ----
+
+/// Sets `FD_CLOSING` (caller holds `slot.lock` with `!FD_CLOSING`), bumps `gen`, deregisters from
+/// the OS poller, drains all waiters in 64-entry batches, wakes `FD_HAS_WAITER`, and runs the
+/// 40-bit wrap fence if needed. Returns with `slot.lock` RELEASED.
+@overflow(wrap) priv fn fd_begin_closing_locked(np: u64, slot: u64, fd: i32) {
+    let clr = FD_CLOSING | FD_IN_KERN_MASK | FD_OFD_FLAGS_MASK | FD_HAS_WAITER | FD_OPT_CACHE_MASK
+    let (prev_st, _) = fd_state_replace(slot, clr, FD_CLOSING)
+    let (next_g, wrapped) = fd_next_gen(atomic_load_at<u64>(slot + FD_OFF_GEN, .Relaxed))
+    atomic_store_at<u64>(slot + FD_OFF_GEN, next_g, .Release)
+    let kern = prev_st & FD_IN_KERN_MASK
+    if kern != 0 {
+        poller_os_deregister(np, fd, kern)
+        let _ = atomic_fetch_sub_at<u64>(np + NETPOLL_OFF_ACTIVE_FDS, 1, .AcqRel)
+    }
+    let need_wake = (prev_st & FD_HAS_WAITER) != 0
+    fd_drain_waiters_locked(slot, true)
+    if need_wake { wake_all_u32_raw(slot + FD_OFF_STATE) }
+    if wrapped { netpoll_wrap_fence(np) }
+}
+
+/// Begins closing `fd` before OS `close(2)`. Returns `true` iff `FD_CLOSING` was set (caller MUST
+/// call [[netpoll_close_end]] even if `close(2)` fails). Returns `false` for out-of-range FDs,
+/// Wasm32, or inactive non-stackless binaries (caller MUST NOT call [[netpoll_close_end]]).
+@overflow(wrap) pub fn netpoll_close_begin(fd: i32) -> bool {
+    if !fd_valid(fd) || std.os.target_os() == 3 || !fd_table_active() { return false }
+    let np = netpoll_ensure()
+    let slot = fd_slot_ensure(np, fd)
+    fs_lock(slot + FD_OFF_LOCK)
+    while (atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire) & FD_CLOSING) != 0 {
+        fs_unlock(slot + FD_OFF_LOCK)
+        fd_wait_state_clear(slot, FD_CLOSING, false)
+        fs_lock(slot + FD_OFF_LOCK)
+    }
+    fd_begin_closing_locked(np, slot, fd)
+    fd_wait_state_clear(slot, FD_INFLIGHT_MASK, false)
+    true
+}
+
+/// Finishes a close after [[netpoll_close_begin]] returned `true`, clearing `FD_CLOSING`, keeping
+/// the bumped `gen`, and waking waiters if `FD_HAS_WAITER` was set. Traps if called unpaired.
+@overflow(wrap) pub fn netpoll_close_end(fd: i32) {
+    let slot = fd_slot_lookup(netpoll_get(), fd)
+    if slot == 0 { netpoll_fatal() }
+    fs_lock(slot + FD_OFF_LOCK)
+    let (prev, _) = fd_state_replace(slot, FD_CLOSING | FD_HAS_WAITER, 0)
+    fs_unlock(slot + FD_OFF_LOCK)
+    if (prev & FD_CLOSING) == 0 { netpoll_fatal() }
+    if (prev & FD_HAS_WAITER) != 0 { wake_all_u32_raw(slot + FD_OFF_STATE) }
+}
+
+/// Serializes an OFD mode change against concurrent closers, mode changers, and active `in_flight`
+/// leases. When `want_gen != 0`, rejects `gen != want_gen` under `slot.lock` before reserving; else
+/// waits out `CLOSING | MODE_CHANGING`, snapshots `saved_gen`, drains `in_flight == 0`, and rejects
+/// `CLOSING` or `gen != saved_gen`. On `true`, returns with `slot.lock` HELD and `MODE_CHANGING`.
+@overflow(wrap) priv fn fd_mode_change_begin(slot: u64, want_gen: u64) -> bool {
+    let at = slot + FD_OFF_STATE
+    fs_lock(slot + FD_OFF_LOCK)
+    loop () {
+        if want_gen != 0 && atomic_load_at<u64>(slot + FD_OFF_GEN, .Acquire) != want_gen {
+            fs_unlock(slot + FD_OFF_LOCK)
+            return false
+        }
+        let st = atomic_load_at<u32>(at, .Acquire)
+        let wait_bit = if (st & FD_CLOSING) != 0 { FD_CLOSING } else { st & FD_MODE_CHANGING }
+        if wait_bit != 0 {
+            fs_unlock(slot + FD_OFF_LOCK)
+            fd_wait_state_clear(slot, wait_bit, wait_bit == FD_MODE_CHANGING)
+            fs_lock(slot + FD_OFF_LOCK)
+            continue()
+        }
+        break
+    }
+    let saved_gen = atomic_load_at<u64>(slot + FD_OFF_GEN, .Acquire)
+    let _ = atomic_fetch_or_at<u32>(at, FD_MODE_CHANGING, .AcqRel)
+    fs_unlock(slot + FD_OFF_LOCK)
+    fd_wait_state_clear(slot, FD_INFLIGHT_MASK, true)
+    fs_lock(slot + FD_OFF_LOCK)
+    let st2 = atomic_load_at<u32>(at, .Acquire)
+    let g2 = atomic_load_at<u64>(slot + FD_OFF_GEN, .Acquire)
+    if (st2 & FD_CLOSING) != 0 || g2 != saved_gen {
+        fd_mode_change_end(slot)
+        return false
+    }
+    if (st2 & FD_INFLIGHT_MASK) != 0 { netpoll_fatal() }
+    true
+}
+
+@inline priv fn fd_mode_change_end(slot: u64) {
+    let (prev, _) = fd_state_replace(slot, FD_MODE_CHANGING | FD_HAS_WAITER, 0)
+    fs_unlock(slot + FD_OFF_LOCK)
+    if (prev & FD_HAS_WAITER) != 0 { wake_all_u32_raw(slot + FD_OFF_STATE) }
+}
+
+/// Evicts `fd` from the poller (for `std.os.detach_raw` / `std.os.adopt_shared_raw`), restoring
+/// blocking `O_NONBLOCK` if `FD_MANAGED_NB` was set, waking waiters (`WAIT_WON_CLOSED`), and
+/// bumping `gen`. Keeps `FD_SHARED_OFD` sticky until `netpoll_close_begin` + reopen;
+/// `std.os.adopt_shared_raw` also calls [[netpoll_mark_shared_ofd]] for unknown OFD provenance.
+/// Returns `false` if closed while draining `in_flight` or if restoring blocking `fcntl` failed
+/// (in which case `FD_MANAGED_NB` is NOT cleared).
+@overflow(wrap) pub fn netpoll_detach_raw(fd: i32) -> bool {
+    if !fd_valid(fd) || std.os.target_os() == 3 || !fd_table_active() { return true }
+    let np = netpoll_ensure()
+    let slot = fd_slot_ensure(np, fd)
+    if !fd_mode_change_begin(slot, 0) { return false }
+    let st = atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire)
+    let kern = st & FD_IN_KERN_MASK
+    if kern != 0 {
+        poller_os_deregister(np, fd, kern)
+        let _ = atomic_fetch_sub_at<u64>(np + NETPOLL_OFF_ACTIVE_FDS, 1, .AcqRel)
+    }
+    let restored = if (st & FD_MANAGED_NB) != 0 {
+        (st & FD_SHARED_OFD) == 0 && poller_os_set_nonblock(fd, false) == 0
+    } else {
+        true
+    }
+    let clr = FD_CLOSING | FD_IN_KERN_MASK | FD_OPT_CACHE_MASK
+        | (if restored { FD_MANAGED_NB } else { 0 })
+    let _ = fd_state_replace(slot, clr, FD_CLOSING)
+    let (next_g, wrapped) = fd_next_gen(atomic_load_at<u64>(slot + FD_OFF_GEN, .Relaxed))
+    atomic_store_at<u64>(slot + FD_OFF_GEN, next_g, .Release)
+    fd_drain_waiters_locked(slot, true)
+    if wrapped { netpoll_wrap_fence(np) }
+    fs_lock(slot + FD_OFF_LOCK)
+    let (prev, _) = fd_state_replace(slot, FD_CLOSING | FD_MODE_CHANGING | FD_HAS_WAITER, 0)
+    fs_unlock(slot + FD_OFF_LOCK)
+    if (prev & FD_HAS_WAITER) != 0 { wake_all_u32_raw(slot + FD_OFF_STATE) }
+    restored
+}
+
+/// Serializes managed `O_NONBLOCK` transitions against `in_flight == 0` (caller holds no lease).
+/// When `want_gen != 0`, skips the fast path and rejects `slot.gen != want_gen` under `slot.lock`.
+/// When `on` is true, succeeds only if `!SHARED_OFD` and originally blocking (or already managed).
+/// Returns `want_gen == 0 && !on` without allocating when `!fd_table_active()`, else `false` on
+/// closed/gen-mismatch, shared, user-nonblocking, out of range, or `fcntl` failure.
+pub fn netpoll_set_managed_nb_gen(fd: i32, on: bool, want_gen: u64) -> bool {
+    if !fd_valid(fd) || !poller_os_is_posix() { return false }
+    if !fd_table_active() { return want_gen == 0 && !on }
+    let slot = if want_gen == 0 { fd_slot_ensure(netpoll_ensure(), fd) }
+        else { fd_slot_lookup(netpoll_get(), fd) }
+    if slot == 0 { return false }
+    if on && want_gen == 0 {
+        let fast_mask = FD_MANAGED_NB | FD_CLOSING | FD_SHARED_OFD | FD_MODE_CHANGING
+        if (atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire) & fast_mask) == FD_MANAGED_NB {
+            return true
+        }
+    }
+    if !fd_mode_change_begin(slot, want_gen) { return false }
+    let st = atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire)
+    let ok = false
+    if on {
+        if (st & FD_SHARED_OFD) == 0 {
+            if (st & FD_MANAGED_NB) != 0 {
+                ok = true
+            } else {
+                let fl = poller_os_getfl(fd)
+                if fl >= 0 && (fl & std.os.O_NONBLOCK) == 0
+                    && poller_os_setfl(fd, fl | std.os.O_NONBLOCK) == 0 {
+                    let _ = atomic_fetch_or_at<u32>(slot + FD_OFF_STATE, FD_MANAGED_NB, .AcqRel)
+                    ok = true
+                }
+            }
+        }
+    } else if (st & FD_MANAGED_NB) == 0 {
+        ok = true
+    } else if (st & FD_SHARED_OFD) == 0 && poller_os_set_nonblock(fd, false) == 0 {
+        let _ = fd_state_replace(slot, FD_MANAGED_NB | FD_CACHED_BLOCKING, 0)
+        ok = true
+    }
+    fd_mode_change_end(slot)
+    ok
+}
+
+/// Unpinned shorthand for [[netpoll_set_managed_nb_gen]] with `want_gen = 0`.
+@inline pub fn netpoll_set_managed_nb(fd: i32, on: bool) -> bool {
+    netpoll_set_managed_nb_gen(fd, on, 0)
+}
+
+/// Applies an explicit user `O_NONBLOCK` change serialized via `MODE_CHANGING`, clearing
+/// `FD_MANAGED_NB` on success. Returns `0`, `EBADF` if closed during drain, or `errno`.
+pub fn netpoll_set_user_nb(fd: i32, on: bool) -> i32 {
+    if !poller_os_is_posix() { return std.os.ENOTSUP }
+    if !fd_valid(fd) || !fd_table_active() { return poller_os_set_nonblock(fd, on) }
+    let slot = fd_slot_ensure(netpoll_ensure(), fd)
+    if !fd_mode_change_begin(slot, 0) { return std.os.EBADF }
+    let rc = poller_os_set_nonblock(fd, on)
+    let clr = if rc == 0 { FD_MANAGED_NB | FD_CACHED_BLOCKING } else { FD_CACHED_BLOCKING }
+    let _ = fd_state_replace(slot, clr, 0)
+    fd_mode_change_end(slot)
+    rc
+}
+
+priv fn fd_mark_shared_slot(slot: u64, fd: i32, want_gen: u64) -> bool {
+    if !fd_mode_change_begin(slot, want_gen) { return false }
+    let st = atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire)
+    if (st & FD_MANAGED_NB) != 0 && poller_os_set_nonblock(fd, false) != 0 {
+        fd_mode_change_end(slot)
+        return false
+    }
+    let _ = fd_state_replace(slot, FD_OFD_FLAGS_MASK | FD_OPT_CACHE_MASK, FD_SHARED_OFD)
+    fd_mode_change_end(slot)
+    true
+}
+
+/// Marks `fd`'s open file description as shared, restoring blocking mode and clearing
+/// `FD_MANAGED_NB` under `MODE_CHANGING`. For `dup*`, prefer [[netpoll_dup_begin]] /
+/// [[netpoll_dup_end]]; otherwise call on `oldfd` strictly BEFORE the `dup` syscall and on the
+/// duplicate after. Returns `true` without allocating when `!fd_table_active()`, or `false`
+/// (leaving `FD_MANAGED_NB` intact and `FD_SHARED_OFD` unset) if closed during drain, out of range,
+/// non-POSIX, or `fcntl` blocking-mode restore fails.
+pub fn netpoll_mark_shared_ofd(fd: i32) -> bool {
+    if !fd_valid(fd) || !poller_os_is_posix() { return false }
+    if !fd_table_active() { return true }
+    fd_mark_shared_slot(fd_slot_ensure(netpoll_ensure(), fd), fd, 0)
+}
+
+/// Reserves a pre-materialized `slot` with `MODE_CHANGING` + `in_flight = 1` (returning with
+/// `slot.lock` released and zero allocation). When `restore_nb` is true (`old_fd`), restores
+/// blocking mode if `FD_MANAGED_NB` was set; for `target_fd`, leaves flags/waiters untouched.
+@overflow(wrap) priv fn fd_dup_acquire_slot(slot: u64, fd: i32, restore_nb: bool) -> (bool, u64) {
+    if !fd_mode_change_begin(slot, 0) { return (false, 0) }
+    if restore_nb {
+        let st = atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire)
+        if (st & FD_MANAGED_NB) != 0 {
+            if poller_os_set_nonblock(fd, false) != 0 {
+                fd_mode_change_end(slot)
+                return (false, 0)
+            }
+            let _ = fd_state_replace(slot, FD_MANAGED_NB, 0)
+        }
+    }
+    let gen = atomic_load_at<u64>(slot + FD_OFF_GEN, .Acquire)
+    let _ = atomic_fetch_add_at<u32>(slot + FD_OFF_STATE, FD_INFLIGHT_ONE, .AcqRel)
+    fs_unlock(slot + FD_OFF_LOCK)
+    (true, gen)
+}
+
+@overflow(wrap) priv fn fd_dup_release_locked(at: u64, extra_clr: u32, add: u32) -> bool {
+    let cur = atomic_load_at<u32>(at, .Acquire)
+    let keep = (FD_MODE_CHANGING | FD_HAS_WAITER | extra_clr) ^ std.u32.MAX
+    loop () {
+        if (cur & FD_INFLIGHT_MASK) == 0 || (cur & FD_MODE_CHANGING) == 0 { netpoll_fatal() }
+        let next = ((cur - FD_INFLIGHT_ONE) & keep) | add
+        let (seen, won) = atomic_cas_at<u32>(at, cur, next, .AcqRel, .Acquire)
+        if won { return (cur & FD_HAS_WAITER) != 0 }
+        cur = seen
+        continue()
+    }
+}
+
+@overflow(wrap) priv fn fd_dup_release_slot(fd: i32, want_gen: u64, mark_shared: bool) {
+    let slot = fd_slot_lookup(netpoll_get(), fd)
+    if slot == 0 { netpoll_fatal() }
+    let at = slot + FD_OFF_STATE
+    fs_lock(slot + FD_OFF_LOCK)
+    let g = atomic_load_at<u64>(slot + FD_OFF_GEN, .Acquire)
+    let st = atomic_load_at<u32>(at, .Acquire)
+    let add = if mark_shared && (st & FD_CLOSING) == 0 && g == want_gen { FD_SHARED_OFD } else { 0 }
+    let clr = if add != 0 { FD_OPT_CACHE_MASK } else { 0 }
+    let need_wake = fd_dup_release_locked(at, clr, add)
+    fs_unlock(slot + FD_OFF_LOCK)
+    if need_wake { wake_all_u32_raw(at) }
+}
+
+/// Commits a successful `dup2`/`dup3` overwrite on a reserved `target_fd`. If a concurrent
+/// `netpoll_close_begin` already set `FD_CLOSING` (waiting on our `in_flight` before `close(2)`),
+/// releases our reservation without clearing `FD_CLOSING` or leaking `FD_SHARED_OFD`.
+@overflow(wrap) priv fn fd_dup_commit_target(fd: i32, target_gen: u64) {
+    let np = netpoll_get()
+    let slot = fd_slot_lookup(np, fd)
+    if slot == 0 { netpoll_fatal() }
+    let at = slot + FD_OFF_STATE
+    fs_lock(slot + FD_OFF_LOCK)
+    let st = atomic_load_at<u32>(at, .Acquire)
+    let g = atomic_load_at<u64>(slot + FD_OFF_GEN, .Acquire)
+    if (st & FD_CLOSING) != 0 || g != target_gen {
+        let nw = fd_dup_release_locked(at, 0, 0)
+        fs_unlock(slot + FD_OFF_LOCK)
+        if nw { wake_all_u32_raw(at) }
+        return
+    }
+    if (st & FD_INFLIGHT_MASK) == 0 || (st & FD_MODE_CHANGING) == 0 { netpoll_fatal() }
+    fd_begin_closing_locked(np, slot, fd)
+    fs_lock(slot + FD_OFF_LOCK)
+    let clr2 = FD_CLOSING | FD_OFD_FLAGS_MASK | FD_OPT_CACHE_MASK
+    let nw2 = fd_dup_release_locked(at, clr2, FD_SHARED_OFD)
+    fs_unlock(slot + FD_OFF_LOCK)
+    if nw2 { wake_all_u32_raw(at) }
+}
+
+@cold priv fn fd_slot_ensure_guarded(fd: i32) -> (u64, u8) {
+    let trap = netpoll_try_guarded(rt_job_parts_fn(|| -> () {
+        let _ = fd_slot_ensure(netpoll_ensure(), fd)
+    }))
+    if trap != 0 { (0, trap) } else { (fd_slot_lookup(netpoll_get(), fd), 0) }
+}
+
+/// Adopts a freshly returned plain-`dup` `result_fd` as `FD_SHARED_OFD`, waiting out any prior
+/// owner's `FD_CLOSING`. On recoverable OOM under `TLS_EXPORT_DEPTH != 0`, closes `result_fd`
+/// before re-trapping. Returns cleanly if a concurrent `close`/`dup2` bumped `gen` or set
+/// `FD_CLOSING`; traps fatally only if adoption fails on the unchanged live generation.
+priv fn fd_dup_adopt_result(result_fd: i32) {
+    let slot = if netpoll_in_export() {
+        let (s, trap) = fd_slot_ensure_guarded(result_fd)
+        if trap != 0 {
+            poller_posix_close(result_fd)
+            rt_trap(trap, 0)
+        }
+        s
+    } else {
+        fd_slot_ensure(netpoll_ensure(), result_fd)
+    }
+    if slot == 0 { netpoll_fatal() }
+    let g0 = atomic_load_at<u64>(slot + FD_OFF_GEN, .Acquire)
+    if !fd_mark_shared_slot(slot, result_fd, g0)
+        && atomic_load_at<u64>(slot + FD_OFF_GEN, .Acquire) == g0
+        && (atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire) & FD_CLOSING) == 0 {
+        netpoll_fatal()
+    }
+}
+
+@inline(always)
+priv fn fd_dup_guard_empty(old_fd: i32, target_fd: i32, ok: bool) -> NetpollDupGuard {
+    NetpollDupGuard {
+        old_fd, target_fd, old_gen: 0, target_gen: 0, target_saved_kern: 0,
+        old_held: false, target_held: false, ok,
+    }
+}
+
+/// Begins a serialized `dup(old_fd)` (`target_fd < 0`) or `dup2`/`dup3(old_fd, target_fd)`
+/// transaction. Caller MUST NOT hold a [[NetpollLease]] on either descriptor (including after
+/// [[NETPOLL_IO_UNSUPPORTED]]). Pre-materializes both L2 slots before reserving either, then
+/// acquires `MODE_CHANGING` + `in_flight = 1` in ascending FD order. Returns `ok: true` as a
+/// no-op on non-POSIX targets, `old_fd == target_fd`, or inactive binaries. When `guard.ok` is
+/// `true`, the caller runs the syscall and MUST call [[netpoll_dup_end]] (negative on failure).
+pub fn netpoll_dup_begin(old_fd: i32, target_fd: i32) -> NetpollDupGuard {
+    if !poller_os_is_posix() { return fd_dup_guard_empty(old_fd, target_fd, true) }
+    if old_fd < 0 { return fd_dup_guard_empty(old_fd, target_fd, false) }
+    if old_fd == target_fd || !fd_table_active() {
+        return fd_dup_guard_empty(old_fd, target_fd, true)
+    }
+    let want_old = fd_valid(old_fd)
+    let want_tgt = target_fd >= 0 && fd_valid(target_fd)
+    if !want_old && !want_tgt { return fd_dup_guard_empty(old_fd, target_fd, true) }
+    let np = netpoll_ensure()
+    let old_slot = if want_old { fd_slot_ensure(np, old_fd) } else { 0 }
+    let tgt_slot = if want_tgt { fd_slot_ensure(np, target_fd) } else { 0 }
+    let tgt_first = want_tgt && (!want_old || target_fd < old_fd)
+    let (s1, f1, r1, s2, f2, r2) = if tgt_first {
+        (tgt_slot, target_fd, false, old_slot, old_fd, true)
+    } else {
+        (old_slot, old_fd, true, tgt_slot, target_fd, false)
+    }
+    let (ok1, g1) = fd_dup_acquire_slot(s1, f1, r1)
+    if !ok1 { return fd_dup_guard_empty(old_fd, target_fd, false) }
+    let (ok2, g2): (bool, u64) = if s2 != 0 { fd_dup_acquire_slot(s2, f2, r2) } else { (true, 0) }
+    if !ok2 {
+        fd_dup_release_slot(f1, g1, false)
+        return fd_dup_guard_empty(old_fd, target_fd, false)
+    }
+    let (old_gen, target_gen) = if tgt_first { (g2, g1) } else { (g1, g2) }
+    let target_saved_kern = if want_tgt {
+        netpoll_dup_detach_target(np, tgt_slot, target_fd, target_gen)
+    } else {
+        0
+    }
+    NetpollDupGuard {
+        old_fd, target_fd, old_gen, target_gen, target_saved_kern,
+        old_held: want_old, target_held: want_tgt, ok: true,
+    }
+}
+
+/// Completes a [[netpoll_dup_begin]] transaction. Releases `old_fd` first (marking `FD_SHARED_OFD`
+/// on success) so plain-`dup` adoption of `result_fd` can neither strand `old_fd` on OOM nor
+/// invert FD order while waiting out `FD_CLOSING`. On `dup2`/`dup3` success, commits `target_fd`
+/// invalidation and sets `FD_SHARED_OFD`; on failure (`result_fd < 0`), restores any detached
+/// Linux `epoll` watch (or wakes parked waiters spuriously ready if restore fails) and releases.
+pub fn netpoll_dup_end(guard: NetpollDupGuard, result_fd: i32) {
+    if !guard.ok { return }
+    let shared = result_fd >= 0 && result_fd != guard.old_fd
+    if guard.old_held {
+        fd_dup_release_slot(guard.old_fd, guard.old_gen, shared)
+    }
+    if guard.target_held {
+        if shared {
+            if result_fd != guard.target_fd { netpoll_fatal() }
+            fd_dup_commit_target(guard.target_fd, guard.target_gen)
+        } else if guard.target_saved_kern != 0 {
+            netpoll_dup_abort_target(guard.target_fd, guard.target_gen, guard.target_saved_kern)
+        } else {
+            fd_dup_release_slot(guard.target_fd, guard.target_gen, false)
+        }
+    } else if shared && fd_valid(result_fd) && poller_os_is_posix() && fd_table_active() {
+        fd_dup_adopt_result(result_fd)
+    }
+}
+
+@inline priv fn fd_has_flag(fd: i32, bit: u32) -> bool {
+    let slot = fd_slot_lookup(netpoll_get(), fd)
+    slot != 0 && (atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire) & (bit | FD_CLOSING)) == bit
+}
+
+/// Returns `true` iff `fd` currently has `FD_MANAGED_NB` set and is not `FD_CLOSING`.
+@inline pub fn netpoll_is_managed_nb(fd: i32) -> bool { fd_has_flag(fd, FD_MANAGED_NB) }
+
+/// Returns `true` iff `fd` currently has `FD_SHARED_OFD` set and is not `FD_CLOSING`.
+@inline pub fn netpoll_is_shared_ofd(fd: i32) -> bool { fd_has_flag(fd, FD_SHARED_OFD) }

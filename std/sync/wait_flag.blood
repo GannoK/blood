@@ -105,9 +105,9 @@ pub fn WaitFlag.wait_timeout(f: WaitFlag, timeout_ns: u64) -> bool {
             if !std.rt.vm_wait_park(timer, addr, st) { break f.is_set() }
         }
     }
-    // On WASM, `park_u32_timeout` returns immediately and `monotonic_ns` stays 0.
-    if std.os.target_os() == 3u8 { return false }
-    let start: u64 = std.rt.monotonic_ns();
+    // On WASM, non-parkable callers cannot block; `park_u32_timeout` returns immediately.
+    if std.os.target_os() == 3u8 && !std.rt.task_can_park() { return false }
+    let start: u64 = std.rt.sched_now_ns();
     loop (left: Option<u64> = .Some(timeout_ns)) {
         let st: u32 = f.state.load(Ordering.Acquire);
         if (st & WAIT_FLAG_SET) != 0u32 { break true }
@@ -129,24 +129,71 @@ pub fn WaitFlag.wait_timeout(f: WaitFlag, timeout_ns: u64) -> bool {
 ///
 /// A set flag wins over a cancelled scope and an elapsed timeout. Outside a scope, or natively
 /// inside a `defer` (which masks cancellation), only the flag or the timeout ends the wait. Uses
-/// zero file descriptors and zero heap bytes natively. On WASM, which cannot block, an unset flag
-/// answers `false` at once.
+/// zero file descriptors and zero heap bytes natively. On WASM, a non-parkable caller cannot block,
+/// so an unset flag answers `false` at once (a parkable stackless task suspends cooperatively).
+@inline
 pub fn WaitFlag.wait_cancel(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
     if f.is_set() { return true }
-    if timeout_ns is .Some(0u64) { return false }
-    if std.rt.fibers_active() { return f.wait_fiber(timeout_ns) }
-    if std.os.target_os() == 3u8 { return false }
-    let scope_state: u8 = std.rt.cancel_scope_state();
-    if scope_state == std.rt.CANCEL_SCOPE_CANCELLED { return f.is_set() }
-    if scope_state == std.rt.CANCEL_SCOPE_NONE {
-        if timeout_ns is .Some(ns) { return f.wait_timeout(ns) }
-        return loop {
-            let st: u32 = f.state.load(Ordering.Acquire);
-            if (st & WAIT_FLAG_SET) != 0u32 { break true }
-            std.rt.park_point(atomic_addr_of(f.state), st, .None);
+    match timeout_ns {
+        .None => if std.perf.steps() == 0u64 && std.rt.task_can_park() {
+            // Suspend directly here with zero live locals across `task_suspend_now` so untimed
+            // waits allocate one frame instead of two (saving a 48 B slab slot per parked task).
+            loop (addr: u64 = atomic_addr_of(f.state)) {
+                let st = std.rt.futex_wait_flag_arm_untimed(addr)
+                if st != std.rt.FUTEX_FLAG_SUSPEND { break st == std.rt.FUTEX_FLAG_SET }
+                std.rt.task_suspend_now()
+                let (res, next_addr) = std.rt.futex_wait_flag_finish_untimed()
+                if res != std.rt.FUTEX_FLAG_RETRY { break res == std.rt.FUTEX_FLAG_SET }
+                continue(next_addr)
+            }
+        } else {
+            f.wait_cancel_slow(false, 0u64)
+        },
+        .Some(ns) => f.wait_cancel_timed(ns),
+    }
+}
+
+/// Timed [[WaitFlag.wait_cancel]] path kept out of line so the untimed fast path passes no
+/// `Option<u64>` across a suspend and holds no [[WaitFlagRoundBuf]].
+@cold
+priv fn WaitFlag.wait_cancel_timed(f: WaitFlag, ns: u64) -> bool {
+    if ns == 0u64 { return false }
+    if std.perf.steps() == 0u64 && std.rt.task_can_park() {
+        if ns == std.u64.MAX {
+            return std.rt.task_wait_flag_cancel_untimed(atomic_addr_of(f.state))
+        }
+        // Take one authoritative clock sample so a failed/zero native read falls back to the
+        // relative wait instead of arming `0 + ns`; Wasm32 virtual clocks legitimately start at 0.
+        let now0: u64 = std.rt.sched_now_ns()
+        if std.os.target_os() == 3u8 || now0 != 0u64 {
+            let dl: u64 = std.rt.sched_deadline_from(now0, ns)
+            return std.rt.task_wait_flag_cancel_until(atomic_addr_of(f.state), dl)
         }
     }
-    if std.rt.cancel_poll_trackable() { f.wait_armed(timeout_ns) } else { f.wait_sliced(timeout_ns) }
+    f.wait_cancel_slow(true, ns)
+}
+
+/// Pinned, VM-fiber, and stalled-clock fallback for [[WaitFlag.wait_cancel]].
+@cold
+priv fn WaitFlag.wait_cancel_slow(f: WaitFlag, timed: bool, ns: u64) -> bool {
+    let timeout_ns: Option<u64> = if timed { .Some(ns) } else { .None }
+    if std.rt.fibers_active() { return f.wait_fiber(timeout_ns) }
+    if std.os.target_os() == 3u8 && !std.rt.task_can_park() { return false }
+    let scope_state: u8 = std.rt.cancel_scope_state()
+    if scope_state == std.rt.CANCEL_SCOPE_CANCELLED { return f.is_set() }
+    if scope_state == std.rt.CANCEL_SCOPE_NONE {
+        if timed { return f.wait_timeout(ns) }
+        return loop {
+            let st: u32 = f.state.load(Ordering.Acquire)
+            if (st & WAIT_FLAG_SET) != 0u32 { break true }
+            std.rt.park_point(atomic_addr_of(f.state), st, .None)
+        }
+    }
+    if std.rt.cancel_poll_trackable() {
+        f.wait_armed(timeout_ns)
+    } else {
+        f.wait_sliced(timeout_ns)
+    }
 }
 
 /// Reads `f.wake` for the next park, then sets [[WAIT_FLAG_HAS_WAKE]] so [[WaitFlag.notify_all]]
@@ -174,7 +221,7 @@ priv fn wait_flag_unlink_arm(f: WaitFlag, arm_a: u64) {
 /// and `CancelHub.lock` simultaneously.
 priv fn WaitFlag.wait_armed_try(f: WaitFlag, timeout_ns: Option<u64>) -> Option<bool> {
     let dl: u64 = if timeout_ns is .Some(ns) {
-        let now: u64 = std.rt.monotonic_ns();
+        let now: u64 = std.rt.sched_now_ns();
         if now == 0u64 { return .None }
         std.rt.wait_deadline_from(now, ns)
     } else {
@@ -222,7 +269,7 @@ priv fn WaitFlag.wait_armed(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
 
 /// [[WaitFlag.wait_cancel]] inside an `@export` frame: parks on `state` in short slices.
 priv fn WaitFlag.wait_sliced(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
-    let start: u64 = if timeout_ns is .Some { std.rt.monotonic_ns() } else { 0u64 };
+    let start: u64 = if timeout_ns is .Some { std.rt.sched_now_ns() } else { 0u64 };
     loop (left: Option<u64> = timeout_ns, spent: u64 = 0u64) {
         let st: u32 = f.state.load(Ordering.Acquire);
         if (st & WAIT_FLAG_SET) != 0u32 { break true }
@@ -239,7 +286,7 @@ priv fn WaitFlag.wait_sliced(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
 /// went by, whichever is longer (so a stalled clock cannot extend a sliced wait).
 priv fn wait_flag_left(timeout_ns: Option<u64>, start: u64, parked: u64) -> Option<u64> {
     let .Some(ns) = timeout_ns else { return .None };
-    let now: u64 = std.rt.monotonic_ns();
+    let now: u64 = std.rt.sched_now_ns();
     let ran: u64 = if start != 0u64 && now > start { now - start } else { 0u64 };
     let used = if ran > parked { ran } else { parked }
     .Some(if ns > used { ns - used } else { 0u64 })

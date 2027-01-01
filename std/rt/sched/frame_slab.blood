@@ -1,0 +1,967 @@
+/// Typed, header-aware, 64-byte-aligned slab allocator for stackless frames, tasks, task
+/// extensions, and per-scope capture nodes.
+///
+/// Four strictly disjoint typed allocators share the chunk/bin machinery with separate bins and
+/// chunk `kind` tags so one object kind never reads another's header or shares its freelist:
+/// - `FrameStruct`: [[frame_alloc]] / [[frame_free]] (bins `0..16`, metadata at `fp + 28..32`).
+/// - `Task`: [[task_alloc]] / [[task_free]] (bin `16`, 128 B, align 64, bits `0..1` at `t + 16`).
+/// - `TaskExt`: [[ext_alloc]] / [[ext_free]] (bin `17`, 128 B, align 64, `alloc_flags` at `+0`).
+/// - `CapNode`: [[frame_cap_push]] / [[cap_free]] (bins `18..34`, `alloc_flags` at `node + 16`).
+///
+/// Every direct or guarded allocation records its policy bits immutably at allocation time, so
+/// toggling `CACHE_NOCACHE_ON` or `CACHE_GUARD_ON` mid-run always returns each block to the
+/// allocator that handed it out. `CACHE_SCRUB_ON` (like `CACHE_NOCACHE_ON` and `CACHE_GUARD_ON` in
+/// normal operation) is latched once per process and must not be flipped after live allocations
+/// exist: enabling it late triggers false `double_free` / `use_after_free` traps because the live
+/// bitmap and `0xDD` fill were not maintained. Chunk-list geometry lookup is `SCRUB`-only
+/// (`O(chunks)` per bin on refill, `O(chunks)` per kind on slab free, and `O(all 34 bins)` for
+/// direct frees; debug-only, do not use for 1M-task throughput benchmarks). Non-`SCRUB` refills
+/// check only alignment, count, and within-batch cycles. Internal bin latches use only
+/// `park_u32_raw` / `wake_one_u32_raw`.
+namespace std.rt
+
+/// Byte size of the 32-byte `FrameHdr` prefix at offset 0 of every `FrameStruct`.
+pub const FRAME_HDR_BYTES: u64 = 32
+/// Sentinel `FrameHdr.size_cls` marking a direct, over-aligned, nocache, or guarded allocation.
+pub const FRAME_CLS_DIRECT: u16 = 0xFFFF
+/// `FrameHdr.flags` bit 0: `raw` base sits at `fp - 8` and `total` byte length at `fp - 16`.
+pub const FRAME_HAS_RAW_BASE: u16 = 1
+/// `FrameHdr.flags` bit 1: frame belongs to an `EagerFrame` entry.
+pub const FRAME_EAGER: u16 = 2
+/// `FrameHdr.flags` bit 2: direct backing block came from [[rt_guard_alloc]].
+pub const FRAME_GUARDED: u16 = 4
+/// `FrameHdr.flags` bit 3: frame holds initialized owned fields or capture-list heads.
+pub const FRAME_HAS_CLEANUP: u16 = 8
+/// Sentinel `FrameHdr.state` requesting abort-time cleanup without freeing the frame itself.
+pub const FRAME_STATE_ABORT: u32 = 0xFFFF_FFFF
+
+/// Byte size of the 32-byte `CapNode` header preceding the aligned payload at `+val_off`.
+pub const CAP_HDR_BYTES: u64 = 32
+/// Mask selecting the 16-bit size class (or [[CAP_CLS_DIRECT]]) in `CapNode.alloc_flags`.
+pub const CAP_CLS_MASK: u32 = 0xFFFF
+/// Sentinel `CapNode.alloc_flags` class marking a direct or guarded allocation.
+pub const CAP_CLS_DIRECT: u32 = 0xFFFF
+/// `CapNode.alloc_flags` bit 16: `raw` base sits at `node - 8` and `total` at `node - 16`.
+pub const CAP_DIRECT: u32 = 1 << 16
+/// `CapNode.alloc_flags` bit 17: direct backing block came from [[rt_guard_alloc]].
+pub const CAP_GUARDED: u32 = 1 << 17
+/// `CapNode.alloc_flags` bit 18: payload at `node + val_off` is initialized and safe to drop.
+pub const CAP_INIT: u32 = 1 << 18
+
+/// Immutable alloc-policy bit 0 in `Task.flags` (`+16`) and `TaskExt.alloc_flags` (`+0`).
+pub const FS_ALLOC_DIRECT: u32 = 1
+/// Immutable alloc-policy bit 1 in `Task.flags` (`+16`) and `TaskExt.alloc_flags` (`+0`).
+pub const FS_ALLOC_GUARDED: u32 = 2
+
+/// Number of header-aware quarter-step slab size classes (`48..=4160` bytes).
+pub const FS_NUM_CLASSES: u64 = 16
+/// Byte size of each slab class `0..16`. Every class is a multiple of 16; class 2 (96) is a
+/// multiple of 32; every class except 0 (48) and 2 (96) is a multiple of 64.
+pub const FS_CLASS_BYTES: [u64; 16] = [
+    48, 64, 96, 128, 192, 256, 320, 384, 512, 576, 768, 1088, 1536, 2112, 3072, 4160,
+]
+
+// ---- Internal geometry, bin indices, and object kinds ----
+
+priv const FS_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const FS_MAX_CLASS_BYTES: u64 = 4160
+priv const FS_MAX_SLAB_ALIGN: u64 = 64
+priv const FS_MAX_CAP_ALIGN: u64 = 0x8000_0000
+priv const FS_DIRECT_HDR_BYTES: u64 = 16
+
+priv const FS_CLS_128: u64 = 3
+priv const FS_TASK_BYTES: u64 = 128
+priv const FS_EXT_BYTES: u64 = 128
+priv const FS_TASK_FLAGS_OFF: u64 = 16
+priv const FS_TASK_FLAGS_RESERVED: u32 = 0xF000_0000
+priv const FS_EXT_FLAGS_RESERVED: u32 = 0xFFFF_FFFC
+
+priv const FS_KIND_FRAME: u32 = 1
+priv const FS_KIND_TASK: u32 = 2
+priv const FS_KIND_EXT: u32 = 3
+priv const FS_KIND_CAP: u32 = 4
+
+priv const FS_BIN_FRAME_BASE: u64 = 0
+priv const FS_BIN_TASK: u64 = 16
+priv const FS_BIN_EXT: u64 = 17
+priv const FS_BIN_CAP_BASE: u64 = 18
+priv const FS_NUM_BINS: u64 = 34
+
+// Chunk header (64 B): slot_0 = chunk + 64 is strictly 64 B-aligned.
+priv const FS_CHUNK_HDR_BYTES: u64 = 64
+priv const FS_CHUNK_NEXT: u64 = 0
+priv const FS_CHUNK_RAW_BASE: u64 = 8
+priv const FS_CHUNK_CLS: u64 = 16
+priv const FS_CHUNK_KIND: u64 = 20
+priv const FS_CHUNK_BYTES_OFF: u64 = 24
+priv const FS_CHUNK_MAP_BYTES: u64 = 32
+priv const FS_CHUNK_LIVE_MAP: u64 = 40
+priv const FS_CHUNK_SMALL: u64 = 65536
+priv const FS_CHUNK_LARGE: u64 = 131072
+priv const FS_LARGE_CLS_FIRST: u64 = 13
+priv const FS_SUPER_GROW_AFTER: u64 = 4
+priv const FS_SUPER_MAX_BYTES: u64 = 2097152
+
+// Global ROOT_FRAME_SLAB: 64 B header (+0 reserved for WasmSched* on Wasm32) + 34 x 64 B bins.
+priv const FS_ROOT_HDR_BYTES: u64 = 64
+priv const FS_ROOT_BYTES: u64 = 4096
+priv const FS_BIN_STRIDE: u64 = 64
+/// `2304..4096` is reserved for sibling `std.rt` scheduler metadata (hooks, striped parked
+/// counter, test scratch `4064..4096`); `>= 2240` (end of the 34 bins) and `< 4096`.
+priv const FRAME_SLAB_ROOT_TAIL_OFF: u64 = 2304
+priv const FS_BIN_LOCK: u64 = 0
+priv const FS_BIN_CHUNK_COUNT: u64 = 4
+priv const FS_BIN_FREE_HEAD: u64 = 8
+priv const FS_BIN_FREE_COUNT: u64 = 16
+priv const FS_BIN_BUMP_CUR: u64 = 24
+priv const FS_BIN_BUMP_END: u64 = 32
+priv const FS_BIN_SPARE_CUR: u64 = 40
+priv const FS_BIN_SPARE_END: u64 = 48
+priv const FS_BIN_CHUNKS_HEAD: u64 = 56
+
+// Per-carrier TLS_FRAME_CACHE: 34 x 16 B ({ head: u64, count: u64 }).
+priv const FS_TLS_BYTES: u64 = FS_NUM_BINS * 16
+priv const FS_TLS_HIGH_WATER: u64 = 64
+priv const FS_TLS_BATCH: u64 = 32
+priv const FS_LOCK_SPINS: u32 = 64
+
+// ---- Pure geometry helpers ----
+
+@inline(always)
+@overflow(wrap)
+priv fn fs_is_pow2(x: u64) -> bool { x != 0 && (x & (x - 1)) == 0 }
+
+@inline(always)
+@overflow(wrap)
+priv fn fs_align_up(val: u64, align: u64) -> u64 {
+    let mask = align - 1
+    (val + mask) & (mask ^ FS_U64_MAX)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fs_chunk_bytes_for(cls: u64) -> u64 {
+    if cls >= FS_LARGE_CLS_FIRST { FS_CHUNK_LARGE } else { FS_CHUNK_SMALL }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fs_bin_cls(bin: u64) -> u64 {
+    if bin < FS_BIN_TASK { bin }
+    else if bin < FS_BIN_CAP_BASE { FS_CLS_128 }
+    else { bin - FS_BIN_CAP_BASE }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fs_bin_addr(root: u64, bin: u64) -> u64 { root + FS_ROOT_HDR_BYTES + bin * FS_BIN_STRIDE }
+
+/// Selects the smallest slab class `0..16` fitting `size` with native alignment `>= align`, or
+/// returns `FS_NUM_CLASSES` for the direct path. Caller validates `align` is a power of two.
+@inline
+@overflow(wrap)
+priv fn fs_select_class(size: u64, align: u64) -> u64 {
+    if size > FS_MAX_CLASS_BYTES || align > FS_MAX_SLAB_ALIGN { return FS_NUM_CLASSES }
+    let cls: u64 = if size <= 128 {
+        if size <= 48 { 0 } else if size <= 64 { 1 } else if size <= 96 { 2 } else { 3 }
+    } else if size <= 384 {
+        if size <= 192 { 4 } else if size <= 256 { 5 } else if size <= 320 { 6 } else { 7 }
+    } else if size <= 1088 {
+        if size <= 512 { 8 } else if size <= 576 { 9 } else if size <= 768 { 10 } else { 11 }
+    } else if size <= 1536 { 12 } else if size <= 2112 { 13 } else if size <= 3072 { 14 }
+    else { 15 }
+    if cls == 0 && align > 16 { return 1 }
+    if cls == 2 && align > 32 { return 3 }
+    cls
+}
+
+/// Computes the next OS reservation size for a bin with `chunk_count` already-carved chunks:
+/// single chunk through 4 live chunks, then doubling up to `FS_SUPER_MAX_BYTES` (2 MiB).
+@overflow(wrap)
+priv fn fs_next_map_bytes(chunk_bytes: u64, chunk_count: u32) -> u64 {
+    let cnt = chunk_count.to_u64()
+    if cnt <= FS_SUPER_GROW_AFTER { return chunk_bytes }
+    let mult: u64 = 2
+    let thresh: u64 = FS_SUPER_GROW_AFTER + 2
+    while cnt > thresh && chunk_bytes * mult < FS_SUPER_MAX_BYTES {
+        mult = mult << 1
+        thresh += mult
+    }
+    let want = chunk_bytes * mult
+    if want > FS_SUPER_MAX_BYTES { FS_SUPER_MAX_BYTES } else { want }
+}
+
+// ---- Raw 3-state spin-futex latch (strictly *_raw OS futex helpers) ----
+
+@inline
+@overflow(wrap)
+priv fn fs_lock(lock_at: u64) {
+    let (_, won) = std.rt.atomic_cas_at<u32>(lock_at, 0, 1, .Acquire, .Relaxed)
+    if won { return }
+    fs_lock_slow(lock_at)
+}
+
+@cold
+@overflow(wrap)
+priv fn fs_lock_slow(lock_at: u64) {
+    let spins: u32 = 0
+    while spins < FS_LOCK_SPINS {
+        let cur = std.rt.atomic_load_at<u32>(lock_at, .Relaxed)
+        if cur == 0 {
+            let (_, won) = std.rt.atomic_cas_at<u32>(lock_at, 0, 1, .Acquire, .Relaxed)
+            if won { return }
+        } else if cur == 2 {
+            break
+        }
+        spin_loop_hint()
+        spins += 1
+    }
+    loop () {
+        let prev = std.rt.atomic_swap_at<u32>(lock_at, 2, .Acquire)
+        if prev == 0 { return }
+        std.rt.park_u32_raw(lock_at, 2)
+        continue()
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn fs_unlock(lock_at: u64) {
+    let prev = std.rt.atomic_swap_at<u32>(lock_at, 0, .Release)
+    if prev == 2 { std.rt.wake_one_u32_raw(lock_at) }
+}
+
+// ---- OS page mapping (64 B-aligned on every target) ----
+
+/// Maps `bytes` of 64 B-aligned memory, returning `(aligned_base, raw_base)` or `(0, 0)` on OOM.
+/// On POSIX and Windows the returned pages are zero-initialized by the OS. On Wasm32 the caller
+/// gets a 64 B-aligned slice of `rt_alloc_host(bytes + 64)` (zeroed when `zero_wasm` is true).
+@cold
+@overflow(wrap)
+priv fn fs_os_map(bytes: u64, zero_wasm: bool) -> (u64, u64) {
+    let os = std.os.target_os()
+    if os == 3 {
+        if bytes > FS_U64_MAX - 64 { return (0, 0) }
+        let raw = rt_alloc_host(bytes + 64)
+        if raw == 0 { return (0, 0) }
+        let aligned = fs_align_up(raw, 64)
+        if zero_wasm { zero_bytes(aligned, bytes) }
+        return (aligned, raw)
+    }
+    if os == 2 {
+        let got = win_opt_ptr_raw_uncounted(provide { std.rt.WinRtSys } {
+            std.rt.WinRtSys.virtual_alloc(
+                Option.None, bytes, WIN_MEM_RESERVE | WIN_MEM_COMMIT, WIN_PAGE_READWRITE,
+            )
+        })
+        if got == 0 || (got & 63) != 0 {
+            if got != 0 {
+                provide { std.rt.WinRtSys } {
+                    let _ = std.rt.WinRtSys.virtual_free(
+                        win_opt_ptr_uncounted(got), 0, WIN_MEM_RELEASE,
+                    )
+                }
+            }
+            return (0, 0)
+        }
+        return (got, got)
+    }
+    let got = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(
+            0, bytes, std.rt.PROT_READ | std.rt.PROT_WRITE,
+            std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0,
+        )
+    }
+    if got == 0 || got == std.rt.MAP_FAILED { return (0, 0) }
+    if (got & 63) != 0 {
+        provide { std.rt.RtSys } { let _ = std.rt.RtSys.munmap(got, bytes) }
+        return (0, 0)
+    }
+    (got, got)
+}
+
+@cold
+@overflow(wrap)
+priv fn fs_os_unmap(raw: u64, bytes: u64) {
+    if raw == 0 { return }
+    let os = std.os.target_os()
+    if os == 3 {
+        rt_free_host(raw)
+    } else if os == 2 {
+        provide { std.rt.WinRtSys } {
+            let _ = std.rt.WinRtSys.virtual_free(win_opt_ptr_uncounted(raw), 0, WIN_MEM_RELEASE)
+        }
+    } else {
+        provide { std.rt.RtSys } { let _ = std.rt.RtSys.munmap(raw, bytes) }
+    }
+}
+
+// ---- Global root & per-carrier TLS cache ----
+
+@inline
+@overflow(wrap)
+priv fn fs_root_ensure() -> u64 {
+    let cur = std.rt.atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    if cur != 0 { return cur }
+    fs_root_init()
+}
+
+@cold
+@overflow(wrap)
+priv fn fs_root_init() -> u64 {
+    let slot = root_at(ROOT_FRAME_SLAB)
+    let (base, raw) = fs_os_map(FS_ROOT_BYTES, true)
+    if base == 0 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0) }
+    let (old, won) = std.rt.atomic_cas_at<u64>(slot, 0, base, .AcqRel, .Acquire)
+    if won { return base }
+    fs_os_unmap(raw, FS_ROOT_BYTES)
+    old
+}
+
+@cold
+@overflow(wrap)
+priv fn fs_tls_ensure() -> u64 {
+    let cur = tls_get(TLS_FRAME_CACHE)
+    if cur != 0 { return cur }
+    let fresh = rt_alloc_host(FS_TLS_BYTES)
+    if fresh == 0 { return 0 }
+    zero_bytes(fresh, FS_TLS_BYTES)
+    tls_set(TLS_FRAME_CACHE, fresh)
+    fresh
+}
+
+// ---- Global bin operations (scrub & batch validation live in frame_slab_scrub.blood) ----
+
+/// Initializes a 64 B chunk header at `chunk`, prepends it to `bin`'s chunk list with a `Release`
+/// store, and installs its slot range as the bin's active bump cursor. Caller holds `bin.lock`.
+@overflow(wrap)
+priv fn fs_bin_install_chunk(
+    ba: u64, chunk: u64, raw_base: u64, map_bytes: u64,
+    chunk_bytes: u64, cls: u64, kind: u32, cls_bytes: u64,
+) {
+    let prev = std.rt.atomic_load_at<u64>(ba + FS_BIN_CHUNKS_HEAD, .Relaxed)
+    rt_store_u64(chunk, FS_CHUNK_NEXT, prev)
+    rt_store_u64(chunk, FS_CHUNK_RAW_BASE, raw_base)
+    cell_store_at<u32>(chunk + FS_CHUNK_CLS, cls.to_u32())
+    cell_store_at<u32>(chunk + FS_CHUNK_KIND, kind)
+    rt_store_u64(chunk, FS_CHUNK_BYTES_OFF, chunk_bytes)
+    rt_store_u64(chunk, FS_CHUNK_MAP_BYTES, map_bytes)
+    rt_store_u64(chunk, 40, 0)
+    rt_store_u64(chunk, 48, 0)
+    rt_store_u64(chunk, 56, 0)
+    std.rt.atomic_store_at<u64>(ba + FS_BIN_CHUNKS_HEAD, chunk, .Release)
+    let cnt = cell_load_at<u32>(ba + FS_BIN_CHUNK_COUNT)
+    cell_store_at<u32>(ba + FS_BIN_CHUNK_COUNT, cnt + 1)
+    let slots = (chunk_bytes - FS_CHUNK_HDR_BYTES) / cls_bytes
+    let first = chunk + FS_CHUNK_HDR_BYTES
+    rt_store_u64(ba, FS_BIN_BUMP_CUR, first)
+    rt_store_u64(ba, FS_BIN_BUMP_END, first + slots * cls_bytes)
+}
+
+/// Pops up to `want` slots from `bin`'s freelist or active bump cursor. Returns
+/// `(first, rest_head, rest_cnt, from_free, corrupt, need_map_ch)`. Checks alignment, count, and
+/// within-batch cycles (plus chunk geometry and `0 -> 1` `TlsCached` claim under `scrub`) without
+/// mutating on corruption or missing bitmap; caller unlocks before allocating a bitmap or trapping.
+@overflow(wrap)
+priv fn fs_bin_take_locked(
+    ba: u64, cls: u64, kind: u32, cls_bytes: u64, chunk_bytes: u64, want: u64, scrub: bool,
+) -> (u64, u64, u64, bool, bool, u64) {
+    let head = rt_load_u64(ba, FS_BIN_FREE_HEAD)
+    let fcnt = rt_load_u64(ba, FS_BIN_FREE_COUNT)
+    if head != 0 {
+        return fs_bin_take_free_locked(ba, head, fcnt, cls, kind, cls_bytes, want, scrub)
+    }
+    if fcnt != 0 { return (0, 0, 0, false, true, 0) }
+    let cur = rt_load_u64(ba, FS_BIN_BUMP_CUR)
+    let end = rt_load_u64(ba, FS_BIN_BUMP_END)
+    if cur >= end {
+        let scur = rt_load_u64(ba, FS_BIN_SPARE_CUR)
+        let send = rt_load_u64(ba, FS_BIN_SPARE_END)
+        if scur + chunk_bytes > send { return (0, 0, 0, false, false, 0) }
+        rt_store_u64(ba, FS_BIN_SPARE_CUR, scur + chunk_bytes)
+        fs_bin_install_chunk(ba, scur, 0, 0, chunk_bytes, cls, kind, cls_bytes)
+        cur = rt_load_u64(ba, FS_BIN_BUMP_CUR)
+        end = rt_load_u64(ba, FS_BIN_BUMP_END)
+    }
+    let avail = (end - cur) / cls_bytes
+    let n = if want < avail { want } else { avail }
+    if n == 0 { return (0, 0, 0, false, false, 0) }
+    if scrub {
+        let (bcorrupt, need_ch) = fs_scrub_claim_bump_locked(ba, cur, cls_bytes, n)
+        if bcorrupt || need_ch != 0 { return (0, 0, 0, false, bcorrupt, need_ch) }
+    }
+    let first = cur
+    cur += cls_bytes
+    let rest_head: u64 = 0
+    let rest_cnt: u64 = 0
+    while rest_cnt + 1 < n {
+        rt_store_u64(cur, 0, rest_head)
+        rest_head = cur
+        rest_cnt += 1
+        cur += cls_bytes
+    }
+    rt_store_u64(ba, FS_BIN_BUMP_CUR, cur)
+    (first, rest_head, rest_cnt, false, false, 0)
+}
+
+@overflow(wrap)
+priv fn fs_bin_push_chain(
+    root: u64, bin: u64, head: u64, tail: u64, count: u64, scrub: bool,
+) {
+    let ba = fs_bin_addr(root, bin)
+    let lock_at = ba + FS_BIN_LOCK
+    fs_lock(lock_at)
+    if scrub && !fs_scrub_release_chain_locked(ba, bin, head, count) {
+        fs_unlock(lock_at)
+        rt_trap(TRAP_USE_AFTER_FREE, 0)
+    }
+    let prev = rt_load_u64(ba, FS_BIN_FREE_HEAD)
+    rt_store_u64(tail, 0, prev)
+    rt_store_u64(ba, FS_BIN_FREE_HEAD, head)
+    let fcnt = rt_load_u64(ba, FS_BIN_FREE_COUNT)
+    rt_store_u64(ba, FS_BIN_FREE_COUNT, fcnt + count)
+    fs_unlock(lock_at)
+}
+
+@cold
+@overflow(wrap)
+priv fn fs_slab_alloc_slow(
+    bin: u64, cls: u64, kind: u32, scrub: bool, fail_map: bool,
+) -> (u64, u8) {
+    let root = fs_root_ensure()
+    let cache = fs_tls_ensure()
+    let want = if cache != 0 { FS_TLS_BATCH } else { 1 }
+    let cls_bytes = FS_CLASS_BYTES[cls]
+    let chunk_bytes = fs_chunk_bytes_for(cls)
+    let ba = fs_bin_addr(root, bin)
+    let lock_at = ba + FS_BIN_LOCK
+    let got = loop () {
+        fs_lock(lock_at)
+        let res = fs_bin_take_locked(ba, cls, kind, cls_bytes, chunk_bytes, want, scrub)
+        if res.0 != 0 || res.4 || res.5 != 0 {
+            fs_unlock(lock_at)
+            if res.4 { return (0, TRAP_USE_AFTER_FREE) }
+            if res.5 != 0 {
+                if fs_chunk_live_map_try(res.5, cls_bytes, fail_map) == 0 {
+                    return (0, TRAP_ARENA_OUT_OF_MEMORY)
+                }
+                continue()
+            }
+            break res
+        }
+        let ccnt = cell_load_at<u32>(ba + FS_BIN_CHUNK_COUNT)
+        fs_unlock(lock_at)
+        let map_bytes = fs_next_map_bytes(chunk_bytes, ccnt)
+        let (base, raw) = fs_os_map(map_bytes, false)
+        let (use_base, use_raw, use_bytes): (u64, u64, u64) = if base != 0 {
+            (base, raw, map_bytes)
+        } else if map_bytes > chunk_bytes {
+            let (fb, fr) = fs_os_map(chunk_bytes, false)
+            (fb, fr, chunk_bytes)
+        } else { (0, 0, 0) }
+        if use_base == 0 { return (0, TRAP_ARENA_OUT_OF_MEMORY) }
+        fs_lock(lock_at)
+        let retry = fs_bin_take_locked(ba, cls, kind, cls_bytes, chunk_bytes, want, scrub)
+        if retry.0 != 0 || retry.4 || retry.5 != 0 {
+            fs_unlock(lock_at)
+            fs_os_unmap(use_raw, use_bytes)
+            if retry.4 { return (0, TRAP_USE_AFTER_FREE) }
+            if retry.5 != 0 {
+                if fs_chunk_live_map_try(retry.5, cls_bytes, fail_map) == 0 {
+                    return (0, TRAP_ARENA_OUT_OF_MEMORY)
+                }
+                continue()
+            }
+            break retry
+        }
+        fs_bin_install_chunk(ba, use_base, use_raw, use_bytes, chunk_bytes, cls, kind, cls_bytes)
+        rt_store_u64(ba, FS_BIN_SPARE_CUR, use_base + chunk_bytes)
+        rt_store_u64(ba, FS_BIN_SPARE_END, use_base + use_bytes)
+        let fresh = fs_bin_take_locked(ba, cls, kind, cls_bytes, chunk_bytes, want, scrub)
+        fs_unlock(lock_at)
+        if fresh.4 { return (0, TRAP_USE_AFTER_FREE) }
+        if fresh.5 != 0 {
+            if fs_chunk_live_map_try(fresh.5, cls_bytes, fail_map) == 0 {
+                return (0, TRAP_ARENA_OUT_OF_MEMORY)
+            }
+            continue()
+        }
+        if fresh.0 != 0 { break fresh }
+        continue()
+    }
+    let (first, rest_head, rest_cnt, from_free, _, _) = got
+    if scrub {
+        let tc = fs_scrub_finish_detach(
+            root, bin, cls, kind, first, rest_head, rest_cnt, from_free, fail_map,
+        )
+        if tc != 0 { return (0, tc) }
+    }
+    if rest_cnt > 0 && cache != 0 {
+        let off = bin << 4
+        rt_store_u64(cache, off, rest_head)
+        rt_store_u64(cache, off + 8, rest_cnt)
+    }
+    (first, 0)
+}
+
+@inline
+@overflow(wrap)
+priv fn fs_slab_alloc_try(
+    bin: u64, cls: u64, kind: u32, san: u64, fail_map: bool,
+) -> (u64, u8) {
+    let scrub = (san & CACHE_SCRUB_ON) != 0
+    let cache = tls_get(TLS_FRAME_CACHE)
+    if cache != 0 {
+        let off = bin << 4
+        let head = rt_load_u64(cache, off)
+        if head != 0 {
+            let next = rt_load_u64(head, 0)
+            let cnt = rt_load_u64(cache, off + 8)
+            if scrub {
+                if cnt == 0 || !fs_next_valid(head, next) { return (0, TRAP_USE_AFTER_FREE) }
+                if !scrub_intact(head, 8, FS_CLASS_BYTES[cls]) {
+                    return (0, TRAP_USE_AFTER_FREE)
+                }
+                let tc = fs_scrub_try_mark_live(bin, cls, kind, head, fail_map)
+                if tc != 0 { return (0, tc) }
+            }
+            rt_store_u64(cache, off, next)
+            rt_store_u64(cache, off + 8, cnt - 1)
+            return (head, 0)
+        }
+    }
+    fs_slab_alloc_slow(bin, cls, kind, scrub, fail_map)
+}
+
+@inline
+@overflow(wrap)
+priv fn fs_slab_alloc(bin: u64, cls: u64, kind: u32, san: u64) -> u64 {
+    let (p, tc) = fs_slab_alloc_try(bin, cls, kind, san, false)
+    if tc != 0 { rt_trap(tc, 0) }
+    p
+}
+
+@cold
+@overflow(wrap)
+priv fn fs_tls_spill_batch(
+    bin: u64, head: u64, cnt: u64, cls_bytes: u64, scrub: bool,
+) -> (u64, u64) {
+    let tail = head
+    let n: u64 = 1
+    if scrub && !scrub_intact(tail, 8, cls_bytes) { rt_trap(TRAP_USE_AFTER_FREE, 0) }
+    while n < FS_TLS_BATCH {
+        let next = rt_load_u64(tail, 0)
+        if scrub { fs_check_next(tail, next) }
+        if next == 0 { break }
+        tail = next
+        if scrub && !scrub_intact(tail, 8, cls_bytes) { rt_trap(TRAP_USE_AFTER_FREE, 0) }
+        n += 1
+    }
+    let rem_head = rt_load_u64(tail, 0)
+    if scrub { fs_check_next(tail, rem_head) }
+    rt_store_u64(tail, 0, 0)
+    let root = fs_root_ensure()
+    fs_bin_push_chain(root, bin, head, tail, n, scrub)
+    (rem_head, cnt - n)
+}
+
+/// Returns an already-validated slab slot to the TLS cache or global bin. Under `CACHE_SCRUB_ON`,
+/// the caller MUST have already claimed `p` (`2 -> 1`) via `fs_scrub_claim_free`.
+@overflow(wrap)
+priv fn fs_slab_return(bin: u64, cls: u64, p: u64, san: u64, scrub: bool) {
+    let nocache = (san & (CACHE_NOCACHE_ON | CACHE_GUARD_ON)) != 0
+    let cls_bytes = FS_CLASS_BYTES[cls]
+    let cache = tls_get(TLS_FRAME_CACHE)
+    if scrub { rt_scrub_range(p, 8, cls_bytes) }
+    if !nocache {
+        let c = if cache != 0 { cache } else { fs_tls_ensure() }
+        if c != 0 {
+            let off = bin << 4
+            let head = rt_load_u64(c, off)
+            let cnt = rt_load_u64(c, off + 8)
+            if cnt >= FS_TLS_HIGH_WATER {
+                let (rh, rc) = fs_tls_spill_batch(bin, head, cnt, cls_bytes, scrub)
+                head = rh
+                cnt = rc
+            }
+            rt_store_u64(p, 0, head)
+            rt_store_u64(c, off, p)
+            rt_store_u64(c, off + 8, cnt + 1)
+            return
+        }
+    }
+    let root = fs_root_ensure()
+    rt_store_u64(p, 0, 0)
+    fs_bin_push_chain(root, bin, p, p, 1, scrub)
+}
+
+// ---- Exact-size direct / guarded fallback (never rounded to 2^k) ----
+
+/// Allocates exact `size + max(16, align) + 16` bytes from the guarded vault (when
+/// `CACHE_GUARD_ON` is set and the vault accepts it) or from `rt_alloc_host`. Stores `total` at
+/// `p - 16` and `raw` at `p - 8`, returning `(p, guarded)`.
+@cold
+@overflow(wrap)
+priv fn fs_direct_alloc(size: u64, align: u64, san: u64) -> (u64, bool) {
+    let eff_align = if align < 16 { 16 } else { align }
+    if eff_align > FS_U64_MAX - FS_DIRECT_HDR_BYTES { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0) }
+    let pad = eff_align + FS_DIRECT_HDR_BYTES
+    if size > FS_U64_MAX - pad { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0) }
+    let total = size + pad
+    let (raw, guarded) = if std.os.target_os() != 3 && (san & CACHE_GUARD_ON) != 0 {
+        let g = rt_guard_alloc(total, 16)
+        if g != 0 { (g, true) } else { (rt_alloc_host(total), false) }
+    } else {
+        (rt_alloc_host(total), false)
+    }
+    if raw == 0 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0) }
+    let p = fs_align_up(raw + FS_DIRECT_HDR_BYTES, eff_align)
+    rt_store_u64(p - 16, 0, total)
+    rt_store_u64(p - 8, 0, raw)
+    (p, guarded)
+}
+
+@cold
+@overflow(wrap)
+priv fn fs_direct_free(p: u64, guarded: bool, scrub: bool) {
+    if p < FS_DIRECT_HDR_BYTES || (p & 15) != 0 { rt_trap(TRAP_USE_AFTER_FREE, 0) }
+    let total = rt_load_u64(p - 16, 0)
+    let raw = rt_load_u64(p - 8, 0)
+    if raw == 0 || raw > p - FS_DIRECT_HDR_BYTES || total < p - raw {
+        rt_trap(TRAP_USE_AFTER_FREE, 0)
+    }
+    if guarded {
+        rt_guard_free(raw)
+    } else {
+        if scrub { rt_scrub_range(raw, 0, total) }
+        rt_free_host(raw)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fs_use_direct(san: u64) -> bool { (san & (CACHE_NOCACHE_ON | CACHE_GUARD_ON)) != 0 }
+
+// ---- Public typed allocator 1: FrameStruct ----
+
+/// Allocates a `FrameStruct` of at least `max(32, size)` bytes aligned to `max(16, align)`.
+/// Zeroes the 32-byte `FrameHdr` and stamps immutable `size_cls` (`+28`) and alloc-policy `flags`
+/// (`+30`). Traps `requires_violation` if `align` is not a non-zero power of two, and
+/// `arena_out_of_memory` on size overflow or host OOM.
+@overflow(wrap)
+pub fn frame_alloc(size: u64, align: u64) -> u64 {
+    if !fs_is_pow2(align) { rt_trap(TRAP_REQUIRES_VIOLATION, 0) }
+    let need = if size < FRAME_HDR_BYTES { FRAME_HDR_BYTES } else { size }
+    let san = rt_sanitize_flags()
+    let cls = if fs_use_direct(san) { FS_NUM_CLASSES } else { fs_select_class(need, align) }
+    let (fp, cls_tag, flags): (u64, u16, u16) = if cls < FS_NUM_CLASSES {
+        (fs_slab_alloc(FS_BIN_FRAME_BASE + cls, cls, FS_KIND_FRAME, san), cls.to_u16(), 0)
+    } else {
+        let (p, guarded) = fs_direct_alloc(need, align, san)
+        let fl = if guarded { FRAME_HAS_RAW_BASE | FRAME_GUARDED } else { FRAME_HAS_RAW_BASE }
+        (p, FRAME_CLS_DIRECT, fl)
+    }
+    rt_store_u64(fp, 0, 0)
+    rt_store_u64(fp, 8, 0)
+    rt_store_u64(fp, 16, 0)
+    cell_store_at<u32>(fp + 24, 0)
+    cell_store_at<u16>(fp + 28, cls_tag)
+    cell_store_at<u16>(fp + 30, flags)
+    fp
+}
+
+/// Frees a `FrameStruct` returned by [[frame_alloc]] using its immutable `FrameHdr` policy bits at
+/// `fp + 28..32`. Never call on a `Task`, `TaskExt`, or `CapNode`.
+@overflow(wrap)
+pub fn frame_free(fp: u64) {
+    if fp == 0 { return }
+    if (fp & 15) != 0 { rt_trap(TRAP_USE_AFTER_FREE, 0) }
+    let san = rt_sanitize_flags()
+    let scrub = (san & CACHE_SCRUB_ON) != 0
+    if scrub {
+        let (is_slab, bin, scls) = fs_scrub_claim_free(fp, FS_KIND_FRAME)
+        if is_slab {
+            let hcls = cell_load_at<u16>(fp + 28).to_u64()
+            let hfl = cell_load_at<u16>(fp + 30)
+            if (hfl & (FRAME_HAS_RAW_BASE | FRAME_GUARDED)) != 0 || hcls != scls {
+                rt_trap(TRAP_USE_AFTER_FREE, 0)
+            }
+            fs_slab_return(bin, scls, fp, san, true)
+            return
+        }
+    }
+    let cls = cell_load_at<u16>(fp + 28)
+    let flags = cell_load_at<u16>(fp + 30)
+    let is_direct = (flags & FRAME_HAS_RAW_BASE) != 0
+    let is_guarded = (flags & FRAME_GUARDED) != 0
+    if is_direct {
+        if cls != FRAME_CLS_DIRECT { rt_trap(TRAP_USE_AFTER_FREE, 0) }
+        fs_direct_free(fp, is_guarded, scrub)
+    } else {
+        let c = cls.to_u64()
+        if scrub || is_guarded || c >= FS_NUM_CLASSES { rt_trap(TRAP_USE_AFTER_FREE, 0) }
+        fs_slab_return(FS_BIN_FRAME_BASE + c, c, fp, san, false)
+    }
+}
+
+// ---- Public typed allocator 2: Task (128 B, align 64) ----
+
+/// Allocates a zeroed 128-byte, 64-byte-aligned `Task` from the dedicated task bin (or exact-size
+/// direct/guarded fallback), stamping immutable alloc-policy bits `0..1` into `Task.flags` (`+16`).
+@overflow(wrap)
+pub fn task_alloc() -> u64 {
+    let san = rt_sanitize_flags()
+    let (t, bits): (u64, u32) = if fs_use_direct(san) {
+        let (p, guarded) = fs_direct_alloc(FS_TASK_BYTES, 64, san)
+        (p, if guarded { FS_ALLOC_DIRECT | FS_ALLOC_GUARDED } else { FS_ALLOC_DIRECT })
+    } else {
+        (fs_slab_alloc(FS_BIN_TASK, FS_CLS_128, FS_KIND_TASK, san), 0)
+    }
+    zero_bytes(t, FS_TASK_BYTES)
+    if bits != 0 { std.rt.atomic_store_at<u32>(t + FS_TASK_FLAGS_OFF, bits, .Relaxed) }
+    t
+}
+
+/// Frees a `Task` returned by [[task_alloc]] using immutable bits `0..1` of `Task.flags` (`+16`).
+@overflow(wrap)
+pub fn task_free(t: u64) {
+    if t == 0 { return }
+    if (t & 63) != 0 { rt_trap(TRAP_USE_AFTER_FREE, 0) }
+    let san = rt_sanitize_flags()
+    let scrub = (san & CACHE_SCRUB_ON) != 0
+    if scrub {
+        let (is_slab, bin, scls) = fs_scrub_claim_free(t, FS_KIND_TASK)
+        if is_slab {
+            let sfl = std.rt.atomic_load_at<u32>(t + FS_TASK_FLAGS_OFF, .Relaxed)
+            if (sfl & FS_TASK_FLAGS_RESERVED) != 0 { rt_trap(TRAP_DOUBLE_FREE, 0) }
+            if (sfl & (FS_ALLOC_DIRECT | FS_ALLOC_GUARDED)) != 0 {
+                rt_trap(TRAP_USE_AFTER_FREE, 0)
+            }
+            fs_slab_return(bin, scls, t, san, true)
+            return
+        }
+    }
+    let flags = std.rt.atomic_load_at<u32>(t + FS_TASK_FLAGS_OFF, .Relaxed)
+    if scrub && (flags & FS_TASK_FLAGS_RESERVED) != 0 { rt_trap(TRAP_DOUBLE_FREE, 0) }
+    let is_direct = (flags & FS_ALLOC_DIRECT) != 0
+    let is_guarded = (flags & FS_ALLOC_GUARDED) != 0
+    if is_direct {
+        fs_direct_free(t, is_guarded, scrub)
+    } else {
+        if scrub || is_guarded { rt_trap(TRAP_USE_AFTER_FREE, 0) }
+        fs_slab_return(FS_BIN_TASK, FS_CLS_128, t, san, false)
+    }
+}
+
+// ---- Public typed allocator 3: TaskExt (128 B, align 64) ----
+
+/// Allocates a zeroed 128-byte, 64-byte-aligned `TaskExt` from the dedicated extension bin (or
+/// exact-size direct/guarded fallback), stamping immutable alloc-policy bits into `+0`.
+@overflow(wrap)
+pub fn ext_alloc() -> u64 {
+    let san = rt_sanitize_flags()
+    let (ext, bits): (u64, u32) = if fs_use_direct(san) {
+        let (p, guarded) = fs_direct_alloc(FS_EXT_BYTES, 64, san)
+        (p, if guarded { FS_ALLOC_DIRECT | FS_ALLOC_GUARDED } else { FS_ALLOC_DIRECT })
+    } else {
+        (fs_slab_alloc(FS_BIN_EXT, FS_CLS_128, FS_KIND_EXT, san), 0)
+    }
+    zero_bytes(ext, FS_EXT_BYTES)
+    if bits != 0 { cell_store_at<u32>(ext, bits) }
+    ext
+}
+
+/// Frees a `TaskExt` returned by [[ext_alloc]] using immutable `TaskExt.alloc_flags` at `+0`.
+@overflow(wrap)
+pub fn ext_free(ext: u64) {
+    if ext == 0 { return }
+    if (ext & 63) != 0 { rt_trap(TRAP_USE_AFTER_FREE, 0) }
+    let san = rt_sanitize_flags()
+    let scrub = (san & CACHE_SCRUB_ON) != 0
+    if scrub {
+        let (is_slab, bin, scls) = fs_scrub_claim_free(ext, FS_KIND_EXT)
+        if is_slab {
+            let sfl = cell_load_at<u32>(ext)
+            if (sfl & FS_EXT_FLAGS_RESERVED) != 0 { rt_trap(TRAP_DOUBLE_FREE, 0) }
+            if (sfl & (FS_ALLOC_DIRECT | FS_ALLOC_GUARDED)) != 0 {
+                rt_trap(TRAP_USE_AFTER_FREE, 0)
+            }
+            fs_slab_return(bin, scls, ext, san, true)
+            return
+        }
+    }
+    let flags = cell_load_at<u32>(ext)
+    if (flags & FS_EXT_FLAGS_RESERVED) != 0 { rt_trap(TRAP_DOUBLE_FREE, 0) }
+    let is_direct = (flags & FS_ALLOC_DIRECT) != 0
+    let is_guarded = (flags & FS_ALLOC_GUARDED) != 0
+    if is_direct {
+        fs_direct_free(ext, is_guarded, scrub)
+    } else {
+        if scrub || is_guarded { rt_trap(TRAP_USE_AFTER_FREE, 0) }
+        fs_slab_return(FS_BIN_EXT, FS_CLS_128, ext, san, false)
+    }
+}
+
+// ---- Public typed allocator 4: CapNode ----
+
+/// Allocates a `CapNode` holding `size` payload bytes aligned to `max(8, align)` at
+/// `val_off = align_up(32, max(8, align))`, links it onto `*head_addr` (when `head_addr != 0`)
+/// with `CAP_INIT == 0`, and returns `(node_addr, val_addr)`.
+@overflow(wrap)
+pub fn frame_cap_push(head_addr: u64, size: u64, align: u64, drop_code: u64) -> (u64, u64) {
+    if !fs_is_pow2(align) { rt_trap(TRAP_REQUIRES_VIOLATION, 0) }
+    let val_align = if align < 8 { 8 } else { align }
+    if val_align > FS_MAX_CAP_ALIGN { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0) }
+    let val_off = fs_align_up(CAP_HDR_BYTES, val_align)
+    if size > FS_U64_MAX - val_off { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0) }
+    let need = val_off + size
+    let node_align = if val_align < 16 { 16 } else { val_align }
+    let san = rt_sanitize_flags()
+    let cls = if fs_use_direct(san) { FS_NUM_CLASSES } else { fs_select_class(need, node_align) }
+    let (node, aflags): (u64, u32) = if cls < FS_NUM_CLASSES {
+        (fs_slab_alloc(FS_BIN_CAP_BASE + cls, cls, FS_KIND_CAP, san), cls.to_u32())
+    } else {
+        let (p, guarded) = fs_direct_alloc(need, node_align, san)
+        let fl = CAP_CLS_DIRECT | CAP_DIRECT | (if guarded { CAP_GUARDED } else { 0 })
+        (p, fl)
+    }
+    let prev = if head_addr != 0 { rt_load_u64(head_addr, 0) } else { 0 }
+    rt_store_u64(node, 0, prev)
+    rt_store_u64(node, 8, drop_code)
+    cell_store_at<u32>(node + 16, aflags)
+    cell_store_at<u32>(node + 20, val_off.to_u32())
+    rt_store_u64(node, 24, size)
+    if head_addr != 0 { rt_store_u64(head_addr, 0, node) }
+    (node, node + val_off)
+}
+
+/// Marks a `CapNode`'s payload initialized (`CAP_INIT = 1`) so [[frame_cap_drain]] will invoke its
+/// `drop_code`. Call strictly after storing the value at `val_addr`.
+@inline
+@overflow(wrap)
+pub fn frame_cap_mark_init(node_addr: u64) {
+    if node_addr == 0 { return }
+    let f = cell_load_at<u32>(node_addr + 16)
+    cell_store_at<u32>(node_addr + 16, f | CAP_INIT)
+}
+
+@cold
+@overflow(wrap)
+priv fn fs_run_cap_drop(drop_code: u64, val_addr: u64) -> u8 {
+    let prev_trap = tls_get(TLS_JOB_TRAP_CODE)
+    if prev_trap != 0 { tls_set(TLS_JOB_TRAP_CODE, 0) }
+    let prev_pin = task_pin_save()
+    task_pin_enter()
+    let trap = rt_try_run((drop_code, val_addr, 1))
+    task_pin_restore(prev_pin)
+    tls_set(TLS_JOB_TRAP_CODE, prev_trap)
+    trap
+}
+
+@overflow(wrap)
+priv fn fs_cap_drain(head_addr: u64, abort: bool) -> u8 {
+    if head_addr == 0 { return 0 }
+    let first_trap: u8 = 0
+    loop () {
+        let cur = rt_load_u64(head_addr, 0)
+        if cur == 0 { break }
+        rt_store_u64(head_addr, 0, rt_load_u64(cur, 0))
+        let drop_code = rt_load_u64(cur, 8)
+        let aflags = cell_load_at<u32>(cur + 16)
+        let val_off = cell_load_at<u32>(cur + 20).to_u64()
+        let trap: u8 = if (aflags & CAP_INIT) != 0 && drop_code != 0 {
+            cell_store_at<u32>(cur + 16, aflags & (CAP_INIT ^ 0xFFFF_FFFF))
+            fs_run_cap_drop(drop_code, cur + val_off)
+        } else { 0 }
+        cap_free(cur)
+        if trap != 0 {
+            if !abort { rt_trap(trap, 0) }
+            if first_trap == 0 { first_trap = trap }
+        }
+        continue()
+    }
+    first_trap
+}
+
+/// Unlinks and drains `*head_addr` one node at a time, publishing `node.next` and clearing
+/// `CAP_INIT` before invoking `drop_code(node + val_off)` under a pinned [[rt_try_run]] firewall,
+/// freeing the node unconditionally, and re-trapping any caught recoverable trap afterward.
+pub fn frame_cap_drain(head_addr: u64) { let _ = fs_cap_drain(head_addr, false) }
+
+/// Abort-path counterpart to [[frame_cap_drain]]: continues draining and freeing every remaining
+/// node after a caught recoverable drop trap. Restores the caller's prior `TLS_JOB_TRAP_CODE` so no
+/// subsequent [[rt_try_run]] on the carrier observes a phantom trap, and returns the first caught
+/// drop trap code (`0` if none) for the caller to propagate or ignore explicitly.
+///
+/// Recovery boundary: [[rt_try_run]] catches traps only when `@__blood_in_trap == 0`. Native
+/// `RtMode.Library` export-unwind cleanup relies on the caller/runtime's nested cleanup boundary
+/// (saving and clearing `@__blood_in_trap` around `setjmp`) or running after exiting that unwind
+/// context so a nested trapping drop does not take `unwind_drop` and terminate via `_exit(101)`.
+pub fn frame_cap_drain_abort(head_addr: u64) -> u8 { fs_cap_drain(head_addr, true) }
+
+/// Frees a `CapNode` returned by [[frame_cap_push]] using immutable `CapNode.alloc_flags` at `+16`
+/// without invoking `drop_code`.
+@overflow(wrap)
+pub fn cap_free(node_addr: u64) {
+    if node_addr == 0 { return }
+    if (node_addr & 15) != 0 { rt_trap(TRAP_USE_AFTER_FREE, 0) }
+    let san = rt_sanitize_flags()
+    let scrub = (san & CACHE_SCRUB_ON) != 0
+    if scrub {
+        let (is_slab, bin, scls) = fs_scrub_claim_free(node_addr, FS_KIND_CAP)
+        if is_slab {
+            let sfl = cell_load_at<u32>(node_addr + 16)
+            if (sfl & (CAP_DIRECT | CAP_GUARDED)) != 0 || (sfl & CAP_CLS_MASK).to_u64() != scls {
+                rt_trap(TRAP_USE_AFTER_FREE, 0)
+            }
+            fs_slab_return(bin, scls, node_addr, san, true)
+            return
+        }
+    }
+    let aflags = cell_load_at<u32>(node_addr + 16)
+    let cls = (aflags & CAP_CLS_MASK).to_u64()
+    let is_direct = (aflags & CAP_DIRECT) != 0
+    let is_guarded = (aflags & CAP_GUARDED) != 0
+    if is_direct {
+        if cls != CAP_CLS_DIRECT.to_u64() { rt_trap(TRAP_USE_AFTER_FREE, 0) }
+        fs_direct_free(node_addr, is_guarded, scrub)
+    } else {
+        if scrub || is_guarded || cls >= FS_NUM_CLASSES { rt_trap(TRAP_USE_AFTER_FREE, 0) }
+        fs_slab_return(FS_BIN_CAP_BASE + cls, cls, node_addr, san, false)
+    }
+}
+
+// ---- Per-carrier cache drain ----
+
+/// Drains this thread's `TLS_FRAME_CACHE` back to `ROOT_FRAME_SLAB` and frees the TLS cache table.
+/// Safe to call repeatedly or when no cache has been allocated on this thread.
+@overflow(wrap)
+pub fn frame_cache_flush() {
+    let cache = tls_get(TLS_FRAME_CACHE)
+    if cache == 0 { return }
+    tls_set(TLS_FRAME_CACHE, 0)
+    let scrub = (rt_sanitize_flags() & CACHE_SCRUB_ON) != 0
+    let root = std.rt.atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    let bin: u64 = 0
+    while bin < FS_NUM_BINS {
+        let head = rt_load_u64(cache, bin << 4)
+        if head != 0 {
+            let cls_bytes = FS_CLASS_BYTES[fs_bin_cls(bin)]
+            let tail = head
+            let cnt: u64 = 1
+            if scrub && !scrub_intact(tail, 8, cls_bytes) { rt_trap(TRAP_USE_AFTER_FREE, 0) }
+            loop () {
+                let next = rt_load_u64(tail, 0)
+                if scrub { fs_check_next(tail, next) }
+                if next == 0 { break }
+                tail = next
+                if scrub && !scrub_intact(tail, 8, cls_bytes) { rt_trap(TRAP_USE_AFTER_FREE, 0) }
+                cnt += 1
+                continue()
+            }
+            if root != 0 { fs_bin_push_chain(root, bin, head, tail, cnt, scrub) }
+        }
+        bin += 1
+    }
+    rt_free_host(cache)
+}

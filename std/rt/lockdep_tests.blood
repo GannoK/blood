@@ -2258,3 +2258,227 @@ test "lockdep_after_acquire resolves active thread on ts == 0 and honors LOCKDEP
         assert ld_exited(st, 0i32) && msg.len() == 0u64;
     }
 }
+
+@inline(never)
+@budget(max_heap_allocs: 16)
+priv fn budget_hot_box_new(val: u64) -> u64 {
+    let prev = task_pin_save()
+    task_pin_enter()
+    defer task_pin_restore(prev)
+    std.hot.box_new<u64>(val)
+}
+
+test "lockdep_holds_any, dispatch pin, task owner ID, and hot box affinity respect TLS_PIN_DEPTH" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (st, msg): (i32, str) = std.test.child_report(|| {
+            let _ = child_enable_lockdep(LockdepMode.On)
+            assert !lockdep_holds_any()
+
+            // task_pin_restore touches only bits 0..31, preserving resource and sticky bits 32..63.
+            tls_set(TLS_PIN_DEPTH, (TLS_PIN_RES_STEP * 2) | 3)
+            let saved_lo = task_pin_save()
+            assert saved_lo == 3
+            task_pin_enter()
+            task_res_pin_enter()
+            task_sticky_pin()
+            assert tls_get(TLS_PIN_DEPTH) == (TLS_PIN_STICKY_HOT | (TLS_PIN_RES_STEP * 3) | 4)
+            task_pin_restore(saved_lo | (TLS_PIN_RES_STEP * 9))
+            assert tls_get(TLS_PIN_DEPTH) == (TLS_PIN_STICKY_HOT | (TLS_PIN_RES_STEP * 3) | 3)
+            task_res_pin_leave()
+            assert tls_get(TLS_PIN_DEPTH) == (TLS_PIN_STICKY_HOT | (TLS_PIN_RES_STEP * 2) | 3)
+
+            // lockdep_dispatch_run saturates only bits 0..31 (no carry into bit 32) and preserves
+            // bits 32..63 mutated inside the hook.
+            let seen_pin = std.sync.Atomic.new<u64>(0)
+            let seen_a = atomic_addr(seen_pin)
+            tls_set(TLS_PIN_DEPTH, TLS_PIN_RES_STEP | 7)
+            let hook = rt_job_parts_fn(|| -> () {
+                atomic_store_at<u64>(seen_a, tls_get(TLS_PIN_DEPTH), .Relaxed)
+                tls_set(TLS_PIN_DEPTH, tls_get(TLS_PIN_DEPTH) | TLS_PIN_STICKY_HOT)
+            })
+            lockdep_dispatch_run(hook)
+            assert seen_pin.load(.Relaxed) == (TLS_PIN_RES_STEP | 8)
+            assert tls_get(TLS_PIN_DEPTH) == (TLS_PIN_STICKY_HOT | TLS_PIN_RES_STEP | 7)
+            tls_set(TLS_PIN_DEPTH, TLS_PIN_RES_STEP | TLS_PIN_LEX_MASK)
+            lockdep_dispatch_run(hook)
+            assert seen_pin.load(.Relaxed) == (TLS_PIN_RES_STEP | TLS_PIN_LEX_MASK)
+            assert tls_get(TLS_PIN_DEPTH)
+                == (TLS_PIN_STICKY_HOT | TLS_PIN_RES_STEP | TLS_PIN_LEX_MASK)
+            let _ = std.sync.Atomic.into_inner(move seen_pin)
+
+            // Tracked Mutex.with and raw mutex_lock_* restore lexical TLS_PIN_DEPTH and report
+            // lockdep_holds_any() (blocking task_can_park()) while held.
+            tls_set(TLS_PIN_DEPTH, 0)
+            tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+            atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), 1u32, .Relaxed)
+            assert task_can_park()
+            let m = std.sync.Mutex.new<u64>(1)
+            let owner_in_task = m.with { mut v =>
+                assert tls_get(TLS_PIN_DEPTH) == 0
+                assert lockdep_holds_any()
+                assert !task_can_park()
+                v += 1
+                current_task_owner_id()
+            }
+            assert (owner_in_task & 1) == 1
+            assert !lockdep_holds_any() && task_can_park() && tls_get(TLS_PIN_DEPTH) == 0
+
+            // Task-facing Mutex tracks logical job ID; unminted JOB_INLINE_BIT mints a real ID
+            // (never 1) and preserves JOB_INLINE_BIT.
+            let prev_job = tls_get(TLS_JOB_ID)
+            let j1 = current_job_id()
+            let j2 = alloc_unique_id()
+            let _ = m.with { mut _v =>
+                assert m.is_held_by_current_task()
+                tls_set(TLS_JOB_ID, j2)
+                assert !m.is_held_by_current_task()
+                tls_set(TLS_JOB_ID, j1)
+                assert m.is_held_by_current_task()
+            }
+            tls_set(TLS_JOB_ID, JOB_INLINE_BIT)
+            let inline_owner = current_task_owner_id()
+            let inline_raw = tls_get(TLS_JOB_ID)
+            assert (inline_owner & 1) == 1 && inline_owner != 1
+            assert (inline_raw & JOB_INLINE_BIT) != 0
+            assert inline_owner == (((inline_raw & JOB_ID_MASK) << 1) | 1)
+            assert current_task_owner_id() == inline_owner
+            tls_set(TLS_JOB_ID, prev_job)
+            assert std.sync.Mutex.into_inner(move m) == 2
+
+            let rs = std.sync.Atomic.new<u32>(0)
+            let ro = std.sync.Atomic.new<u64>(0)
+            let rsa = atomic_addr(rs)
+            let roa = atomic_addr(ro)
+            let raw_seed = TLS_PIN_RES_STEP | 5
+            tls_set(TLS_PIN_DEPTH, raw_seed)
+            mutex_lock_at(rsa, roa)
+            assert tls_get(TLS_PIN_DEPTH) == raw_seed && ro.load(.Acquire) == pool_tid()
+            assert (ro.load(.Acquire) & 1) == 0 && lockdep_holds_any()
+            mutex_unlock_at(rsa, roa)
+            mutex_lock_no_hint_at(rsa, roa)
+            assert tls_get(TLS_PIN_DEPTH) == raw_seed && ro.load(.Acquire) == pool_tid()
+            mutex_unlock_at(rsa, roa)
+            assert !lockdep_holds_any() && tls_get(TLS_PIN_DEPTH) == raw_seed
+
+            // Stale-epoch reconcile: nested unwind 2 -> 1 keeps outer depth-1 lock, then 1 -> 0
+            // drops it immediately in lockdep_holds_any() and task_can_park() with no other hook.
+            let inner_s = std.sync.Atomic.new<u32>(0)
+            let inner_o = std.sync.Atomic.new<u64>(0)
+            let inner_sa = atomic_addr(inner_s)
+            let inner_oa = atomic_addr(inner_o)
+            tls_set(TLS_PIN_DEPTH, 0)
+            tls_set(std.sync.TLS_EXPORT_DEPTH, 1)
+            tls_set(TLS_JOB_BASE_EXPORT_DEPTH, 1)
+            mutex_lock_at(rsa, roa)
+            tls_set(std.sync.TLS_EXPORT_DEPTH, 2)
+            mutex_lock_at(inner_sa, inner_oa)
+            let ts = tls_get(TLS_LOCKDEP)
+            assert ts > LOCKDEP_TLS_OFF && ld_u32(ts, TS_HELD_LEN) == 2
+            sim_mutex_unwind(2)
+            assert ld_u32(ts, TS_HELD_LEN) == 2
+            assert lockdep_holds_any() && !task_can_park()
+            assert ld_u32(ts, TS_HELD_LEN) == 1
+            sim_mutex_unwind(1)
+            tls_set(TLS_JOB_BASE_EXPORT_DEPTH, 0)
+            assert ld_u32(ts, TS_HELD_LEN) == 1
+            assert task_can_park() && !lockdep_holds_any()
+            assert ld_u32(ts, TS_HELD_LEN) == 0
+            let _ = std.sync.Atomic.into_inner(move inner_s)
+            let _ = std.sync.Atomic.into_inner(move inner_o)
+            let _ = std.sync.Atomic.into_inner(move rs)
+            let _ = std.sync.Atomic.into_inner(move ro)
+
+            // TS_IN_LOCKDEP alone also trips lockdep_holds_any().
+            rt_store_u64(ts, TS_IN_LOCKDEP, 1)
+            assert lockdep_holds_any() && !task_can_park()
+            rt_store_u64(ts, TS_IN_LOCKDEP, 0)
+            assert !lockdep_holds_any() && task_can_park()
+
+            // std.hot: pinned root (TLS_CUR_TASK == 0) never sets TLS_PIN_STICKY_HOT; mounted task
+            // sets bit 63 on box_new and unscoped box_take, surviving lexical pin brackets and
+            // @budget returns until full-word slice restore.
+            tls_set(TLS_CUR_TASK, 0)
+            tls_set(TLS_PIN_DEPTH, 0)
+            let hr = std.hot.box_new<u64>(11)
+            let vr = std.hot.box_take<u64>(hr)
+            std.hot.box_put<u64>(hr, vr)
+            std.hot.box_drop<u64>(hr)
+            assert tls_get(TLS_PIN_DEPTH) == 0
+
+            tls_set(TLS_CUR_TASK, TASK_SENTINEL_FRESH)
+            let hs = std.hot.box_new_shared<u64>(22)
+            assert tls_get(TLS_PIN_DEPTH) == 0
+            assert std.hot.with_box<u64, u64>(hs, |v: u64| -> u64 { v }) == 22
+            assert tls_get(TLS_PIN_DEPTH) == 0
+            let p_take = task_pin_save()
+            task_pin_enter()
+            let vs = std.hot.box_take<u64>(hs)
+            task_pin_restore(p_take)
+            assert tls_get(TLS_PIN_DEPTH) == TLS_PIN_STICKY_HOT && !task_can_park()
+            std.hot.box_put<u64>(hs, vs)
+            std.hot.box_drop<u64>(hs)
+            assert tls_get(TLS_PIN_DEPTH) == TLS_PIN_STICKY_HOT
+
+            // Clear via simulated CarrierTlsSnap restore, then test box_new inside @budget.
+            tls_set(TLS_PIN_DEPTH, 0)
+            assert task_can_park()
+            let hp = budget_hot_box_new(33)
+            assert tls_get(TLS_PIN_DEPTH) == TLS_PIN_STICKY_HOT && !task_can_park()
+            let hp2 = budget_hot_box_new(44)
+            assert tls_get(TLS_PIN_DEPTH) == TLS_PIN_STICKY_HOT && !task_can_park()
+            std.hot.box_drop<u64>(hp)
+            std.hot.box_drop<u64>(hp2)
+            tls_set(TLS_PIN_DEPTH, 0)
+            atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), 0u32, .Relaxed)
+            tls_set(TLS_CUR_TASK, 0)
+        })?
+        assert ld_exited(st, 0i32) && msg.len() == 0u64
+
+        // Lexical entry saturates at TLS_PIN_LEX_MASK with no carry into bits 32..63, and
+        // task_pin_leave stays sticky there while task_pin_restore recovers exact saved depth.
+        let (st_lo_sat, msg_lo_sat) = std.test.child_report(|| {
+            let hi0 = TLS_PIN_RES_STEP * 2
+            tls_set(TLS_PIN_DEPTH, hi0 | (TLS_PIN_LEX_MASK - 1))
+            let s0 = task_pin_save()
+            task_pin_enter()
+            assert tls_get(TLS_PIN_DEPTH) == (hi0 | TLS_PIN_LEX_MASK)
+            let s1 = task_pin_save()
+            assert s1 == TLS_PIN_LEX_MASK
+            task_pin_enter()
+            assert tls_get(TLS_PIN_DEPTH) == (hi0 | TLS_PIN_LEX_MASK)
+            task_pin_leave()
+            assert tls_get(TLS_PIN_DEPTH) == (hi0 | TLS_PIN_LEX_MASK)
+            task_res_pin_enter()
+            task_sticky_pin()
+            let hi1 = (TLS_PIN_RES_STEP * 3) | TLS_PIN_STICKY_HOT
+            task_pin_restore(s1)
+            assert tls_get(TLS_PIN_DEPTH) == (hi1 | TLS_PIN_LEX_MASK)
+            task_pin_restore(s0)
+            assert tls_get(TLS_PIN_DEPTH) == (hi1 | (TLS_PIN_LEX_MASK - 1))
+            // Full resource count plus saturated lexical half must not carry into bit 32 or 63.
+            let full = TLS_PIN_RES_MASK | TLS_PIN_LEX_MASK
+            tls_set(TLS_PIN_DEPTH, full)
+            task_pin_enter()
+            assert tls_get(TLS_PIN_DEPTH) == full
+            tls_set(TLS_PIN_DEPTH, 0)
+        })?
+        assert ld_exited(st_lo_sat, 0) && msg_lo_sat.len() == 0
+
+        // Lexical underflow and resource overflow/underflow remain fatal.
+        let (st_lo_uf, _) = std.test.child_report(|| {
+            tls_set(TLS_PIN_DEPTH, TLS_PIN_RES_STEP | TLS_PIN_STICKY_HOT)
+            task_pin_leave()
+        })?
+        let (st_hi_ov, _) = std.test.child_report(|| {
+            tls_set(TLS_PIN_DEPTH, TLS_PIN_RES_MASK)
+            task_res_pin_enter()
+        })?
+        let (st_hi_uf, _) = std.test.child_report(|| {
+            tls_set(TLS_PIN_DEPTH, TLS_PIN_STICKY_HOT | 1)
+            task_res_pin_leave()
+        })?
+        assert !ld_exited(st_lo_uf, 0)
+        assert !ld_exited(st_hi_ov, 0) && !ld_exited(st_hi_uf, 0)
+    }
+}

@@ -363,26 +363,23 @@ priv fn wf_nap(ns: u64) {
     WaitFlag.close(move gate);
 }
 
-/// `f.wait_cancel(.None)` as an `@export` frame runs it: re-checking its scope in short slices.
-priv fn wf_wait_exported(f: WaitFlag) -> bool {
-    let depth: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH);
-    std.rt.tls_set(TLS_EXPORT_DEPTH, 1u64);
-    defer std.rt.tls_set(TLS_EXPORT_DEPTH, depth);
-    f.wait_cancel(.None)
-}
-
 /// Parks one task on `f` and cancels its scope about 20 ms later. Answers the nanoseconds from the
 /// cancel to the wait's `false` (`None` if the task never started, or ended before or with `true`),
-/// and whether the cancel bumped the `wake` word of a flag some waiter armed. Only a linked wait node
-/// makes that bump: a wait that polls its scope leaves the word alone.
-priv fn wf_cancel_round(f: WaitFlag, exported: bool, timeout_ns: Option<u64>) -> (Option<u64>, bool) needs { std.tasks.Tasks } {
+/// and whether registration matched the expected path: direct cooperative waits leave `f.line`,
+/// `WAIT_FLAG_HAS_LINE`, `WAIT_FLAG_HAS_WAKE`, and `f.wake` untouched; native armed waits link
+/// `f.line` and keep `f.wake` quiet; VM fibers set `WAIT_FLAG_HAS_WAKE` and bump `f.wake`.
+priv fn wf_cancel_round(
+    f: WaitFlag, timeout_ns: Option<u64>,
+) -> (Option<u64>, bool) needs { std.tasks.Tasks } {
     let ready = WaitFlag.new();
     let (was_ready, took, bumped): (bool, Option<u64>, bool) = scope {
         let tok = std.tasks.scope_token();
+        let start_wake: u32 = f.wake.load(Ordering.Acquire);
         let waiter = fork {
+            let direct_coop: bool = std.perf.steps() == 0u64 && std.rt.task_can_park();
             ready.notify_all();
-            let got: bool = if exported { wf_wait_exported(f) } else { f.wait_cancel(timeout_ns) };
-            (got, wait_clock_ns())
+            let got: bool = f.wait_cancel(timeout_ns);
+            (got, wait_clock_ns(), direct_coop)
         };
         let was_ready: bool = ready.wait_timeout(2_000_000_000u64);
         wf_nap(20_000_000u64);
@@ -391,17 +388,149 @@ priv fn wf_cancel_round(f: WaitFlag, exported: bool, timeout_ns: Option<u64>) ->
         let armed_seq: u32 = f.wake.load(Ordering.Acquire);
         let cancelled_at: u64 = wait_clock_ns();
         tok.cancel();
-        let took: Option<u64> = match std.tasks.Task.join(move waiter) {
-            .Ok(v) => if !v.0 && v.1 >= cancelled_at { .Some(v.1 - cancelled_at) } else { .None },
-            .Err(_) => .None,
+        let (took, direct_coop): (Option<u64>, bool) = match std.tasks.Task.join(move waiter) {
+            .Ok(v) => {
+                let dt: Option<u64> = if !v.0 && v.1 >= cancelled_at {
+                    .Some(v.1 - cancelled_at)
+                } else {
+                    .None
+                };
+                (dt, v.2)
+            },
+            .Err(_) => (.None, false),
         };
-        // Native armed waits link onto f.line and wake only the cancelled waiter (f.wake stays quiet).
-        let linked_ok: bool = if armed_line { f.wake.load(Ordering.Acquire) == armed_seq } else { armed_wake && f.wake.load(Ordering.Acquire) != armed_seq };
+        let end_state: u32 = f.state.load(Ordering.Acquire);
+        let end_wake: u32 = f.wake.load(Ordering.Acquire);
+        // Parkable stackless tasks park directly on f.state via futex_tab without touching f.line
+        // or f.wake; native armed waits link onto f.line and keep f.wake quiet.
+        let linked_ok: bool = if direct_coop {
+            !armed_line
+                && f.line.load(Ordering.Acquire) == 0u64
+                && (end_state & (WAIT_FLAG_HAS_LINE | WAIT_FLAG_HAS_WAKE)) == 0u32
+                && end_wake == start_wake
+                && end_wake == armed_seq
+        } else if armed_line {
+            end_wake == armed_seq
+        } else {
+            armed_wake && end_wake != armed_seq
+        };
         (was_ready, took, linked_ok)
     };
     WaitFlag.close(move ready);
     let delay: Option<u64> = if was_ready { took } else { .None };
     (delay, bumped)
+}
+
+/// Wait mode for [[wf_threaded_cancel_round]].
+@derive(Copy)
+priv enum WfThreadedMode { Pinned, Exported }
+
+/// Owned arguments transferred to the canceller thread in [[wf_threaded_cancel_round]].
+priv struct WfThreadedArgs {
+    src: std.tasks.CancelSource,
+    ready_a: u64,
+    line_a: u64,
+    wake_a: u64,
+    mode: WfThreadedMode,
+}
+
+/// Runs one non-parkable native `wait_cancel(.None)` (`Pinned` or `Exported`) on the caller thread
+/// and cancels its scope from a separate OS thread so a zero-worker root cannot pump it onto itself
+/// and deadlock. Returns `.None` only if the host cannot spawn the canceller thread; otherwise
+/// answers the cancel-to-return delay and, for `Pinned`, whether `f.line` was linked with `f.wake`
+/// untouched, or for `Exported`, whether `f.line`, `WAIT_FLAG_HAS_WAKE`, or `f.wake` was touched.
+priv fn wf_threaded_cancel_round(f: WaitFlag, mode: WfThreadedMode) -> Option<(Option<u64>, bool)> {
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new();
+    let ready = Atomic.new<u32>(0u32);
+    let ready_a: u64 = atomic_addr_of(ready);
+    let line_a: u64 = atomic_addr_of(f.line);
+    let wake_a: u64 = atomic_addr_of(f.wake);
+    let start_wake: u32 = f.wake.load(Ordering.Acquire);
+    let res: Option<(Option<u64>, bool)> = provide { std.sys.Threads.Live } {
+        let prev_tok: std.tasks.CancelToken = std.rt.exchange_scope(.Some(src.token()));
+        defer {
+            let _ = std.rt.exchange_scope(.Some(prev_tok));
+        };
+        let args = WfThreadedArgs { src: move src.share(), ready_a, line_a, wake_a, mode };
+        let sp = std.sys.Thread.spawn(move args, { move a =>
+            let WfThreadedArgs { src: csrc, ready_a: ra, line_a: la, wake_a: wa, mode: m } = move a;
+            while std.rt.atomic_load_at<u32>(ra, Ordering.Acquire) == 0u32 {
+                std.rt.park_u32_timeout(ra, 0u32, 1_000_000u64);
+            }
+            let armed_line: bool = match m {
+                .Pinned => {
+                    let saw: bool = loop (i: u64 = 0u64) {
+                        if std.rt.atomic_load_at<u64>(la, Ordering.Acquire) != 0u64 { break true }
+                        if i >= 1000u64 { break false }
+                        wf_nap(1_000_000u64);
+                        continue(i + 1u64)
+                    };
+                    if saw {
+                        wf_nap(20_000_000u64);
+                    }
+                    saw
+                },
+                .Exported => {
+                    wf_nap(20_000_000u64);
+                    std.rt.atomic_load_at<u64>(la, Ordering.Acquire) != 0u64
+                },
+            };
+            let armed_seq: u32 = std.rt.atomic_load_at<u32>(wa, Ordering.Acquire);
+            let cancelled_at: u64 = wait_clock_ns();
+            csrc.cancel();
+            std.tasks.CancelSource.close(move csrc);
+            (armed_line, armed_seq, cancelled_at)
+        });
+        match sp {
+            .Err(err) => {
+                let WfThreadedArgs { src: moved, .. } = move err.arg;
+                std.tasks.CancelSource.close(move moved);
+                .None
+            },
+            .Ok(th) => {
+                let (got, ended_at): (bool, u64) = {
+                    let prev_pin: u64 = std.rt.task_pin_save();
+                    let prev_depth: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH);
+                    match mode {
+                        .Pinned => std.rt.task_pin_enter(),
+                        .Exported => std.rt.tls_set(TLS_EXPORT_DEPTH, 1u64),
+                    }
+                    defer {
+                        match mode {
+                            .Pinned => std.rt.task_pin_restore(prev_pin),
+                            .Exported => std.rt.tls_set(TLS_EXPORT_DEPTH, prev_depth),
+                        }
+                    };
+                    std.rt.atomic_store_at<u32>(ready_a, 1u32, Ordering.Release);
+                    std.rt.wake_all_u32(ready_a);
+                    let got: bool = f.wait_cancel(.None);
+                    (got, wait_clock_ns())
+                };
+                let (armed_line, armed_seq, cancelled_at) = std.sys.Thread.join(move th);
+                let dt: Option<u64> = if !got && ended_at >= cancelled_at {
+                    .Some(ended_at - cancelled_at)
+                } else {
+                    .None
+                };
+                let end_state: u32 = f.state.load(Ordering.Acquire);
+                let has_line: bool = (end_state & WAIT_FLAG_HAS_LINE) != 0u32;
+                let has_wake: bool = (end_state & WAIT_FLAG_HAS_WAKE) != 0u32;
+                let end_wake: u32 = f.wake.load(Ordering.Acquire);
+                let linked_ok: bool = match mode {
+                    .Pinned => {
+                        armed_line && has_line && end_wake == start_wake && end_wake == armed_seq
+                    },
+                    .Exported => {
+                        armed_line || has_wake || end_wake != start_wake || end_wake != armed_seq
+                    },
+                };
+                .Some((dt, linked_ok))
+            },
+        }
+    };
+    std.tasks.CancelSource.close(move src);
+    let _ = Atomic.into_inner<u32>(move ready);
+    res
 }
 
 /// `f.wait_cancel(.None)` inside a `defer`, which masks a native scope's cancellation.
@@ -499,16 +628,23 @@ test "WaitFlag.wait_cancel: cancelling the scope ends an unbounded wait in under
     if std.os.target_os() == 3u8 { return }
     let f = WaitFlag.new();
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-        let (took, bumped): (Option<u64>, bool) = wf_cancel_round(f, false, .None);
+        let (took, bumped): (Option<u64>, bool) = wf_cancel_round(f, .None);
         assert took is .Some(ns) && ns < 100_000_000u64;
         assert bumped;
         assert !f.is_set();
         // A trap would skip the unlink in an `@export` frame, so that wait re-checks every 20 ms.
         if !std.rt.fibers_active() {
-            let (sliced, sliced_bumped): (Option<u64>, bool) = wf_cancel_round(f, true, .None);
-            assert sliced is .Some(sliced_ns) && sliced_ns < 200_000_000u64;
-            assert !sliced_bumped;
-            assert !f.is_set();
+            // Keep the WaitLine fallback verified when pinned, including under CAP=1.
+            if wf_threaded_cancel_round(f, .Pinned) is .Some((ptook, pbumped)) {
+                assert ptook is .Some(pns) && pns < 100_000_000u64;
+                assert pbumped;
+                assert !f.is_set();
+            }
+            if wf_threaded_cancel_round(f, .Exported) is .Some((sliced, sliced_bumped)) {
+                assert sliced is .Some(sliced_ns) && sliced_ns < 200_000_000u64;
+                assert !sliced_bumped;
+                assert !f.is_set();
+            }
         }
     }
     WaitFlag.close(move f);
@@ -528,7 +664,7 @@ priv fn wf_shared_flag_round(timeout_ns: Option<u64>) needs { std.tasks.Tasks } 
             got
         };
         let ready_seen: bool = b_ready.wait_timeout(2_000_000_000u64);
-        let (took, bumped): (Option<u64>, bool) = wf_cancel_round(f, false, timeout_ns);
+        let (took, bumped): (Option<u64>, bool) = wf_cancel_round(f, timeout_ns);
         let cancel_ok: bool = bumped && took is .Some(ns) && ns < 100_000_000u64;
         let still_unset: bool = !f.is_set();
         let b_parked: bool = !b_done.wait_timeout(20_000_000u64);

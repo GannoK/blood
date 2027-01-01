@@ -161,7 +161,8 @@ pub const WAIT_CLAIM_FIRST: u32 = 16u32
 ///   and checks [[wait_notify]]'s `bool` return value to re-enqueue.
 /// - `CONT`: stackless continuation frame (no native `bell` wake on `PARKED -> READY`); callers
 ///   must use [[wait_notify_resume]] / [[wait_arm_fire_detached_chain_with]] and enqueue via the
-///   returned pinned linear [[ResumeToken]].
+///   returned pinned linear [[ResumeToken]]. Strictly notify-only: [[WAIT_ROUND_TARGET]] holds the
+///   scheduler `Task*`, so [[wait_arm_try_claim]] and [[fire_pin_target]] trap fatally.
 pub const WAIT_BACKEND_NATIVE: u32 = 0u32
 pub const WAIT_BACKEND_DET: u32 = 1u32
 pub const WAIT_BACKEND_CONT: u32 = 2u32
@@ -222,11 +223,19 @@ pub fn fire_pin_tag(pin: FirePin) -> u32 { pin.tag }
 @inline
 pub fn fire_pin_is_exclusive(pin: FirePin) -> bool { pin.exclusive }
 
-/// Returns the 8-byte-aligned target address (payload slot or frame) of the round pinned by `pin`.
-/// Across recoverable `@export` boundaries, callers must ensure this target lives in heap-pinned
-/// storage retained until `firing_ref == 0`, not on an unwindable stack frame.
+/// Returns the 8-byte-aligned payload-slot target address of the round pinned by `pin`. Traps
+/// fatally on [[WAIT_BACKEND_CONT]] rounds, where [[WAIT_ROUND_TARGET]] holds the scheduler
+/// `Task*` resume target rather than a payload destination. Across recoverable `@export`
+/// boundaries, callers must ensure this target lives in heap-pinned storage retained until
+/// `firing_ref == 0`, not on an unwindable stack frame.
 @inline
-pub fn fire_pin_target(pin: FirePin) -> u64 { wait_round_target(pin.round_a) }
+pub fn fire_pin_target(pin: FirePin) -> u64 {
+    let raw: u64 = atomic_load_at<u64>(
+        wl_addr(pin.round_a, WAIT_ROUND_TARGET), std.sync.Ordering.Acquire,
+    )
+    if wl_is_cont(raw) { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+    raw & WAIT_TARGET_ADDR_MASK
+}
 
 /// Returns the round address pinned by `tok` (valid until [[resume_token_consume]]).
 @inline
@@ -761,7 +770,7 @@ priv fn wait_round_try_pin(round_a: u64, gen: u64) -> bool {
 @overflow(trap)
 priv fn wl_finish_draining_wake(round_a: u64, ctl_a: u64) {
     let _ = wl_bump_bell(round_a)
-    wake_one_u32(wl_addr(round_a, WAIT_ROUND_BELL))
+    wake_one_u32_raw(wl_addr(round_a, WAIT_ROUND_BELL))
     let prev: u64 = atomic_fetch_sub_at<u64>(ctl_a, WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel)
     if wait_ctl_refs(prev) == 0u64 { rt_trap(TRAP_USE_AFTER_FREE | TRAP_FLAG_FATAL, 0u64) }
 }
@@ -794,15 +803,21 @@ priv fn wait_round_unpin(round_a: u64) {
 /// Exclusive claim: direct payload handoff (claim-first, move-once, publish-last).
 ///
 /// Caller holds the source lock (keeping `arm_a`'s round alive). `tag` must be at least
-/// [[WAIT_CLAIM_FIRST]]. On `.Some(pin)`, the caller is the sole winner and must move its already-
-/// evaluated payload into [[fire_pin_target]], unlock, and consume `pin` with [[wait_notify]] or
-/// [[wait_notify_resume]] without recoverably trapping (or call [[wait_pin_abort]] on unwind).
-/// A late cancel cannot revoke this claim.
+/// [[WAIT_CLAIM_FIRST]], and the round must not use [[WAIT_BACKEND_CONT]] (which is strictly
+/// notify-only because [[WAIT_ROUND_TARGET]] stores the resume `Task*`; traps fatally otherwise).
+/// On `.Some(pin)`, the caller is the sole winner and must move its already-evaluated payload into
+/// [[fire_pin_target]], unlock, and consume `pin` with [[wait_notify]] or [[wait_notify_resume]]
+/// without recoverably trapping (or call [[wait_pin_abort]] on unwind). A late cancel cannot
+/// revoke this claim.
 @overflow(trap)
 pub fn wait_arm_try_claim(arm_a: u64, tag: u32) -> Option<FirePin> {
     if tag < WAIT_CLAIM_FIRST { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
     let meta: u64 = atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_META), std.sync.Ordering.Relaxed)
     let round_a: u64 = wl_round_from_arm_meta(arm_a, meta)
+    let raw_target: u64 = atomic_load_at<u64>(
+        wl_addr(round_a, WAIT_ROUND_TARGET), std.sync.Ordering.Acquire,
+    )
+    if wl_is_cont(raw_target) { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
     if !wait_round_try_pin(round_a, meta >> WAIT_ARM_GEN_SHIFT) { return Option<FirePin>.None }
     let (_, won): (u32, bool) = atomic_cas_at<u32>(
         wl_addr(round_a, WAIT_ROUND_CLAIM), WAIT_CLAIM_NONE, tag, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
@@ -923,25 +938,52 @@ pub fn wait_arm_fire_detached_chain_with(
     }
 }
 
-/// Consumes a pinned chain from [[wait_line_take_all_pinned]] after unlock when no continuation
-/// scheduler sink is attached. Traps fatally if any [[WAIT_BACKEND_CONT]] arm crosses
-/// `PARKED -> READY` so a suspended continuation can never be silently dropped.
+/// Dispatches a `WAIT_BACKEND_CONT` [[ResumeToken]] outside all source locks: reads the
+/// already-decoded `tok.target` (never masking `WAIT_TARGET_BACKEND_MASK` alone, which would leave
+/// [[WAIT_TARGET_HEAP_OWNED]] set), calls [[task_wake]], enqueues on `.WonEnqueue`, and drops
+/// `firing_ref` via [[resume_token_consume]]. Does NOT call `task_drop_ref`: the round is the sole
+/// owner of its `Task` ref until [[wait_round_retire]] drains `firing_ref == 0`.
+@cold
+@overflow(wrap)
+priv fn wl_dispatch_resume_token(move tok: ResumeToken) {
+    let t: u64 = tok.target
+    if t <= TASK_SENTINEL_FRESH || (t & 63u64) != 0u64 {
+        resume_token_consume(move tok)
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+        return
+    }
+    let gen: u64 = atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, std.sync.Ordering.Acquire) >> 8u64
+    if task_wake(t, gen, WAIT_WON_WAITLINE) is .WonEnqueue {
+        task_enqueue_resume_hook(t)
+    }
+    resume_token_consume(move tok)
+}
+
+/// Consumes a pinned chain from [[wait_line_take_all_pinned]] after unlock, dispatching any
+/// [[WAIT_BACKEND_CONT]] round that crosses `PARKED -> READY` through [[task_wake]] and
+/// [[task_enqueue_resume_hook]] before releasing its `firing_ref`.
 @overflow(trap)
 pub fn wait_arm_fire_detached_chain(head: u64) -> u64 {
     wait_arm_fire_detached_chain_with(head, |move tok| {
-        resume_token_consume(move tok)
-        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+        wl_dispatch_resume_token(move tok)
     })
 }
 
 @overflow(trap)
 priv fn wait_notify_inner(round_a: u64, exclusive: bool, abort_claim: bool) -> (bool, u64) {
-    let raw_target: u64 = atomic_load_at<u64>(wl_addr(round_a, WAIT_ROUND_TARGET), std.sync.Ordering.Relaxed)
-    let native: bool = wl_is_native(raw_target)
-    let cont: bool = wl_is_cont(raw_target)
+    let target_a: u64 = wl_addr(round_a, WAIT_ROUND_TARGET)
     let ctl_a: u64 = wl_addr(round_a, WAIT_ROUND_CTL)
-    let set_bit: u64 = if abort_claim { WAIT_FLAG_ABORTED } else if exclusive { WAIT_FLAG_PUBLISHED } else { 0u64 }
+    let set_bit: u64 = if abort_claim {
+        WAIT_FLAG_ABORTED
+    } else if exclusive {
+        WAIT_FLAG_PUBLISHED
+    } else { 0u64 }
     loop (cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) {
+        // Reload `target` after acquiring `ctl` so a `wait_round_park_coop` target store released
+        // before `PARKING -> PARKED` is always visible when `st` is `PARKED`.
+        let raw_target: u64 = atomic_load_at<u64>(target_a, std.sync.Ordering.Acquire)
+        let native: bool = wl_is_native(raw_target)
+        let cont: bool = wl_is_cont(raw_target)
         let st: u64 = wait_ctl_state(cur)
         let refs: u64 = wait_ctl_refs(cur)
         if refs == 0u64 { rt_trap(TRAP_USE_AFTER_FREE | TRAP_FLAG_FATAL, 0u64) }
@@ -951,7 +993,8 @@ priv fn wait_notify_inner(round_a: u64, exclusive: bool, abort_claim: bool) -> (
             && (abort_claim || (exclusive && (cur & WAIT_FLAG_PUBLISHED) == 0u64))
             && (cur & WAIT_FLAG_PUB_WAIT) != 0u64
         let retire_wake: bool = st == WAIT_STATE_RETIRING && refs == 1u64 && (cur & WAIT_FLAG_RETIRE_WAIT) != 0u64
-        let wake_bell: bool = retire_wake || pub_wake || (native && (parked || st == WAIT_STATE_PARKING))
+        let native_wake: bool = native && (parked || st == WAIT_STATE_PARKING)
+        let wake_bell: bool = retire_wake || pub_wake || native_wake
         let keep_for_resume: bool = cont && parked
         let next_st: u64 = if retire_wake {
             WAIT_STATE_DRAINING
@@ -976,8 +1019,12 @@ priv fn wait_notify_inner(round_a: u64, exclusive: bool, abort_claim: bool) -> (
         if retire_wake {
             wl_finish_draining_wake(round_a, ctl_a)
         } else {
+            let bell_a: u64 = wl_addr(round_a, WAIT_ROUND_BELL)
             let _ = wl_bump_bell(round_a)
-            wake_one_u32(wl_addr(round_a, WAIT_ROUND_BELL))
+            // Pair native-round waits (`park_point`) with task-aware `wake_one_u32`; keep
+            // publication drains (`park_u32_raw`) on `wake_one_u32_raw`.
+            if native_wake { wake_one_u32(bell_a) }
+            if pub_wake { wake_one_u32_raw(bell_a) }
             if !keep_for_resume { wait_round_unpin(round_a) }
         }
         break (parked, raw_target)
@@ -1032,7 +1079,9 @@ pub fn wait_pin_abort(move pin: FirePin) -> Option<ResumeToken> {
 
 // Single-owner protocol: while sleeping for publication, `state` is never `PARKED`/`PARKING`, so
 // at most 1 exclusive publish plus `WAIT_FIRING_REF_MAX` (4095) delayed bumpers can increment the
-// 32-bit `bell` (far below `2^32`), making an untimed `park_point` wrap-free without polling.
+// 32-bit `bell` (far below `2^32`), making an untimed `park_u32_raw` wrap-free without polling.
+/// Raw-park wait bound: omits pool-token handoff because it waits only on one already-claimed
+/// exclusive claimant's non-blocking payload publish; callers must never block before publishing.
 @cold
 @overflow(trap)
 priv fn wl_wait_published_slow(round_a: u64, ctl_a: u64) -> bool {
@@ -1055,7 +1104,7 @@ priv fn wl_wait_published_slow(round_a: u64, ctl_a: u64) -> bool {
             )
             if !won { continue(spin) }
         }
-        park_point(bell_a, snap, Option<u64>.None)
+        park_u32_raw(bell_a, snap)
         continue(spin)
     }
 }
@@ -1173,6 +1222,220 @@ priv fn wait_round_finish_claim(round_a: u64, terminal_tag: u32, fallback: WaitP
     wait_round_resolve_claim(round_a, prev)
 }
 
+/// Scheduler `commit_waitline` hook (`TaskHookCall`: `a0 = round_a, a1 = t -> r0 = ok`).
+/// Invoked by [[task_commit_park_with]] while the carrier still exclusively owns `t` in
+/// `Running` or `RunningNotified`, strictly before `CAS(Running -> Parked)`.
+pub fn wait_round_commit_hook(call_a: u64) {
+    let round_a: u64 = rt_load_u64(call_a, 0u64)
+    let ok: bool = wait_round_commit_park_coop(round_a)
+    rt_store_u64(call_a, 16u64, if ok { 1u64 } else { 0u64 })
+}
+
+/// Clears a retired `WAIT_BACKEND_CONT` round's `Task*` address while preserving backend and
+/// [[WAIT_TARGET_HEAP_OWNED]] metadata bits. Caller has already drained `firing_ref == 0`.
+@inline
+@overflow(trap)
+priv fn wl_clear_cont_target(round_a: u64) {
+    let target_a: u64 = wl_addr(round_a, WAIT_ROUND_TARGET)
+    let meta: u64 = atomic_load_at<u64>(target_a, std.sync.Ordering.Relaxed)
+        & WAIT_TARGET_META_MASK
+    atomic_store_at<u64>(target_a, meta, std.sync.Ordering.Release)
+}
+
+/// Arms `t`'s deadline timer for [[wait_round_park_coop]], returning a non-zero trap code instead
+/// of unwinding past linked arms when `netpoll_init` or `timer_arm_try` hits OOM.
+@cold
+@overflow(wrap)
+priv fn wl_timer_arm_coop(t: u64, gen: u64, dl: u64) -> u8 {
+    if netpoll_in_export() {
+        return netpoll_try_guarded(rt_job_parts_fn(|| -> () {
+            let _ = netpoll_timer_arm(t, gen, dl)
+        }))
+    }
+    let np: u64 = netpoll_ensure()
+    let _ = netpoll_os_ensure(np, true)
+    let (earliest, trap): (bool, u8) = timer_arm_try(np, t, gen, dl, false)
+    if trap == 0u8 && earliest { netpoll_wake_leader(0u64) }
+    trap
+}
+
+/// Rolls back a [[wait_round_park_coop]] registration when timer arming traps before suspend:
+/// cancels any partial timer, clears `W_WAITLINE` (so [[wait_round_retire]] cannot double-drop),
+/// unlinks every source arm via `unlink_fn(unlink_ctx)`, retires `round_a`, drops the single
+/// `Task` ref, and disarms `wait_state`.
+@cold
+@overflow(trap)
+priv fn wl_abort_coop_park_before_suspend(
+    t: u64, gen: u64, round_a: u64, unlink_fn: u64, unlink_ctx: u64,
+) {
+    netpoll_timer_cancel(t)
+    rt_store_u64(t, TASK_OFF_W_PREV, 0u64)
+    rt_store_u64(t, TASK_OFF_W_NEXT, 0u64)
+    task_clear_waitline(t)
+    task_call_hook(unlink_fn, unlink_ctx)
+    wait_round_retire(round_a)
+    wl_clear_cont_target(round_a)
+    task_drop_ref(t)
+    let _ = task_disarm_wait(t, gen)
+}
+
+/// Scheduler `abort_waitline` hook invoked by [[task_abort_registrations]] after clearing
+/// `TASK_FLAG_W_LINKED` while `t.w_key` still holds `round_a` and `t.w_prev`/`t.w_next` hold the
+/// caller's `(unlink_fn, unlink_ctx)` registered by [[wait_round_park_coop]]. Unlinks every source
+/// arm first (trapping fatally if `unlink_fn == 0`), drains `firing_ref == 0` via
+/// [[wait_round_retire]], clears the stored `Task*`, and drops the round's single `Task` ref once.
+@cold
+pub fn wait_round_abort_hook(t: u64) {
+    task_check_ptr(t)
+    let round_a: u64 = rt_load_u64(t, TASK_OFF_W_KEY)
+    let unlink_fn: u64 = rt_load_u64(t, TASK_OFF_W_PREV)
+    let unlink_ctx: u64 = rt_load_u64(t, TASK_OFF_W_NEXT)
+    rt_store_u64(t, TASK_OFF_W_PREV, 0u64)
+    rt_store_u64(t, TASK_OFF_W_NEXT, 0u64)
+    if round_a != 0u64 {
+        if unlink_fn == 0u64 {
+            rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+        }
+        task_call_hook(unlink_fn, unlink_ctx)
+        wait_round_retire(round_a)
+        wl_clear_cont_target(round_a)
+    }
+    task_drop_ref(t)
+}
+
+/// Arbitrates a cooperative round's outcome in the exact same order as [[wait_round_park_native]]:
+/// `Aborted` -> existing `claim` -> `Cancelled` -> `READY` (`Woken`) -> `TimedOut`.
+@overflow(trap)
+priv fn wl_resolve_coop_status(round_a: u64, timed_out: bool) -> WaitParkStatus {
+    let cur: u64 = atomic_load_at<u64>(wl_addr(round_a, WAIT_ROUND_CTL), std.sync.Ordering.Acquire)
+    let st: u64 = wait_ctl_state(cur)
+    if (cur & WAIT_FLAG_ABORTED) != 0u64 || st >= WAIT_STATE_RETIRING {
+        return WaitParkStatus.Aborted
+    }
+    let claimed: u32 = wait_round_claim(round_a)
+    if claimed != WAIT_CLAIM_NONE { return wait_round_resolve_claim(round_a, claimed) }
+    if (cur & WAIT_FLAG_CANCELLED) != 0u64 {
+        return wait_round_finish_claim(round_a, WAIT_CLAIM_CANCEL, WaitParkStatus.Cancelled)
+    }
+    if st == WAIT_STATE_READY {
+        let _ = wait_round_mark_running(round_a)
+        return WaitParkStatus.Woken
+    }
+    if timed_out {
+        return wait_round_finish_claim(round_a, WAIT_CLAIM_TIMEOUT, WaitParkStatus.TimedOut)
+    }
+    let _ = wait_round_mark_running(round_a)
+    WaitParkStatus.Woken
+}
+
+/// Token proving [[task_ensure_current]] ran on the calling stackless task before publishing any
+/// `WaitLine` arm (materializing `Task` and, on first materialization, any required `TaskExt`
+/// (foreign pool page or non-Wasm `TLS_EXPORT_DEPTH > 0`) and scope tracking (non-Wasm
+/// `TLS_EXPORT_DEPTH > 0`)). Obtained from [[wait_round_prepare_coop]]; [[wait_round_park_coop]]
+/// checks only `task_current_ptr() == park_task.task` (`> TASK_SENTINEL_FRESH`), so it never
+/// allocates a `Task` while arms are linked.
+@derive(Copy)
+pub struct CoopParkTask {
+    priv task: u64,
+}
+
+/// Materializes the calling stackless task before publishing any arm of a `WAIT_BACKEND_CONT`
+/// round, returning a [[CoopParkTask]] token for [[wait_round_park_coop]]. Callers MUST invoke
+/// this before linking any arm so a recoverable `task_alloc` or `task_ensure_ext` trap on a fresh
+/// `cdylib` job cannot unwind past published arms. Traps fatally under the BIR VM, when
+/// `!task_can_park()`, or when `!task_waitline_hook_ready()`.
+@overflow(trap)
+pub fn wait_round_prepare_coop() -> CoopParkTask {
+    if std.perf.steps() != 0u64 || !task_can_park() || !task_waitline_hook_ready() {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    let t: u64 = task_ensure_current()
+    task_check_ptr(t)
+    CoopParkTask { task: t }
+}
+
+/// Cooperatively parks the calling stackless task on a notify-only `round_a` initialized with
+/// [[WAIT_BACKEND_CONT]] and `target == 0`, preserving [[WAIT_TARGET_HEAP_OWNED]] in
+/// `WAIT_ROUND_TARGET`. `park_task` must come from [[wait_round_prepare_coop]] on this same task
+/// before publishing any arm, so no `Task` or `TaskExt` allocation can run after arms are linked.
+/// `unlink_fn` must be a non-zero code pointer from [[task_hook_code]] that idempotently unlinks
+/// (or confirms detached) every arm of `round_a` when called with `unlink_ctx`; both `round_a` and
+/// `unlink_ctx` must live in the suspended task's continuation frame or heap-pinned storage so
+/// [[wait_round_abort_hook]] can unlink all arms before frame destruction. Stored in
+/// `Task.w_prev`/`Task.w_next` (disjoint from `FutexBucket` / `FdSlot` while
+/// `w_kind == W_WAITLINE`).
+///
+/// Gated on `std.perf.steps() == 0`, [[task_can_park]], [[task_waitline_hook_ready]],
+/// `unlink_fn != 0`, `park_task` matching the already-materialized [[task_current_ptr]], and
+/// `WAIT_BACKEND_CONT` (traps fatally otherwise). The round retains one `Task` ref as sole owner
+/// once `ARMING -> PARKING` succeeds; after this returns, the caller MUST unlink all arms and call
+/// [[wait_round_retire]] **on this same parked task** (hard precondition: retiring from another
+/// context does not drop the `Task` ref) before re-arming the task or freeing `round_a`. A
+/// committed cooperative `TimedOut` may leave the round `PARKED` (immediate expiry moves
+/// `ARMING -> RUNNING` instead); a late notifier can win the round `ctl` `PARKED -> READY` CAS and
+/// mint a [[ResumeToken]], then loses the `Armed(gen)` CAS on `Task.wait_state` inside
+/// [[task_wake]], and [[wait_round_retire]] drains late pins.
+@overflow(trap)
+pub fn wait_round_park_coop(
+    park_task: CoopParkTask, round_a: u64, unlink_fn: u64, unlink_ctx: u64,
+) -> WaitParkStatus {
+    if std.perf.steps() != 0u64 || !task_can_park() || !task_waitline_hook_ready()
+        || unlink_fn == 0u64
+    {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    let t: u64 = task_current_ptr()
+    if t <= TASK_SENTINEL_FRESH || t != park_task.task {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    task_check_ptr(t)
+    let target_a: u64 = wl_addr(round_a, WAIT_ROUND_TARGET)
+    let raw_target: u64 = atomic_load_at<u64>(target_a, std.sync.Ordering.Acquire)
+    if !wl_is_cont(raw_target) || wait_round_claim(round_a) >= WAIT_CLAIM_FIRST {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    let dl: u64 = atomic_load_at<u64>(
+        wl_addr(round_a, WAIT_ROUND_DEADLINE), std.sync.Ordering.Relaxed,
+    )
+    let has_dl: bool = dl != WAIT_DEADLINE_NONE
+    if has_dl {
+        let now0: u64 = sched_now_ns()
+        if (std.os.target_os() == 3u8 || now0 != 0u64) && dl <= now0 {
+            return wl_resolve_coop_status(round_a, true)
+        }
+    }
+    let old_addr: u64 = raw_target & WAIT_TARGET_ADDR_MASK
+    if old_addr != 0u64 && old_addr != t {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    let gen: u64 = task_arm_wait(t)
+    if !wait_round_begin_park_coop(round_a) {
+        let _ = task_disarm_wait(t, gen)
+        return wl_resolve_coop_status(round_a, false)
+    }
+    // Publish `Task*` only after winning `ARMING -> PARKING`; strictly precedes the `SeqCst`
+    // `PARKING -> PARKED` transition in `wait_round_commit_park_coop` where `ResumeToken` reads it.
+    let heap_bit: u64 = raw_target & WAIT_TARGET_HEAP_OWNED
+    let packed: u64 = (t & WAIT_TARGET_ADDR_MASK) | heap_bit | WAIT_BACKEND_CONT.to_u64()
+    atomic_store_at<u64>(target_a, packed, std.sync.Ordering.Release)
+    task_retain_ref(t)
+    rt_store_u64(t, TASK_OFF_W_PREV, unlink_fn)
+    rt_store_u64(t, TASK_OFF_W_NEXT, unlink_ctx)
+    task_set_waitline(t, round_a, gen)
+    if has_dl {
+        let trap: u8 = wl_timer_arm_coop(t, gen, dl)
+        if trap != 0u8 {
+            wl_abort_coop_park_before_suspend(t, gen, round_a, unlink_fn, unlink_ctx)
+            rt_trap(trap, 0u64)
+        }
+    }
+    task_set_park_reason(t, PARK_WAITLINE)
+    task_suspend_now()
+    if has_dl { netpoll_timer_cancel(t) }
+    let won: u8 = task_disarm_wait(t, gen)
+    wl_resolve_coop_status(round_a, won == WAIT_WON_TIMEOUT)
+}
+
 /// Parks the calling native OS thread on `round_a`'s private `bell` via [[park_point]] until a
 /// wakeup, cancellation, abort, or `deadline_ns` arrives. Traps if `round_a`'s backend is not
 /// [[WAIT_BACKEND_NATIVE]]. Reads no clock when `deadline_ns` is [[WAIT_DEADLINE_NONE]].
@@ -1265,29 +1528,41 @@ pub fn wait_round_abort_trap(round_a: u64) {
         wl_addr(round_a, WAIT_ROUND_CLAIM), WAIT_CLAIM_NONE, WAIT_CLAIM_ABORTED, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
     )
     let native: bool = wl_is_native(atomic_load_at<u64>(wl_addr(round_a, WAIT_ROUND_TARGET), std.sync.Ordering.Relaxed))
-    let need_wake: bool = loop (cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) {
+    let (wake_native, wake_raw): (bool, bool) = loop (
+        cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire),
+    ) {
         let st: u64 = wait_ctl_state(cur)
-        if st == WAIT_STATE_IDLE { break false }
-        let next_st: u64 = if st == WAIT_STATE_DRAINING { WAIT_STATE_DRAINING } else { WAIT_STATE_RETIRING }
-        let had_waiter: bool = (cur & (WAIT_FLAG_PUB_WAIT | WAIT_FLAG_RETIRE_WAIT)) != 0u64
-            || (native && (st == WAIT_STATE_PARKED || st == WAIT_STATE_PARKING))
-        let next: u64 = ((cur & WAIT_STATE_CLEAR) & WAIT_CTL_CLEAR_WAITERS) | next_st | WAIT_FLAG_ABORTED
+        if st == WAIT_STATE_IDLE { break (false, false) }
+        let next_st: u64 = if st == WAIT_STATE_DRAINING {
+            WAIT_STATE_DRAINING
+        } else {
+            WAIT_STATE_RETIRING
+        }
+        let had_raw: bool = (cur & (WAIT_FLAG_PUB_WAIT | WAIT_FLAG_RETIRE_WAIT)) != 0u64
+        let had_native: bool = native && (st == WAIT_STATE_PARKED || st == WAIT_STATE_PARKING)
+        let cleared: u64 = (cur & WAIT_STATE_CLEAR) & WAIT_CTL_CLEAR_WAITERS
+        let next: u64 = cleared | next_st | WAIT_FLAG_ABORTED
         let (prev, won): (u64, bool) = atomic_cas_at<u64>(
             ctl_a, cur, next, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
         )
-        if won { break had_waiter }
+        if won { break (had_native, had_raw) }
         continue(prev)
     }
-    if need_wake {
+    if wake_native || wake_raw {
+        let bell_a: u64 = wl_addr(round_a, WAIT_ROUND_BELL)
         let _ = wl_bump_bell(round_a)
-        wake_one_u32(wl_addr(round_a, WAIT_ROUND_BELL))
+        if wake_native { wake_one_u32(bell_a) }
+        if wake_raw { wake_one_u32_raw(bell_a) }
     }
 }
 
 // Once `state >= WAIT_STATE_RETIRING`, no new pin can be acquired, so at most `WAIT_FIRING_REF_MAX`
-// (4095) `bell` bumps remain (far below `2^32`); untimed `park_point` in `RETIRE_WAIT` cannot wrap.
-// Only `WAIT_STATE_DRAINING` keeps the bounded `WAIT_DRAIN_FALLBACK_NS` slice in case the final
-// pin holder is preempted between `wake_one_u32` and its final `fetch_sub`.
+// (4095) `bell` bumps remain (far below `2^32`); untimed `park_u32_raw` in `RETIRE_WAIT` cannot
+// wrap. Only `WAIT_STATE_DRAINING` keeps the bounded `WAIT_DRAIN_FALLBACK_NS` slice in case the
+// final pin holder is preempted between `wake_one_u32_raw` and its final `fetch_sub`.
+/// Raw-park wait bound: omits pool-token handoff because no new pin can enter once retiring, so
+/// this drains at most `WAIT_FIRING_REF_MAX` (4095) non-blocking firer pins (using
+/// `WAIT_DRAIN_FALLBACK_NS`, 50 us, slices in `WAIT_STATE_DRAINING`).
 @cold
 @overflow(trap)
 priv fn wl_retire_slow(round_a: u64, ctl_a: u64) {
@@ -1300,13 +1575,13 @@ priv fn wl_retire_slow(round_a: u64, ctl_a: u64) {
                 continue(spin, drain_spin + 1u32)
             }
             if drain_spin < WAIT_DRAINING_YIELDS && std.perf.steps() == 0u64 {
-                pool_yield_now()
+                pool_yield()
                 continue(spin, drain_spin + 1u32)
             }
             if std.os.target_os() == 3u8 { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
             let snap: u32 = atomic_load_at<u32>(bell_a, std.sync.Ordering.Acquire)
             if wait_ctl_refs(atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) == 0u64 { break }
-            park_point(bell_a, snap, Option<u64>.Some(WAIT_DRAIN_FALLBACK_NS))
+            park_u32_timeout_raw(bell_a, snap, WAIT_DRAIN_FALLBACK_NS)
             continue(spin, drain_spin)
         }
         if spin < WAIT_DRAIN_SPINS && std.perf.steps() == 0u64 {
@@ -1323,7 +1598,7 @@ priv fn wl_retire_slow(round_a: u64, ctl_a: u64) {
             )
             if !won { continue(spin, drain_spin) }
         }
-        park_point(bell_a, snap, Option<u64>.None)
+        park_u32_raw(bell_a, snap)
         continue(spin, drain_spin)
     }
 }
@@ -1335,6 +1610,11 @@ priv fn wl_retire_slow(round_a: u64, ctl_a: u64) {
 /// next [[wait_round_reset]] so post-abort cleanup can tell whether a sender published an
 /// initialized payload (or called [[wait_pin_abort]]) during retirement. Owner-only; unlink (or
 /// confirm [[wait_arm_is_detached]] for) every arm first.
+///
+/// Hard precondition for rounds parked by [[wait_round_park_coop]]: must be called from the parked
+/// task itself (`task_current_ptr() == t`) so its `W_WAITLINE` link is cleared and its single
+/// `Task` ref is dropped; the sole exception is [[wait_round_abort_hook]], which runs after
+/// [[task_abort_registrations]] clears `TASK_FLAG_W_LINKED` and drops that ref itself.
 @overflow(trap)
 pub fn wait_round_retire(round_a: u64) {
     let ctl_a: u64 = wl_addr(round_a, WAIT_ROUND_CTL)
@@ -1357,7 +1637,28 @@ pub fn wait_round_retire(round_a: u64) {
         init_ctl
     }
     let keep_flags: u64 = final_ctl & (WAIT_FLAG_PUBLISHED | WAIT_FLAG_ABORTED)
-    atomic_store_at<u64>(ctl_a, wait_ctl_pack(WAIT_STATE_IDLE, keep_flags, 0u64, gen), std.sync.Ordering.Release)
+    atomic_store_at<u64>(
+        ctl_a, wait_ctl_pack(WAIT_STATE_IDLE, keep_flags, 0u64, gen), std.sync.Ordering.Release,
+    )
+    // Drop the single-owner `Task` ref taken by `wait_round_park_coop` once `firing_ref == 0`.
+    // On `task_abort_registrations`, `TASK_FLAG_W_LINKED` is already cleared before invoking
+    // `wait_round_abort_hook`, which drops the ref itself (no double-drop).
+    if std.perf.steps() == 0u64 {
+        let t: u64 = task_current_ptr()
+        if t != 0u64 {
+            let fl: u32 = atomic_load_at<u32>(t + TASK_OFF_FLAGS, std.sync.Ordering.Acquire)
+            let wk: u32 = (fl & TASK_W_KIND_MASK) >> TASK_W_KIND_SHIFT
+            if (fl & TASK_FLAG_W_LINKED) != 0u32 && wk == W_WAITLINE
+                && rt_load_u64(t, TASK_OFF_W_KEY) == round_a
+            {
+                rt_store_u64(t, TASK_OFF_W_PREV, 0u64)
+                rt_store_u64(t, TASK_OFF_W_NEXT, 0u64)
+                task_clear_waitline(t)
+                wl_clear_cont_target(round_a)
+                task_drop_ref(t)
+            }
+        }
+    }
 }
 
 /// Step-uncounted (`@cold`, zero counted callees) bulk detach+pin companion to
@@ -1415,7 +1716,11 @@ pub fn wait_line_detach_all_uc(line_a: u64, is_cancel: bool, acc: u64) -> u64 {
 }
 
 /// Step-uncounted (`@cold`, zero counted callees) companion to [[wait_arm_fire_detached_chain]].
-/// Traps fatally if any non-native arm crosses `PARKED -> READY` without a scheduler sink.
+/// Caller MUST NOT hold any source lock: [[WAIT_BACKEND_CONT]] rounds crossing `PARKED -> READY`
+/// are dispatched through `wl_dispatch_resume_token` (`task_wake`, `task_enqueue_resume_hook`, and
+/// `resume_token_consume`, all `std.rt` `UncountedBody` units via `symbol_is_rt_step_uncounted`),
+/// which may acquire scheduler locks. Traps fatally if any other non-native (`WAIT_BACKEND_DET`)
+/// arm crosses `PARKED -> READY`.
 @cold
 @overflow(wrap)
 pub fn wait_line_fire_chain_uc(head: u64) -> u64 {
@@ -1426,10 +1731,13 @@ pub fn wait_line_fire_chain_uc(head: u64) -> u64 {
         let meta: u64 = atomic_load_at<u64>(cur + WAIT_ARM_META, std.sync.Ordering.Relaxed)
         let off: u64 = WAIT_ROUND_BYTES + (meta & WAIT_ARM_INDEX_MASK) * WAIT_ARM_BYTES
         let round_a: u64 = cur - off
-        let raw_target: u64 = atomic_load_at<u64>(round_a + WAIT_ROUND_TARGET, std.sync.Ordering.Relaxed)
-        let backend: u64 = raw_target & WAIT_TARGET_BACKEND_MASK
-        let native: bool = backend == WAIT_BACKEND_NATIVE.to_u64()
         loop (c: u64 = atomic_load_at<u64>(round_a, std.sync.Ordering.Acquire)) {
+            let raw_target: u64 = atomic_load_at<u64>(
+                round_a + WAIT_ROUND_TARGET, std.sync.Ordering.Acquire,
+            )
+            let backend: u64 = raw_target & WAIT_TARGET_BACKEND_MASK
+            let native: bool = backend == WAIT_BACKEND_NATIVE.to_u64()
+            let cont: bool = backend == WAIT_BACKEND_CONT.to_u64()
             let st: u64 = c & WAIT_STATE_MASK
             let refs: u64 = (c >> WAIT_REF_SHIFT) & WAIT_REF_MASK
             if refs == 0u64 { rt_trap(TRAP_USE_AFTER_FREE | TRAP_FLAG_FATAL, 0u64); break }
@@ -1445,10 +1753,11 @@ pub fn wait_line_fire_chain_uc(head: u64) -> u64 {
             if wake_bell {
                 let bell_a: u64 = round_a + WAIT_ROUND_BELL
                 let _ = atomic_fetch_add_at<u32>(bell_a, 1u32, std.sync.Ordering.SeqCst)
-                wake_one_u32_raw(bell_a)
                 if retire_wake {
+                    wake_one_u32_raw(bell_a)
                     let _ = atomic_fetch_sub_at<u64>(round_a, WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel)
                 } else {
+                    wake_one_u32(bell_a)
                     // Unpin with RETIRE_WAIT -> DRAINING handshake inline (zero counted callees).
                     loop (u: u64 = atomic_load_at<u64>(round_a, std.sync.Ordering.Acquire)) {
                         let ur: u64 = (u >> WAIT_REF_SHIFT) & WAIT_REF_MASK
@@ -1468,7 +1777,10 @@ pub fn wait_line_fire_chain_uc(head: u64) -> u64 {
                     }
                 }
             }
-            if !native && parked {
+            if cont && parked {
+                let tok = ResumeToken { round_a, target: raw_target & WAIT_TARGET_ADDR_MASK }
+                wl_dispatch_resume_token(move tok)
+            } else if !native && parked {
                 rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
             }
             break
@@ -1477,14 +1789,6 @@ pub fn wait_line_fire_chain_uc(head: u64) -> u64 {
         cur = next
     }
     fired
-}
-
-/// Step-uncounted (`@cold`, zero counted callees) detach-and-fire while the caller holds `line_a`'s
-/// lock, used by `CancelHub` so a recoverable step trap cannot split detach from fire.
-@cold
-pub fn wait_line_drain_and_fire_uc(line_a: u64, is_cancel: bool) {
-    let head: u64 = wait_line_detach_all_uc(line_a, is_cancel, 0u64)
-    if head != 0u64 { let _ = wait_line_fire_chain_uc(head) }
 }
 
 /// `std.sync.WaitFlag.state` bit shared with `std.sync.WaitFlag` (internal to `std.rt`).
@@ -1503,10 +1807,10 @@ pub const WAIT_FLAG_STATE_HAS_LINE: u32 = 4u32
 pub fn wait_flag_notify_commit_uc(state_a: u64, wake_a: u64, line_a: u64, lock_a: u64) {
     let prev: u32 = atomic_fetch_or_at<u32>(state_a, WAIT_FLAG_STATE_SET, std.sync.Ordering.SeqCst)
     if (prev & WAIT_FLAG_STATE_SET) != 0u32 { return }
-    wake_all_u32_raw(state_a)
+    wake_all_u32(state_a)
     if (prev & WAIT_FLAG_STATE_HAS_WAKE) != 0u32 {
         let _ = atomic_fetch_add_at<u32>(wake_a, 1u32, std.sync.Ordering.SeqCst)
-        wake_all_u32_raw(wake_a)
+        wake_all_u32(wake_a)
     }
     if (prev & WAIT_FLAG_STATE_HAS_LINE) == 0u32 { return }
     let (lc0, lwon0): (u32, bool) = atomic_cas_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, std.sync.MUTEX_LOCKED, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed)
