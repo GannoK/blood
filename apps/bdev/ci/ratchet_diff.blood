@@ -17,8 +17,10 @@
 ///     buckets whose count grew or shrank, and `changed_files == 0` fast-paths `0 -> 0`); `lint`
 ///     runs `blood lint --json` in a temporary detached worktree (reused across HEAD and BASE in
 ///     commit mode) or compares pre-computed `--head-json` / `--base-json` reports, never mutating
-///     the live working tree, and remaps unambiguous intra-package moved `def_name` findings (one
-///     file on BASE, one file on HEAD, same nearest enclosing `package.blood`) before calling
+///     the live working tree, and remaps same-file/renamed `namespace` header changes, unambiguous
+///     intra-package moved `def_name` findings (one file on BASE, one file on HEAD, same nearest
+///     enclosing `package.blood`), and unambiguous splits into a newly added nested `package.blood`
+///     under a strict sub-namespace before calling
 ///     `ratchet_diff_findings`; `symbol` reuses `kaizen_count_symbols_in_text` (both production and
 ///     `*_tests.blood` files) and pools occurrences across touched files within the selected scope
 ///     via `ratchet_diff_findings` so intra-scope moves, renames, and drains never false-fail;
@@ -2450,14 +2452,276 @@ priv fn LintOptions.record_unique_bucket(
     }
 }
 
-/// Remaps `base_findings` for unambiguous intra-package definition moves (a non-empty `def_name`
-/// and `rule` appearing in exactly one BASE bucket and exactly one distinct HEAD bucket under the
-/// same nearest enclosing regular `package.blood`) onto the HEAD bucket so `ratchet_diff_findings`
-/// and `LintMetricSpec.match_bucket` credit sibling and non-descendant splits unchanged.
-/// Ambiguous labels (present in multiple files on either side, such as duplicate `priv` labels or
-/// an in-place growth alongside a new copy), empty `def_name`, spanless findings, manifest-less
-/// files, files whose enclosing `package.blood` changed, and cross-package renames stay untouched
-/// so ordinary file/rename/ancestor-split matching applies.
+priv struct LintNsCache {
+    priv base: std.BTreeMap<str, str>,
+    priv head: std.BTreeMap<str, str>,
+}
+
+priv struct LintRemapScope {
+    priv base_roots: std.BTreeSet<str>,
+    priv base_has_root: bool,
+    priv head_commit_roots: Option<(std.BTreeSet<str>, bool)>,
+    priv split_map: std.BTreeMap<str, str>,
+    priv cross_pkg_base: std.BTreeSet<str>,
+    priv cross_pkg_head: std.BTreeSet<str>,
+    priv head_occupied: std.BTreeSet<str>,
+}
+
+priv fn LintOptions.is_valid_namespace(ns: str) -> bool {
+    let n: u64 = ns.len()
+    if n == 0u64 { return false }
+    let seg_start: bool = true
+    for i in 0u64..n {
+        let b: u8 = ns.byte(i)
+        if b == '.' {
+            if seg_start { return false }
+            seg_start = true
+        } else if seg_start {
+            let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+            if !ok { return false }
+            seg_start = false
+        } else {
+            let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9') || b == '_'
+            if !ok { return false }
+        }
+    }
+    !seg_start
+}
+
+/// Extracts the leading `namespace <dotted.ident>[;]` header from a `.blood` file, skipping only
+/// blank lines and `//` comments. Stops at the first other line (including `/*`) and returns `""`
+/// when absent or malformed so callers conservatively withhold remap credit.
+priv fn LintOptions.parse_file_namespace(source: str) -> str {
+    for raw in std.text.lines(source) {
+        let line: str = std.text.trim(raw)
+        if line.len() == 0u64 || line.starts_with("//") { continue }
+        if !(line.starts_with("namespace ") || line.starts_with("namespace\t")) { return "" }
+        let rest: str = line[10u64..line.len()].clone()
+        let cut: u64 = rest.len()
+        let i: u64 = 0u64
+        while i + 1u64 < rest.len() {
+            if rest.byte(i) == '/' && rest.byte(i + 1u64) == '/' {
+                cut = i
+                break
+            }
+            i += 1u64
+        }
+        let head: str = std.text.trim(rest[0u64..cut])
+        let body: str = if head.ends_with(";") {
+            std.text.trim(head[0u64..(head.len() - 1u64)])
+        } else {
+            head
+        }
+        return if LintOptions.is_valid_namespace(body) { body } else { "" }
+    }
+    ""
+}
+
+/// Returns `rest` when `name` is strictly `<ns>.<rest>` with non-empty `ns` and `rest`, else `""`.
+priv fn LintOptions.strip_ns_prefix(name: str, ns: str) -> str {
+    let n: u64 = ns.len()
+    if n == 0u64 || name.len() <= n + 1u64 { return "" }
+    if !name.starts_with(ns) || name.byte(n) != '.' { return "" }
+    name[(n + 1u64)..name.len()].clone()
+}
+
+/// Cached `namespace` header for a BASE blob; returns `""` (no remap credit) when missing or
+/// unreadable as a regular UTF-8 blob.
+priv fn LintNsCache.base_ns(
+    mut cache: LintNsCache,
+    root: str,
+    resolved: ResolvedDiff,
+    path: str,
+) -> str needs { std.sys.Process } {
+    if cache.base.get_cloned(path) is .Some(v) { return v }
+    let ns: str = match RatchetHead.read_regular_blob(root, resolved.base_sha, path) {
+        .Ok(.Some(text)) => LintOptions.parse_file_namespace(text),
+        .Ok(.None) | .Err(_) => "",
+    }
+    cache.base.insert(path.clone(), ns.clone())
+    ns
+}
+
+/// Cached `namespace` header for a HEAD file; returns `""` (no remap credit) when missing or
+/// unreadable as a regular UTF-8 file.
+priv fn LintNsCache.head_ns(
+    mut cache: LintNsCache,
+    root: str,
+    resolved: ResolvedDiff,
+    path: str,
+) -> str needs { std.sys.Fs, std.sys.Process } {
+    if cache.head.get_cloned(path) is .Some(v) { return v }
+    let ns: str = match ResolvedDiff.read_head_file(root, resolved.head, path) {
+        .Ok(text) => LintOptions.parse_file_namespace(text),
+        .Err(_) => "",
+    }
+    cache.head.insert(path.clone(), ns.clone())
+    ns
+}
+
+priv fn LintOptions.collect_base_occupied(
+    resolved: ResolvedDiff,
+    base_findings: [RatchetFinding],
+) -> std.BTreeSet<str> {
+    let occupied: std.BTreeSet<str> = std.BTreeSet.new()
+    for bf in base_findings {
+        if bf.definition.len() == 0u64 || bf.file.len() == 0u64 { continue }
+        let raw: str = HeadItem.norm_path(bf.file)
+        let bucket: str = resolved.plan.rename_from.get_cloned(raw) ?? raw
+        let _ = occupied.insert(HeadItem.bucket_key(bf.rule, bucket, bf.definition))
+    }
+    occupied
+}
+
+/// Pass 1: for modified (`M`) or renamed (`R`) files whose leading `namespace` header changed from
+/// `old_ns` to `new_ns`, rewrites `old_ns.<rest>` -> `new_ns.<rest>` on `base_findings` in that
+/// same bucket when the old key is absent from HEAD, the new key is present in HEAD, and the new
+/// key held no prior BASE credit (checked against a pre-pass snapshot so multiple occurrences of
+/// the same definition remap together without stacking across distinct definitions).
+priv fn LintOptions.remap_same_bucket_ns(
+    root: str,
+    resolved: ResolvedDiff,
+    head_occupied: std.BTreeSet<str>,
+    mut base_findings: Vec<RatchetFinding>,
+    mut ns_cache: LintNsCache,
+) needs { std.sys.Fs, std.sys.Process } {
+    let orig_base: std.BTreeSet<str> =
+        LintOptions.collect_base_occupied(resolved, base_findings.view_of())
+    for i in 0u64..base_findings.len() {
+        let def: str = base_findings[i].definition
+        let file: str = base_findings[i].file
+        if def.len() == 0u64 || file.len() == 0u64 { continue }
+        let raw: str = HeadItem.norm_path(file)
+        let renamed_to: Option<str> = resolved.plan.rename_from.get_cloned(raw)
+        if renamed_to is .None && !resolved.plan.mod_files.contains(raw) { continue }
+        let bucket: str = renamed_to ?? raw.clone()
+        let rule: str = base_findings[i].rule
+        if head_occupied.contains(HeadItem.bucket_key(rule, bucket, def)) { continue }
+        let old_ns: str = ns_cache.base_ns(root, resolved, raw)
+        let new_ns: str = ns_cache.head_ns(root, resolved, bucket)
+        if old_ns.len() == 0u64 || new_ns.len() == 0u64 || old_ns == new_ns { continue }
+        let rest: str = LintOptions.strip_ns_prefix(def, old_ns)
+        if rest.len() == 0u64 { continue }
+        let new_def: str = "${new_ns}.${rest}"
+        let new_bk: str = HeadItem.bucket_key(rule, bucket, new_def)
+        if head_occupied.contains(new_bk) && !orig_base.contains(new_bk) {
+            base_findings[i].definition = new_def
+        }
+    }
+}
+
+/// Pass 3: for findings still unmatched after Pass 1 and intra-package moves, credits a definition
+/// split from a parent package `P` into a newly added nested `package.blood` `C` (absent at BASE,
+/// whose BASE owning package is `P`) when `new_ns` is a strict sub-namespace of `old_ns` and
+/// `(rule, P, rest)` appears in exactly one unmatched BASE bucket/namespace and exactly one
+/// unmatched HEAD bucket/namespace. `ratchet_diff_findings` still enforces 1-to-1 occurrence counts
+/// and monotonic metric matching on the remapped bucket.
+priv fn LintOptions.remap_child_pkg_ns(
+    root: str,
+    resolved: ResolvedDiff,
+    scope: LintRemapScope,
+    head_findings: [RatchetFinding],
+    mut base_findings: Vec<RatchetFinding>,
+    mut wt_cache: std.BTreeMap<str, bool>,
+    mut ns_cache: LintNsCache,
+) needs { std.sys.Fs, std.sys.Process } {
+    let base_occupied: std.BTreeSet<str> =
+        LintOptions.collect_base_occupied(resolved, base_findings.view_of())
+    let head_bucket: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let head_ns_map: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for hf in head_findings {
+        if hf.definition.len() == 0u64 || hf.file.len() == 0u64 { continue }
+        let raw: str = HeadItem.norm_path(hf.file)
+        if scope.cross_pkg_head.contains(raw) { continue }
+        let bucket: str = scope.split_map.get_cloned(raw) ?? raw.clone()
+        if base_occupied.contains(HeadItem.bucket_key(hf.rule, bucket, hf.definition)) { continue }
+        let hp: str = match scope.head_commit_roots {
+            .Some((hr, hroot)) => LintOptions.commit_owning_pkg(raw, hr, hroot),
+            .None => LintOptions.worktree_owning_pkg(root, raw, mut wt_cache),
+        }
+        if hp.len() == 0u64 || hp == "." || scope.base_roots.contains(hp) { continue }
+        let parent_pkg: str =
+            LintOptions.commit_owning_pkg(raw, scope.base_roots, scope.base_has_root)
+        if parent_pkg.len() == 0u64 { continue }
+        let new_ns: str = ns_cache.head_ns(root, resolved, raw)
+        let rest: str = LintOptions.strip_ns_prefix(hf.definition, new_ns)
+        if rest.len() == 0u64 { continue }
+        let k: str = HeadItem.bucket_key(hf.rule, parent_pkg, rest)
+        LintOptions.record_unique_bucket(mut head_bucket, k, bucket)
+        LintOptions.record_unique_bucket(mut head_ns_map, k, new_ns)
+    }
+    if head_bucket.len() == 0u64 { return }
+
+    let base_bucket: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let base_ns_map: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let base_keys: Vec<str> = Vec.with_capacity(base_findings.len())
+    for bf in base_findings {
+        if bf.definition.len() == 0u64 || bf.file.len() == 0u64 {
+            base_keys.push("")
+            continue
+        }
+        let raw: str = HeadItem.norm_path(bf.file)
+        if scope.cross_pkg_base.contains(raw) {
+            base_keys.push("")
+            continue
+        }
+        let bucket: str = resolved.plan.rename_from.get_cloned(raw) ?? raw.clone()
+        if scope.head_occupied.contains(HeadItem.bucket_key(bf.rule, bucket, bf.definition)) {
+            base_keys.push("")
+            continue
+        }
+        let bp: str = LintOptions.commit_owning_pkg(raw, scope.base_roots, scope.base_has_root)
+        if bp.len() == 0u64 {
+            base_keys.push("")
+            continue
+        }
+        let old_ns: str = ns_cache.base_ns(root, resolved, raw)
+        let rest: str = LintOptions.strip_ns_prefix(bf.definition, old_ns)
+        if rest.len() == 0u64 {
+            base_keys.push("")
+            continue
+        }
+        let k: str = HeadItem.bucket_key(bf.rule, bp, rest)
+        if head_bucket.get_view(k) is .None {
+            base_keys.push("")
+            continue
+        }
+        LintOptions.record_unique_bucket(mut base_bucket, k, bucket)
+        LintOptions.record_unique_bucket(mut base_ns_map, k, old_ns)
+        base_keys.push(k)
+    }
+
+    for i in 0u64..base_findings.len() {
+        let k: str = base_keys[i]
+        if k.len() == 0u64 { continue }
+        let bb: str = base_bucket.get_cloned(k) ?? ""
+        let hb: str = head_bucket.get_cloned(k) ?? ""
+        let old_ns: str = base_ns_map.get_cloned(k) ?? ""
+        let new_ns: str = head_ns_map.get_cloned(k) ?? ""
+        if bb.len() == 0u64 || hb.len() == 0u64 || bb == hb { continue }
+        if LintOptions.strip_ns_prefix(new_ns, old_ns).len() == 0u64 { continue }
+        if resolved.plan.rename_from.get_view(hb) is .Some(_) { continue }
+        let rest: str = LintOptions.strip_ns_prefix(base_findings[i].definition, old_ns)
+        if rest.len() == 0u64 { continue }
+        let new_def: str = "${new_ns}.${rest}"
+        if base_occupied.contains(HeadItem.bucket_key(base_findings[i].rule, hb, new_def)) {
+            continue
+        }
+        base_findings[i].file = hb
+        base_findings[i].definition = new_def
+    }
+}
+
+/// Remaps `base_findings` before `ratchet_diff_findings` and `LintMetricSpec.match_bucket` in three
+/// strict passes: (1) same-bucket `M`/`R` files whose leading `namespace` header changed;
+/// (2) unambiguous intra-package definition moves (a non-empty `def_name` and `rule` appearing in
+/// exactly one BASE bucket and exactly one distinct HEAD bucket under the same nearest enclosing
+/// regular `package.blood`); and (3) unambiguous splits from a parent package into a newly added
+/// nested `package.blood` under a strict sub-namespace. Ambiguous labels (present in multiple
+/// files on either side, such as duplicate `priv` labels or an in-place growth alongside a new
+/// copy), empty `def_name`, spanless findings, manifest-less files, and unrelated cross-package
+/// moves stay untouched so ordinary file/rename/ancestor-split matching applies.
 priv fn LintOptions.remap_moved_defs(
     root: str,
     resolved: ResolvedDiff,
@@ -2496,9 +2760,36 @@ priv fn LintOptions.remap_moved_defs(
         }
     }
 
+    let head_sole: std.BTreeMap<str, str> = std.BTreeMap.new()
+    // Reserve every (rule, bucket, definition) still present in HEAD (regardless of HEAD package)
+    // so adding a nested manifest cannot steal in-place BASE credit away to a sibling file.
+    let head_occupied: std.BTreeSet<str> = std.BTreeSet.new()
+    for hf in head_findings {
+        if hf.definition.len() == 0u64 || hf.file.len() == 0u64 { continue }
+        let raw: str = HeadItem.norm_path(hf.file)
+        let bucket: str = split_map.get_cloned(raw) ?? raw.clone()
+        let _ = head_occupied.insert(HeadItem.bucket_key(hf.rule, bucket, hf.definition))
+        if cross_pkg_head.contains(raw) { continue }
+        let pkg: str = match head_commit_roots {
+            .Some((hr, hroot)) => LintOptions.commit_owning_pkg(raw, hr, hroot),
+            .None => LintOptions.worktree_owning_pkg(root, raw, mut wt_cache),
+        }
+        if pkg.len() == 0u64 { continue }
+        let k: str = HeadItem.bucket_key(hf.rule, pkg, hf.definition)
+        LintOptions.record_unique_bucket(mut head_sole, k, bucket)
+    }
+
+    let ns_cache: LintNsCache = LintNsCache {
+        base: std.BTreeMap.new(),
+        head: std.BTreeMap.new(),
+    }
+    LintOptions.remap_same_bucket_ns(
+        root, resolved, head_occupied, mut base_findings, mut ns_cache,
+    )
+
     let base_sole: std.BTreeMap<str, str> = std.BTreeMap.new()
     // Reserve every (rule, bucket, definition) with BASE credit after ordinary rename
-    // normalization (regardless of BASE package, including removed nested manifests,
+    // normalization and Pass 1 (regardless of BASE package, including removed nested manifests,
     // cross-package renames, and manifest-less files) so a remap cannot stack onto it.
     let base_occupied: std.BTreeSet<str> = std.BTreeSet.new()
     let base_item_keys: Vec<str> = Vec.with_capacity(base_findings.len())
@@ -2524,25 +2815,6 @@ priv fn LintOptions.remap_moved_defs(
         base_item_keys.push(k)
     }
 
-    let head_sole: std.BTreeMap<str, str> = std.BTreeMap.new()
-    // Reserve every (rule, bucket, definition) still present in HEAD (regardless of HEAD package)
-    // so adding a nested manifest cannot steal in-place BASE credit away to a sibling file.
-    let head_occupied: std.BTreeSet<str> = std.BTreeSet.new()
-    for hf in head_findings {
-        if hf.definition.len() == 0u64 || hf.file.len() == 0u64 { continue }
-        let raw: str = HeadItem.norm_path(hf.file)
-        let bucket: str = split_map.get_cloned(raw) ?? raw.clone()
-        let _ = head_occupied.insert(HeadItem.bucket_key(hf.rule, bucket, hf.definition))
-        if cross_pkg_head.contains(raw) { continue }
-        let pkg: str = match head_commit_roots {
-            .Some((hr, hroot)) => LintOptions.commit_owning_pkg(raw, hr, hroot),
-            .None => LintOptions.worktree_owning_pkg(root, raw, mut wt_cache),
-        }
-        if pkg.len() == 0u64 { continue }
-        let k: str = HeadItem.bucket_key(hf.rule, pkg, hf.definition)
-        LintOptions.record_unique_bucket(mut head_sole, k, bucket)
-    }
-
     for i in 0u64..base_findings.len() {
         let k: str = base_item_keys[i]
         if k.len() == 0u64 { continue }
@@ -2559,6 +2831,19 @@ priv fn LintOptions.remap_moved_defs(
             base_findings[i].file = hb
         }
     }
+
+    let scope: LintRemapScope = LintRemapScope {
+        base_roots,
+        base_has_root,
+        head_commit_roots,
+        split_map,
+        cross_pkg_base,
+        cross_pkg_head,
+        head_occupied,
+    }
+    LintOptions.remap_child_pkg_ns(
+        root, resolved, scope, head_findings, mut base_findings, mut wt_cache, mut ns_cache,
+    )
     .Ok(())
 }
 
