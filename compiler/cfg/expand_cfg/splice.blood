@@ -1019,31 +1019,47 @@ priv fn x_op_block(g: Cfg, op: OpId) -> Option<u64> {
     Option.None
 }
 
-priv fn x_record_closure_owners(g: Cfg, graph: Option<u64>, mut owner: Vec<Option<(Option<u64>, u64)>>, mut counts: Vec<u64>) {
-    let nc = counts.len()
+/// Appends one `(graph, block)` entry per owning op in `g` (keeping duplicates so two ops naming
+/// the same closure in one block are rejected as non-exclusive).
+priv fn x_record_closure_owners(g: Cfg, graph: Option<u64>, mut owners: Vec<Vec<(Option<u64>, u64)>>) {
+    let nc = owners.len()
     for bi: u64 in 0..g.blocks.rows.len() {
         for oid in g.blocks.rows[bi].ops {
             let oi = blood.Ordinal.index(oid)
             if oi >= g.ops.rows.len() { continue }
             if g.ops.rows[oi].closure_id() is Option.Some { value: cid } {
                 let ci = blood.Ordinal.index(cid)
-                if ci < nc {
-                    counts[ci] += 1
-                    owner[ci] = Option.Some { value: (graph, bi) }
-                }
+                if ci < nc { owners[ci].push((graph, bi)) }
             }
         }
     }
 }
 
+/// Whether the active closure-ownership subgraph is acyclic (Kahn's order over closure parents).
+/// When every active closure has at least one owner, acyclicity ensures every upward chain ends at
+/// the root graph.
+priv fn x_closure_owners_acyclic(children: Vec<Vec<u64>>, mut parent_rem: Vec<u64>, move ready: Vec<u64>, active_count: u64) -> bool {
+    let visited: u64 = 0
+    while ready.len() != 0 {
+        let cur = ready.pop() ?? break
+        visited += 1
+        for child in children[cur] {
+            parent_rem[child] -= 1
+            if parent_rem[child] == 0 { ready.push(child) }
+        }
+    }
+    visited == active_count
+}
+
 /// Whether every call in `top_calls` and `closure_calls` (inside `src.closures`) shares one source
-/// span and sits in mutually exclusive blocks of its lowest common enclosing graph (e.g. one
-/// `defer { cb()? }` or `defer { inner() { cb() } }` duplicated across exits).
+/// span and sits in mutually exclusive blocks of every enclosing graph (e.g. one `defer { cb()? }`
+/// or nested `defer { inner() { cb() } }` duplicated across exits, including hoisted child closures
+/// shared by copied outer closures).
 priv fn x_same_defer_call_sites(src: Cfg, top_calls: Vec<OpId>, closure_calls: Vec<(u64, OpId)>) -> bool {
     let total = top_calls.len() + closure_calls.len()
     if total <= 1 { return true }
     let first_span: Option<u32> = Option.None
-    let top_blocks: Vec<u64> = Vec.with_capacity(top_calls.len())
+    let top_sites: Vec<u64> = Vec.with_capacity(top_calls.len())
     for cid in top_calls {
         let Option.Some { value: sp } = src.op_span(cid) else { return false }
         match first_span {
@@ -1051,23 +1067,33 @@ priv fn x_same_defer_call_sites(src: Cfg, top_calls: Vec<OpId>, closure_calls: V
             Option.None => first_span = Option.Some { value: sp }
         }
         let Option.Some { value: bi } = x_op_block(src, cid) else { return false }
-        top_blocks.push(bi)
+        top_sites.push(bi)
     }
     if closure_calls.len() == 0 {
-        return x_blocks_mutually_exclusive(src, src.closures, top_blocks)
+        return x_blocks_mutually_exclusive(src, src.closures, top_sites)
     }
     let nc = src.closures.rows.len()
     for ci: u64 in 0..nc {
         if src.closures.rows[ci].body.closures.rows.len() != 0 { return false }
     }
-    let owner: Vec<Option<(Option<u64>, u64)>> = Vec.filled(nc, Option<(Option<u64>, u64)>.None)
-    let counts = Vec.filled(nc, 0u64)
-    x_record_closure_owners(src, Option<u64>.None, mut owner, mut counts)
-    for ci: u64 in 0..nc {
-        x_record_closure_owners(src.closures.rows[ci].body, Option.Some { value: ci }, mut owner, mut counts)
+    // `copy_op_finish` clones an outer closure while keeping its body's hoisted child IDs, so
+    // ownership is a DAG. Propagate active closures upward once per node instead of enumerating
+    // paths, then check mutual exclusion of all direct and child-owning sites in each graph.
+    let owners: Vec<Vec<(Option<u64>, u64)>> = Vec.with_capacity(nc)
+    let cl_sites: Vec<Vec<u64>> = Vec.with_capacity(nc)
+    let children: Vec<Vec<u64>> = Vec.with_capacity(nc)
+    for _ in 0..nc {
+        owners.push([])
+        cl_sites.push([])
+        children.push([])
     }
-    let paths: Vec<Vec<(Option<u64>, u64)>> = Vec.with_capacity(total)
-    for bi in top_blocks { paths.push([(Option<u64>.None, bi)]) }
+    x_record_closure_owners(src, Option<u64>.None, mut owners)
+    for ci: u64 in 0..nc {
+        x_record_closure_owners(src.closures.rows[ci].body, Option.Some { value: ci }, mut owners)
+    }
+    let active = Vec.filled(nc, false)
+    let work: Vec<u64> = []
+    let active_count: u64 = 0
     for (ci, oid) in closure_calls {
         if ci >= nc { return false }
         let Option.Some { value: sp } = src.closures.rows[ci].body.op_span(oid) else { return false }
@@ -1076,55 +1102,42 @@ priv fn x_same_defer_call_sites(src: Cfg, top_calls: Vec<OpId>, closure_calls: V
             Option.None => first_span = Option.Some { value: sp }
         }
         let Option.Some { value: bi } = x_op_block(src.closures.rows[ci].body, oid) else { return false }
-        let path: Vec<(Option<u64>, u64)> = [(Option.Some { value: ci }, bi)]
-        let cur = ci
-        let steps: u64 = 0
-        loop {
-            if steps >= nc || counts[cur] != 1 { return false }
-            let Option.Some { value: (pg, pbi) } = owner[cur] else { return false }
-            path.push((pg, pbi))
-            match pg {
-                Option.None => break ()
-                Option.Some { value: next_ci } => { cur = next_ci; steps += 1 }
-            }
+        cl_sites[ci].push(bi)
+        if !active[ci] {
+            active[ci] = true
+            active_count += 1
+            work.push(ci)
         }
-        path.reverse()
-        paths.push(move path)
     }
-    let root_idxs: Vec<u64> = [i for i: u64 in 0..paths.len()]
-    let work: Vec<(Option<u64>, u64, Vec<u64>)> = [(Option<u64>.None, 0u64, move root_idxs)]
+    let parent_rem = Vec.filled(nc, 0u64)
+    let ready: Vec<u64> = []
     while work.len() != 0 {
-        let (graph, depth, idxs) = work.pop() ?? break
-        let starts: Vec<u64> = []
-        let groups: Vec<Vec<u64>> = []
-        for idx in idxs {
-            let bi = paths[idx][depth].1
-            let found: Option<u64> = for gi: u64 in 0..starts.len() {
-                if starts[gi] == bi { break Option.Some { value: gi } }
-            } else { Option.None }
-            match found {
-                Option.Some { value: gi } => groups[gi].push(idx)
-                Option.None => { starts.push(bi); groups.push([idx]) }
+        let cur = work.pop() ?? break
+        if owners[cur].len() == 0 { return false }
+        let rem: u64 = 0
+        for (pg, pbi) in owners[cur] {
+            match pg {
+                Option.None => top_sites.push(pbi)
+                Option.Some { value: pci } => {
+                    cl_sites[pci].push(pbi)
+                    children[pci].push(cur)
+                    rem += 1
+                    if !active[pci] {
+                        active[pci] = true
+                        active_count += 1
+                        work.push(pci)
+                    }
+                }
             }
         }
-        if starts.len() > 1 {
-            let ok = match graph {
-                Option.None => x_blocks_mutually_exclusive(src, src.closures, starts)
-                Option.Some { value: ci } => x_blocks_mutually_exclusive(src.closures.rows[ci].body, src.closures, starts)
-            }
-            if !ok { return false }
-        }
-        for grp in move groups {
-            if grp.len() <= 1 { continue }
-            let next_d = depth + 1
-            if next_d >= paths[grp[0]].len() { return false }
-            let Option.Some { value: next_ci } = paths[grp[0]][next_d].0 else { return false }
-            for k: u64 in 1..grp.len() {
-                let idx = grp[k]
-                if next_d >= paths[idx].len() { return false }
-                if !(paths[idx][next_d].0 is Option.Some { value: other } && other == next_ci) { return false }
-            }
-            work.push((Option.Some { value: next_ci }, next_d, move grp))
+        parent_rem[cur] = rem
+        if rem == 0 { ready.push(cur) }
+    }
+    if !x_closure_owners_acyclic(children, mut parent_rem, move ready, active_count) { return false }
+    if !x_blocks_mutually_exclusive(src, src.closures, top_sites) { return false }
+    for ci: u64 in 0..nc {
+        if active[ci] && !x_blocks_mutually_exclusive(src.closures.rows[ci].body, src.closures, cl_sites[ci]) {
+            return false
         }
     }
     true
