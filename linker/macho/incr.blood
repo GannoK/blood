@@ -43,7 +43,7 @@ pub struct MachIncrInfo {
 /// Which standard incremental-writable output sections are referenced by a
 /// `section$start$` or `section$end$` synthetic boundary symbol (`<= 64` B).
 @derive(Copy, Eq)
-priv struct MachBoundedFlags {
+pub struct MachBoundedFlags {
     pub text: bool,
     pub cstr: bool,
     pub lit4: bool,
@@ -308,14 +308,17 @@ priv fn mi_mark_bounded(mut b: MachBoundedFlags, seg: [u8], sect: [u8]) {
     }
 }
 
-priv fn ml_incr_bounded_flags(g: linker.core.Graph, enabled: bool) -> MachBoundedFlags {
-    let b = MachBoundedFlags {
+priv fn mi_empty_bounded_flags() -> MachBoundedFlags {
+    MachBoundedFlags {
         text: false, cstr: false, lit4: false, lit8: false,
         lit16: false, text_const: false, data: false,
     }
-    if !enabled {
-        return b
-    }
+}
+
+/// Return which standard incremental-writable output sections are referenced by
+/// a `section$start$` or `section$end$` synthetic boundary symbol in `g`.
+pub fn incr_bounded_flags(g: linker.core.Graph) -> MachBoundedFlags {
+    let b = mi_empty_bounded_flags()
     for gl in g.globals.view_of() {
         if gl.state != .Synth || (gl.synth != .SectionStart && gl.synth != .SectionStop) {
             continue
@@ -339,6 +342,24 @@ priv fn ml_incr_bounded_flags(g: linker.core.Graph, enabled: bool) -> MachBounde
         }
     }
     b
+}
+
+/// True iff `a` maps to a standard incremental-writable output section marked
+/// bounded by `bnd` (or fails section classification, failing closed).
+pub fn is_incr_bounded_atom(g: linker.core.Graph, a: linker.core.Atom, bnd: MachBoundedFlags) -> bool {
+    let .Ok(dest) = (try classify_macho_atom(g, a)) else {
+        return true
+    }
+    match dest {
+        .Text => bnd.text,
+        .CString => bnd.cstr,
+        .Lit4 => bnd.lit4,
+        .Lit8 => bnd.lit8,
+        .Lit16 => bnd.lit16,
+        .TextConst => bnd.text_const,
+        .Data => bnd.data,
+        _ => false,
+    }
 }
 
 priv fn ml_incr_slab_size(sec_sz: u64, small_min: u64, min_sz: u64, max_sz: u64) -> u64 {
@@ -725,29 +746,10 @@ priv fn mi_check_cf_no_overlap(
         fail mi_val_err("truncated or out-of-bounds LC_DYLD_CHAINED_FIXUPS")
     }
     let cf = raw[cf_off..cf_off + cf_size]
-    let ver = std.bytes.load_u32_le(cf, 0)
-    let starts_off = std.bytes.load_u32_le(cf, 4).to_u64()
-    let symbols_fmt = std.bytes.load_u32_le(cf, 24)
-    if ver != 0 || symbols_fmt != 0 {
-        fail mi_val_err("unsupported chained fixups version or symbols_format")
-    }
-    if starts_off < 28 || !linker.core.range_ok(cf_size, starts_off, 4) {
-        fail mi_val_err("chained fixups starts_offset out of bounds")
-    }
-    let seg_count = std.bytes.load_u32_le(cf, starts_off).to_u64()
-    if seg_count != segs.len() {
-        fail mi_val_err("chained fixups seg_count mismatch")
-    }
-    let .Some(arr_bytes) = linker.core.checked_mul(seg_count, 4) else {
-        fail mi_val_err("chained fixups seg_info_offset overflow")
-    }
-    if !linker.core.range_ok(cf_size, starts_off + 4, arr_bytes) {
-        fail mi_val_err("chained fixups seg_info_offset array out of bounds")
-    }
-    let starts_hdr_end = 4 + arr_bytes
-    let max_steps = MACHO_PAGE_SIZE / 4
-    for si in 0..seg_count {
-        let rel = std.bytes.load_u32_le(cf, starts_off + 4 + si * 4).to_u64()
+    let starts = cf_decode_starts(cf, segs.len(), .Incr)?
+    let base_vm: Option<u64> = if saw_text { .Some(text_vmaddr) } else { .None }
+    for si in 0..starts.seg_count {
+        let rel = std.bytes.load_u32_le(cf, starts.starts_off + 4 + si * 4).to_u64()
         if rel == 0 {
             continue
         }
@@ -759,35 +761,9 @@ priv fn mi_check_cf_no_overlap(
         if !mi_spans_overlap(data_writes, seg.fileoff, seg_end) {
             continue
         }
-        if rel < starts_hdr_end {
-            fail mi_val_err("chained fixups seg_info_offset overlaps starts header")
-        }
-        let .Some(so) = linker.core.checked_add(starts_off, rel) else {
-            fail mi_val_err("chained fixups segment info offset overflow")
-        }
-        if !linker.core.range_ok(cf_size, so, 22) {
-            fail mi_val_err("truncated dyld_chained_starts_in_segment")
-        }
-        let sz = std.bytes.load_u32_le(cf, so).to_u64()
-        let page_size = std.bytes.load_u16_le(cf, so + 4).to_u64()
-        let ptr_fmt = std.bytes.load_u16_le(cf, so + 6)
-        let seg_vm_off = std.bytes.load_u64_le(cf, so + 8)
-        let max_valid = std.bytes.load_u32_le(cf, so + 16)
-        let page_count = std.bytes.load_u16_le(cf, so + 20).to_u64()
-        if sz < 22 || !linker.core.range_ok(cf_size, so, sz) {
-            fail mi_val_err("invalid dyld_chained_starts_in_segment size")
-        }
-        if page_size != MACHO_PAGE_SIZE || ptr_fmt != DYLD_CHAINED_PTR_64_OFFSET || max_valid != 0 {
-            fail mi_val_err("unexpected chained fixups page_size or pointer_format")
-        }
-        if !saw_text || seg.vmaddr < text_vmaddr || seg_vm_off != seg.vmaddr - text_vmaddr {
-            fail mi_val_err("chained fixups segment_offset mismatch")
-        }
-        let max_pages = (seg.filesize - 1) / page_size + 1
-        if page_count > max_pages || !linker.core.range_ok(sz, 22, page_count * 2) {
-            fail mi_val_err("chained fixups page_start array out of bounds")
-        }
-        if page_count == 0 {
+        let bounds = CfSegBounds { vmaddr: seg.vmaddr, fileoff: seg.fileoff, filesize: seg.filesize }
+        let ss = cf_decode_seg_starts(cf, starts, rel, bounds, base_vm)?
+        if ss.page_count == 0 {
             continue
         }
         let has_scanned = false
@@ -804,39 +780,22 @@ priv fn mi_check_cf_no_overlap(
             if has_scanned && p <= last_scanned {
                 p = last_scanned + 1
             }
-            while p <= p_hi && p < page_count {
+            while p <= p_hi && p < ss.page_count {
                 last_scanned = p
                 has_scanned = true
-                let ps = std.bytes.load_u16_le(cf, so + 22 + p * 2)
-                if ps != DYLD_CHAINED_PTR_START_NONE {
-                    if (ps & 0x8000) != 0 {
-                        fail mi_val_err("unexpected multi-start chained fixup page")
-                    }
-                    let off = ps.to_u64()
+                let ps_opt = cf_decode_page_start(cf, ss, p, .Incr)?
+                if ps_opt is .Some(start_off) {
                     let page_base = p * MACHO_PAGE_SIZE
-                    let steps: u64 = 0
+                    let off = start_off
                     while true {
-                        if steps >= max_steps || (off & 3) != 0 || off + 8 > MACHO_PAGE_SIZE {
-                            fail mi_val_err("chained fixup pointer misaligned or exceeds page")
-                        }
-                        steps += 1
-                        let seg_off = page_base + off
-                        if !linker.core.range_ok(seg.filesize, seg_off, 8) {
-                            fail mi_val_err("chained fixup pointer outside segment file range")
-                        }
-                        let fix_off = seg.fileoff + seg_off
-                        if mi_spans_overlap(data_writes, fix_off, fix_off + 8) {
+                        let step = cf_decode_page_step(raw, bounds, page_base, off, .Incr)?
+                        if mi_spans_overlap(data_writes, step.file_off, step.file_off + 8) {
                             fail mi_val_err("incremental write overlaps chained fixup pointer")
                         }
-                        let word = std.bytes.load_u64_le(raw, fix_off)
-                        let next = (word >> 51) & 0xFFF
-                        if next == 0 {
+                        let .Some(nxt) = step.next_off else {
                             break
                         }
-                        if next < 2 {
-                            fail mi_val_err("chained fixup next stride overlaps previous pointer")
-                        }
-                        off += next * 4
+                        off = nxt
                     }
                 }
                 p += 1
