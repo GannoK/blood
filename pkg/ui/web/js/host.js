@@ -421,6 +421,13 @@ export function semantics(
   }
   const action = (kind, id) => send(ev.access, kind, Number(id & 0xffffffffn), Number(id >> 32n))
   const inAccess = target => !!target && containers.some(c => c.contains(target))
+  const controlIdFor = node => {
+    if (!inAccess(node)) return 0n
+    for (const [id, b] of nodes) {
+      if (b === node) return id
+    }
+    return 0n
+  }
   const setClass = (name, on) => { for (const c of containers) c.classList.toggle(name, on) }
   const parkNode = b => {
     b.dataset.offscreen = '1'
@@ -688,12 +695,7 @@ export function semantics(
     const activeWasInAccess = inAccess(active)
     const activeComposing = !!(activeWasInAccess && active.isComposing?.())
     // Capture the active control's ID before control reconciliation drops occluded/removed nodes.
-    let activeId = 0n
-    if (activeWasInAccess) {
-      for (const [id, b] of nodes) {
-        if (b === active) { activeId = id; break }
-      }
-    }
+    const activeId = activeWasInAccess ? controlIdFor(active) : 0n
     if (activeWasOwned) hadExternalBlur = false
     try {
       lastFocus = nextFocus
@@ -917,6 +919,23 @@ export function semantics(
   }
   sync.noteTab = noteTab
   sync.focusEl = focusEl
+  sync.reconcileFocus = () => {
+    if (destroyed || syncing || typeof document === 'undefined') return
+    const rawId = controlIdFor(document.activeElement)
+    const docFocused = typeof document.hasFocus === 'function'
+      ? document.hasFocus()
+      : !(hadExternalBlur && rawId === lastFocus)
+    const activeId = docFocused && !parked.has(rawId) ? rawId : 0n
+    if (activeId !== 0n) {
+      if (activeId !== lastFocus) {
+        hadExternalBlur = false
+        action(focus, activeId)
+      }
+    } else if (lastFocus !== 0n && !(rawId === lastFocus && parked.has(lastFocus))
+        && (syncedFocus !== 0n || hadExternalBlur)) {
+      action(focus, 0n)
+    }
+  }
   sync.destroy = () => {
     destroyed = true
     unverifiedPointerFocus = null
@@ -1037,7 +1056,6 @@ async function attachHost(surface, cfg, previewNodes) {
   }
   const createdNodes = []
   let createdOverlayIds = []
-  const preExisting = !preview && surface.children?.length ? new Set(surface.children) : null
   let back, labelsEl, access, overlayBack, overlayLabels, accessOverlay
   let liveBack = null, liveOverlayBack = null
   let addedBackClass = false, addedOverlayClass = false
@@ -1103,34 +1121,22 @@ async function attachHost(surface, cfg, previewNodes) {
     removeCreatedOverlays()
     throw err
   }
-  // Canvas 2D renderer() clones and replaces `back` and `overlayBack` via replaceWith().
-  const resolveLiveCanvas = (orig, id, nextAnchor) => {
-    if (orig.parentNode === surface) return orig
-    if (preview) return el(id) ?? orig
-    const children = surface.children
-    if (children && nextAnchor) {
-      const idx = Array.prototype.indexOf.call(children, nextAnchor)
-      const prev = idx > 0 ? children[idx - 1] : null
-      if (prev && prev.tagName === 'CANVAS' && !preExisting?.has(prev)) return prev
+  // Canvas 2D renderer() reports each cloned canvas right after replaceWith(), including on partial failure.
+  const onReplaceCanvas = (prev, next) => {
+    if (next === prev) return
+    let cls = null
+    if (prev === back) {
+      liveBack = next
+      if (addedBackClass) cls = 'blood-ui-back'
+    } else if (prev === overlayBack) {
+      liveOverlayBack = next
+      if (addedOverlayClass) cls = 'blood-ui-overlay'
+    } else {
+      return
     }
-    return orig
-  }
-  const syncLiveCanvases = () => {
-    const nb = resolveLiveCanvas(back, 'back', labelsEl)
-    if (nb !== liveBack) {
-      liveBack = nb
-      if (addedBackClass && nb.classList) {
-        if (!nb.classList.contains('blood-ui-back')) nb.classList.add('blood-ui-back')
-        addedClasses.push([nb, 'blood-ui-back'])
-      }
-    }
-    const no = resolveLiveCanvas(overlayBack, 'overlay', overlayLabels)
-    if (no !== liveOverlayBack) {
-      liveOverlayBack = no
-      if (addedOverlayClass && no.classList) {
-        if (!no.classList.contains('blood-ui-overlay')) no.classList.add('blood-ui-overlay')
-        addedClasses.push([no, 'blood-ui-overlay'])
-      }
+    if (cls && next?.classList) {
+      if (!next.classList.contains(cls)) next.classList.add(cls)
+      addedClasses.push([next, cls])
     }
   }
   const ownCanvases = () => [liveBack, labelsEl, liveOverlayBack, overlayLabels]
@@ -1146,9 +1152,8 @@ async function attachHost(surface, cfg, previewNodes) {
   }
   const [wasmRes, renRes] = await Promise.allSettled([
     isWasmUrl ? Promise.resolve().then(() => load(wasmOpt)).then(r => r.arrayBuffer()) : Promise.resolve(wasmOpt),
-    renderer(back, onDeviceLost, overlayBack, rendererOpts),
+    renderer(back, onDeviceLost, overlayBack, { ...rendererOpts, onReplaceCanvas }),
   ])
-  syncLiveCanvases()
   let destroyRenderer = renRes.status === 'fulfilled' ? renRes.value[2] : () => {}
   if (wasmRes.status === 'rejected') { destroyRenderer(); removeCreatedOverlays(); throw wasmRes.reason }
   if (renRes.status === 'rejected') { removeCreatedOverlays(); throw renRes.reason }
@@ -1341,15 +1346,21 @@ async function attachHost(surface, cfg, previewNodes) {
     const hadResize = resizeWhilePaused
     const hadWake = pendingWake
     const hadCancel = cancelOnResume
+    const hadFocusKeyMode = syncKeyModeOnFocus
     resizeWhilePaused = false
     pendingWake = false
     cancelOnResume = false
+    syncKeyModeOnFocus = false
     if (ui.dead) return
     const prevSeq = sendSeq
     if (hadCancel) {
       send(ev.cancel)
       if (tornDown || ui.dead || paused) return
     }
+    syncKeyModeOnFocus = hadFocusKeyMode
+    sync?.reconcileFocus()
+    syncKeyModeOnFocus = false
+    if (tornDown || ui.dead || paused) return
     resize()
     if (tornDown || ui.dead || paused || sendSeq !== prevSeq) return
     if (lastFrame && (hadWake || hadResize || paintDirty(lastFrame) || lastFrame.wakeup.kind !== 'idle')) {
@@ -1380,9 +1391,10 @@ async function attachHost(surface, cfg, previewNodes) {
   }
 
   function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now(), deferCommit = false, paintNow = false) {
+    if (tornDown || ui.dead) { syncKeyModeOnFocus = false; return null }
+    if (paused) return null
     const syncFocusKeyMode = syncKeyModeOnFocus
     syncKeyModeOnFocus = false
-    if (tornDown || ui.dead || paused) return null
     const mySeq = ++sendSeq
     const prevInterleaved = lastInterleaved
     let frame

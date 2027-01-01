@@ -3,7 +3,7 @@
 // Run directly with `bun pkg/ui/web/js/embed_test.js` (also imported by `replay.js`).
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
-import { EV, FLAG_ANIMATING, FLAG_HAS_DEADLINE } from './abi.js'
+import { A11Y, A11Y_ACT, EV, FLAG_ANIMATING, FLAG_HAS_DEADLINE, HEADER, ROLE, STRIDE } from './abi.js'
 import { isWasmSource, openWindow } from './window.js'
 import { ensureHostStyle, ensureLiveRegions, mount, start } from './host.js'
 import { isUrlObject, normalizeRendererOptions, renderer } from './render.js'
@@ -426,6 +426,9 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
     for (const bad of [null, 'gpu', 42, () => {}]) {
       await assert.rejects(() => renderer(makeCanvas(), () => {}, null, { device: bad }), TypeError)
     }
+    for (const bad of [null, 'cb', 42, {}]) {
+      await assert.rejects(() => renderer(makeCanvas(), () => {}, null, { onReplaceCanvas: bad }), TypeError)
+    }
     assert.equal(adapterCalls, 0)
     assert.equal(fetches.length, 0)
     assert.equal(warns.length, 0)
@@ -721,10 +724,11 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
       disconnect() { this.disconnected = true }
     })
     const demos = []
-    WebAssembly.instantiate = async () => {
+    WebAssembly.instantiate = async src => {
       const demo = wasmFactory ? wasmFactory(demos.length) : makeDemoWasm()
       demos.push(demo)
-      return { exports: demo.fake.exports }
+      const instance = { exports: demo.fake.exports }
+      return src instanceof WebAssembly.Module ? instance : { module: mod, instance }
     }
     const addDecoys = () => {
       const decoys = {}
@@ -1150,7 +1154,184 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
       assert.deepEqual(gpuErrs, [])
     }
 
-    // 5g. start() attaches all 7 classes, removes only added classes on teardown, and keeps announce.
+    // 5g. Canvas 2D replacement tracking uses exact renderer identities across deferred fetch and
+    //     partial getContext('2d') failure, leaving host-inserted sibling canvases untouched.
+    {
+      for (const outcome of ['resolve', 'reject']) {
+        const env = setupEnv()
+        let finishFetch
+        setG('fetch', () => new Promise((res, rej) => { finishFetch = { res, rej } }))
+        const root = env.makeRoot(200, 120)
+        const pending = mount(root, { wasm: '/slow.wasm', backend: 'canvas2d' })
+        // renderer() has already replaced back and overlay synchronously before fetch settles.
+        const labelsEl = root.children.find(n => n.classList.contains('blood-ui-labels'))
+        const overlayLabels = root.children.find(n => n.classList.contains('blood-ui-overlay-labels'))
+        const hostBack = env.makeEl('canvas')
+        hostBack.width = 17; hostBack.height = 19
+        const hostOv = env.makeEl('canvas')
+        hostOv.width = 23; hostOv.height = 29
+        root.insertBefore(hostBack, labelsEl)
+        root.insertBefore(hostOv, overlayLabels)
+        await Promise.resolve()
+        if (outcome === 'resolve') {
+          finishFetch.res({ ok: true, async arrayBuffer() { return EMPTY_WASM.buffer.slice(0) } })
+          const h = await pending
+          const ownedBack = root.children.find(n => n.classList.contains('blood-ui-back'))
+          const ownedOv = root.children.find(n => n.classList.contains('blood-ui-overlay'))
+          assert.equal(ownedBack.width, 200)
+          assert.equal(ownedBack.height, 120)
+          assert.equal(ownedOv.width, 200)
+          assert.equal(ownedOv.height, 120)
+          assert.equal(hostBack.width, 17)
+          assert.equal(hostBack.height, 19)
+          assert.equal(hostBack.classList.contains('blood-ui-back'), false)
+          assert.equal(hostOv.width, 23)
+          assert.equal(hostOv.height, 29)
+          assert.equal(hostOv.classList.contains('blood-ui-overlay'), false)
+          h.destroy()
+        } else {
+          finishFetch.rej(Error('net down'))
+          await assert.rejects(() => pending, /net down/)
+        }
+        assert.deepEqual(root.children, [hostBack, hostOv])
+      }
+
+      for (const failClass of ['blood-ui-back', 'blood-ui-overlay']) {
+        const ctx2d = { setTransform() {}, clearRect() {}, save() {}, restore() {} }
+        const env = setupEnv({
+          docOpts: {
+            getContext(node, kind) {
+              assert.equal(kind, '2d')
+              if (node.classList.contains(failClass)) throw Error(`ctx boom: ${failClass}`)
+              return ctx2d
+            },
+          },
+        })
+        const root = env.makeRoot(200, 120)
+        await assert.rejects(() => mount(root, { wasm: mod, backend: 'canvas2d' }), /ctx boom/)
+        assert.equal(root.children.length, 0)
+        assert.equal(root.classList.contains('blood-ui-surface'), false)
+      }
+    }
+
+    // 5h. resume() reconciles mirrored DOM focus changes that occurred while paused before
+    //     accepting keyboard input (A -> B + Enter, B -> outside, outside -> A, idle, window blur).
+    {
+      const ID_A = 0x101n, ID_B = 0x202n
+      const makeTwoButtonWasm = (initialFocus = 0n) => {
+        const activated = []
+        const names = new TextEncoder().encode('AB')
+        let demo
+        demo = makeDemoWasm({
+          read_surface_controls(_h, ptr, cap) {
+            const ids = [ID_A, ID_B]
+            const n = Math.min(ids.length, cap)
+            for (let i = 0; i < n; i++) {
+              const off = ptr + i * STRIDE.control
+              new Uint8Array(demo.fake.memory.buffer, off, STRIDE.control).fill(0)
+              const dv = new DataView(demo.fake.memory.buffer, off, STRIDE.control)
+              dv.setBigUint64(A11Y.id, ids[i], true)
+              dv.setFloat32(A11Y.x, i * 60, true)
+              dv.setFloat32(A11Y.w, 50, true)
+              dv.setFloat32(A11Y.h, 24, true)
+              dv.setUint32(A11Y.labelAt, i, true)
+              dv.setUint32(A11Y.labelLen, 1, true)
+              dv.setUint8(A11Y.role, ROLE.button)
+            }
+            return n
+          },
+          read_surface_names(_h, ptr, cap) {
+            const n = Math.min(names.length, cap)
+            new Uint8Array(demo.fake.memory.buffer, ptr, n).set(names.subarray(0, n))
+            return n
+          },
+        })
+        demo.fake.headerState.focus = initialFocus
+        const origStep = demo.fake.exports.step_surface
+        demo.fake.exports.step_surface = (handle, nowNs, kind, mods, a, b, headerPtr) => {
+          if (kind === EV.a11yAction && mods === A11Y_ACT.focus) {
+            demo.fake.headerState.focus = (BigInt(b >>> 0) << 32n) | BigInt(a >>> 0)
+          } else if (kind === EV.key && a === 13 && demo.fake.headerState.focus !== 0n) {
+            activated.push(demo.fake.headerState.focus)
+          }
+          const rc = origStep(handle, nowNs, kind, mods, a, b, headerPtr)
+          const dv = new DataView(demo.fake.memory.buffer, headerPtr, 128)
+          dv.setUint32(HEADER.controls, 2, true)
+          dv.setUint32(HEADER.nameBytes, names.length, true)
+          return rc
+        }
+        demo.activated = activated
+        return demo
+      }
+
+      const env = setupEnv({ wasmFactory: () => makeTwoButtonWasm() })
+      const outside = env.makeEl('button')
+      env.body.appendChild(outside)
+      const root = env.makeRoot(200, 100)
+      const h = await mount(root, { wasm: mod, backend: 'canvas2d' })
+      const demo = env.demos[0]
+      const access = root.children.find(n => n.classList.contains('blood-ui-access'))
+      const [btnA, btnB] = access.children
+      assert.equal(access.children.length, 2)
+
+      // Focus A, pause, move focus to B, resume (no resize/blur), press Enter -> activates B.
+      btnA.focus()
+      assert.equal(demo.fake.headerState.focus, ID_A)
+      h.pause()
+      const atPause = demo.fake.calls.steps.length
+      btnB.focus()
+      assert.equal(demo.fake.calls.steps.length, atPause)
+      assert.equal(demo.fake.headerState.focus, ID_A)
+      h.resume()
+      assert.equal(demo.fake.headerState.focus, ID_B)
+      let prevented = false
+      access.onkeydown({ key: 'Enter', target: btnB, defaultPrevented: false, preventDefault() { prevented = true } })
+      assert.equal(prevented, true)
+      assert.deepEqual(demo.activated, [ID_B])
+
+      // Idle pause/resume with unchanged focus emits no extra Wasm step.
+      h.pause()
+      const atIdle = demo.fake.calls.steps.length
+      h.resume()
+      assert.equal(demo.fake.calls.steps.length, atIdle)
+
+      // Focus leaving the mirror while paused clears Wasm focus on resume; re-entering restores it.
+      h.pause()
+      outside.focus()
+      assert.equal(demo.fake.headerState.focus, ID_B)
+      h.resume()
+      assert.equal(demo.fake.headerState.focus, 0n)
+      h.pause()
+      btnA.focus()
+      assert.equal(demo.fake.headerState.focus, 0n)
+      h.resume()
+      assert.equal(demo.fake.headerState.focus, ID_A)
+
+      // Window blur while paused (activeElement stays btnA, hasFocus() === false) clears focus on resume.
+      env.doc.hasFocus = () => false
+      h.pause()
+      emitEvent(access, 'focusout', { target: btnA, relatedTarget: null })
+      emitEvent(env.win, 'blur', {})
+      const beforeBlurResume = demo.fake.calls.steps.length
+      h.resume()
+      assert.equal(demo.fake.calls.steps[beforeBlurResume].kind, EV.blur)
+      assert.equal(demo.fake.headerState.focus, 0n)
+      h.destroy()
+
+      // Unowned programmatic Wasm focus (activeElement stays body) is not cleared by idle pause/resume.
+      const envUnowned = setupEnv({ wasmFactory: () => makeTwoButtonWasm(ID_A) })
+      const hUnowned = await mount(envUnowned.makeRoot(200, 100), { wasm: mod, backend: 'canvas2d' })
+      const uDemo = envUnowned.demos[0]
+      assert.equal(envUnowned.doc.activeElement, envUnowned.body)
+      hUnowned.pause()
+      const uSteps = uDemo.fake.calls.steps.length
+      hUnowned.resume()
+      assert.equal(uDemo.fake.calls.steps.length, uSteps)
+      assert.equal(uDemo.fake.headerState.focus, ID_A)
+      hUnowned.destroy()
+    }
+
+    // 5i. start() attaches all 7 classes, removes only added classes on teardown, and keeps announce.
     {
       setG('navigator', {})
       const env = installHostEnv(setG)
