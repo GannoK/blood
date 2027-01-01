@@ -958,7 +958,7 @@ test "join streams outer secondary and clustered index ORDER BY with early LIMIT
         //    secondary index (k1, k2) plus implicit rowid tail, eq-prefix (beating
         //    earlier ix_big_k1 via the +8 order bonus), and composite range.
         {
-            let db = Database.open_writer("/join_ix_ov.db", "")?
+            let db = Database.open("/join_ix_ov.db", mode: .Write {})?
             defer Database.close(move db)
             let _ = db.exec("PRAGMA page_size = 1024;")?
             let _ = db.exec("""
@@ -1025,7 +1025,7 @@ test "join streams outer secondary and clustered index ORDER BY with early LIMIT
         //    composite eq+range on DESC key, collation match/mismatch (incl. alias & ordinal),
         //    partial index skipped, inverted range, self-join, and WITHOUT ROWID
         //    (clustered PK and secondary index).
-        let db = Database.open_writer("/join_ix_sem.db", "")?
+        let db = Database.open("/join_ix_sem.db", mode: .Write {})?
         defer Database.close(move db)
         let _ = db.exec("""
             CREATE TABLE a (id INTEGER PRIMARY KEY, k INT, m1 INT, m2 INT, s TEXT, flag INT);
@@ -1246,8 +1246,8 @@ test "join streams outer secondary and clustered index ORDER BY with early LIMIT
         //    >MAX_BUFFERED_RECORD index entries) on both the 1st and 2nd entry
         //    (after row 1 is already buffered), while Error.Corrupt still propagates.
         let ps = 512u64
-        let fb_img = {
-            let fdb = Database.open_writer("/join_ix_fb.db", "")?
+        let (fb_img, u_root) = {
+            let fdb = Database.open("/join_ix_fb.db", mode: .Write {})?
             defer Database.close(move fdb)
             let _ = fdb.exec("""
                 PRAGMA page_size = 512;
@@ -1255,18 +1255,25 @@ test "join streams outer secondary and clustered index ORDER BY with early LIMIT
                 CREATE INDEX ix_t ON t(k);
                 CREATE TABLE tw (id INT PRIMARY KEY, k INT) WITHOUT ROWID;
                 CREATE INDEX ix_tw ON tw(k);
+                CREATE TABLE u (id INTEGER PRIMARY KEY, k INT);
+                CREATE UNIQUE INDEX ix_u ON u(k);
                 CREATE TABLE mb (k INT, id INT, s INT, PRIMARY KEY (k, id)) WITHOUT ROWID;
                 CREATE INDEX ix_mb_ks ON mb(k, s);
                 CREATE TABLE r (id INTEGER PRIMARY KEY);
                 INSERT INTO t VALUES (1,0),(2,1),(3,2),(4,3),(5,4),(6,5),(7,6),(8,7);
                 INSERT INTO tw VALUES (1,0),(2,1),(3,2),(4,3),(5,4),(6,5),(7,6),(8,7);
+                INSERT INTO u VALUES (1,-1),(2,0),(3,1);
                 INSERT INTO mb VALUES (1,7,3);
-                INSERT INTO r VALUES (1),(2),(3),(4),(5),(6),(7),(8);
                 """)?
-            fdb.export_bytes()?
+            let r_ins = "INSERT INTO r VALUES (1)"
+            for i in 2i64..129 { r_ins.push(",($i)") }
+            let _ = fdb.exec(r_ins)?
+            let ur = connection_int(mut fdb, "SELECT rootpage FROM sqlite_schema WHERE type='table' AND name='u'")?.to_u64()
+            (fdb.export_bytes()?, ur)
         }
         let ix_t_root = read_index_root("/join_ix_fb.db", "ix_t")?.to_u64()
         let ix_tw_root = read_index_root("/join_ix_fb.db", "ix_tw")?.to_u64()
+        let ix_u_root = read_index_root("/join_ix_fb.db", "ix_u")?.to_u64()
         let ix_mb_root = read_index_root("/join_ix_fb.db", "ix_mb_ks")?.to_u64()
         for (slot, want_ser, lim) in [(0u64, 8u8, 1u64), (1u64, 9u8, 2u64)] {
             let img = fb_img.clone()
@@ -1281,6 +1288,21 @@ test "join streams outer secondary and clustered index ORDER BY with early LIMIT
                 assert img[off + cp + 1] == 3u8 && img[off + cp + 2] == want_ser
                 img[off + cp + 2] = ser
             }
+            if slot == 0 {
+                // Mark u's highest entry (k=1, serial 9) as reserved serial 10 in both
+                // ix_u and table u so a reverse seek and .FullTable retry both fail.
+                for (root, kind, hdr_off, ser_off) in [(ix_u_root, PAGE_LEAF_INDEX, 1u64, 2u64), (u_root, PAGE_LEAF_TABLE, 2u64, 4u64)] {
+                    let off = (root - 1) * ps
+                    let cp = {
+                        let page = img.view_of()[off..off + ps]
+                        let h = page_layout(page, 0)?
+                        assert h.kind == kind && h.count == 3
+                        h.cell(page, 2)?
+                    }
+                    assert img[off + cp + hdr_off] == 3u8 && img[off + cp + ser_off] == 9u8
+                    img[off + cp + ser_off] = 10u8
+                }
+            }
             let upath = "/join_ix_unsup_$slot.db"
             std.sys.Fs.write(upath, img)?
             let udb = Database.open(upath)?
@@ -1292,11 +1314,39 @@ test "join streams outer secondary and clustered index ORDER BY with early LIMIT
                 if lim == 2 { assert rs.rows[1].vals[0] is .Int(2) }
             }
             if slot == 0 {
-                // Cached-step retry: k=7 caches ix_t, k=0 hits serial 10 and retries .FullTable.
+                // Unique equality keeps the forward point lookup under DESC order on
+                // both fast_paths and IndexCursor without probing slot 2 or row 3.
+                for fp in [true, false] {
+                    udb.session.pager.fast_paths = fp
+                    let rs = udb.query("SELECT a.id FROM u a LEFT JOIN r ON r.id = a.id WHERE a.k = 0 ORDER BY a.id DESC LIMIT 1")?
+                    assert rs.rows.len() == 1 && rs.rows[0].vals[0] is .Int(2)
+                }
+                udb.session.pager.fast_paths = true
+                // Cached-step retry: k=7 caches ix_t (r has 128 >= 64 rows), k=0 hits
+                // the cached steps, sees serial 10, and retries .FullTable.
                 let st = udb.prepare("SELECT a.id FROM t a LEFT JOIN r ON r.id = a.id WHERE a.k = ?1 ORDER BY a.id ASC LIMIT 1")?
                 defer test_close_statement(move st, mut udb)
                 assert run_bound_ints(mut st, mut udb, [.Int(7)])? == "8;"
+                assert jc_has_cached_steps(st) && jc_cached_outer_root(st) == ix_t_root.to_u32()
+                assert jp_cached_outer_fast_kind(st) == 3u8
+                {
+                    let .Some(cat) = udb.session.catalog else { fail Error.Corrupt }
+                    let .Join(plans) = std.mem.replace(mut st.plan.body, .Join([])) else { fail Error.Corrupt }
+                    assert plans.len() == 1
+                    resolve_operands_unfolded(mut plans[0].query, [.Int(0)])?
+                    let matched = {
+                        let .Some(cs) = plans[0].cached else { fail Error.Corrupt }
+                        let tr = TableRef { cols: plans[0].cols.view_of(), rowid_alias: .None, root: 0 }
+                        cached_join_same_snap(udb.session.pager, cs.view()) &&
+                            cached_join_match(udb.session.pager, plans[0], tr, cat.schema, cs.view()) is .Some(.IndexScan(ip, false, true)) &&
+                            ip.root == ix_t_root.to_u32()
+                    }
+                    restore_join_plan(mut plans[0])
+                    st.plan.body = .Join(move plans)
+                    assert matched
+                }
                 assert run_bound_ints(mut st, mut udb, [.Int(0)])? == "1;"
+                assert jc_has_cached_steps(st) && jc_cached_outer_root(st) == ix_t_root.to_u32()
                 assert run_bound_ints(mut st, mut udb, [.Int(7)])? == "8;"
             }
         }
