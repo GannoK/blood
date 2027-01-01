@@ -300,15 +300,109 @@ priv fn cell_canon_tm_arg(types: blood.Types, sigs: blood.Sigs, m: TypeMemo, a: 
 @derive(Copy, Eq)
 priv enum CellParamMode { Ignore, MayCycle }
 
+/// Follows `bind` while `cid` is a bound `CanonTy.Param`. Returns `None` on step exhaustion or an
+/// out-of-bounds ID so callers fail closed to `true`.
+priv fn cell_cid_deref(mut c: CellCanon, bind: Map<u32, u32>, start: u32) -> Option<u32> {
+    let cur = start
+    loop {
+        if !cell_step(mut c) || cur.to_u64() >= c.nodes.len() { return .None }
+        let CanonTy.Param { index } = c.nodes[cur.to_u64()] else { return .Some(cur) }
+        let .Some(next) = bind.get_cloned(index) else { return .Some(cur) }
+        cur = next
+    }
+}
+
+/// Pushes matching `(binder, cid)` parameter-type pairs from two `Fn`/`Closure` nodes onto `work`.
+priv fn cell_push_param_pairs(pa: Vec<u64>, pb: Vec<u64>, mut work: Vec<(u32, u32)>) -> bool {
+    if pa.len() != pb.len() { return false }
+    for k in 0..pa.len() {
+        if (pa[k] >> 32u64) != (pb[k] >> 32u64) { return false }
+        work.push(((pa[k] & 0xffff_ffffu64).to_u32(), (pb[k] & 0xffff_ffffu64).to_u32()))
+    }
+    true
+}
+
+/// Whether `lhs` and `rhs` can become the same canonical type under some substitution of body
+/// `CanonTy.Param`s (bounded rational-tree unification; omits the occurs check, so every finite
+/// unifier returns `true`, and fails closed to `true` on step exhaustion or malformed IDs).
+priv fn cell_cids_may_unify(mut c: CellCanon, lhs: u32, rhs: u32) -> bool {
+    let work: Vec<(u32, u32)> = [(lhs, rhs)]
+    let seen = Set.new<u64>()
+    let bind = Map.new<u32, u32>()
+    while work.len() > 0 {
+        let (ra, rb) = work.pop() ?? break
+        let .Some(a) = cell_cid_deref(mut c, bind, ra) else { return true }
+        let .Some(b) = cell_cid_deref(mut c, bind, rb) else { return true }
+        if a == b { continue }
+        let (au, bu) = (a.to_u64(), b.to_u64())
+        if !seen.insert((au << 32u64) | bu) { continue }
+        match (c.nodes[au], c.nodes[bu]) {
+            // `a` and `b` are dereferenced and distinct, so binding an unbound param stays acyclic
+            // across `Param -> Param` chains.
+            (CanonTy.Param { index }, _) => { bind.insert(index, b) }
+            (_, CanonTy.Param { index }) => { bind.insert(index, a) }
+            (CanonTy.Named { row: r1, args: a1 }, CanonTy.Named { row: r2, args: a2 }) => {
+                if r1 != r2 || a1.len() != a2.len() { return false }
+                for k in 0..a1.len() { work.push((a1[k], a2[k])) }
+            }
+            (CanonTy.Tuple { items: i1 }, CanonTy.Tuple { items: i2 }) => {
+                if i1.len() != i2.len() { return false }
+                for k in 0..i1.len() { work.push((i1[k], i2[k])) }
+            }
+            (CanonTy.Array { len: l1, elem: e1 }, CanonTy.Array { len: l2, elem: e2 }) => {
+                if l1 != l2 { return false }
+                work.push((e1, e2))
+            }
+            (CanonTy.Simd { lane: l1, width: w1 }, CanonTy.Simd { lane: l2, width: w2 }) => {
+                if w1 != w2 { return false }
+                work.push((l1, l2))
+            }
+            (CanonTy.Slice { elem: e1 }, CanonTy.Slice { elem: e2 })
+            | (CanonTy.Buf { elem: e1 }, CanonTy.Buf { elem: e2 })
+            | (CanonTy.View { elem: e1 }, CanonTy.View { elem: e2 })
+            | (CanonTy.Mut { elem: e1 }, CanonTy.Mut { elem: e2 }) => work.push((e1, e2))
+            (CanonTy.Fn { params: p1, ret: r1 }, CanonTy.Fn { params: p2, ret: r2 }) => {
+                if !cell_push_param_pairs(p1, p2, mut work) { return false }
+                work.push((r1, r2))
+            }
+            (CanonTy.Closure { params: p1, ret: r1, forwards_fails: f1 },
+             CanonTy.Closure { params: p2, ret: r2, forwards_fails: f2 }) => {
+                if f1 != f2 || !cell_push_param_pairs(p1, p2, mut work) { return false }
+                work.push((r1, r2))
+            }
+            // Leaf variants (`Unit`, `Never`, `Bool`, `Int`, `Float`, `Str`) are hash-consed in
+            // `c.ids`, so equal leaves already matched `a == b`; distinct heads cannot unify.
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Whether `cid` matches `target_cid` (or, under `CellParamMode.MayCycle`, can unify with it after
+/// substituting body type parameters, e.g. `E<u8>` reached from `E<T>`).
+priv fn cell_hits_target(mut c: CellCanon, cid: u32, target_cid: u32, params: CellParamMode) -> bool {
+    if cid == target_cid { return true }
+    if !(params is .MayCycle) { return false }
+    let (cu, tu) = (cid.to_u64(), target_cid.to_u64())
+    if cu >= c.nodes.len() || tu >= c.nodes.len() { return true }
+    let same_head = match (c.nodes[cu], c.nodes[tu]) {
+        (CanonTy.Param, _) | (_, CanonTy.Param) => return true
+        (CanonTy.Named { row: r1, args: a1 }, CanonTy.Named { row: r2, args: a2 }) =>
+            r1 == r2 && a1.len() == a2.len()
+        _ => false
+    }
+    same_head && cell_cids_may_unify(mut c, cid, target_cid)
+}
+
 /// Walks an already-canonicalized type ID through `Tuple`/`Array` and pushes each
-/// reachable non-leaf nominal onto `work`. Returns `true` if `target_cid` is hit, malformed, or
-/// (under `CellParamMode.MayCycle`) an unresolved type parameter is reached inline.
+/// reachable non-leaf nominal onto `work`. Returns `true` if `target_cid` is hit (or may unify
+/// under `CellParamMode.MayCycle`), malformed, or an unresolved type parameter is reached inline.
 priv fn cell_push_inline_cid(sigs: blood.Sigs, start: u32, mut c: CellCanon, mut work: Vec<u32>, mut seen: Set<u32>, target_cid: u32, params: CellParamMode) -> bool {
     let cwork: Vec<u32> = [start]
     while cwork.len() > 0 {
         if !cell_step(mut c) { return true }
         let cur = cwork.pop() ?? break
-        if cur == target_cid { return true }
+        if cell_hits_target(mut c, cur, target_cid, params) { return true }
         let cu = cur.to_u64()
         if cu >= c.nodes.len() { return true }
         if !seen.insert(cur) { continue }
@@ -379,7 +473,7 @@ priv fn cell_push_inline_ty_in(ctx: CellInlineCtx, nodes: Vec<blood.TyNode>, ty:
                 }
                 blood.SigNode.Enum => {
                     let .Some(cid) = cell_canon_ty(ctx.types, ctx.sigs, ctx.from_row, ctx.env_args, ty, ctx.owner_key, depth, mut c) else { return true }
-                    if cid == ctx.target_cid { return true }
+                    if cell_hits_target(mut c, cid, ctx.target_cid, ctx.params) { return true }
                     if seen.insert(cid) { work.push(cid) }
                     false
                 }
@@ -434,7 +528,7 @@ priv fn cell_enum_has_cells_with_cid(types: blood.Types, sigs: blood.Sigs, targe
                     let fty = variants[vi].fields[fi].ty
                     if !cell_ty_can_be_nominal(tsig.types.nodes, fty) { continue }
                     let .Some(fcid) = cell_canon_ty(types, sigs, target_row, target_args, fty, target_cid.to_u64(), 0u32, mut c) else { return true }
-                    if fcid == target_cid { return true }
+                    if cell_hits_target(mut c, fcid, target_cid, params) { return true }
                     match c.nodes[fcid.to_u64()] {
                         CanonTy.Param => if params is .MayCycle { return true }
                         CanonTy.Named { row: r, .. } => {
@@ -514,10 +608,11 @@ pub fn enum_ty_has_cells(types: blood.Types, sigs: blood.Sigs, ty: blood.TyId) -
     enum_ty_has_cells_in(types, sigs, ty, .Ignore)
 }
 
-/// Instantiation-safe counterpart to [[enum_ty_has_cells]]: also returns `true` when an unresolved
-/// body type parameter is reachable as a direct variant field or along inline layout edges (so a
-/// later substitution could close a recursive cycle), while still returning `false` when parameters
-/// occur only behind layout barriers such as `buf<T>` (`Vec`/`Box`), slices, `view`/`mut`, or `fn`.
+/// Instantiation-safe counterpart to [[enum_ty_has_cells]]: also returns `true` when `ty` itself
+/// (or a refined base) is an unresolved body type parameter, when one is reachable inline, or when
+/// a reachable same-row nominal can unify with `ty` after substitution (e.g. `E<T>` holding
+/// `E<u8>`). Returns `false` when parameters sit only behind layout barriers (`buf<T>`, slices,
+/// `view`/`mut`, `fn`) and no instance collides.
 pub fn enum_ty_may_have_cells(types: blood.Types, sigs: blood.Sigs, ty: blood.TyId) -> bool {
     enum_ty_has_cells_in(types, sigs, ty, .MayCycle)
 }
@@ -527,6 +622,7 @@ priv fn enum_ty_has_cells_in(types: blood.Types, sigs: blood.Sigs, ty: blood.TyI
     if i >= types.nodes.len() { return true }
     let row: u32 = match types.nodes[i] {
         blood.TyNode.Infer => return true
+        blood.TyNode.Param => return params is .MayCycle
         blood.TyNode.Named { slot, args } => {
             let .Some(row) = cell_resolve_row_arity(sigs, slot, args.len()) else { return true }
             row
@@ -542,6 +638,7 @@ priv fn enum_ty_has_cells_in(types: blood.Types, sigs: blood.Sigs, ty: blood.TyI
     let .Some(tcid) = cell_canon_ty(types, sigs, std.u32.MAX, [], ty, CELL_OWNER_BODY, 0u32, mut c) else { return true }
     let (trow, targs): (u32, Vec<u32>) = match c.nodes[tcid.to_u64()] {
         CanonTy.Named { row: er, args } => (er, args.clone())
+        CanonTy.Param => return params is .MayCycle
         _ => return false
     }
     let tru = trow.to_u64()
