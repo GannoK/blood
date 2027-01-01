@@ -57,9 +57,11 @@ priv enum ParentVerify { Full, Pinned }
 /// replacement directory, while preserving the descriptor-pinned-WAL
 /// `main`-rename contract under `.Pinned`. Both mutable sidecars must still
 /// show one link when the named parent-drain proof is granted.
-priv fn sync_wal_parent(p: Pager, verify: ParentVerify) needs { std.sys.Fs } fails { Error } {
+/// Under `SyncPolicy.Off`, the directory flush is skipped while the name checks
+/// still run.
+priv fn sync_wal_parent(p: Pager, verify: ParentVerify, sync: SyncPolicy) needs { std.sys.Fs } fails { Error } {
     let .Some(wal) = p.files.wal else { return }
-    sync_parent(p.files.wal_name)?
+    if !(sync is .Off) { sync_parent(p.files.wal_name)? }
     if p.lease.scope is .Named {
         match verify {
             .Full => check_main_and_shm_names(p, .Single)?,
@@ -219,9 +221,12 @@ priv fn ww_drop_map(mut p: Pager, map: PageLookup) needs { std.sys.Fs } fails { 
 // ---- adoption --------------------------------------------------------------
 
 /// Take over an inherited log for use: drains and trims per the WAL order table.
-priv fn adopt(mut p: Pager, use_log: LogUse) needs { std.sys.Fs } fails { Error } {
+/// Under `SyncPolicy.Off`, file and parent-directory drains are skipped and
+/// `stable` stays `.Unknown`.
+priv fn adopt(mut p: Pager, use_log: LogUse, sync: SyncPolicy) needs { std.sys.Fs } fails { Error } {
     let base = ww_log(p)?
     let pinned = descriptor_pinned_wal(p)
+    let durable = !(sync is .Off)
     // An adopted log changes no files here, and every caller checks its lease
     // before it writes (publish, checkpoint_run, or the checkpoint's own
     // verify_writer_names); a handoff or retirement proves every name.
@@ -233,7 +238,7 @@ priv fn adopt(mut p: Pager, use_log: LogUse) needs { std.sys.Fs } fails { Error 
         // A foreign checkpointer may have left other pages volatile, so main
         // is drained before an inherited log's commits are built upon. An
         // empty log has nothing whose order main must precede (stock SQLite).
-        if base.committed.frames != 0 { ww_stable_main(p)? }
+        if durable && base.committed.frames != 0 { ww_stable_main(p)? }
         let end = 0u64
         if base.committed.frames != 0 { end = ww_committed_end(base)? }
         // Re-check for a peer-created -wal on Keep (Append reaches ww_create_or_adopt_wal).
@@ -250,17 +255,17 @@ priv fn adopt(mut p: Pager, use_log: LogUse) needs { std.sys.Fs } fails { Error 
                 if have > end { ww_cut(p, end)? }
             }
             // The prefix is drained even at exact EOF.
-            ww_stable_wal(p)?
-            drained_empty = have == 0
+            if durable { ww_stable_wal(p)? }
+            drained_empty = durable && have == 0
         } else if use_log is .Append {
             // Bind the missing name before the parent drain. Checkpoints
             // still drain absence and must never create a log.
             match ww_create_or_adopt_wal(mut p)? {
-                .Created => { drained_empty = true }
+                .Created => { drained_empty = durable }
                 .Adopted => {
                     let have = slot_len(p.files.wal)?
-                    ww_stable_wal(p)?
-                    drained_empty = have == 0
+                    if durable { ww_stable_wal(p)? }
+                    drained_empty = durable && have == 0
                 }
             }
         }
@@ -268,10 +273,10 @@ priv fn adopt(mut p: Pager, use_log: LogUse) needs { std.sys.Fs } fails { Error 
         // for Append or Keep: stat cannot prove directory-entry durability for
         // an existing file (such as a 0-byte remnant left after an earlier
         // sync_parent EIO), and Keep flips handoff to Adopted. Retire unlinks
-        // the file and drains the parent in ww_retire_log.
+        // the file and drains the parent (under EXTRA) in ww_retire_log.
         if !(use_log is .Retire) {
             let verify: ParentVerify = if pinned { .Pinned } else { .Full }
-            if (try sync_wal_parent(p, verify)) is .Err(e) {
+            if (try sync_wal_parent(p, verify, sync)) is .Err(e) {
                 mark_wal_inherited(mut p, base)
                 fail e
             }
@@ -279,20 +284,25 @@ priv fn adopt(mut p: Pager, use_log: LogUse) needs { std.sys.Fs } fails { Error 
             adopted.handoff = .Adopted
             // The drain covers the committed prefix on this handle and generation;
             // mark .Empty only when exclusively created empty or drained at 0 bytes.
-            match adopted.generation {
-                .Some(gen) => { adopted.stable = .Through(gen.id, adopted.committed.frames) }
-                .None => { adopted.stable = if drained_empty { .Empty } else { .Unknown } }
+            if durable {
+                match adopted.generation {
+                    .Some(gen) => { adopted.stable = .Through(gen.id, adopted.committed.frames) }
+                    .None => { adopted.stable = if drained_empty { .Empty } else { .Unknown } }
+                }
+            } else {
+                adopted.stable = .Unknown
             }
             p.snap.base = .Wal(adopted)
         }
     }
-    if use_log is .Retire { ww_retire_log(mut p)? }
+    if use_log is .Retire { ww_retire_log(mut p, sync)? }
 }
 
-/// Verified unlink of the adopted name and any idle index, then one parent
-/// drain; the log's evidence is gone and the snapshot resumes as an ordinary
-/// main-file base under a private guard (no index outlives WAL mode).
-priv fn ww_retire_log(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+/// Verified unlink of the adopted name and any idle index, draining the parent
+/// directory under `SyncPolicy.Extra` (matching SQLite); the log's evidence is
+/// gone and the snapshot resumes as an ordinary main-file base under a private
+/// guard (no index outlives WAL mode).
+priv fn ww_retire_log(mut p: Pager, sync: SyncPolicy) needs { std.sys.Fs } fails { Error } {
     let name = ww_wal_path(p)
     let index = "${p.files.path}-shm"
     let held = p.files.wal
@@ -321,7 +331,7 @@ priv fn ww_retire_log(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         }
         try { std.sys.Fs.remove(index)? } catch { e => fail io_to_err(e) }
     }
-    if held is .Some(_) || shm is .Some(_) { sync_parent(name)? }
+    if (held is .Some(_) || shm is .Some(_)) && sync is .Extra { sync_parent(name)? }
     close_slot(mut p.files.wal)
     if shm is .Some(_) {
         close_slot(mut p.files.shm)
@@ -337,8 +347,8 @@ priv fn ww_retire_log(mut p: Pager) needs { std.sys.Fs } fails { Error } {
 
 /// A peer can publish nBackfill without syncing main, even after adoption.
 /// Drain it before retiring the WAL and invalidate cached reads of old pages.
-priv fn stabilize_backfill(mut p: Pager) needs { std.sys.Fs } fails { Error } {
-    ww_stable_main(p)?
+priv fn stabilize_backfill(mut p: Pager, sync: SyncPolicy) needs { std.sys.Fs } fails { Error } {
+    if !(sync is .Off) { ww_stable_main(p)? }
     p.snap.main_bytes = slot_len(p.files.main)?
     p.snap.main_epoch = tick(mut p.clock)?
 }
@@ -354,14 +364,18 @@ priv fn ww_invalidate_idle(mut p: Pager) needs { std.sys.Fs } fails { Error } {
 
 /// Shared writers must hold tx_write_lock to fix the committed frontier.
 /// True requires a fresh header; false keeps the current generation for append.
-priv fn prepare_generation(mut p: Pager, log: WalState, deadline: u64) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn prepare_generation(mut p: Pager, log: WalState, sync: SyncPolicy, deadline: u64) -> bool needs { std.sys.Fs } fails { Error } {
     if !(p.lease.access is .SharedWriter) {
-        return log.restart is .NextAppend || log.generation is .None || log.committed.frames == 0
+        if log.generation is .None || log.committed.frames == 0 { return true }
+        if !(log.restart is .NextAppend) { return false }
+        // A prior synchronous=OFF checkpoint leaves main volatile (installed == .Unknown);
+        // keep appending once sync is raised until a durable checkpoint drains main.
+        return sync is .Off || !(log.installed is .Unknown)
     }
     if !p.tx_write_lock { fail .Transaction }
     if log.committed.frames != 0 {
         if read_shm_u32(mut p, GUARD_SHM_BACKFILL)? != log.committed.frames { return false }
-        return try_reset_backfilled(mut p, .Restart)?
+        return try_reset_backfilled(mut p, .Restart, sync)?
     }
     acquire_shm_lock_until(mut p, GUARD_WAL_READ_LOCK + 1, GUARD_SHM_READERS - 1, deadline)?
     defer release_shm_lock(mut p, GUARD_WAL_READ_LOCK + 1, GUARD_SHM_READERS - 1)
@@ -371,7 +385,7 @@ priv fn prepare_generation(mut p: Pager, log: WalState, deadline: u64) -> bool n
 }
 
 @derive(Copy)
-priv enum HeaderDrain { Drain, Defer }
+priv enum HeaderDrain { Drain, Defer, Off }
 
 /// The shared index, if present, already publishes zero frames. Drain the
 /// truncation before writing any part of the next generation.
@@ -429,8 +443,10 @@ priv fn write_generation(mut p: Pager, header: HeaderDrain) -> Option<u64> needs
     } else if log.handoff is .Inherited {
         need_parent_sync = true
     }
-    if need_parent_sync && header is .Defer {
-        if (try sync_wal_parent(p, verify)) is .Err(e) {
+    let durable = !(header is .Off)
+    let parent_sync: SyncPolicy = if durable { .Full } else { .Off }
+    if need_parent_sync && !(header is .Drain) {
+        if (try sync_wal_parent(p, verify, parent_sync)) is .Err(e) {
             mark_wal_inherited(mut p, log)
             fail e
         }
@@ -445,8 +461,8 @@ priv fn write_generation(mut p: Pager, header: HeaderDrain) -> Option<u64> needs
             if have != 0 {
                 touched_wal = true
                 ww_cut(p, 0)?
-                ww_stable_wal(p)?
-            } else if !(log.handoff is .Adopted && log.stable is .Empty) {
+                if durable { ww_stable_wal(p)? }
+            } else if durable && !(log.handoff is .Adopted && log.stable is .Empty) {
                 ww_stable_wal(p)?
             }
         }
@@ -456,7 +472,7 @@ priv fn write_generation(mut p: Pager, header: HeaderDrain) -> Option<u64> needs
         // entry and 32-byte header flush in one journal commit while both are
         // still durable before any frame is written.
         if header is .Drain { ww_stable_wal(p)? }
-        if need_parent_sync && header is .Drain { sync_wal_parent(p, verify)? }
+        if need_parent_sync && header is .Drain { sync_wal_parent(p, verify, parent_sync)? }
         true
     }
     if wrote is .Err(e) {
@@ -479,7 +495,7 @@ priv fn write_generation(mut p: Pager, header: HeaderDrain) -> Option<u64> needs
     next.map = .Indexed(empty_directory(.Frames))
     next.shared = .None
     next.handoff = .Adopted
-    next.stable = match header { .Drain => .Through(gen_id, 0), .Defer => .Unknown }
+    next.stable = match header { .Drain => .Through(gen_id, 0), .Defer | .Off => .Unknown }
     next.installed = .Unknown
     next.restart = .Continuing
     p.snap.base = .Wal(next)
@@ -563,8 +579,13 @@ priv fn append_log(mut p: Pager, batch: Sealed, config: Settings) -> Frontier ne
         if p.files.wal is .Some(_) { pre = ww_log(p)? }
     }
     // FULL and EXTRA run the trailing commit drain after writing the frames,
-    // so defer the header flush to that drain; NORMAL/OFF keep draining it here.
-    let header: HeaderDrain = if sync is .Full | .Extra { .Defer } else { .Drain }
+    // so defer the header flush to that drain; OFF skips header and parent
+    // drains; NORMAL and AppleWal (plus Default/WalPending) keep draining here.
+    let header: HeaderDrain = match sync {
+        .Off => .Off
+        .Full | .Extra => .Defer
+        _ => .Drain
+    }
     if pre.handoff is .Inherited {
         // When draining a brand-new generation header, let write_generation
         // create the log so header sync and parent dir sync share one journal flush.
@@ -573,12 +594,12 @@ priv fn append_log(mut p: Pager, batch: Sealed, config: Settings) -> Frontier ne
         } else {
             .Append
         }
-        adopt(mut p, use_log)?
+        adopt(mut p, use_log, sync)?
     }
     let opened = ww_log(p)?
     // A peer can finish backfill without changing our cached WAL header.
     // Recheck before appending: empty and safely reusable logs start at frame 1.
-    let cold = prepare_generation(mut p, opened, deadline)?
+    let cold = prepare_generation(mut p, opened, sync, deadline)?
     if p.phase is .Poisoned { fail .Io }
     // This hold's last append ended at this very frontier: the log ends there
     // and the index it held is zero at that length (IdleAppend).
@@ -670,8 +691,8 @@ priv fn append_log(mut p: Pager, batch: Sealed, config: Settings) -> Frontier ne
     }
     // One commit drain after the last frame. Under FULL/EXTRA, a fresh
     // generation's header rides on this drain too.
-    // AppleWal and OFF skip the drain like NORMAL; a later checkpoint still
-    // drains the log before main changes.
+    // AppleWal and OFF skip the drain like NORMAL; a later durable checkpoint
+    // (anything other than OFF) still drains the log before main changes.
     let drained = false
     if !(sync is .Normal | .AppleWal | .Off) {
         drained = ww_commit_drain(p, config.fullfsync)?
