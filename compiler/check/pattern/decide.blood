@@ -27,7 +27,10 @@ priv struct PatStageTrie {
     nodes: Vec<u32> = [],
     edges: Map<PatStageEdge, u32> = Map.new(),
     locals: Vec<blood.LocalId> = [],
+    counts: Map<u64, u32> = Map.new(),
 }
+@derive(Eq, std.Hash, Copy)
+priv struct PatSlotKey { ty: u32, exit: u8, ord: u32 }
 pub struct DecisionEnv {
     root: u32,
     origin: std.meta.Expr,
@@ -75,11 +78,36 @@ priv fn pat_stage_edge(parent: u32, step: VStep) -> Option<PatStageEdge> {
     }
 }
 
-priv fn pat_stage_insert(mut slot: Option<Box<PatStageTrie>>, path: Vec<VStep>, local: u32) {
+priv fn pat_stage_exit_code(exit: blood.PatternExit) -> u8 {
+    match exit { .Whole => 0u8, .Apart => 1u8, .ApartSlot => 2u8 }
+}
+
+priv fn pat_stage_count_key(ty: blood.TyId, exit: blood.PatternExit) -> u64 {
+    (blood.Ordinal.index(ty) << 2) | pat_stage_exit_code(exit).to_u64()
+}
+
+priv fn pat_stage_active_count(
+    slot: Option<Box<PatStageTrie>>,
+    ty: blood.TyId,
+    exit: blood.PatternExit,
+) -> u32 {
+    let .Some(bx) = slot else { return 0u32 }
+    bx.view().counts.get_cloned(pat_stage_count_key(ty, exit)) ?? 0u32
+}
+
+priv fn pat_stage_insert(
+    mut slot: Option<Box<PatStageTrie>>,
+    path: Vec<VStep>,
+    local: u32,
+    ty: blood.TyId,
+    exit: blood.PatternExit,
+) {
     if path.len() == 0 { return }
     let boxed = match std.mem.take(mut slot) {
         .Some(b) => b
-        .None => Box.new(PatStageTrie { nodes: [std.u32.MAX], edges: Map.new(), locals: [] })
+        .None => Box.new(PatStageTrie {
+            nodes: [std.u32.MAX], edges: Map.new(), locals: [], counts: Map.new(),
+        })
     }
     {
         let cell = boxed.view_of_mut()
@@ -99,6 +127,9 @@ priv fn pat_stage_insert(mut slot: Option<Box<PatStageTrie>>, path: Vec<VStep>, 
         if ok && nid != 0u32 {
             if cell[0].nodes[nid.to_u64()] == std.u32.MAX {
                 cell[0].locals.push(blood.Ordinal.of(local.to_u64()))
+                let ck = pat_stage_count_key(ty, exit)
+                let prev = cell[0].counts.get_cloned(ck) ?? 0u32
+                let _ = cell[0].counts.insert(ck, prev + 1u32)
             }
             cell[0].nodes[nid.to_u64()] = local
         }
@@ -231,6 +262,7 @@ priv fn pat_leaf_binds(
     cases: Vec<PatCase>,
     track: PatBindTrack,
     stage: PatLeafStage,
+    mut memo: PatStageMemo,
 ) fails { blood.Rejected, blood.Unsupported } {
     let outside: Vec<PatBindAt> = []
     for b in leaf.binds {
@@ -253,7 +285,7 @@ priv fn pat_leaf_binds(
     let staged_d: Option<DecisionEnv> = if stage is .Stage && !d.borrow
         && leaf.opened_linear.len() != 0
     {
-        pat_stage_leaf_linear(env, mut s, d, leaf.opened_linear, cases)?
+        pat_stage_leaf_linear(env, mut s, d, leaf.opened_linear, cases, mut memo)?
     } else {
         .None
     }
@@ -623,8 +655,10 @@ priv fn pat_try_mark_linear_slot_root(
         if !row_tag { return }
     }
     let .Some(probe) = probe_opt else { return }
-    let .Some(stage) = pat_consume_slot_stage(env, mut s, d, rows, probe, cases, root_ty, at)?
-        else { return }
+    let memo = PatStageMemo {}
+    let .Some(stage) = pat_consume_slot_stage(
+        env, mut s, d, rows, probe, cases, root_ty, at, mut memo,
+    )? else { return }
     if !pat_switch_needs_slot_binds(env, mut s, rows, probe, root_ty, stage, at)? { return }
     let cur = s.b.g.locals.rows[rli]
     let next = blood.cfg.CfgLocal {
@@ -700,9 +734,15 @@ priv fn pat_owner_has_interior_mut(
     mut s: State,
     owner: u32,
     at: blood.Site,
+    mut memo: PatStageMemo,
 ) -> bool fails { blood.Unsupported } {
+    if memo.owner_im is .Some(m) && m.get_cloned(owner) is .Some(hit) { return hit }
     let t = s.b.g.locals.rows[owner.to_u64()].ty
-    !ty_open(mut s, t) && !call_type_ok(env, mut s, t, CallTypeRule.NoInteriorMut, at)?
+    let val = !ty_open(mut s, t) && !call_type_ok(env, mut s, t, CallTypeRule.NoInteriorMut, at)?
+    let m = match std.mem.take(mut memo.owner_im) { .Some(v) => v, .None => Map.new() }
+    let _ = m.insert(owner, val)
+    memo.owner_im = .Some(move m)
+    val
 }
 
 /// Nested linear staging is enabled only under a consumed root holding an `@interior_mut` type,
@@ -715,12 +755,13 @@ priv fn pat_stage_mode(
     on_ty: blood.TyId,
     is_lin: bool,
     at: blood.Site,
+    mut memo: PatStageMemo,
 ) -> PatLeafStage fails { blood.Unsupported } {
-    if is_lin && (ty_open(mut s, on_ty) || !sig_ty_is_closed(s.b.g.types, on_ty, true)) {
+    if is_lin && (ty_open(mut s, on_ty) || !pat_ty_is_closed(s, on_ty, mut memo)) {
         return .Keep
     }
     let .Some((owner, _)) = pat_owner_root(s, d, path) else { return .Keep }
-    if pat_owner_has_interior_mut(env, mut s, owner, at)? { .Stage } else { .Keep }
+    if pat_owner_has_interior_mut(env, mut s, owner, at, mut memo)? { .Stage } else { .Keep }
 }
 
 priv fn pat_cases_overlap(cases: Vec<PatCase>, local: Option<u32>, path: Vec<VStep>) -> bool {
@@ -734,10 +775,44 @@ priv fn pat_cases_overlap(cases: Vec<PatCase>, local: Option<u32>, path: Vec<VSt
     false
 }
 
-/// Per-step memo so wide sibling patterns and many-arm matches query each distinct `TyId` once.
+/// Per-decision-tree memo and slot pool: caches type predicates once per distinct `TyId`/owner,
+/// and reuses `PatternRoot` slots across mutually exclusive branches by `(ty, exit, active_ord)`
+/// so repeated fallback leaves and same-type or-pattern arms do not multiply `ScopeEnd` entries.
 priv struct PatStageMemo {
     cells: Option<Map<u32, bool>> = .None,
     closed: Option<Map<u32, bool>> = .None,
+    owner_im: Option<Map<u32, bool>> = .None,
+    slots: Option<Map<PatSlotKey, u32>> = .None,
+}
+
+priv struct PatTreeCtx {
+    tree_op: u64,
+    fuel: u64,
+    memo: PatStageMemo = PatStageMemo {},
+}
+
+/// Returns the shared `PatternRoot { exit }` slot for `(ty, exit)` at the current branch's active
+/// ordinal `ord`. Because `d.staged` carries every slot staged on the path from the tree root to
+/// the current node (including switch fallbacks), two distinct active slots on one execution path
+/// always receive distinct ordinals, while mutually exclusive branches share the same slot.
+priv fn pat_stage_slot(
+    mut s: State,
+    d: DecisionEnv,
+    ty: blood.TyId,
+    exit: blood.PatternExit,
+    mut memo: PatStageMemo,
+) -> u32 {
+    let key = PatSlotKey {
+        ty: blood.Ordinal.index(ty).to_u32(),
+        exit: pat_stage_exit_code(exit),
+        ord: pat_stage_active_count(d.staged, ty, exit),
+    }
+    if memo.slots is .Some(m) && m.get_cloned(key) is .Some(local) { return local }
+    let local = pat_root(mut s, ty, exit)
+    let m = match std.mem.take(mut memo.slots) { .Some(v) => v, .None => Map.new() }
+    let _ = m.insert(key, local)
+    memo.slots = .Some(move m)
+    local
 }
 
 priv fn pat_enum_has_cells(env: Env, s: State, ty: blood.TyId, mut memo: PatStageMemo) -> bool {
@@ -873,7 +948,8 @@ priv fn pat_all_rows_open(rows: Vec<DecisionRow>, path: Vec<VStep>) -> bool {
     true
 }
 
-/// Moves `path` from its deepest staged `PatternRoot` into a fresh `PatternRoot { exit }` local,
+/// Moves `path` from its deepest staged `PatternRoot` into a `PatternRoot { exit }` local (shared
+/// across mutually exclusive branches at the same `(ty, exit, active_ord)`),
 /// so `blood.own` opens or narrows it at a zero-step root. Each leaf reached below this branch
 /// registers `d.staged`'s locals on its own `ScopeGroup` in `pat_leaf_binds`.
 priv fn pat_stage_emit(
@@ -923,12 +999,12 @@ priv fn pat_stage_emit(
     let pv = s.b.g.place_view(place)
     if !v_same_ty(env, s, pv.ty, st_ty) { return false }
     if pv.steps.any(|st| st is blood.cfg.Step.Deref) { return false }
-    let stage = pat_root(mut s, st_ty, exit)
+    let stage = pat_stage_slot(mut s, d, st_ty, exit, mut memo)
     v_at(mut s, d.origin.id.to_u32())
     let temp = s.b.read_as(place, blood.cfg.Use.Move, st_ty)?
     let dst = v_local_place(mut s, stage)?
     let _ = s.b.emit(blood.cfg.Op.Fill { dst, src: temp })?
-    pat_stage_insert(mut d.staged, path, stage)
+    pat_stage_insert(mut d.staged, path, stage, st_ty, exit)
     true
 }
 
@@ -940,13 +1016,13 @@ priv fn pat_stage_leaf_linear(
     d: DecisionEnv,
     opened: Vec<Vec<VStep>>,
     cases: Vec<PatCase>,
+    mut memo: PatStageMemo,
 ) -> Option<DecisionEnv> fails { blood.Unsupported } {
     if s.b.is_dead() { return .None }
     let at = site(d.origin)
     let cur_opt: Option<DecisionEnv> = .None
     let cached_owner = std.u32.MAX
     let cached_ok = false
-    let memo = PatStageMemo {}
     for p in opened {
         if s.b.is_dead() { break }
         let .Some((owner, base_len)) = pat_owner_root(s, d, p) else { continue }
@@ -956,7 +1032,7 @@ priv fn pat_stage_leaf_linear(
         if ty_open(mut s, st_ty) || !pat_is_linear_struct(env, s.b.g.types, st_ty) { continue }
         if owner != cached_owner {
             cached_owner = owner
-            cached_ok = pat_owner_has_interior_mut(env, mut s, owner, at)?
+            cached_ok = pat_owner_has_interior_mut(env, mut s, owner, at, mut memo)?
         }
         if !cached_ok { continue }
         let cur = match move cur_opt { .Some(v) => v, .None => d.clone() }
@@ -980,6 +1056,7 @@ priv fn pat_stage_switch(
     probe: PatTest,
     cases: Vec<PatCase>,
     at: blood.Site,
+    mut memo: PatStageMemo,
 ) -> bool fails { blood.Unsupported } {
     if s.b.is_dead() || probe.place.local is .Some { return false }
     let path = probe.place.path
@@ -987,7 +1064,7 @@ priv fn pat_stage_switch(
     if path.len() <= base_len { return false }
     if pat_root_local(d, probe.place) is .Some { return false }
     if pat_cases_overlap(cases, Option<u32>.None, path) { return false }
-    if !pat_owner_has_interior_mut(env, mut s, owner, at)? { return false }
+    if !pat_owner_has_interior_mut(env, mut s, owner, at, mut memo)? { return false }
     if pat_rows_bind_strict_ancestor(rows, path) { return false }
     let (_, start) = pat_resolve_staged(d, path)
     let prefixes: Vec<(Vec<VStep>, blood.TyId)> = []
@@ -1002,7 +1079,6 @@ priv fn pat_stage_switch(
             return false
         }
     }
-    let memo = PatStageMemo {}
     let pty = probe.place.t
     let probe_exit: Option<blood.PatternExit> = if pat_view_is_enum(env, s.b.g.types, pty)
         && !ty_open(mut s, pty)
@@ -1053,6 +1129,7 @@ priv fn pat_consume_slot_stage(
     cases: Vec<PatCase>,
     on_ty: blood.TyId,
     at: blood.Site,
+    mut memo: PatStageMemo,
 ) -> Option<PatLeafStage> fails { blood.Unsupported } {
     let .Some(root_local) = pat_root_local(d, probe.place) else { return .None }
     let rli = root_local.to_u64()
@@ -1062,8 +1139,7 @@ priv fn pat_consume_slot_stage(
     let is_lin = blood.own.ty_is_linear_nominal(s.b.g.types, env.sigs, on_ty)
     if is_lin && !(exit is blood.PatternExit.Apart) { return .None }
     if pat_cases_overlap(cases, probe.place.local, probe.place.path) { return .None }
-    let stage = pat_stage_mode(env, mut s, d, probe.place.path, on_ty, is_lin, at)?
-    let memo = PatStageMemo {}
+    let stage = pat_stage_mode(env, mut s, d, probe.place.path, on_ty, is_lin, at, mut memo)?
     if pat_nested_linear_ok(env, mut s, rows, probe, stage, at, mut memo)? {
         .Some(stage)
     } else {
@@ -1129,12 +1205,11 @@ priv fn pat_switch(
     env: Env,
     mut s: State,
     d: DecisionEnv,
-    tree_op: u64,
     move rows: Vec<DecisionRow>,
     g: PatGroups,
     probe: PatTest,
     cases: Vec<PatCase>,
-    mut fuel: u64,
+    mut ctx: PatTreeCtx,
 ) -> Option<PatGoOn> fails { blood.Rejected, blood.Unsupported } {
     let tagged = probe.op is PatTestOp.Tag
     let guarded = pat_rows_have_guard(rows)
@@ -1143,7 +1218,7 @@ priv fn pat_switch(
     let at = site(d.origin)
     let cur = d.clone()
     let staged_probe = tagged && consumes && !guarded
-        && pat_stage_switch(env, mut s, mut cur, rows, g, probe, cases, at)?
+        && pat_stage_switch(env, mut s, mut cur, rows, g, probe, cases, at, mut ctx.memo)?
     let slot_bind = if !tagged || probe_borrow {
         false
     } else if !consumes {
@@ -1154,7 +1229,9 @@ priv fn pat_switch(
         true
     } else if blood.own.ty_is_linear_nominal(s.b.g.types, env.sigs, probe.place.t) {
         false
-    } else if pat_consume_slot_stage(env, mut s, cur, rows, probe, cases, probe.place.t, at)?
+    } else if pat_consume_slot_stage(
+        env, mut s, cur, rows, probe, cases, probe.place.t, at, mut ctx.memo,
+    )?
         is .Some(stage)
     {
         pat_switch_needs_slot_binds(env, mut s, rows, probe, probe.place.t, stage, at)?
@@ -1228,7 +1305,7 @@ priv fn pat_switch(
     for k in 0..arms.len() {
         s.b.enter(arms[k].to)?
         let sub_rows = pat_group_rows(rows, g, k)
-        pat_tree_rows_from(env, mut s, inner, tree_op, move sub_rows, arm_cases, mut fuel)?
+        pat_tree_rows_from(env, mut s, inner, move sub_rows, arm_cases, mut ctx)?
         s.b.at = .None
     }
     let .Some(bb) = fallback else { return .None }
@@ -1244,7 +1321,7 @@ priv fn pat_switch(
     let keep = tagged && !probe_borrow && !slot_bind && (!d.split || rest_disjoint)
         && !guarded && g.rest.len() > 0
         && (rows[g.rest[0]].tests.len() == 0 || rest_disjoint)
-        && !shared_rows && !pat_reread_since(s, rows, temp, tree_op)
+        && !shared_rows && !pat_reread_since(s, rows, temp, ctx.tree_op)
     let rest_cases: Vec<PatCase> = if keep { move arm_cases } else if probe_borrow || slot_bind || lone { move disjoint } else { cases.clone() }
     .Some(pat_group_rest(move rows, g, move rest_cases, move rest_staged))
 }
@@ -1266,12 +1343,11 @@ priv fn pat_chain(
     env: Env,
     mut s: State,
     d: DecisionEnv,
-    tree_op: u64,
     move rows: Vec<DecisionRow>,
     g: PatGroups,
     probe: PatTest,
     cases: Vec<PatCase>,
-    mut fuel: u64,
+    mut ctx: PatTreeCtx,
 ) -> Option<PatGoOn> fails { blood.Rejected, blood.Unsupported } {
     let inner = DecisionEnv { split: true, ..d.clone() }
     let disjoint = pat_disjoint_consume_cases(cases, probe.place, d.columns, pat_rows_have_guard(rows))
@@ -1280,14 +1356,14 @@ priv fn pat_chain(
         if k + 1 == g.members.len() && g.rest.len() == 0 {
             // Only the first compare still stands where the switched values above it are read.
             let next_cases = if k == 0 { cases } else { disjoint }
-            pat_tree_rows_from(env, mut s, inner, tree_op, move yes, next_cases, mut fuel)?
+            pat_tree_rows_from(env, mut s, inner, move yes, next_cases, mut ctx)?
             return .None
         }
         let cmp = pat_value_cond(rows[g.members[k][0]].tests[0].op, site(d.origin))?
         let cond = pat_cond(env, mut s, d, probe.place, cmp)?
         let .Some((y, n)) = v_branch(env, mut s, cond, d.origin)? else { return .None }
         s.b.enter(y)?
-        pat_tree_rows_from(env, mut s, inner, tree_op, move yes, disjoint, mut fuel)?
+        pat_tree_rows_from(env, mut s, inner, move yes, disjoint, mut ctx)?
         s.b.at = .None
         s.b.enter(n)?
     }
@@ -1314,19 +1390,19 @@ priv fn pat_tree_rows(
     mut fuel: u64,
 ) fails { blood.Rejected, blood.Unsupported } {
     pat_mark_linear_slot_roots(env, mut s, d, rows, cases)?
-    let tree_op = s.b.g.ops.rows.len()
-    pat_tree_rows_from(env, mut s, d, tree_op, move rows, cases, mut fuel)?
+    let ctx = PatTreeCtx { tree_op: s.b.g.ops.rows.len(), fuel }
+    pat_tree_rows_from(env, mut s, d, move rows, cases, mut ctx)?
+    fuel = ctx.fuel
 }
 
-/// Internal `pat_tree_rows` carrying `tree_op`, the first CFG op index of the enclosing tree.
+/// Internal `pat_tree_rows` carrying `ctx` (first CFG op index, fuel, and tree-wide stage memo).
 priv fn pat_tree_rows_from(
     env: Env,
     mut s: State,
     d: DecisionEnv,
-    tree_op: u64,
     move rows: Vec<DecisionRow>,
     cases: Vec<PatCase>,
-    mut fuel: u64,
+    mut ctx: PatTreeCtx,
 ) fails { blood.Rejected, blood.Unsupported } {
     let todo: Vec<DecisionRow> = move rows
     let reads: Vec<PatCase> = cases.clone()
@@ -1335,8 +1411,8 @@ priv fn pat_tree_rows_from(
     // first decision.
     let here = d.clone()
     loop {
-        if fuel == 0 { fail gap(site(d.origin), blood.Feature.Budget) }
-        fuel -= 1
+        if ctx.fuel == 0 { fail gap(site(d.origin), blood.Feature.Budget) }
+        ctx.fuel -= 1
         if s.b.is_dead() { return }
         if from >= todo.len() {
             v_at(mut s, d.origin.id.to_u32())
@@ -1352,7 +1428,9 @@ priv fn pat_tree_rows_from(
                 && todo[from + 1].guard is .Some(ng)
                 && ng.id == g.id
             { PatBindTrack.Skip } else { PatBindTrack.Record }
-            if !pat_guard_leaf(env, mut s, here, todo[from], reads, view_track)? { return }
+            if !pat_guard_leaf(env, mut s, here, todo[from], reads, view_track, mut ctx.memo)? {
+                return
+            }
             from += 1
             reads = []
             here.split = true
@@ -1371,9 +1449,9 @@ priv fn pat_tree_rows_from(
         let probe = todo[0].tests[0].clone()
         let g = pat_groups(todo, probe)
         let next = if pat_switches(s, probe, g) {
-            pat_switch(env, mut s, here, tree_op, move todo, g, probe, reads, mut fuel)?
+            pat_switch(env, mut s, here, move todo, g, probe, reads, mut ctx)?
         } else {
-            pat_chain(env, mut s, here, tree_op, move todo, g, probe, reads, mut fuel)?
+            pat_chain(env, mut s, here, move todo, g, probe, reads, mut ctx)?
         }
         let go = match move next { Option.Some { value } => value, Option.None => return }
         let PatGoOn { rows: left, cases: carried, staged: next_staged } = move go
@@ -1422,17 +1500,25 @@ priv fn pat_record_guard_aliases(mut s: State, views: PatLeaf, leaf: PatLeaf) {
 /// once it holds, so a failed guard leaves the scrutinee whole. A row below that shares the guard
 /// (another alternative of the same or-pattern) reaches its own copy of it (pat_close_guards), so
 /// the graph stays acyclic.
-priv fn pat_guard_leaf(env: Env, mut s: State, d: DecisionEnv, row: DecisionRow, cases: Vec<PatCase>, view_track: PatBindTrack) -> bool fails { blood.Rejected, blood.Unsupported } {
+priv fn pat_guard_leaf(
+    env: Env,
+    mut s: State,
+    d: DecisionEnv,
+    row: DecisionRow,
+    cases: Vec<PatCase>,
+    view_track: PatBindTrack,
+    mut memo: PatStageMemo,
+) -> bool fails { blood.Rejected, blood.Unsupported } {
     let leaf = row.leaf
     let .Some(guard) = row.guard else {
-        pat_leaf_binds(env, mut s, d, leaf, cases, .Record, .Stage)?
+        pat_leaf_binds(env, mut s, d, leaf, cases, .Record, .Stage, mut memo)?
         if !s.b.is_dead() {
             v_at(mut s, d.origin.id.to_u32())
             s.b.end(blood.cfg.Term.Goto { to: leaf.to })?
         }
         return false
     }
-    pat_leaf_binds(env, mut s, d, guard.views, cases, view_track, .Keep)?
+    pat_leaf_binds(env, mut s, d, guard.views, cases, view_track, .Keep, mut memo)?
     if s.b.is_dead() { return false }
     let gi = guard.id.to_u64()
     // The first leaf runs the guard as written; each later one runs a copy made once the guard's
@@ -1445,7 +1531,7 @@ priv fn pat_guard_leaf(env: Env, mut s: State, d: DecisionEnv, row: DecisionRow,
     s.b.enter(exit.yes)?
     // From the root, not the switched value: the rows a failed guard goes on to read the root
     // again, so the switched value only lends, and a bind into it could not be moved.
-    pat_leaf_binds(env, mut s, d, leaf, [], .Record, .Stage)?
+    pat_leaf_binds(env, mut s, d, leaf, [], .Record, .Stage, mut memo)?
     if !s.b.is_dead() {
         pat_record_guard_aliases(mut s, guard.views, leaf)
         v_at(mut s, d.origin.id.to_u32())
