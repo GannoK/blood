@@ -117,22 +117,92 @@ pub fn CfgBuilder.redefine(mut b: CfgBuilder, temp: blood.cfg.TempId, dst: blood
 /// Opens a lexical scope whose `locals` stop owning storage at its end. Returns the unwind slot
 /// `close_scope` ends.
 pub fn CfgBuilder.open_scope(mut b: CfgBuilder, move locals: Vec<blood.LocalId>) -> u64 {
-    b.unwinds.push(UnwindItem.Scope { locals })
+    emit_open_scope_tagged(mut b, move locals, std.u32.MAX)
+}
+/// Allocates a `ScopeGroup` tag so late-staged pattern roots join only that scope's exits.
+priv fn emit_new_scope_group(mut b: CfgBuilder) -> u32 {
+    let tag = b.scope_groups.len().to_u32()
+    b.scope_groups.push(ScopeGroup {})
+    tag
+}
+priv fn emit_open_scope_tagged(
+    mut b: CfgBuilder,
+    move locals: Vec<blood.LocalId>,
+    tag: u32,
+) -> u64 {
+    b.unwinds.push(UnwindItem.Scope { locals, tag })
     b.unwinds.len() - 1
+}
+/// Records the staged `PatternRoot` locals active on one decision leaf entering scope `tag`.
+priv fn emit_push_scope_extras(mut b: CfgBuilder, tag: u32, locals: Vec<blood.LocalId>) {
+    if tag == std.u32.MAX || locals.len() == 0 { return }
+    let ti = tag.to_u64()
+    if ti >= b.scope_groups.len() || b.scope_groups[ti].sealed { return }
+    b.scope_groups[ti].extra.append_copy(locals)
+    if b.scope_groups[ti].leaves < 2u32 { b.scope_groups[ti].leaves += 1u32 }
+}
+/// Deduplicates late-staged locals for `tag` and patches every `Op.ScopeEnd` already emitted for
+/// it. Later exits carrying the same `tag` (close, hold, gaps, and defer expansions) append them
+/// directly when emitted.
+priv fn emit_seal_scope_group(mut b: CfgBuilder, tag: u32) fails { blood.Unsupported } {
+    if tag == std.u32.MAX { return }
+    let ti = tag.to_u64()
+    if ti >= b.scope_groups.len() || b.scope_groups[ti].sealed { return }
+    b.scope_groups[ti].sealed = true
+    if b.scope_groups[ti].extra.len() == 0 {
+        b.scope_groups[ti].ops = []
+        return
+    }
+    if b.scope_groups[ti].leaves > 1u32 && b.scope_groups[ti].extra.len() > 1 {
+        let raw = std.mem.take(mut b.scope_groups[ti].extra)
+        let seen = Set.new<u32>()
+        let uniq: Vec<blood.LocalId> = Vec.with_capacity(raw.len())
+        for l in raw {
+            let id = blood.Ordinal.index(l).to_u32()
+            if !seen.contains(id) {
+                let _ = seen.insert(id)
+                uniq.push(l)
+            }
+        }
+        b.scope_groups[ti].extra = move uniq
+    }
+    let ops = std.mem.take(mut b.scope_groups[ti].ops)
+    if ops.len() == 0 { return }
+    for op_id in ops {
+        let oi = blood.Ordinal.index(op_id)
+        if oi >= b.g.ops.rows.len() { fail emit_malformed() }
+        let blood.cfg.Op.ScopeEnd { locals } = b.g.ops.rows[oi] else { fail emit_malformed() }
+        let next = locals.clone()
+        next.append_copy(b.scope_groups[ti].extra)
+        blood.put(mut b.g.ops, op_id, blood.cfg.Op.ScopeEnd { locals: move next })
+            ?? fail emit_malformed()
+    }
+    b.epoch += 1
+}
+priv fn emit_append_scope_extra(b: CfgBuilder, tag: u32, mut out: Vec<blood.LocalId>) {
+    if tag == std.u32.MAX { return }
+    let ti = tag.to_u64()
+    if ti < b.scope_groups.len() && b.scope_groups[ti].extra.len() != 0 {
+        out.append_copy(b.scope_groups[ti].extra)
+    }
 }
 /// Ends the lexical scope opened at unwind slot `at` on a fallthrough: its `ScopeEnd` stands where
 /// the scope's value has settled. An exit out of the scope (`return`, `break`, `continue`, `?`)
 /// already wrote it through the unwind stack, and a dead builder has none to end.
 pub fn CfgBuilder.close_scope(mut b: CfgBuilder, at: u64) fails { blood.Unsupported } {
-    let Option.Some(UnwindItem.Scope { locals }) = b.pop_unwind(at) else { return }
-    b.scope_end(locals)?
+    let Option.Some(UnwindItem.Scope { locals, tag }) = b.pop_unwind(at) else { return }
+    emit_scope_end_tagged(mut b, locals, tag)?
 }
 /// Ends the lexical scope opened at unwind slot `at` whose value is still unread: an open-typed tail
 /// stays a place until its type closes, so its read comes after the scope's own end. Its locals'
 /// `ScopeEnd` is held until the statement around it has read every value it makes (`settle_scopes`).
 pub fn CfgBuilder.hold_scope(mut b: CfgBuilder, at: u64) {
-    let Option.Some(UnwindItem.Scope { locals }) = b.pop_unwind(at) else { return }
+    let Option.Some(UnwindItem.Scope { locals, tag }) = b.pop_unwind(at) else { return }
     b.held_scopes.append_move(move locals)
+    let ti = tag.to_u64()
+    if tag != std.u32.MAX && ti < b.scope_groups.len() && b.scope_groups[ti].extra.len() != 0 {
+        b.held_scopes.append_copy(b.scope_groups[ti].extra)
+    }
 }
 /// Writes the scope ends held since `from` (`held_scopes.len()` when the statement began): the
 /// statement has read the tails they waited on, so the storage they name ends here.
@@ -153,9 +223,25 @@ priv fn CfgBuilder.pop_unwind(mut b: CfgBuilder, at: u64) -> Option<UnwindItem> 
 /// left a region keeps its `Leave` run last, so a join's Fill still lands before it, and an outer
 /// scope's end never trails an inner region's `Leave`.
 pub fn CfgBuilder.scope_end(mut b: CfgBuilder, move locals: Vec<blood.LocalId>) fails { blood.Unsupported } {
-    if locals.len() == 0 || b.is_dead() { return }
+    emit_scope_end_tagged(mut b, move locals, std.u32.MAX)?
+}
+priv fn emit_scope_end_tagged(
+    mut b: CfgBuilder,
+    move locals: Vec<blood.LocalId>,
+    tag: u32,
+) fails { blood.Unsupported } {
+    if b.is_dead() { return }
+    let ti = tag.to_u64()
+    let has_tag = tag != std.u32.MAX && ti < b.scope_groups.len()
+    if has_tag && b.scope_groups[ti].extra.len() != 0 {
+        locals.append_copy(b.scope_groups[ti].extra)
+    }
+    if locals.len() == 0 { return }
     let bb = b.open()
-    let _ = b.op_before_restore(bb, b.span, blood.cfg.Op.ScopeEnd { locals })?
+    let op = b.op_before_restore(bb, b.span, blood.cfg.Op.ScopeEnd { locals })?
+    if has_tag && !b.scope_groups[ti].sealed {
+        b.scope_groups[ti].ops.push(op)
+    }
 }
 pub fn CfgBuilder.begin_region(mut b: CfgBuilder) -> blood.cfg.BlockId fails { blood.Unsupported } {
     // A region opening where another one already did would name that block as its arena too, so the
@@ -193,7 +279,8 @@ priv fn emit_unwind_as(mut b: CfgBuilder, depth: u64, exit: DeferExit, held: Vec
             i -= 1
             match b.unwinds[i] {
                 UnwindItem.Region { arena } => { let _ = b.emit(blood.cfg.Op.Leave { arena })? }
-                UnwindItem.Scope { locals } => b.scope_end(locals.clone())?
+                UnwindItem.Scope { locals, tag } =>
+                    emit_scope_end_tagged(mut b, locals.clone(), tag)?
                 UnwindItem.Defer | UnwindItem.Loop => ()
             }
         }
@@ -205,7 +292,7 @@ priv fn emit_unwind_as(mut b: CfgBuilder, depth: u64, exit: DeferExit, held: Vec
         popped.push(b.unwinds.pop() ?? break)
         match popped[popped.len() - 1] {
             UnwindItem.Region { arena } => { let _ = b.emit(blood.cfg.Op.Leave { arena })? }
-            UnwindItem.Scope { locals } => b.scope_end(locals.clone())?
+            UnwindItem.Scope { locals, tag } => emit_scope_end_tagged(mut b, locals.clone(), tag)?
             UnwindItem.Defer { id } => if exit == DeferExit.Unwinding || b.defers[id.raw.to_u64()].kind is blood.DeferKind.Always { b.defer_run(id, exit, held)? }
             UnwindItem.Loop => ()
         }
