@@ -173,14 +173,18 @@ test "vm_case_flags records fibers and VM safety across runtime boundaries" {
 
     // VM-safe runtime boundaries are skipped even when their own child is a CCall.
     let safe_boundaries = [
-        "std.rt.rt_alloc", "std.rt.rt_free", "std.rt.lockdep_dispatch", "std.rt.det_sched_dispatch",
+        "std.rt.rt_alloc", "std.rt.rt_free",
+        "std.rt.task_box_alloc", "std.rt.task_box_open", "std.rt.task_box_release",
+        "std.rt.task_box_free",
+        "std.rt.lockdep_dispatch", "std.rt.det_sched_dispatch",
         "std.rt.enter_blocking", "std.rt.exit_blocking",
         "std.rt.pool_block_hint", "std.rt.pool_join_dispatch", "std.rt.pool_yield_now",
-        "std.rt.wake_one_u32", "std.rt.wake_all_u32",
+        "std.rt.wake_one_u32", "std.rt.wake_one_u32_after_sc", "std.rt.wake_all_u32",
         "std.rt.pool_root_pump_u32", "std.rt.pool_root_pump_u32_rem",
         "std.rt.cancel_fire_detached_chains",
         "std.rt.task_futex_park_u32", "std.rt.task_futex_wake_one",
-        "std.rt.task_futex_wake_all", "std.rt.futex_os_waiter_enter",
+        "std.rt.task_futex_wake_one_after_sc", "std.rt.task_futex_wake_all",
+        "std.rt.task_slot_wake", "std.rt.futex_os_waiter_enter",
         "std.rt.futex_os_waiter_leave", "std.rt.futex_hooks_dormant",
         "std.rt.task_can_park", "std.rt.current_task_owner_id", "std.rt.task_sleep_ns",
         "std.rt.task_sleep_until", "std.rt.task_sleep_cancel_until",
@@ -259,6 +263,9 @@ test "vm_case_flags records fibers and VM safety across runtime boundaries" {
         "std.rt.task_wait_flag_cancel_until", "std.rt.task_wait_flag_cancel",
         "std.rt.futex_wait_flag_arm_untimed", "std.rt.futex_wait_flag_finish_untimed",
         "std.rt.futex_park_cancel_arm_u32", "std.rt.futex_park_cancel_finish_u32",
+        "std.rt.futex_park_arm_u32", "std.rt.futex_park_finish_u32",
+        "std.rt.task_slot_park_arm", "std.rt.task_slot_park_finish",
+        "std.rt.task_suspend_now",
         "std.rt.wait_line_fire_chain_uc", "std.rt.wait_arm_fire_detached_chain",
         "std.rt.pool_yield",
     ]
@@ -1669,6 +1676,26 @@ test "resolve_stackless_runtime gates on trusted std, mandatory set, and attache
         return
     }
     assert updated.callees.len() == 12
+
+    // Keep frame_alloc reachable without charging the mutex for its sanitizer probes.
+    // A separate path to the very same reader must still count.
+    let helper = as_lineage(full_ids[1])
+    assert STACKLESS_RT_REQUIRED_HELPERS[1] == "std.rt.frame_alloc"
+    let reader = tsf_pub_uid("std.rt.frame_alloc")
+    let mutex = as_lineage(blood_core.DefId { hi: 0x736Cu64, lo: 501u64 })
+    let direct = as_lineage(blood_core.DefId { hi: 0x736Cu64, lo: 502u64 })
+    summaries.insert(.Member { def: helper }, cohort_proc_summary(reader, 1, []))
+    summaries.insert(.Member { def: mutex }, cohort_proc_summary(
+        tsf_pub_uid("std.sync.mutex_lock_slow_task"), 2, [as_lineage(leaf_def)],
+    ))
+    summaries.insert(.Member { def: direct }, cohort_proc_summary(
+        tsf_pub_uid("test.direct"), 3, [mutex, helper],
+    ))
+    let proc = Set.new<blood.link.UnitId>()
+    let _ = proc.insert(reader)
+    let graph = close_graph([.Member { def: direct }], summaries)
+    assert graph.len() == 4
+    assert close_test_process(graph, proc, [mutex, direct]) == [false, true]
 }
 
 test "park_u32 rejects non-fiber matching waits while keeping fiber sync callers on VM" {
@@ -1710,10 +1737,22 @@ test "park_u32 rejects non-fiber matching waits while keeping fiber sync callers
         ccall: false,
         callees: [h_pp],
     })
+    let h_arm = blood.digest("test.park_u32", b"futex-park-arm")
+    let h_fin = blood.digest("test.park_u32", b"futex-park-finish")
+    let h_susp = blood.digest("test.park_u32", b"task-suspend-now")
+    nodes.insert(h_arm, FiberNode {
+        id: tsf_pub_uid("std.rt.futex_park_arm_u32"), ccall: false, callees: [h_ccall],
+    })
+    nodes.insert(h_fin, FiberNode {
+        id: tsf_pub_uid("std.rt.futex_park_finish_u32"), ccall: false, callees: [h_ccall],
+    })
+    nodes.insert(h_susp, FiberNode {
+        id: tsf_pub_uid("std.rt.task_suspend_now"), ccall: false, callees: [h_ccall],
+    })
     nodes.insert(h_mutex, FiberNode {
         id: tsf_pub_uid("std.sync.mutex_lock_slow_task"),
         ccall: false,
-        callees: [h_park, h_mutex_os],
+        callees: [h_park, h_mutex_os, h_arm, h_susp, h_fin],
     })
     nodes.insert(h_sem, FiberNode {
         id: tsf_pub_uid("std.sync.sem_park_once"),
@@ -1766,6 +1805,16 @@ test "park_u32 rejects non-fiber matching waits while keeping fiber sync callers
     assert vm_case_flags(h_nf_sem, nodes, empty, empty) == safe
     assert vm_case_flags(h_sim_tape, nodes, empty, empty) == safe
     assert vm_case_flags(h_sim_direct, nodes, empty, empty) == reject
+
+    // Unguarded direct calls to the split mutex-park helpers still clear vm_safe.
+    for (hd, target) in [
+        (blood.digest("test.park_u32", b"direct-arm"), h_arm),
+        (blood.digest("test.park_u32", b"direct-fin"), h_fin),
+        (blood.digest("test.park_u32", b"direct-susp"), h_susp),
+    ] {
+        nodes.insert(hd, FiberNode { id: .Content(hd), ccall: false, callees: [h_mutex, target] })
+        assert vm_case_flags(hd, nodes, empty, empty) == reject
+    }
 
     // A deterministic fiber test using Mutex, Semaphore, Channel, and CancelToken still routes
     // to the VM fiber scheduler (`uses_fibers: true`) even when `park_u32` wraps a native CCall.

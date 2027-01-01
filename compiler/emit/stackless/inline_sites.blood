@@ -1,0 +1,103 @@
+/// Cost ordering for suspending leaf wrappers.
+namespace blood.emit
+
+/// A discarded plain result needs neither a merge slot nor stores on the return edges.
+/// Reuse the otherwise dead caller register for one same-typed callee definition, so
+/// the register table stays dense without manufacturing a value at the join.
+@derive(Copy)
+priv enum LeafResult {
+    Copy,
+    Join,
+    Discard { reg: u32 },
+}
+
+/// Include target-dead blocks and cleanup operands: exact BIR is checked before pruning.
+priv fn leaf_result_uses(f: compiler.BirFunction, fr: compiler.BirFrames) -> Vec<bool> {
+    let used = Vec.filled(f.reg_types.len(), false)
+    let reads: Vec<u32> = []
+    compiler.BirIds.push_reads(fr.flags, mut reads)
+    for bi in 0..f.blocks.len() {
+        let block = f.blocks[bi]
+        for inst in block.insts {
+            compiler.op_push_reads(inst.op, mut reads)
+            compiler.BirIds.push_reads(inst.ownership, mut reads)
+        }
+        compiler.BirIds.push_reads(block.term, mut reads)
+        let fx = fr.blocks[bi]
+        for effect in fx.insts {
+            compiler.BirIds.push_reads(effect.before, mut reads)
+            compiler.BirIds.push_reads(effect.after, mut reads)
+        }
+        for edge in fx.edges { compiler.BirIds.push_reads(edge, mut reads) }
+        compiler.BirIds.push_reads(fx.result, mut reads)
+        if f.counted is .Some(own) {
+            reads.append_copy(own.blocks[bi].dead_on_entry)
+            for io in own.blocks[bi].insts {
+                reads.append_copy(io.dead_uses)
+                reads.append_copy(io.single_use_dead)
+                if io.unused_def is .Some(dst) { reads.push(dst) }
+            }
+        }
+        for r in reads {
+            if r.to_u64() < used.len() { used[r.to_u64()] = true }
+        }
+        reads.clear()
+    }
+    used
+}
+
+priv fn leaf_result(w: LeafWrapper, dst: u32, used: [bool]) -> LeafResult {
+    if !w.needs_res_slot { return .Copy }
+    if w.ret_count > 1 && dst.to_u64() < used.len() && !used[dst.to_u64()] {
+        for blk in w.function.blocks {
+            if blk.term is .Return { value, .. } { return .Discard { reg: value } }
+        }
+    }
+    .Join
+}
+
+/// Snapshot one wave before splicing. Imported calls wait for the next nesting level.
+@derive(Copy)
+priv struct LeafSite {
+    priv bi: u64,
+    priv ii: u64,
+    priv cost: u64,
+    priv result: LeafResult,
+    priv callee_unit: u64,
+}
+
+priv fn leaf_sites(
+    prog: blood.query.ClosedBundle, uid: blood.link.UnitId, f: compiler.BirFunction,
+    fr: compiler.BirFrames, refs: [Option<blood.Hash>], live: Option<Vec<bool>>,
+    wrappers: Map<blood.link.UnitId, LeafWrapper>,
+) -> Vec<LeafSite> {
+    let sites: Vec<LeafSite> = []
+    if f.counted is .None || fr.blocks.len() != f.blocks.len() { return sites }
+    let used = leaf_result_uses(f, fr)
+    for bi in 0..f.blocks.len() {
+        if !is_block_target_live(live, bi) { continue }
+        let in_fork = false
+        for ii in 0..f.blocks[bi].insts.len() {
+            match f.blocks[bi].insts[ii].op {
+                .Fork { step: .Open } => in_fork = true
+                .Fork { step: .Seal } => in_fork = false
+                .Call { callee, args, dst } if !in_fork => {
+                    let ri = callee.to_u64()
+                    if ri >= refs.len() { continue }
+                    let .Some(h) = refs[ri] else { continue }
+                    let .Some(ci) = prog.unit_by_hash.get_cloned(h) else { continue }
+                    if ci >= prog.units.len() || prog.units[ci].id == uid { continue }
+                    let .Some(w) = wrappers.get_view(prog.units[ci].id) else { continue }
+                    let result = leaf_result(w, dst, used.view_of())
+                    let cost = leaf_splice_inst_cost(w, args.view_of(), result)
+                    sites.push(LeafSite { bi, ii, cost, result, callee_unit: ci })
+                }
+                _ => ()
+            }
+        }
+    }
+    sites.sort_by(|a: LeafSite, b: LeafSite| -> Ordering {
+        a.cost.cmp(b.cost).then(a.bi.cmp(b.bi)).then(a.ii.cmp(b.ii))
+    })
+    sites
+}

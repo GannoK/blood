@@ -752,8 +752,8 @@ priv const SLICE_CHAIN_MAX_STEPS: u64 = 256
 priv const SLICE_MAX_ORIGINS: u64 = 16
 /// Maximum struct/tuple field projections from a root slot to its `buf<T>` handle.
 priv const SLICE_BUF_MAX_FIELDS: u64 = 8
-/// Maximum `BirOp.Copy` hops followed from a slice-slot store back to its `BufSlice`.
-priv const SLICE_COPY_MAX_HOPS: u64 = 4
+/// Shared limit on copies and subslices from a slice-slot store back to its `BufSlice`.
+priv const SLICE_ORIGIN_MAX_HOPS: u64 = 4
 
 /// Aliasing guarantee of a `buf<T>` root slot backing a `BufSlice`.
 @derive(Copy, Eq)
@@ -1148,16 +1148,34 @@ priv fn find_chain_step(spans: Vec<SliceChainSpan>, limit: u64, flat: u64) -> Op
     .None
 }
 
-/// Resolves `reg` (stored at `store_pos`) through up to `SLICE_COPY_MAX_HOPS` single-def `Copy`
-/// ops inside `chain.steps[0..store_pos]` to the step index of its defining `BufSlice`.
+/// A checked subslice of a slice only narrows the original range. It cannot change the
+/// backing allocation or grant write access. Keep the original root and field path, so
+/// two subslices of one buffer still fail the disjointness check. Exclude string storage.
+priv fn checked_slice_sub(
+    m: BirModule, f: BirFunction, op: BirOp, own: Option<OwnershipOp>,
+) -> bool {
+    let .SliceSub { dst, elem_ty, src, start, end, bounds: .Checked } = op else { return false }
+    let nr = f.reg_types.len()
+    if own is .Some || src.to_u64() >= nr || dst.to_u64() >= nr
+        || start.to_u64() >= nr || end.to_u64() >= nr
+    { return false }
+    let ty = f.reg_types[src.to_u64()]
+    ty == f.reg_types[dst.to_u64()] && ty.to_u64() < m.types.len()
+        && m.types[ty.to_u64()] is .Slice { elem } && elem == elem_ty
+        && idiom_is_u64_ty(m, f.reg_types[start.to_u64()])
+        && idiom_is_u64_ty(m, f.reg_types[end.to_u64()])
+}
+
+/// Resolves `reg` through single-def copies and checked subslices strictly preceding the
+/// store in `chain`. Retain the `BufSlice` position for the entire mutation/kill scan.
 priv fn resolve_chain_buf_slice(
-    f: BirFunction, ops: Vec<BirOp>, def_flat: buf<u64>, chain: SliceChain,
+    m: BirModule, f: BirFunction, ops: Vec<BirOp>, def_flat: buf<u64>, chain: SliceChain,
     store_pos: u64, reg: u32,
 ) -> Option<u64> {
     let nr = f.reg_types.len()
     let cur = reg
     let limit = store_pos
-    for _ in 0..=SLICE_COPY_MAX_HOPS {
+    for _ in 0..=SLICE_ORIGIN_MAX_HOPS {
         if cur.to_u64() >= nr { return .None }
         let dflat = def_flat.get(cur.to_u64())
         if dflat >= ops.len() { return .None }
@@ -1167,6 +1185,11 @@ priv fn resolve_chain_buf_slice(
         match ops[dflat] {
             .BufSlice { dst, .. } if dst == cur && inst.ownership is .None => return .Some(pos)
             .Copy { dst, src } if dst == cur && idiom_copy_own_ok(inst, dst, src) => {
+                cur = src
+                limit = pos
+            }
+            .SliceSub { dst, src, .. } if dst == cur
+                && checked_slice_sub(m, f, ops[dflat], inst.ownership) => {
                 cur = src
                 limit = pos
             }
@@ -1195,7 +1218,7 @@ priv fn find_slice_origin_in_chain(
         let op = ops[st.flat]
         if op is .StorePlace { place, src } && place.root == slot && place.projections.is_empty() {
             if !tri_whole_store_own_ok(inst.ownership, src, slot) { return .None }
-            let slice_pos = resolve_chain_buf_slice(f, ops, env.def_flat, chain, idx, src)?
+            let slice_pos = resolve_chain_buf_slice(m, f, ops, env.def_flat, chain, idx, src)?
             let .BufSlice { elem_ty, place: buf_place, writable, .. } = ops[chain.steps[slice_pos].flat] else {
                 return .None
             }
@@ -1311,6 +1334,7 @@ priv fn verify_slice_chain_tail(
                     && f.reg_types[dst.to_u64()].to_u64() < m.types.len()
                     && m.types[f.reg_types[dst.to_u64()].to_u64()] is .Slice
             .BufSlice { place, writable: false, .. } => iown is .None && buf_field_path(place)
+            .SliceSub => checked_slice_sub(m, f, op, iown)
             .LoadPlace { dst, place } =>
                 dst.to_u64() < nr
                     && (slice_private_access_ok(f, m, mut abi, env, slot_homes, frame, place, iown, dst, .ReadOnly)

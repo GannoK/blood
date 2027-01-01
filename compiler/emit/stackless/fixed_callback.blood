@@ -1,0 +1,276 @@
+/// Prove a callback binding across a closed dispatch and its lifted workers. Keep a
+/// reverse index of incoming edges for each target. Every caller must
+/// supply the same target. Every construction of a worker must bind its callback.
+namespace blood.emit
+
+priv struct CallbackInputs {
+    priv direct: Vec<Vec<u64>>,
+    priv captures: Vec<Vec<(u64, u64)>>,
+    priv open: Set<blood.link.UnitId>,
+}
+
+priv fn callback_inputs(
+    prog: blood.query.ClosedBundle, rows: [ParkScanEntry],
+) -> Option<CallbackInputs> {
+    if rows.len() != prog.units.len() { return .None }
+    let graph = CallbackInputs {
+        direct: Vec.filled(rows.len(), []), captures: Vec.filled(rows.len(), []),
+        open: Set.new(),
+    }
+    let root_rows: Vec<u64> = []
+    let root_ids: Vec<blood.link.UnitId> = []
+    if !emit_bundle_base_roots(prog, mut root_rows, mut root_ids) { return .None }
+    for index in root_rows { let _ = graph.open.insert(rows[index].id) }
+    for id in root_ids { let _ = graph.open.insert(id) }
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if !r.aux.capture_sites_complete || prog.units[i].id != r.id
+            || prog.unit_by_id.get_cloned(r.id) != .Some(i)
+        {
+            return .None
+        }
+        if r.scan.is_c_fn || r.scan.is_export || r.scan.is_signal_safe || r.scan.is_sched_root
+            || r.aux.is_implicit_rt_callee || r.scan.is_fork_sink || r.scan.has_budget
+            || r.scan.is_cap_fn || r.scan.is_leaf
+        { let _ = graph.open.insert(r.id) }
+        for id in r.aux.unmodeled_addr_taken { let _ = graph.open.insert(id) }
+        for id in r.scan.ffi_cb_targets { let _ = graph.open.insert(id) }
+        for id in r.scan.direct_callees {
+            if prog.unit_by_id.get_cloned(id) is .Some(u) {
+                if u >= rows.len() { return .None }
+                graph.direct[u].push(i)
+            }
+        }
+        for k in 0..r.aux.capture_sites.len() {
+            let site = r.aux.capture_sites[k]
+            if prog.unit_by_id.get_cloned(site.target) is .Some(u) {
+                if u >= rows.len() { return .None }
+                graph.captures[u].push((i, k))
+            }
+        }
+    }
+    .Some(graph)
+}
+
+/// cb_forwards explicitly records Unknown for a binding absent on even one direct
+/// call. Check coverage across compilation units too, including calls with no row.
+priv fn direct_callback(
+    rows: [ParkScanEntry], graph: CallbackInputs, ui: u64, param: u32,
+) -> Option<blood.link.UnitId> {
+    let id = rows[ui].id
+    if graph.open.contains(id) || graph.captures[ui].len() != 0 { return .None }
+    let result: Option<blood.link.UnitId> = .None
+    for caller in graph.direct[ui] {
+        let found = false
+        for edge in rows[caller].scan.cb_forwards {
+            if edge.callee != id || edge.callee_param != param { continue }
+            let .Target { id: code } = edge.arg else { return .None }
+            if result is .Some(prev) && prev != code { return .None }
+            result = .Some(code)
+            found = true
+        }
+        if !found { return .None }
+    }
+    result
+}
+
+/// Cache misses too. A lifted capture may follow a direct parameter, but never
+/// another capture, even when a prior site has already resolved that capture.
+priv fn fixed_callback(
+    rows: [ParkScanEntry], graph: CallbackInputs, ui: u64, param: u32,
+    mut bindings: Map<(u64, u64), Option<blood.link.UnitId>>,
+) -> Option<blood.link.UnitId> {
+    let key = (ui, param.to_u64())
+    if bindings.get_cloned(key) is .Some(cached) { return cached }
+    let result = resolve_callback(rows, graph, ui, param, mut bindings)
+    bindings.insert(key, result)
+    result
+}
+
+/// Accept a direct parameter or one capture hop. A capture starts after the
+/// user-supplied arguments. Exclude mixed direct and closure entry conventions.
+priv fn resolve_callback(
+    rows: [ParkScanEntry], graph: CallbackInputs, ui: u64, param: u32,
+    mut bindings: Map<(u64, u64), Option<blood.link.UnitId>>,
+) -> Option<blood.link.UnitId> {
+    if graph.captures[ui].len() == 0 { return direct_callback(rows, graph, ui, param) }
+    if graph.open.contains(rows[ui].id) || graph.direct[ui].len() != 0 { return .None }
+    let result: Option<blood.link.UnitId> = .None
+    for (src, k) in graph.captures[ui] {
+        let site = rows[src].aux.capture_sites[k]
+        if !capture_site_covers_hof(site, rows[ui].scan.param_escape.len(), [param]) {
+            return .None
+        }
+        for (p, flow) in site.bindings {
+            if p != param { continue }
+            let code = match flow {
+                .Target { id } => id
+                .Param { idx } => {
+                    if !graph.captures[src].is_empty() { return .None }
+                    fixed_callback(rows, graph, src, idx, mut bindings) ?? return .None
+                }
+                .Unknown | .AnySig => return .None
+            }
+            if result is .Some(prev) && prev != code { return .None }
+            result = .Some(code)
+        }
+    }
+    result
+}
+
+/// The lifted body must take exactly the user argument, with no environment
+/// formals. Only plain scalar arithmetic: no external symbols, context reads,
+/// stack captures, ownership transfers, suspension or changed call attributes.
+priv fn scalar_callback_leaf(
+    prog: blood.query.ClosedBundle, rows: [ParkScanEntry], graph: CallbackInputs,
+    code: blood.link.UnitId, counted: Set<blood.link.UnitId>,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+) -> Option<LeafWrapper> fails { EmitFault } {
+    let ti = prog.unit_by_id.get_cloned(code) ?? return .None
+    if ti >= rows.len() || rows[ti].id != code { return .None }
+    if graph.captures[ti].len() != 0 || counted.contains(code)
+        || rows[ti].scan.is_leaf || rows[ti].scan.is_cap_fn || rows[ti].aux.is_implicit_rt_callee
+        || rows[ti].scan.inst_count > STACKLESS_LEAF_INLINE_MAX_INSTS
+        || rows[ti].scan.direct_callees.len() != 0 || rows[ti].scan.indirect_sites.len() != 0
+        || rows[ti].scan.is_c_fn || rows[ti].scan.is_export
+    { return .None }
+    let cu = prog.units[ti]
+    let refs = emit_unit_refs_with(cu.unit, prog, const_by_hash)
+    let .Some(w) = checked_inline_body(cu, refs.view_of(), prog.nominals, Set.new(), .Callback)?
+        else { return .None }
+    let f = w.function
+    if f.params.len() != 1 || f.blocks.len() != 1 || f.call_muts.len() != 0
+        || !(f.params[0].convention is .Read) || w.needs_res_slot
+        || !(w.types[f.params[0].ty.to_u64()] is .Scalar | .Bool)
+        || !(w.types[f.return_type.to_u64()] is .Scalar | .Bool)
+    { return .None }
+    for inst in f.blocks[0].insts {
+        match inst.op {
+            .LoadPlace { place, .. } if place.root == f.params[0].slot
+                && place.projections.len() == 0 => ()
+            .Copy | .Unary | .Binary | .Const | .Cast => ()
+            _ => return .None
+        }
+    }
+    for ty in f.reg_types {
+        if !(w.types[ty.to_u64()] is .Scalar | .Bool) { return .None }
+    }
+    .Some(move w)
+}
+
+priv fn scalar_callback_site(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], bi: u64, ii: u64, pi: u32,
+    w: LeafWrapper,
+) -> bool {
+    if pi.to_u64() >= f.params.len() || bi >= f.blocks.len() || f.blocks[bi].id.to_u64() != bi
+        || ii >= f.blocks[bi].insts.len() || !(f.params[pi.to_u64()].convention is .Read)
+    { return false }
+    let .CallFn { callee, args, dst } = f.blocks[bi].insts[ii].op else { return false }
+    if callee.to_u64() >= f.reg_types.len() || dst.to_u64() >= f.reg_types.len() {
+        return false
+    }
+    let ct = f.reg_types[callee.to_u64()]
+    if ct.to_u64() >= types.len() { return false }
+    let (params, ret) = match types[ct.to_u64()] {
+        .Closure { params, ret, forwards_fails: false } | .Fn { params, ret } =>
+            (params.view_of(), ret)
+        _ => return false
+    }
+    if ct != f.params[pi.to_u64()].ty || args.len() != 1 || params.len() != 1
+        || params[0].ty.to_u64() >= types.len() || ret.to_u64() >= types.len()
+        || !packed_equal(f.overflow, w.function.overflow)
+        || !(params[0].convention is .Read) || ret != f.reg_types[dst.to_u64()]
+        || !packed_equal(types[params[0].ty.to_u64()], w.types[w.function.params[0].ty.to_u64()])
+        || !packed_equal(types[ret.to_u64()], w.types[w.function.return_type.to_u64()])
+    { return false }
+    let open = false
+    for k in 0..ii {
+        match f.blocks[bi].insts[k].op {
+            .Fork { step: .Open } => open = true
+            .Fork { step: .Seal } => open = false
+            _ => ()
+        }
+    }
+    !open
+}
+
+/// Splice in reverse instruction order: the suffix moves into the new continuation
+/// block, while every remaining site retains its original indices. Leave the
+/// callback construction, argument evaluation and task packet ABI in place.
+priv fn inline_fixed_callbacks(
+    mut prog: blood.query.ClosedBundle, rows: [ParkScanEntry],
+    dead: Set<blood.link.UnitId>,
+    counted: Set<blood.link.UnitId>, const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    mut touched: Set<u64>,
+) fails { EmitFault } {
+    if !(prog.entry is .Main) { return }
+    if !(prog.rt_mode is .Program) || !(prog.entry_abi is .Program)
+    { return }
+    let .Some(graph) = callback_inputs(prog, rows) else { return }
+    let bindings = Map.new<(u64, u64), Option<blood.link.UnitId>>()
+    let leaves = Map.new<blood.link.UnitId, Option<LeafWrapper>>()
+    for ui in 0..rows.len() {
+        let row = rows[ui]
+        if graph.open.contains(row.id) || counted.contains(row.id)
+            || dead.contains(row.id) || row.scan.indirect_sites.is_empty()
+        { continue }
+        // Limit the optimization to dispatchers passing a parameter into a closure
+        // and the corresponding captured entry points.
+        if graph.captures[ui].len() == 0 && row.aux.capture_sites.len() == 0 { continue }
+        let candidates: Vec<(u64, blood.link.UnitId)> = []
+        let i = row.scan.indirect_sites.len()
+        while i > 0 {
+            i -= 1
+            let site = row.scan.indirect_sites[i]
+            if site.sig_hash == UNKNOWN_FN_SIG_HASH { continue }
+            let .Param { idx } = site.callee_flow else { continue }
+            let .Some(id) = fixed_callback(rows, graph, ui, idx, mut bindings) else { continue }
+            if dead.contains(id) { continue }
+            if !leaves.contains(id) {
+                leaves.insert(id, scalar_callback_leaf(
+                    prog, rows, graph, id, counted, const_by_hash,
+                )?)
+            }
+            if leaves.get_view(id) is .Some(.Some(_)) { candidates.push((i, id)) }
+        }
+        if candidates.is_empty() { continue }
+        let (f, fr) = decode_exact_link_unit(prog.units[ui].unit)?
+        if f.budget is .Some || f.wired.len() != 0 || f.call_caps.len() != 0
+            || f.signal_safe || f.export_name is .Some || f.counted is .None
+            || fr.blocks.len() != f.blocks.len() || has_inlined_wrapper_marker(f)
+        { continue }
+        let types = prog.units[ui].unit.unit.types.clone()
+        // Runtime marker decoding can change instruction indices. Demand the
+        // same parameter flow from the exact body that will actually be spliced.
+        let refs = emit_unit_refs_with(prog.units[ui].unit, prog, const_by_hash)
+        let memo = type_sig_memo_new()
+        let cf = compute_callback_flow(f, types.view_of(), refs.view_of(), .None, mut memo)
+        let urefs = prog.units[ui].unit.unit.refs.clone()
+        let rrefs = prog.units[ui].unit.refs.clone()
+        let growth: u64 = 0
+        for (si, id) in candidates {
+            let site = row.scan.indirect_sites[si]
+            let .Param { idx } = site.callee_flow else { continue }
+            let .Some(.Some(w)) = leaves.get_view(id) else { continue }
+            let bi = site.bb.to_u64()
+            let ii = site.ii.to_u64()
+            if !scalar_callback_site(f, types.view_of(), bi, ii, idx, w) { continue }
+            let .CallFn { callee, args, .. } = f.blocks[bi].insts[ii].op else { continue }
+            if callee.to_u64() >= cf.regs.len() { continue }
+            let .Param { idx: actual } = cf.regs[callee.to_u64()] else { continue }
+            if actual != idx { continue }
+            let cost = leaf_splice_inst_cost(w, args.view_of(), .Copy)
+            if growth + cost > LEAF_WRAPPER_MAX_GROWTH { continue }
+            if splice_one_leaf_wrapper(
+                mut f, mut fr, mut types, mut urefs, mut rrefs, bi, ii, w, .Copy,
+            ) { growth += cost }
+        }
+        if growth == 0 { continue }
+        let unit = reencode_exact_link_unit(
+            prog.units[ui].unit, move types, move urefs, move rrefs, f, fr,
+        )?
+        prog.units[ui].content_digest = blood.query.raw_unit_content_digest(unit.unit)
+        prog.units[ui].unit = move unit
+        let _ = touched.insert(ui)
+    }
+}

@@ -255,7 +255,8 @@ priv fn emit_scan_rows(
 ) -> ScanRows fails { EmitFault } {
     let ScanLoadedTable { rows: held, meta: prior_meta } = move loaded
     let n = prog.units.len()
-    let do_park = collect_park && bundle_has_suspend_leaf(prog)
+    let callbacks = prog.entry is .Main && prog.rt_mode is .Program && prog.entry_abi is .Program
+    let do_park = collect_park && (bundle_has_suspend_leaf(prog) || (collect_leaves && callbacks))
     let w_n: u64 = if workers < 1u64 { 1u64 } else if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
     let rt_dig = emit_rt_names_digest(prog.rt_by_name)
     let key_deps = emit_scan_key_deps(prog)
@@ -563,11 +564,15 @@ priv fn emit_scan_flags_specialized_with(
     path: str,
 ) -> ScanOutcome needs { std.os.Libc } fails { EmitFault } {
     let prior_meta: Option<ScanLoadedMeta> = if keep { loaded.meta } else { Option.None }
-    let rs = emit_scan_rows(ScanLoadedTable { rows: move loaded.rows, meta: prior_meta }, prog, const_by_hash, true, emitter, workers, cache)?
+    let rs = emit_scan_rows(
+        ScanLoadedTable { rows: move loaded.rows, meta: prior_meta },
+        prog, const_by_hash, true, emitter, workers, cache, true,
+    )?
     let prior = std.mem.replace<Option<ScanPriorDiff>>(mut rs.prior, Option.None)
     if keep && rs.misses > 0u64 {
         emit_scan_persist_rows(objs_dir, path, rs.rows, move prior)
     }
+    patch_release_callbacks(mut prog, mut rs, const_by_hash, emitter, workers, cache)?
     let may_sink: Vec<bool> = [r.may_sink for r in rs.rows]
     let (touched, orig_n) = emit_specialize_owned(mut prog, may_sink)
     if touched.len() > 0u64 || prog.units.len() > orig_n {
@@ -684,7 +689,8 @@ priv fn emit_scan_patch_units(
         misses.push(ScanMissMeta { idx: i, at: k, key, need_resolved })
     }
     let w_n: u64 = if workers < 1u64 { 1u64 } else if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
-    let do_park = collect_park && bundle_has_suspend_leaf(prog)
+    let callbacks = prog.entry is .Main && prog.rt_mode is .Program && prog.entry_abi is .Program
+    let do_park = collect_park && (bundle_has_suspend_leaf(prog) || (collect_leaves && callbacks))
     emit_scan_decode_misses(
         prog, rs.all_refs, key_deps, misses, collect_leaves, w_n, mut got, do_park,
     )?
@@ -695,6 +701,54 @@ priv fn emit_scan_patch_units(
         if i < orig_n { rs.rows[i] = row } else { rs.rows.push(row) }
     }
     rs.misses += n - orig_n
+}
+
+/// Run the closed-world rewrite once during Release specialization, before any
+/// suspension solve or twin minting. The first solve must see the final CallFn set.
+/// The same inputs are used with and without stackless code generation.
+priv fn specialize_release_callbacks(
+    mut prog: blood.query.ClosedBundle, rs: ScanRows,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+) -> Vec<u64> fails { EmitFault } {
+    if !(prog.entry is .Main) || !(prog.rt_mode is .Program) || !(prog.entry_abi is .Program) {
+        return []
+    }
+    let any_site = for r in rs.rows {
+        if r.park is .Some(p) && !p.aux.capture_sites.is_empty() { break true }
+    } else { false }
+    if !any_site { return [] }
+    let rows = Vec.with_capacity<ParkScanEntry>(rs.rows.len())
+    let budgeted = false
+    for r in rs.rows {
+        let .Some(p) = r.park else { return [] }
+        if r.edges.step_budget is .Limit { budgeted = true }
+        rows.push(ParkScanEntry { id: r.edges.id, scan: p.scan.clone(), aux: p.aux.clone() })
+    }
+    let counted = if budgeted {
+        let edges = Map.with_capacity<blood.link.UnitId, blood.link.UnitEdges>(rows.len())
+        for r in rs.rows { edges.insert(r.edges.id, r.edges.clone()) }
+        blood.link.step_cone_with_reach(edges).0
+    } else { Set.new<blood.link.UnitId>() }
+    let dead = compute_target_unreachable_units(prog, rows.view_of())
+    let touched = Set.new<u64>()
+    inline_fixed_callbacks(mut prog, rows.view_of(), dead, counted, const_by_hash, mut touched)?
+    refresh_graph_node_digests(mut prog, touched)
+    [i for i in touched.items_view()]
+}
+
+/// The scan already has exact per-unit edges and callback flows. Refresh only
+/// changed rows, so subsequent ownership and stackless planning use current BIR.
+priv fn patch_release_callbacks(
+    mut prog: blood.query.ClosedBundle, mut rs: ScanRows,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>, emitter: compiler.UnitEmitterId,
+    workers: u64, cache: Map<blood.link.UnitId, ResolvedCallee>,
+) fails { EmitFault } {
+    let touched = specialize_release_callbacks(mut prog, rs, const_by_hash)?
+    if !touched.is_empty() {
+        emit_scan_patch_units(
+            prog, const_by_hash, emitter, workers, cache, mut rs, touched, prog.units.len(), true,
+        )?
+    }
 }
 
 /// Cached scan coupled with optional Release `$$own` move specialization and Phase 1 stackless
@@ -726,6 +780,7 @@ priv fn emit_scan_flags_stackless_with(
         emit_scan_persist_rows(objs_dir, path, rs.rows, move prior)
     }
     if collect_leaves {
+        patch_release_callbacks(mut prog, mut rs, const_by_hash, emitter, workers, cache)?
         let may_sink: Vec<bool> = [r.may_sink for r in rs.rows]
         let (touched, spec_orig_n) = emit_specialize_owned(mut prog, may_sink)
         if touched.len() > 0u64 || prog.units.len() > spec_orig_n {

@@ -1,0 +1,149 @@
+/// A read-only BufSlice borrows the data allocation (or the empty sentinel). Moving the
+/// owning header into a continuation preserves that address. Inline arrays are different:
+/// their slices point directly into the owner's storage.
+namespace blood.emit
+
+/// Accept a scalar buffer, optionally in the first field of an ordinary struct with only
+/// scalar metadata. Check the actual layout row as well as the projected BIR type.
+priv fn slice_owner_type(
+    m: compiler.BirModule, memo: compiler.AbiMemo, ty: u32,
+) -> Option<u32> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    let buf_ty = match m.types[ty.to_u64()] {
+        .Buf => ty
+        .Struct { def } => {
+            let ri = compiler.memo_struct_row(memo, def) ?? return .None
+            if ri.to_u64() >= m.structs.len() { return .None }
+            let row = m.structs[ri.to_u64()]
+            if row.def != def || row.fields.len() == 0 || row.linear || row.copy
+                || compiler.is_std_box_struct(row.fields, row.field_ranges, m.types)
+                || row.interior_mut || !(row.repr is .Default | .C)
+            { return .None }
+            for i in 1..row.fields.len() {
+                let t = row.fields[i].ty.to_u64()
+                if t >= m.types.len() || !(m.types[t] is .Scalar) { return .None }
+            }
+            row.fields[0].ty
+        }
+        _ => return .None
+    }
+    if buf_ty.to_u64() >= m.types.len() { return .None }
+    let .Buf { elem } = m.types[buf_ty.to_u64()] else { return .None }
+    if elem.to_u64() >= m.types.len() || !(m.types[elem.to_u64()] is .Scalar) { return .None }
+    .Some(buf_ty)
+}
+
+/// Check every occurrence, including ownership operands and target-dead blocks. Only the
+/// payload slice may expose an address. No place calls, captures, lends or raw aliases.
+priv fn slice_owner_uses(
+    f: compiler.BirFunction, owners: [Option<u32>],
+) -> bool {
+    if !f.wired.is_empty() { return false }
+    let loc = compiler.LocalOperands {
+        defs: [], reads: [], slots: [], writes: [], places: [], capture: .IdsOnly,
+    }
+    let filled = Vec.filled(owners.len(), false)
+    let sliced = Vec.filled(owners.len(), false)
+    for block in f.blocks {
+        for inst in block.insts {
+            loc.defs.clear()
+            loc.reads.clear()
+            loc.slots.clear()
+            compiler.BirIds.push_locals(inst.op, mut loc)
+            if inst.ownership is .Some(oo) { compiler.BirIds.push_locals(oo, mut loc) }
+            for slot in loc.slots {
+                let s = slot.to_u64()
+                if s >= owners.len() { return false }
+                let .Some(buf_ty) = owners[s] else { continue }
+                // Fill/Drop repeat their one root in the ownership operand.
+                for other in loc.slots { if other != slot { return false } }
+                match inst.op {
+                    .StorePlace { place, src } if place.root == slot
+                        && place.projections.len() == 0 => {
+                        let .Some(.Fill { access: .Root { at }, src: .Consume { reg } }) =
+                            inst.ownership else { return false }
+                        if at.root != slot || at.projections.len() != 0 || reg != src
+                            || filled[s] || src.to_u64() >= f.reg_types.len()
+                            || f.reg_types[src.to_u64()] != f.slots[s].ty
+                            || compiler.reg_is_borrowed(f, src)
+                        { return false }
+                        filled[s] = true
+                    }
+                    .DropSlot { slot: ds } if ds == slot => {
+                        let .Some(.Drop { access: .Root { at }, flag: .None, reuse: .None }) =
+                            inst.ownership else { return false }
+                        if at.root != slot || at.projections.len() != 0 { return false }
+                    }
+                    .BufSlice { place, writable: false, .. }
+                    | .BufLen { source: .Place { place }, .. } if inst.ownership is .None => {
+                        if f.slots[s].ty == buf_ty {
+                            if place.projections.len() != 0 { return false }
+                        } else {
+                            if place.projections.len() != 1 { return false }
+                            let .Field { field_idx, field_ty } = place.projections[0]
+                                else { return false }
+                            if field_idx != 0 || field_ty != buf_ty { return false }
+                        }
+                        if inst.op is .BufSlice { sliced[s] = true }
+                    }
+                    _ => return false
+                }
+                break
+            }
+        }
+    }
+    for s in 0..owners.len() {
+        if owners[s] is .Some && !(filled[s] && sliced[s]) { return false }
+    }
+    true
+}
+
+/// Refine only the final physical pins, after normal provenance, TLS and escape closure.
+/// Both split and verification reconstruct this proof from the original function. Keep
+/// every live owner, drop, initialization bit and other root in the ordinary spill path.
+priv fn spill_slice_owners(
+    m: compiler.BirModule, memo: compiler.AbiMemo, f: compiler.BirFunction,
+    mut live: SuspendLiveness,
+) {
+    if live.pinned_slots.len() == 0 || live.non_pinned_count == 0 || live.is_recursive_scc
+        || live.scopes.len() != 0 || live.stack_fns.len() != 0 || live.has_pinned_staging
+        || live.pinned_reg_cells.len() != 0 || live.illegal_tls_slots.len() != 0
+    { return }
+    let .Some(own) = f.counted else { return }
+    if own.regs.len() != f.reg_types.len() || own.slots.len() != f.slots.len() { return }
+    let owners: Vec<Option<u32>> = Vec.filled(f.slots.len(), .None)
+    for slot in live.pinned_slots {
+        let s = slot.to_u64()
+        let sl = f.slots[s]
+        if sl.id != slot || !(sl.kind is .Local | .Temp) || sl.guarded
+            || sl.ownership is .LendingTemp || live.param_of_slot[s] is .Some
+            || live.slot_maybe_init[s] || live.slot_escaped_global[s] || live.slot_thread_pinned[s]
+            || own.slots[s].borrowed || own.slots[s].needs_zero
+        { return }
+        owners[s] = slice_owner_type(m, memo, sl.ty)
+        if owners[s] is .None { return }
+    }
+    if !slice_owner_uses(f, owners.view_of()) { return }
+    let states = compute_site_slot_states(f, live)
+    for i in 0..live.sites.len() {
+        let st = live.sites[i]
+        if st.is_pinned() { continue }
+        if st.tail_elide_candidate { return }
+        for slot in live.pinned_slots {
+            let s = slot.to_u64()
+            if !st.live_slots.contains(slot) || st.uninit_live_slots.contains(slot)
+                || s >= states[i].len() || !(states[i][s] is .Init)
+            { return }
+        }
+    }
+    for st in mut live.sites {
+        for i in 0..st.active_loans.len() {
+            let (r, root) = st.active_loans[i]
+            if root is .Slot { slot } && owners[slot.to_u64()] is .Some {
+                st.active_loans[i] = (r, .HeapOrStatic)
+            }
+        }
+    }
+    for slot in live.pinned_slots { live.slot_pinned[slot.to_u64()] = false }
+    live.pinned_slots.clear()
+}

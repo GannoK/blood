@@ -3,6 +3,35 @@
 /// `protocol.blood` and `audit.blood`).
 namespace blood.emit
 
+/// A mapped Call contains only a local def. Its declaration supplies both the actual
+/// symbol and the ABI, so check the full row after the original parking invalidation.
+priv fn eager_callee_index(
+    rows: [compiler.UnitCallee], def: u32,
+) -> u64 fails { compiler.BodyGap } {
+    let found: Option<u64> = .None
+    for i in 0..rows.len() {
+        if rows[i].def != def { continue }
+        if found is .Some { fail compiler.BodyGap { reason: "duplicate eager callee $def" } }
+        found = .Some(i)
+    }
+    found ?? fail compiler.BodyGap { reason: "missing eager callee $def" }
+}
+
+priv fn verify_eager_callees(
+    exit: compiler.BirBlock, expected: [compiler.UnitCallee], start: compiler.UnitInput,
+) fails { compiler.BodyGap } {
+    for inst in exit.insts {
+        let .Call { callee, .. } = inst.op else { continue }
+        let oi = eager_callee_index(expected, callee)?
+        let si = eager_callee_index(start.callees.view_of(), callee)?
+        if !packed_equal(expected[oi], start.callees[si])
+            || !eager_prefix_callee_ok(start.function, start.callees.view_of(), callee)
+        {
+            fail compiler.BodyGap { reason: "eager exit changed callee $callee" }
+        }
+    }
+}
+
 /// Optional verification context for [[verify_split_unit]].
 pub struct VerifySplitOptions {
     pub liveness: LivenessContext = LivenessContext {},
@@ -782,6 +811,13 @@ pub fn verify_split_unit(
     orig: compiler.UnitInput, start: compiler.UnitInput, step: compiler.UnitInput,
     plan: StacklessPlan, cert: SplitCert, opts: VerifySplitOptions = VerifySplitOptions {},
 ) fails { compiler.BodyGap } {
+    verify_physical_split(orig, start, step, plan, cert, opts, .None)?
+}
+
+priv fn verify_physical_split(
+    orig: compiler.UnitInput, start: compiler.UnitInput, step: compiler.UnitInput,
+    plan: StacklessPlan, cert: SplitCert, opts: VerifySplitOptions, scope_head: Option<u32>,
+) fails { compiler.BodyGap } {
     if orig.function.signal_safe {
         fail compiler.BodyGap { reason: "signal_safe function cannot be split as MayPark" }
     }
@@ -827,12 +863,15 @@ pub fn verify_split_unit(
     enforce_split_liveness_guards(
         orig_m, mut orig_memo, orig.function, refs.view_of(), plan, mut live,
     )
+    if scope_head is .Some(head) && !prepare_box_live(mut live, head) {
+        fail compiler.BodyGap { reason: "unverified scope head" }
+    }
     let cap_plan = compute_extra_cap_plan(
         orig_m, mut orig_memo, orig_fn_index, orig.function, live, refs.view_of(), plan,
     )
     let frame_plan = match opts.frame_plan {
-        .Some(fp) => fp.clone()
-        .None => {
+        .Some(fp) if cert.is_eager || live.scopes.len() == 0 => fp.clone()
+        _ => {
             let lopts = opts.layout.clone()
             if lopts.recoverable_unwind is .None {
                 lopts.recoverable_unwind = .Some(plan.recoverable_unwind)
@@ -849,6 +888,31 @@ pub fn verify_split_unit(
             } else { fp0 }
         }
     }
+    if !cert.is_eager && live.scopes.len() != 0 && frame_plan.mode is .EagerFrame {
+        let .Some(rt) = plan.stackless_rt else { fail compiler.BodyGap { reason: "scope runtime" } }
+        let push = resolve_unit_rt_defs(start, plan).cap_push
+            ?? fail compiler.BodyGap { reason: "missing scope allocation" }
+        let k = eager_callee_index(start.callees.view_of(), push)?
+        let so = SplitOptions { layout: opts.layout.clone(), liveness: ctx.clone() }
+        so.rt_fn_syms.insert(rt.frame_cap_push, start.callees[k].syms.clone())
+        let .Some(boxed) = project_scope_box(
+            orig, blood.link.DirectEmitEnv {}, so, plan, orig_m, mut orig_memo,
+            live, frame_plan, cap_plan,
+        )? else { fail compiler.BodyGap { reason: "invalid scope projection" } }
+        scope_context(mut so.liveness, boxed, rt)
+        if boxed.push != push || !scope_fits(boxed, mode, plan, so, live)? {
+            fail compiler.BodyGap { reason: "scope projection changed suspension" }
+        }
+        let expected = boxed.unit.callees[eager_callee_index(boxed.unit.callees.view_of(), push)?]
+        let j = eager_callee_index(step.callees.view_of(), push)?
+        if !packed_equal(expected, start.callees[k]) || !packed_equal(expected, step.callees[j]) {
+            fail compiler.BodyGap { reason: "scope allocation ABI changed" }
+        }
+        let next = VerifySplitOptions { liveness: so.liveness, frame_plan: .None, ..opts.clone() }
+        verify_physical_split(boxed.unit, start, step, plan, cert, next, .Some(boxed.head))?
+        return
+    }
+    if scope_head is .Some(head) { attach_box_head(mut frame_plan, head)? }
     let start_m = compiler.unit_input_module(start, start.function)
     let start_memo = compiler.abi_memo_at(start_m, plan.ptr_width)
     let step_m = compiler.unit_input_module(step, step.function)
@@ -928,11 +992,31 @@ pub fn verify_split_unit(
     let (start_val, step_val) = build_value_index(
         orig.function, start.function, step.function, start_facts, step_facts, frame_plan, cert,
     )?
+    let has_start_ops = cert.is_eager && for oe in cert.op_map {
+        if oe.unit is .Start { break true }
+    } else { false }
+    let eager_fe: Option<EagerFastExit> = if has_start_ops && start.steps is .Off {
+        let orig_callees = orig.callees.clone()
+        invalidate_may_park_callees(mut orig_callees, refs.view_of(), plan)
+        let prefix = detect_eager_fast_exit(
+            orig_m, mut orig_memo, orig.function, live,
+            orig_callees.view_of(), orig.steps, frame_plan,
+        )
+        if prefix is .Some(fe) {
+            verify_eager_callees(
+                orig.function.blocks[fe.exit_bb_idx], orig_callees.view_of(), start,
+            )?
+        }
+        prefix
+    } else { .None }
     let corr = verify_op_correspondence(
         orig_m, mut orig_memo, orig.function, orig_cfg, orig_id_to_idx, start, step,
         start_facts, step_facts, start_val, step_val,
-        step_reach, live, frame_plan, cap_plan, cert,
+        step_reach, live, frame_plan, cap_plan, cert, eager_fe,
     )?
+    if scope_head is .Some(head) {
+        verify_box_start(start, start_facts, head, corr.start_gen)?
+    }
     let ret_size = compiler.type_size_align(orig_m, mut orig_memo, orig.function.return_type).size
     let has_res = Vec.filled(orig.function.blocks.len(), false)
     for si in 0..live.sites.len() {
@@ -946,7 +1030,7 @@ pub fn verify_split_unit(
         orig_m, mut orig_memo, orig.function, orig_cfg, orig_id_to_idx,
         start.function, start_cfg, start_facts, step, step_cfg, step_facts,
         start_val, step_val, corr.start_ops, corr.step_ops,
-        step_reach, nest, frame_plan, cert, ret_size,
+        step_reach, nest, frame_plan, cert, ret_size, eager_fe,
     )?
     if tag_slot is .Some(ts) && corr.step_locals.contains(ts) {
         fail compiler.BodyGap { reason: "mapped orig slot aliases resume_tag slot $ts" }

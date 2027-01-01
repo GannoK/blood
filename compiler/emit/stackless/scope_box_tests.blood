@@ -1,0 +1,193 @@
+namespace blood.emit
+
+priv fn scope_unit(h: TestHarnessEnv, mode: compiler.RtMode)
+    -> compiler.UnitInput fails { compiler.BodyGap }
+{
+    let m = compiler.empty_module()
+    m.refs = [compiler.tcallee(0xBD00), compiler.tcallee(0xBD01), compiler.tlayout(0xBD02)]
+    m.types = [.Unit, compiler.ty_scalar(.U64), .Struct { def: 2 }]
+    m.structs = [compiler.BirStructDef {
+        def: 2, fields: compiler.fields([("a", 1), ("b", 1), ("c", 1), ("d", 1)]),
+        field_ranges: Vec.filled(4, .None), interior_mut: true,
+    }]
+    m.struct_order = [2]
+    let f = spk_fn(
+        0, [], 0, [spk_sl(0, 2, .Local)], [1, 2, 0, 0],
+        [spk_b(0, [
+            spk_u(0, 0),
+            spk_i(.MakeStruct { dst: 1, struct_hash: 2, fields: [0, 0, 0, 0] }),
+            spk_st(0, 1),
+            spk_i(.Call { dst: 2, callee: 1, args: [] }),
+            spk_i(.Call { dst: 3, callee: 3, args: [
+                .ByPlace { place: spk_r(0), convention: .Read },
+            ] }),
+        ], .Return { value: 3, origin: .None })], [.Uninit],
+    )
+    fixture_set_slot_change(mut f, 0, 2, 0, .Init)
+    let exit = spk_cal(3, spk_syms("box_exit")?, [probe_fn_param(2, .Read)], 0)
+    exit.may_park = true
+    let u = spk_unit(m, f, spk_syms("scope_box")?, spk_triple(), mode,
+        [suspend_leaf_callee(h, 1)?, exit], [])?
+    stamp_unit_hash(mut u, 0, compiler.tsym(0xBD00))
+    stamp_unit_hash(mut u, 1, h.leaf_sym)
+    let sym = compiler.symbol_hash(compiler.public_symbol("std.tasks.Tasks.scope_exit"))
+    stamp_unit_hash(mut u, 3, sym)
+    u
+}
+
+test "single scope spills a slab head through park, repark and abort" {
+    let h = create_test_rt_env("scope_box")?
+    h.env.cap_mask = 1
+    let _ = h.env.may_park_ids.insert(public_unit_id("std.tasks.Tasks.scope_exit"))
+    let opts = default_split_options(h)
+    opts.layout.stable_call_arg_scratch = true
+    let u = scope_unit(h, .Program)?
+    let out = split_checked(u.clone(), .MayPark, h.env, opts)?
+    assert out.frame_plan.mode is .LazyFrame
+    assert !out.cert.is_eager
+    assert out.frame_plan.cap_head_fields.len() == 1
+    assert out.frame_plan.needs_cleanup_flag
+    assert out.cert.abort_bb is .Some
+    let field = out.frame_plan.fields[out.frame_plan.cap_head_fields[0].to_u64()]
+    assert field.size == 8
+    assert !field.is_shared
+    let .Slot { slot } = field.kind else {
+        assert false
+        return
+    }
+    for site in out.cert.sites { assert site.live_slots.contains(slot) }
+    let plan = stackless_plan_from_env(u, h.env)
+    let check = VerifySplitOptions { layout: opts.layout.clone() }
+    verify_split_unit(u, out.start, out.step, plan, out.cert, check)?
+    let no_scratch = VerifySplitOptions {}
+    expect_verify_reject(u, out.start, out.step, plan, out.cert, "invalid scope", no_scratch)
+    let other = plan.clone()
+    other.cap_mask = STACKLESS_CAP_DEVASM
+    expect_verify_reject(u, out.start, out.step, other, out.cert, "invalid scope", check)
+
+    let corrupt = out.start.clone()
+    let wrong = false
+    for bi in 0..corrupt.function.blocks.len() {
+        let insts = out.start.function.blocks[bi].insts
+        for ii in 1..insts.len() {
+            if insts[ii - 1].op is .LoadPlace { dst, place } && place.root == slot
+                && insts[ii].op is .Frame { step: .Store { addr, val, .. } } && val == dst
+            {
+                corrupt.function.blocks[bi].insts[ii].op = .Frame {
+                    step: .Store { addr, val: addr, consume: false },
+                }
+                wrong = true
+            }
+        }
+    }
+    assert wrong
+    expect_verify_reject(u, corrupt, out.step, plan, out.cert, "invalid scope head spill", check)
+    let broken = out.start.clone()
+    let drain = resolve_unit_rt_defs(broken, plan).cap_drain
+    let changed = false
+    for bi in 0..broken.function.blocks.len() {
+        for ii in 0..broken.function.blocks[bi].insts.len() {
+            if ii == 0 { continue }
+            if broken.function.blocks[bi].insts[ii].op is .Call { callee, .. }
+                && drain == .Some(callee)
+                && broken.function.blocks[bi].insts[ii - 1].op is .AtomicAddr { dst, .. }
+            {
+                broken.function.blocks[bi].insts[ii - 1].op = .AtomicAddr { dst, place: spk_r(0) }
+                changed = true
+            }
+        }
+    }
+    assert changed
+    expect_verify_reject(u, broken, out.step, plan, out.cert, "invalid scope head", check)
+}
+
+test "scope boxing excludes recoverable and multiply initialized slots" {
+    let h = create_test_rt_env("scope_veto")?
+    h.env.cap_mask = 1
+    let _ = h.env.may_park_ids.insert(public_unit_id("std.tasks.Tasks.scope_exit"))
+    let opts = default_split_options(h)
+    opts.layout.stable_call_arg_scratch = true
+    let lib = split_checked(scope_unit(h, .Library)?, .MayPark, h.env, opts)?
+    assert lib.cert.is_eager
+    let u = scope_unit(h, .Program)?
+    let last = u.function.blocks[0].insts.pop() ?? fail compiler.BodyGap { reason: "missing exit" }
+    u.function.blocks[0].insts.push(spk_st(0, 1))
+    u.function.blocks[0].insts.push(move last)
+    u.function.counted = .Some(spk_own(u.function, [.Uninit]))
+    fixture_set_slot_change(mut u.function, 0, 2, 0, .Init)
+    fixture_set_slot_change(mut u.function, 0, 4, 0, .Init)
+    let twice = split_checked(move u, .MayPark, h.env, opts)?
+    assert twice.cert.is_eager
+}
+
+test "scalar packet and scope share stable storage across a suspending fork" {
+    let h = create_test_rt_env("box_packet")?
+    h.env.cap_mask = 1
+    let _ = h.env.may_park_ids.insert(public_unit_id("std.tasks.Tasks.scope_exit"))
+    let opts = default_split_options(h)
+    opts.layout.stable_call_arg_scratch = true
+    let u = scope_unit(h, .Program)?
+    let ty = u.types.len().to_u32()
+    u.types.push(.Closure { params: [], ret: 0 })
+    let w = spk_cal(4, spk_syms("packet_code")?, [probe_fn_param(1, .Read)], 0)
+    let sink = spk_cal(5, spk_syms("packet_sink")?, [
+        probe_fn_param(2, .Read), probe_fn_param(ty, .Read),
+    ], 0)
+    sink.fork_role = .Sink
+    sink.may_park = true
+    u.callees.push(w)
+    u.callees.push(sink)
+    stamp_unit_hash(mut u, 4, compiler.tsym(0xBD04))
+    stamp_unit_hash(mut u, 5, compiler.tsym(0xBD05))
+    let _ = h.env.may_park_ids.insert(blood.link.unit_id_symbol(compiler.tsym(0xBD05)))
+    let f = u.function.clone()
+    f.reg_types.push(ty)
+    let end = f.blocks[0].insts.pop() ?? fail compiler.BodyGap { reason: "exit" }
+    f.blocks[0].insts[3] = spk_i(.MakeStackFn { dst: 4, code: 4, captures: [
+        .ByValue { reg: 0, convention: .Read },
+    ] })
+    f.blocks[0].insts.push(spk_i(.Call { dst: 2, callee: 5, args: [
+        .ByPlace { place: spk_r(0), convention: .Read },
+        .ByValue { reg: 4, convention: .Read },
+    ] }))
+    f.blocks[0].insts.push(end)
+    f.counted = .Some(spk_own(f, [.Uninit]))
+    fixture_set_slot_change(mut f, 0, 2, 0, .Init)
+    u.function = f
+    // The frontend passes a borrowed job through a fresh, whole Temp.
+    let staged = u.clone()
+    staged.function.slots.push(spk_sl(1, ty, .Temp))
+    staged.function.blocks[0].insts.insert(4, spk_st(1, 4))?
+    staged.function.blocks[0].insts[5] = spk_i(.Call { dst: 2, callee: 5, args: [
+        .ByPlace { place: spk_r(0), convention: .Read },
+        .ByPlace { place: spk_r(1), convention: .Read },
+    ] })
+    staged.function.counted = .Some(spk_own(staged.function, [.Uninit, .Uninit]))
+    fixture_set_slot_change(mut staged.function, 0, 2, 0, .Init)
+    fixture_set_slot_change(mut staged.function, 0, 4, 1, .Init)
+    let placed = split_checked(staged.clone(), .MayPark, h.env, opts)?
+    assert !placed.cert.is_eager
+    assert placed.frame_plan.cap_head_fields.len() == 1
+    assert placed.cert.sites.len() == 2
+
+    // A scalar actual bound to a thin view formal requires a stable capture cell.
+    let view_ty = staged.types.len().to_u32()
+    staged.types.push(.View { elem: 1 })
+    staged.callees[2].params[0].ty = view_ty
+    let thin = split_checked(move staged, .MayPark, h.env, opts)?
+    assert thin.cert.is_eager
+    let out = split_checked(move u, .MayPark, h.env, opts)?
+    assert out.frame_plan.mode is .LazyFrame
+    assert out.cert.sites.len() == 2
+    let found = false
+    for blk in out.start.function.blocks {
+        for inst in blk.insts {
+            if inst.op is .Call { callee: 5, args, .. } {
+                assert args[0] is .ByPlace { place, .. } && place.projections.len() > 0
+                assert args[1] is .ByPlace { place, .. } && place.projections.len() > 0
+                found = true
+            }
+        }
+    }
+    assert found
+}

@@ -1,0 +1,407 @@
+/// A scope with one non-owning address root needs stable storage before the first fork.
+/// Put the root and the in-flight job in one unlinked CapNode. The only ownership word
+/// is its head. Start owns it until a park transfers it to a normal, unshared spill.
+/// Step then uses the same head for normal, interrupted and abort cleanup.
+namespace blood.emit
+
+priv struct ScopeBox {
+    priv unit: compiler.UnitInput,
+    priv head: u32,
+    priv push: u32,
+}
+priv fn scope_ref(arg: compiler.BirCallArg, slot: u32) -> bool {
+    arg is .ByPlace { place, convention: .Read }
+        && place.root == slot && place.projections.len() == 0
+}
+/// Each packet lives until its one fork call returns (including a suspension *inside*
+/// the sink). No borrowed packet cells or drop glue. Keep the runtime's env[-8] prefix.
+priv fn scope_packet_size(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction,
+    index: Map<u32, u64>, inst: compiler.BirInst, mentions: [u8],
+) -> Option<u64> fails { compiler.BodyGap } {
+    let .MakeStackFn { dst, code, captures } = inst.op else { return .None }
+    let ty = f.reg_types[dst.to_u64()]
+    if !compiler.is_task_packet_dst(m, ty, captures.len()) || captures.len() == 0
+        || mentions[dst.to_u64()] != 1 || compiler.owns_buf_or_linear(m, ty, mut memo)
+    { return .None }
+    let .Some(fi) = index.get_cloned(code) else { return .None }
+    let worker = m.functions[fi].function
+    if worker.params.len() < captures.len() { return .None }
+    let np = worker.params.len() - captures.len()
+    let abi = compiler.for_function(m, mut memo, worker)
+    let pkt = compiler.plan_task_packet_layout(m, mut memo, worker, abi, captures.len())?
+    for i in 0..captures.len() {
+        // A scalar actual can still bind a view formal via a stack-resident
+        // temporary. Only a scalar packet field copies the value itself.
+        let formal = worker.params[np + i]
+        if !(pkt.caps[i].kind is .Scalar) || formal.convention is .Inout
+            || !(m.types[formal.ty.to_u64()] is .Scalar | .Bool)
+        { return .None }
+        let ct = match captures[i] {
+            .ByValue { reg, convention } if !(convention is .Inout) => f.reg_types[reg.to_u64()]
+            .ByPlace { place, convention: .Read } => compiler.place_type(f, place)
+            _ => return .None
+        }
+        if !packed_equal(m.types[ct.to_u64()], m.types[formal.ty.to_u64()]) { return .None }
+    }
+    if pkt.align > 8 || pkt.pay_size == 0 || pkt.pay_size > STACKLESS_LAZY_FRAME_MAX_BYTES {
+        return .None
+    }
+    .Some(pkt.pay_size)
+}
+priv fn box_packet(
+    mut b: FunctionBuilder, mut tbl: SharedUnitTables, node: u32, off: u64, job: u32, size: u64,
+) -> compiler.BirCallArg {
+    let parts = builder_new_reg(mut b, tbl.job_parts_ty)
+    let _ = builder_push_op(mut b, .RtJobParts { dst: parts, src: job })
+    let code = builder_new_reg(mut b, tbl.u64_ty)
+    let env = builder_new_reg(mut b, tbl.u64_ty)
+    let _ = builder_push_op(mut b, .ExtractField {
+        dst: code, base_ty: tbl.job_parts_ty, base: parts, field_idx: 0,
+    })
+    let _ = builder_push_op(mut b, .ExtractField {
+        dst: env, base_ty: tbl.job_parts_ty, base: parts, field_idx: 1,
+    })
+    let data = builder_addr_offset(mut b, tbl, node, off + 24)
+    builder_rt_store_u64(mut b, tbl, node, off, code)
+    builder_rt_store_u64(mut b, tbl, node, off + 8, data)
+    let n = builder_const_u64(mut b, tbl, size)
+    builder_rt_store_u64(mut b, tbl, node, off + 16, n)
+    builder_memcpy_raw(mut b, tbl, node, off + 24, env, 0, size)
+    let addr = builder_addr_offset(mut b, tbl, node, off)
+    let ty = b.reg_types[job.to_u64()]
+    let place = attach_ref_box_place(mut b, mut tbl, addr, ty, 8)
+    .ByPlace { place, convention: .Read }
+}
+/// A borrowed closure argument is staged by the frontend in a fresh Temp.
+/// Count every slot operand, including ownership and unreachable instructions,
+/// so only the store and the fork read can mention an elided temporary.
+priv fn packet_slot_uses(f: compiler.BirFunction) -> Vec<u64> {
+    let uses = Vec.filled(f.slots.len(), 0u64)
+    let loc = compiler.LocalOperands {
+        defs: [], reads: [], slots: [], writes: [], places: [], capture: .IdsOnly,
+    }
+    for blk in f.blocks {
+        for inst in blk.insts {
+            loc.writes.clear()
+            loc.slots.clear()
+            loc.defs.clear()
+            loc.reads.clear()
+            compiler.BirIds.push_locals(inst.op, mut loc)
+            if inst.ownership is .Some(own) { compiler.BirIds.push_locals(own, mut loc) }
+            for s in loc.slots {
+                if s.to_u64() < uses.len() { uses[s.to_u64()] += 1 }
+            }
+        }
+    }
+    for w in f.wired {
+        for level in w.wired.levels {
+            for st in level.states { uses[st.state.place.root.to_u64()] += 1 }
+        }
+    }
+    uses
+}
+
+/// Project just a whole initialization and read arguments. Leave arbitrary aliases,
+/// register pins, nested scopes, ownership-bearing staging and loop re-entry eager.
+priv fn project_scope_box(
+    u: compiler.UnitInput, env: blood.link.DirectEmitEnv, opts: SplitOptions,
+    plan: StacklessPlan, m: compiler.BirModule, mut memo: compiler.AbiMemo,
+    live: SuspendLiveness, layout: FramePlan, caps: ExtraCapPlan,
+) -> Option<ScopeBox> fails { compiler.BodyGap } {
+    if plan.cap_mask != STACKLESS_CAP_LLVM || !opts.layout.stable_call_arg_scratch
+        || !(u.rt_mode is .Program) || !(u.steps is .Off)
+        || !(plan.ptr_width is .B64)
+        || layout.recoverable_unwind || plan.recoverable_unwind || !opts.verify
+        || live.scopes.len() != 1
+        || live.has_sync_adapter_pin
+        || !opts.layout.extra_scope_slots.is_empty() || !caps.extra_scope_slots.is_empty()
+        || live.scopes[0].has_owned_captures
+        || live.scopes[0].exit_sites.len() == 0 || live.non_pinned_count == 0
+    { return .None }
+    let existing = resolve_unit_rt_defs(u, plan)
+    if existing.cap_push is .Some || existing.cap_drain is .Some
+        || existing.cap_drain_abort is .Some
+    { return .None }
+    let .Scope { slot } = live.scopes[0].owner else { return .None }
+    let f = u.function
+    let .Some(own) = f.counted else { return .None }
+    let s = slot.to_u64()
+    let sl = f.slots[s]
+    if f.call_caps.len() != 0 || !(sl.kind is .Local | .Temp)
+        || sl.guarded
+        || !(sl.ownership is .Ordinary) || !(m.types[sl.ty.to_u64()] is .Struct)
+        || compiler.owns_buf_or_linear(m, sl.ty, mut memo) || f.uses_arena
+        || f.budget is .Some || f.export_name is .Some || live.slot_thread_pinned[s]
+    { return .None }
+    for w in f.wired {
+        for level in w.wired.levels {
+            for st in level.states { if st.state.place.root == slot { return .None } }
+        }
+    }
+    let sa = compiler.type_size_align(m, mut memo, sl.ty)
+    if sa.align > 8 || sa.size == 0 || sa.size > STACKLESS_LAZY_FRAME_MAX_BYTES { return .None }
+    let cfg = build_cfg_graph(f, .Some(live.reachable_blocks.clone()))
+    let dom = compute_dominators(cfg)
+    if !dom.reducible || cfg.preds[0].len() != 0 { return .None }
+    let index = build_module_fn_index(m)
+    let mentions = count_reg_mentions(f, own, cfg)
+    let fill: Option<(u64, u64)> = .None
+    let uses = packet_slot_uses(f)
+    let stages = Set.new<u32>()
+    let jobs = Set.new<u32>()
+    let packets = Map.new<(u64, u64), (u32, u64, u64)>()
+    let job_bytes: u64 = 0
+    for bi in 0..cfg.nb {
+        if !cfg.reachable[bi] { continue }
+        let blk = f.blocks[bi]
+        if blk.id.to_u64() != bi { return .None }
+        for ii in 0..blk.insts.len() {
+            let inst = blk.insts[ii]
+            if inst.op is .CallFn { return .None }
+            if inst.op is .MakeStackFn { dst, .. } {
+                let .Some(pay) = scope_packet_size(m, mut memo, f, index, inst, mentions.view_of())?
+                    else { return .None }
+                if caps.in_any_loop[bi] || ii + 1 >= blk.insts.len() { return .None }
+                let call = ii + 1
+                let stage: Option<u32> = if blk.insts[call].op is .StorePlace { place, src } {
+                    if src != dst || !is_whole_local_slot(f, place) || place.root == slot
+                        || blk.insts[call].ownership is .Some || call + 1 >= blk.insts.len()
+                    { return .None }
+                    let t = place.root.to_u64()
+                    let temp = f.slots[t]
+                    if !(temp.kind is .Temp) || !(temp.ownership is .Ordinary)
+                        || temp.ty != f.reg_types[dst.to_u64()] || temp.guarded
+                        || own.slots[t].borrowed || own.slots[t].needs_zero
+                        || uses[t] != 2 || !(own.blocks[0].entry[t] is .Uninit)
+                    { return .None }
+                    let io = own.blocks[bi].insts[call]
+                    for ch in io.changes { if ch.slot != place.root { return .None } }
+                    for reg in io.dead_uses { if reg != dst { return .None } }
+                    for reg in io.single_use_dead { if reg != dst { return .None } }
+                    let _ = stages.insert(place.root)
+                    call += 1
+                    .Some(place.root)
+                } else { .None }
+                let .Call { callee, args, .. } = blk.insts[call].op else { return .None }
+                if args.len() != 2 || !scope_ref(args[0], slot)
+                    || !callee_is_fork_sink(m, index, f, callee)
+                { return .None }
+                let ok = match stage {
+                    .Some(t) => scope_ref(args[1], t)
+                    .None => args[1] is .ByValue { reg, convention: .Read } && reg == dst
+                }
+                if !ok { return .None }
+                let _ = jobs.insert(dst)
+                packets.insert((bi, call), (dst, job_bytes, pay))
+                job_bytes += 24 + ((pay + 7) & ~7u64)
+                if job_bytes > STACKLESS_LAZY_FRAME_MAX_BYTES { return .None }
+            }
+            if compiler.any_op_bare_slot(inst.op, |r| r == slot) { return .None }
+            if !compiler.any_op_place(inst.op, |p, _| p.root == slot) { continue }
+            if inst.op is .StorePlace { place, src } {
+                if fill is .Some || caps.in_any_loop[bi] || place.projections.len() != 0
+                    || f.reg_types[src.to_u64()] != sl.ty
+                { return .None }
+                fill = .Some((bi, ii))
+            } else if !(inst.op is .Call) { return .None }
+        }
+    }
+    // Passing a closure register by reference pins its cell at the sink.
+    // The packet replaces that sole read. Recompute liveness after rewriting
+    // and reject even a job cell if its pin survives the projection.
+    for pinned in live.pinned_reg_cells {
+        if !jobs.contains(pinned) { return .None }
+    }
+    for pinned in live.pinned_slots {
+        if pinned != slot && !stages.contains(pinned) { return .None }
+    }
+    let .Some((fb, fi)) = fill else { return .None }
+    let payload = (sa.size + 7) & ~7u64
+    if frame_alloc_footprint(CAP_NODE_HDR_BYTES + payload + job_bytes, 16) >= layout.alloc_bytes {
+        return .None
+    }
+    let .Some(rt) = plan.stackless_rt else { return .None }
+    if rt.frame_cap_drain_abort is .None { return .None }
+    let base = layout.clone()
+    base.needs_frame = false
+    let tbl = tables_new(u, plan.ptr_width, rt, opts.rt_fn_syms, u.self_sym, base)?
+    let push = tables_ensure_rt_callee(mut tbl, env, .CapPush)?
+    let b = builder_new()
+    b.slots = f.slots.clone()
+    b.slot_flags = own.slots.clone()
+    b.reg_types = f.reg_types.clone()
+    b.reg_flags = own.regs.clone()
+    let head = builder_new_slot(mut b, "scope_head", tbl.u64_ty)
+    for bi in 0..cfg.nb {
+        let blk = f.blocks[bi]
+        let bb = builder_new_block(mut b, blk.label)
+        builder_switch_block(mut b, bb)
+        b.blocks[bi].term = blk.term.clone()
+        b.blocks[bi].loop_origin = blk.loop_origin
+        b.block_dead_entry[bi] = own.blocks[bi].dead_on_entry.clone()
+        if bi == 0 {
+            let zero = builder_const_u64(mut b, tbl, 0)
+            builder_fill_slot(mut b, head, zero, false)
+        }
+        for ii in 0..blk.insts.len() {
+            let inst = blk.insts[ii].clone()
+            let io = own.blocks[bi].insts[ii].clone()
+            if inst.op is .StorePlace { place, .. } && stages.contains(place.root) { continue }
+            if bi == fb && ii == fi {
+                let .StorePlace { src, .. } = inst.op else { return .None }
+                for ch in io.changes { if ch.slot != slot { return .None } }
+                let z = builder_const_u64(mut b, tbl, 0)
+                let n = builder_const_u64(mut b, tbl, payload + job_bytes)
+                let a = builder_const_u64(mut b, tbl, 8)
+                let pair = builder_call_simple(mut b, push, tbl.pair_u64_ty, [z, n, a, z])
+                let node = builder_new_reg(mut b, tbl.u64_ty)
+                let _ = builder_push_op(mut b, .ExtractField {
+                    dst: node, base_ty: tbl.pair_u64_ty, base: pair, field_idx: 0,
+                })
+                builder_fill_slot(mut b, head, node, false)
+                let addr = builder_addr_offset(mut b, tbl, node, CAP_NODE_HDR_BYTES)
+                let _ = builder_frame_store(mut b, addr, src, false)
+                continue
+            }
+            if cfg.reachable[bi] && compiler.any_op_place(inst.op, |p, _| p.root == slot) {
+                if !dominates_block(dom, fb, bi) || (bi == fb && ii <= fi)
+                    || inst.ownership is .Some
+                { return .None }
+                let .Call { dst, callee, args } = inst.op else { return .None }
+                let next = args.clone()
+                let node = builder_load_slot(mut b, head, tbl.u64_ty, false)
+                for ai in 0..args.len() {
+                    if args[ai] is .ByPlace { place, .. } && place.root == slot {
+                        if !scope_ref(args[ai], slot) { return .None }
+                        let addr = builder_addr_offset(mut b, tbl, node, CAP_NODE_HDR_BYTES)
+                        let pl = attach_ref_box_place(mut b, mut tbl, addr, sl.ty, sa.align)
+                        next[ai] = .ByPlace { place: pl, convention: .Read }
+                    } else if ai == 1 && packets.get_cloned((bi, ii)) is .Some((reg, off, size)) {
+                        next[ai] = box_packet(
+                            mut b, mut tbl, node, CAP_NODE_HDR_BYTES + payload + off, reg, size,
+                        )
+                        remove_reg_from_vec(mut io.dead_uses, reg)
+                        remove_reg_from_vec(mut io.single_use_dead, reg)
+                    }
+                }
+                inst.op = .Call { dst, callee, args: next }
+            }
+            let _ = builder_push_full(mut b, move inst, move io)
+        }
+    }
+    let counted = builder_finalize_ownership(mut b, own.blocks[0].entry.view_of())
+    let unit = u.clone()
+    unit.function = compiler.BirFunction {
+        slots: b.slots, reg_types: b.reg_types, blocks: b.blocks, counted: .Some(counted),
+        ..f.clone()
+    }
+    unit.structs = tbl.structs
+    unit.types = tbl.types
+    unit.callees = tbl.callees
+    unit.sym_hashes = tbl.sym_hashes
+    .Some(ScopeBox { unit, head, push })
+}
+/// All remaining MakeStackFn values now end at the immediate RtJobParts read.
+/// Keep every other pin. The reserved head is live even after the last lexical use:
+/// helpers can check retired cells after scope_exit. Never color or tail-elide it.
+priv fn prepare_box_live(mut live: SuspendLiveness, head: u32) -> bool {
+    if live.scopes.len() != 0 || live.pinned_slots.len() != 0
+        || live.pinned_reg_cells.len() != 0 || live.has_sync_adapter_pin
+    { return false }
+    for st in live.sites {
+        if st.staged_args.len() != 0 || st.lent_dead_regs.len() != 0 { return false }
+        for (_, root) in st.active_loans { if root is .Slot { return false } }
+    }
+    live.stack_fns.clear()
+    live.has_pinned_staging = false
+    live.slot_addr_taken[head.to_u64()] = true
+    for i in 0..live.sites.len() {
+        if live.sites[i].is_pinned() { continue }
+        live.sites[i].tail_elide_candidate = false
+        push_unique_u32(mut live.sites[i].live_slots, head)
+    }
+    true
+}
+priv fn attach_box_head(mut layout: FramePlan, head: u32) fails { compiler.BodyGap } {
+    let fi = layout.slot_field(head) ?? fail compiler.BodyGap { reason: "missing scope head" }
+    let field = layout.fields[fi.to_u64()]
+    if !(layout.mode is .LazyFrame) || layout.needs_entry_shim || layout.recoverable_unwind
+        || field.is_shared || field.size != 8 || field.align != 8 || !(field.carrier is .Typed)
+        || field.owns_buf || field.linear || layout.cap_head_fields.len() != 0
+    { fail compiler.BodyGap { reason: "invalid scope head storage" } }
+    layout.cap_head_fields.push(fi)
+    layout.needs_cleanup_flag = true
+}
+priv fn scope_context(
+    mut ctx: LivenessContext, boxed: ScopeBox, rt: blood.link.StacklessRtSyms,
+) {
+    while ctx.refs.len() <= boxed.push.to_u64() { ctx.refs.push(.None) }
+    ctx.refs[boxed.push.to_u64()] = .Some(.Unit { id: rt.frame_cap_push })
+    let _ = ctx.known_ids.insert(rt.frame_cap_push)
+}
+priv fn verify_box_start(
+    start: compiler.UnitInput, facts: UnitVerifyFacts, head: u32, mapped: Set<u64>,
+) fails { compiler.BodyGap } {
+    for blk in start.function.blocks {
+        let retired = false
+        for ii in 0..blk.insts.len() {
+            let op = blk.insts[ii].op
+            let original = mapped.contains((blk.id.to_u64() << 32) | ii)
+            if retired {
+                let depth_op = match op {
+                    .Const | .Binary => true
+                    .RtLoadU64 { base, off, .. } | .RtStoreU64 { base, off, .. } =>
+                        register_is_tls_base(facts, base)
+                        && facts.consts[off.to_u64()] == .Some(STACKLESS_TLS_CALL_DEPTH)
+                    _ => false
+                }
+                if original || !depth_op {
+                    fail compiler.BodyGap { reason: "scope use after retirement" }
+                }
+                continue
+            }
+            if original { continue }
+            if op is .Call { callee, .. }
+                && (facts.rt.cap_push == .Some(callee) || facts.rt.cap_drain_abort == .Some(callee))
+            { fail compiler.BodyGap { reason: "unexpected scope head mutation" } }
+            if op is .Call { callee, args, .. } && facts.rt.cap_drain == .Some(callee) {
+                if ii == 0 || args.len() != 1 || !(blk.term is .Return | .Interrupt)
+                    || !(args[0] is .ByValue { reg, .. }
+                        && blk.insts[ii - 1].op is .AtomicAddr { dst, place }
+                        && dst == reg && place.root == head && place.projections.len() == 0)
+                { fail compiler.BodyGap { reason: "invalid scope head retirement" } }
+                retired = true
+            }
+        }
+        if !retired && (blk.term is .Return | .Interrupt) {
+            fail compiler.BodyGap { reason: "missing scope head retirement" }
+        }
+    }
+}
+priv fn scope_fits(
+    boxed: ScopeBox, mode: ParkMode, plan: StacklessPlan, opts: SplitOptions,
+    prior: SuspendLiveness,
+) -> bool fails { compiler.BodyGap } {
+    let u = boxed.unit
+    let m = compiler.unit_input_module(u, u.function)
+    let memo = compiler.abi_memo_at(m, plan.ptr_width)
+    let live = analyze_suspend_liveness_with_memo(
+        m, mut memo, u.function, mode, plan, opts.liveness,
+    )
+    enforce_split_liveness_guards(
+        m, mut memo, u.function, opts.liveness.refs.view_of(), plan, mut live,
+    )
+    if live.sites.len() != prior.sites.len() || !prepare_box_live(mut live, boxed.head) {
+        return false
+    }
+    for i in 0..live.sites.len() {
+        let before = prior.sites[i]
+        let after = live.sites[i]
+        if before.bb_id != after.bb_id || before.dst != after.dst
+            || before.pin_reason != after.pin_reason || before.is_pinned() != after.is_pinned()
+        { return false }
+    }
+    let fp = build_frame_layout(m, mut memo, u.function, live, u.self_sym.unit_name, opts.layout)?
+    fp.mode is .LazyFrame && fp.needs_frame && !fp.needs_entry_shim
+}

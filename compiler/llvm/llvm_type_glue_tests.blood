@@ -1054,23 +1054,161 @@ priv fn atom_test_emit(move blocks: Vec<BirBlock>, reg_types: Vec<u32>, use_bloc
     let f = BirFunction {
         def: 0, always_inline: false, budget: Option<BirBudget>.None, overflow: Option<Overflow>.None,
         params: [], return_type: 1,
-        slots: [BirSlot { id: 0, name: "o", ty: 4, kind: BirSlotKind.Local }],
+        slots: [
+            BirSlot { id: 0, name: "o", ty: 4, kind: .Local },
+            BirSlot { id: 1, name: "cell", ty: 1, kind: .Local },
+        ],
         reg_types: reg_types.clone(),
         blocks, uses_arena: false, fails: Option<BirEnumDef>.None, wired: [], needs: [], call_caps: [],
     }
     let memo = emit_memo(m)
     let flags = RcFlags { needs_zero: false, borrowed: false }
     let rflags: Vec<RcFlags> = Vec.filled(reg_types.len(), flags)
-    let c = FnCtx { f: f.clone(), target, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [flags], regs: rflags, blocks: [] }, strings: static_strings() }
+    let c = FnCtx {
+        f: f.clone(), target, abi: for_function(m, mut memo.abi, f),
+        ownership: FnOwnership { slots: [flags, flags], regs: rflags, blocks: [] },
+        strings: static_strings(),
+    }
     let regs: Vec<str> = ["%r_$i" for i in 0..reg_types.len()]
     let fe = FnEmitter {
-        frame: ValueFrame { slots: [SlotStorage.Ptr { name: "%slot_0" }], regs, next: 0 },
-        key: tsym(1), traps: trap_table(), glue: [], states: [SlotState.Init], moved: [],
+        frame: ValueFrame {
+            slots: [.Ptr { name: "%slot_0" }, .Ptr { name: "%slot_1" }], regs, next: 0,
+        },
+        key: tsym(1), traps: trap_table(), glue: [], states: [.Init, .Init], moved: [],
         at: Option<InstPosition>.Some(InstPosition { block: use_block, index: use_index, origin: Option<u32>.None }),
     }
     let out: str = ""
     push_runtime_op(mut out, mut fe, c, m, mut memo, op)?
     out
+}
+
+test "atomic orders follow single-store locals through copies and reject exposed slots" {
+    let order = BirPlace { root: 0, projections: [] }
+    let rtys: Vec<u32> = [1, 4, 1, 2, 4, 4, 1, 4, 3]
+    let relaxed = atom_test_inst(.MakeEnum { dst: 1, enum_hash: 0, variant_idx: 0, fields: [] })
+    let fill = atom_test_inst(.StorePlace { place: order.clone(), src: 1 })
+    fill.ownership = .Some(.Fill {
+        access: .Root { at: order.clone() }, src: .Consume { reg: 1 },
+    })
+    let entry = BirBlock {
+        id: 0, label: "entry", insts: [relaxed, fill], term: .Jump { target: 1 },
+        loop_origin: .None,
+    }
+    let body = BirBlock {
+        id: 1, label: "body", loop_origin: .None,
+        insts: [ir_probe_copy_load(4, order), atom_test_inst(.Copy { dst: 5, src: 4 })],
+        term: .Return { value: 2, origin: .None },
+    }
+    body.insts[1].ownership = .Some(.CopyReg { dst: 5, src: .Inspect { reg: 4 } })
+    let cell = AtomTarget.Place { place: BirPlace { root: 1, projections: [] } }
+    let load = BirOp.AtomicLoad { dst: 2, target: cell.clone(), width: .U64, order: 5 }
+    let store = BirOp.AtomicStore { target: cell, val: 2, width: .U64, order: 5 }
+    let raw = BirOp.AtomicStore { target: .Addr { addr: 0 }, val: 2, width: .U64, order: 5 }
+    let fence = BirOp.AtomicFence { order: 5 }
+    let good: Vec<BirBlock> = [entry.clone(), body.clone()]
+    let ld = atom_test_emit(good.clone(), rtys, 1, 2, load, .Aarch64Linux)?
+    assert ld.contains("load atomic i64, ptr %slot_1 monotonic, align 8")
+    let st = atom_test_emit(good.clone(), rtys, 1, 2, store, .X86_64Linux)?
+    assert st.contains("store atomic i64 %r_2, ptr %slot_1 monotonic, align 8")
+    let at = atom_test_emit(good.clone(), rtys, 1, 2, raw, .X86_64Linux)?
+    assert at.contains("store atomic i64 %r_2, ptr %atp_0 monotonic, align 8")
+    let rmw = BirOp.AtomicRmw {
+        dst: 6, target: .Addr { addr: 0 }, val: 2, width: .U64, op: .Add, order: 5,
+    }
+    let add = atom_test_emit(good.clone(), rtys, 1, 2, rmw, .Aarch64Linux)?
+    assert add.contains("atomicrmw add ptr %atp_0, i64 %r_2 monotonic, align 8")
+    let pair = good.clone()
+    pair[1].insts.push(atom_test_inst(.MakeEnum {
+        dst: 7, enum_hash: 0, variant_idx: 1, fields: [],
+    }))
+    let cas = BirOp.AtomicCmpXchg {
+        dst: 8, target: .Addr { addr: 0 }, expected: 2, desired: 2, width: .U64,
+        ok: 7, fail_order: 5,
+    }
+    let cx = atom_test_emit(move pair, rtys, 1, 3, cas, .X86_64Linux)?
+    assert cx.contains("cmpxchg ptr %atp_0, i64 %r_2, i64 %r_2 acquire monotonic, align 8")
+    assert atom_test_emit(move good, rtys, 1, 2, fence, .Aarch64Linux)? == ""
+
+    let overlay = body.clone()
+    overlay.insts[1].ownership = .Some(.CopyReg { dst: 5, src: .Inspect { reg: 1 } })
+    let wrong_src = atom_test_emit([entry.clone(), overlay], rtys, 1, 2, fence, .Aarch64Linux)?
+    assert wrong_src.contains("fence seq_cst")
+    let extra = entry.clone()
+    let stray = atom_test_inst(.MakeEnum { dst: 7, enum_hash: 0, variant_idx: 4, fields: [] })
+    stray.ownership = .Some(.CopyReg { dst: 5, src: .Inspect { reg: 1 } })
+    extra.insts.push(move stray)
+    let other = atom_test_emit([extra, body.clone()], rtys, 1, 2, fence, .Aarch64Linux)?
+    assert other.contains("fence seq_cst")
+
+    let changed = entry.clone()
+    changed.insts.push(atom_test_inst(.MakeEnum {
+        dst: 7, enum_hash: 0, variant_idx: 4, fields: [],
+    }))
+    changed.insts.push(atom_test_inst(.StorePlace { place: order.clone(), src: 7 }))
+    let second = atom_test_emit([changed, body.clone()], rtys, 1, 2, raw, .X86_64Linux)?
+    assert second.contains("ptr %atp_0 seq_cst, align 8")
+
+    let escaped = entry.clone()
+    escaped.insts.push(atom_test_inst(.AtomicAddr { dst: 6, place: order.clone() }))
+    let exposed = atom_test_emit([escaped, body.clone()], rtys, 1, 2, fence, .Aarch64Linux)?
+    assert exposed.contains("fence seq_cst")
+
+    // A sole store in one branch cannot prove the reload at the join.
+    let branch = BirBlock {
+        id: 0, label: "branch", insts: [], loop_origin: .None,
+        term: .Branch { cond: 3, then_bb: 2, else_bb: 1, weights: .None },
+    }
+    entry.id = 2
+    let skipped = atom_test_emit([branch, body, entry], rtys, 1, 2, load, .Aarch64Linux)?
+    assert skipped.contains("ptr %slot_1 seq_cst, align 8")
+}
+
+test "atomic order lookup bounds long copy chains" {
+    let insts: Vec<BirInst> = [ir_probe_const(0, .Scalar { scalar: .U8, bits: 1 })]
+    for i in 1..17 {
+        insts.push(ir_probe_inst(.Copy { dst: i.to_u32(), src: (i - 1).to_u32() }))
+    }
+    let f = ir_probe_fn(0, [], [], 0, Vec.filled(17, 0u32), insts, 16)
+    let at = Option.Some(InstPosition { block: 0, index: 17, origin: .None })
+    let cache = AtomOrderCache {}
+    assert atom_const_order_cached(f, mut cache, at, 15) == .Some(1u64)
+    assert atom_const_order_cached(f, mut cache, at, 16) is .None
+}
+
+test "atomic order temp requires a dominating source and tag-preserving conversions" {
+    let p = BirPlace { root: 0, projections: [] }
+    let f = ir_probe_fn(
+        0, [], [BirSlot { id: 0, name: "ord", ty: 1, kind: .Temp }], 1, [0, 1, 1],
+        [
+            ir_probe_const(0, .Scalar { scalar: .U8, bits: 2 }),
+            ir_probe_inst(.Cast { dst: 1, src_ty: 0, dst_ty: 1, kind: .IntExtendUnsigned, src: 0 }),
+            ir_probe_inst(.StorePlace { place: p.clone(), src: 1 }),
+            ir_probe_copy_load(2, p),
+        ], 2,
+    )
+    f.counted = .None
+    let at = Option.Some(InstPosition { block: 0, index: 4, origin: .None })
+    let cache = AtomOrderCache {}
+    let own = FnOwnership {
+        slots: [RcFlags { borrowed: false, needs_zero: false }], regs: [], blocks: [],
+    }
+    assert atom_const_order_cached(f, mut cache, at, 2) is .None
+    assert atom_const_order_cached(f, mut cache, at, 2, .Some(own)) == .Some(2u64)
+    own.slots[0].borrowed = true
+    assert atom_const_order_cached(f, mut cache, at, 2, .Some(own)) is .None
+    own.slots[0] = RcFlags { borrowed: false, needs_zero: true }
+    assert atom_const_order_cached(f, mut cache, at, 2, .Some(own)) is .None
+    own.slots[0].needs_zero = false
+    let late = f.clone()
+    late.blocks[0].insts[1] = f.blocks[0].insts[2].clone()
+    late.blocks[0].insts[2] = f.blocks[0].insts[1].clone()
+    let late_cache = AtomOrderCache {}
+    assert atom_const_order_cached(late, mut late_cache, at, 2, .Some(own)) is .None
+    f.blocks[0].insts[1] = ir_probe_inst(.Cast {
+        dst: 1, src_ty: 0, dst_ty: 1, kind: .IntToFloatUnsigned, src: 0,
+    })
+    let converted = AtomOrderCache {}
+    assert atom_const_order_cached(f, mut converted, at, 2, .Some(own)) is .None
 }
 
 test "atom_const_order folds unique dominating constants and falls back to seq_cst on dynamic or non-dominated orderings under clang-23" {

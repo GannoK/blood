@@ -1,6 +1,6 @@
-/// Mandatory pre-split inlining of tiny `@inline` suspending leaf wrappers (at most
-/// [[STACKLESS_LEAF_INLINE_MAX_INSTS]] BIR instructions, at most 1 suspend site, non-recursive,
-/// never `std.rt.task_suspend_now`).
+/// Mandatory pre-split inlining of small `@inline` suspending leaf wrappers (at most
+/// [[STACKLESS_LEAF_INLINE_MAX_INSTS]] BIR instructions, at most [[LEAF_WRAPPER_MAX_SUSPENDS]]
+/// suspend sites, non-recursive, never `std.rt.task_suspend_now`).
 ///
 /// Runs in Phase 1 before `verify_direct_unit` on unsplit BIR so the spliced result is checked by
 /// the full structural, domain, ownership, and `ForkProtocol` verifier. Fuses wrappers such as
@@ -9,29 +9,26 @@
 namespace blood.emit
 
 /// Maximum total BIR instructions in a suspending leaf wrapper eligible for pre-split fusion.
-pub const STACKLESS_LEAF_INLINE_MAX_INSTS: u32 = 24
+pub const STACKLESS_LEAF_INLINE_MAX_INSTS: u32 = 64
 
-/// Maximum basic blocks in a suspending leaf wrapper eligible for pre-split fusion.
-priv const LEAF_WRAPPER_MAX_BLOCKS: u64 = 8
-
-/// Maximum slots in a suspending leaf wrapper eligible for pre-split fusion.
+/// Count branch and work blocks separately from empty forwarding jumps introduced by lowering.
+/// Bound both the work and the raw CFG, even for a long chain of jumps.
+priv const LEAF_WRAPPER_MAX_BLOCKS: u64 = 20
+priv const LEAF_WRAPPER_MAX_SUSPENDS: u64 = 4
 priv const LEAF_WRAPPER_MAX_SLOTS: u64 = 64
-
 /// Maximum nested leaf-wrapper fusion waves per caller (e.g. `wait_cancel -> untimed`).
 priv const LEAF_WRAPPER_MAX_WAVES: u64 = 2
-
 /// Maximum cumulative spliced instructions (callee body plus argument-store and return-glue
 /// instructions) inserted into one caller across all waves.
 priv const LEAF_WRAPPER_MAX_GROWTH: u64 = 96
 
-/// Maximum recursion depth when checking whether a `BirTypeNode` is a plain non-owning value.
 priv const PLAIN_TYPE_MAX_DEPTH: u32 = 32
-
 /// Maximum total node visits when checking plain-type eligibility (bounds shared type DAGs).
 priv const PLAIN_TYPE_MAX_VISITS: u32 = 4096
 
-/// Decoded and validated suspending leaf-wrapper candidate.
+/// Decoded and validated leaf body, restricted to its original kind of call.
 priv struct LeafWrapper {
+    priv source: LeafSource,
     priv id: blood.link.UnitId,
     priv digest: blood.Hash,
     priv function: compiler.BirFunction,
@@ -159,7 +156,9 @@ priv fn plain_layout_state(
 }
 
 priv fn frames_are_plain_empty(fr: compiler.BirFrames, f: compiler.BirFunction) -> bool {
-    if fr.loans != 0 || fr.flags.len() != 0 || fr.pairs != 0 || fr.tokens != 0 { return false }
+    // Planning counts even transient read loans. Only referenced IDs need remapping:
+    // slots, regs and effects below plus wrapper_ownership_ok rule out every such use.
+    if fr.flags.len() != 0 || fr.pairs != 0 || fr.tokens != 0 { return false }
     if fr.slots.len() != f.slots.len() || fr.regs.len() != f.reg_types.len()
         || fr.blocks.len() != f.blocks.len()
     {
@@ -211,8 +210,19 @@ priv fn check_leaf_wrapper(
     {
         return .None
     }
+    checked_inline_body(cu, refs, nominals, plan.may_park_ids, .Hinted)?
+}
+
+@derive(Copy)
+priv enum LeafSource { Hinted, Callback }
+
+priv fn checked_inline_body(
+    cu: blood.query.FinalUnit, refs: [Option<blood.link.DefRef>],
+    nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>,
+    may_park: Set<blood.link.UnitId>, source: LeafSource,
+) -> Option<LeafWrapper> fails { EmitFault } {
     let (f, fr) = decode_exact_link_unit(cu.unit)?
-    if f.cold || f.inline_never || (!f.inline_hint && !f.always_inline)
+    if f.cold || f.inline_never || (source is .Hinted && !f.inline_hint && !f.always_inline)
         || f.target_features != 0u16 || f.uses_arena || f.signal_safe
         || !(f.fork_role is .Ordinary) || !(f.budget is .None)
         || !(f.export_name is .None) || !(f.fails is .None)
@@ -226,7 +236,7 @@ priv fn check_leaf_wrapper(
     let nb = f.blocks.len()
     let ns = f.slots.len()
     let nr = f.reg_types.len()
-    if nb == 0 || nb > LEAF_WRAPPER_MAX_BLOCKS || ns > LEAF_WRAPPER_MAX_SLOTS { return .None }
+    if nb == 0 || nb > 2 * LEAF_WRAPPER_MAX_BLOCKS || ns > LEAF_WRAPPER_MAX_SLOTS { return .None }
     let tview = cu.unit.unit.types.view_of()
     let pmemo = Map.new<u32, u8>()
     let lmemo = Map.new<blood.link.LayoutId, u8>()
@@ -283,12 +293,14 @@ priv fn check_leaf_wrapper(
 
     let read_only: Vec<bool> = Vec.filled(ns, true)
     let writes: Vec<u32> = []
+    let work_blocks = nb
     let total_insts: u64 = 0
     let total_rets: u64 = 0
     let suspend_sites: u64 = 0
     for bi in 0..nb {
         let blk = f.blocks[bi]
         if blk.id.to_u64() != bi { return .None }
+        if blk.insts.len() == 0 && blk.term is .Jump { work_blocks -= 1 }
         total_insts += blk.insts.len()
         if total_insts > STACKLESS_LEAF_INLINE_MAX_INSTS.to_u64() { return .None }
         match blk.term {
@@ -326,9 +338,9 @@ priv fn check_leaf_wrapper(
                     if callee == f.def { return .None }
                     let .Some(cid) = resolve_ref_unit_id(refs, callee) else { return .None }
                     if cid == cu.id { return .None }
-                    if plan.may_park_ids.contains(cid) {
+                    if may_park.contains(cid) {
                         suspend_sites += 1
-                        if suspend_sites > 1 { return .None }
+                        if suspend_sites > LEAF_WRAPPER_MAX_SUSPENDS { return .None }
                     }
                 }
                 .CallFn | .MakeFn | .MakeStackFn | .Fork | .Frame | .SiteHere
@@ -340,13 +352,14 @@ priv fn check_leaf_wrapper(
             }
         }
     }
-    if total_rets == 0 || suspend_sites > 1 { return .None }
+    if total_rets == 0 || work_blocks > LEAF_WRAPPER_MAX_BLOCKS { return .None }
     let simple_ret = il_is_simple_ret_ty(cu.unit.unit.types, f.return_type)
     let needs_res_slot = total_rets > 1 || !simple_ret
     let digest = if cu.content_digest.eq(blood.zero_hash()) {
         blood.query.raw_unit_content_digest(cu.unit.unit)
     } else { cu.content_digest }
     .Some(LeafWrapper {
+        source,
         id: cu.id,
         digest,
         function: move f,
@@ -543,6 +556,7 @@ priv fn splice_one_leaf_wrapper(
     bi: u64,
     ii: u64,
     w: LeafWrapper,
+    result: LeafResult,
 ) -> bool {
     let callee = w.function
     let .Some(cown) = callee.counted else { return false }
@@ -562,7 +576,11 @@ priv fn splice_one_leaf_wrapper(
     {
         return false
     }
-    let .Call { dst: call_dst, args, .. } = call_inst.op else { return false }
+    let (call_dst, args) = match call_inst.op {
+        .Call { dst, args, .. } if w.source is .Hinted => (dst, args.view_of())
+        .CallFn { dst, args, .. } if w.source is .Callback => (dst, args.view_of())
+        _ => return false
+    }
     if args.len() != callee.params.len() { return false }
     if call_io.unused_def is .Some(ud) && ud != call_dst { return false }
     let old_ns = f.slots.len()
@@ -654,7 +672,7 @@ priv fn splice_one_leaf_wrapper(
             fr.slots.push(.Ordinary)
         }
     }
-    let res_slot: Option<u32> = if w.needs_res_slot {
+    let res_slot: Option<u32> = if result is .Join {
         let nid = f.slots.len().to_u32()
         f.slots.push(compiler.BirSlot {
             id: nid,
@@ -674,6 +692,10 @@ priv fn splice_one_leaf_wrapper(
     let cnr = callee.reg_types.len()
     let reg_map: Vec<u32> = Vec.with_capacity(cnr)
     for ri in 0..cnr {
+        if result is .Discard { reg } && ri == reg.to_u64() {
+            reg_map.push(call_dst)
+            continue
+        }
         let nid = f.reg_types.len().to_u32()
         reg_map.push(nid)
         f.reg_types.push(type_map[callee.reg_types[ri].to_u64()])
@@ -752,6 +774,9 @@ priv fn splice_one_leaf_wrapper(
             out_fxs.push(empty_fx.clone())
         }
         let out_term = match cblk.term {
+            .Return { .. } if result is .Discard => {
+                compiler.BirTerminator.Jump { target: cont_block }
+            }
             .Return { value, .. } => {
                 let mv = reg_map[value.to_u64()]
                 match res_slot {
@@ -858,12 +883,19 @@ priv fn splice_one_leaf_wrapper(
 
 /// Exact number of instructions spliced for one call to `w` (argument stores, callee body,
 /// per-return store/copy, and optional result-slot reload).
-priv fn leaf_splice_inst_cost(w: LeafWrapper, args: [compiler.BirCallArg]) -> u64 {
+priv fn leaf_splice_inst_cost(
+    w: LeafWrapper, args: [compiler.BirCallArg], result: LeafResult,
+) -> u64 {
     let by_val: u64 = 0
     for a in args {
         if a is .ByValue { by_val += 1 }
     }
-    by_val + w.inst_count + w.ret_count + if w.needs_res_slot { 1u64 } else { 0u64 }
+    let glue: u64 = match result {
+        .Discard => 0
+        .Copy => 1
+        .Join => w.ret_count + 1
+    }
+    by_val + w.inst_count + glue
 }
 
 /// Runs up to [[LEAF_WRAPPER_MAX_WAVES]] nesting waves of tiny suspending leaf-wrapper inlining
@@ -929,59 +961,30 @@ priv fn inline_suspending_leaf_wrappers(
                 .Some(on) => compiler.target_live_blocks(f, types, on)
                 .None => .None
             }
-            // Snapshot existing blocks for this wave. Continuation tails of split caller blocks
-            // stay in the current wave (same nesting depth); newly spliced callee blocks wait for
-            // the next wave so `LEAF_WRAPPER_MAX_WAVES` strictly bounds nesting depth.
-            let orig_len = f.blocks.len()
-            let wave_blocks: Vec<u64> = Vec.with_capacity(orig_len)
-            for k in 0..orig_len { wave_blocks.push(k) }
+            let sites = leaf_sites(prog, uid, f, fr, rrefs.view_of(), live, wrappers)
             let wave_hit = false
-            let wi: u64 = 0
-            while wi < wave_blocks.len() {
-                let bi = wave_blocks[wi]
-                wi += 1
-                if !is_block_target_live(live, bi) { continue }
-                let in_fork = false
-                let ii: u64 = 0
-                while ii < f.blocks[bi].insts.len() {
-                    let cand: Option<(blood.link.UnitId, u64)> = match f.blocks[bi].insts[ii].op {
-                        .Fork { step: .Open } => {
-                            in_fork = true
-                            .None
-                        }
-                        .Fork { step: .Seal } => {
-                            in_fork = false
-                            .None
-                        }
-                        .Call { callee, args, .. } if !in_fork => {
-                            let cu_idx = callee.to_u64()
-                            if cu_idx < rrefs.len() && rrefs[cu_idx] is .Some(h)
-                                && prog.unit_by_hash.get_cloned(h) is .Some(ci) && ci < n
-                                && prog.units[ci].id != uid
-                                && wrappers.get_view(prog.units[ci].id) is .Some(w)
-                            {
-                                .Some((prog.units[ci].id, leaf_splice_inst_cost(w, args.view_of())))
-                            } else { .None }
-                        }
-                        _ => .None
+            for i in 0..sites.len() {
+                let site = sites[i]
+                if growth + site.cost > LEAF_WRAPPER_MAX_GROWTH { break }
+                if !is_block_target_live(live, site.bi) { continue }
+                let .Some(w) = wrappers.get_view(prog.units[site.callee_unit].id) else { continue }
+                if !splice_one_leaf_wrapper(
+                    mut f, mut fr, mut types, mut urefs, mut rrefs, site.bi, site.ii, w,
+                    site.result,
+                ) { continue }
+                growth += site.cost
+                spliced_any = true
+                wave_hit = true
+                // Only the original suffix moves. The continuation can start with one reload.
+                let skip = if site.result is .Join { site.ii } else { site.ii + 1 }
+                for j in (i + 1)..sites.len() {
+                    if sites[j].bi == site.bi && sites[j].ii > site.ii {
+                        sites[j].bi = f.blocks.len() - 1
+                        sites[j].ii -= skip
                     }
-                    if cand is .Some((cid, cost)) && growth + cost <= LEAF_WRAPPER_MAX_GROWTH
-                        && wrappers.get_view(cid) is .Some(w)
-                        && splice_one_leaf_wrapper(
-                            mut f, mut fr, mut types, mut urefs, mut rrefs, bi, ii, w,
-                        )
-                    {
-                        growth += cost
-                        spliced_any = true
-                        wave_hit = true
-                        // `cont_block` is always the last block appended by the splice.
-                        wave_blocks.push(f.blocks.len() - 1)
-                        if live is .Some && target is .Some(on) {
-                            live = compiler.target_live_blocks(f, types, on)
-                        }
-                        break
-                    }
-                    ii += 1
+                }
+                if live is .Some && target is .Some(on) {
+                    live = compiler.target_live_blocks(f, types, on)
                 }
             }
             if !wave_hit { break }

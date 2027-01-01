@@ -1,0 +1,429 @@
+/// Pure, non-suspending, non-pinning entry fast-exit hoisting for `EagerFrame` `start_uin`.
+///
+/// When an `EagerFrame` function starts with a side-effect-free, non-trapping scalar guard branch
+/// whose taken arm returns immediately (optionally via known-`Sync`, infallible direct calls, such
+/// as `if n <= 20 { return fib_seq(n) }` or `if d < delta { return spin(seed, 8) }`), `start_uin`
+/// runs that guard and fast return before calling `frame_alloc`. `step_uin` stays completely
+/// unchanged (so bounced `state 0` entries still execute the full body, and the slow path simply
+/// re-checks the pure guard once). Both lowering and `verify_split_unit` share the exact same
+/// eligibility check, and `start_uin` adds zero new slots.
+namespace blood.emit
+
+/// Maximum BIR instructions allowed in the pure, non-trapping entry guard block.
+priv const EAGER_PREFIX_MAX_GUARD_INSTS: u64 = 12
+
+/// Maximum BIR instructions allowed in the early-return exit block.
+priv const EAGER_PREFIX_MAX_EXIT_INSTS: u64 = 16
+
+/// Which block of an `EagerFrame` fast-exit prefix is being screened.
+@derive(Copy, Eq)
+priv enum EagerPrefixPhase {
+    Guard,
+    Exit,
+}
+
+/// Validated `guard -> exit_bb` early-return prefix eligible to run before `frame_alloc`.
+@derive(Copy, Eq)
+priv struct EagerFastExit {
+    priv guard_bb_idx: u64,
+    priv exit_bb_idx: u64,
+    priv exit_on_true: bool,
+    priv cond_reg: u32,
+    priv ret_reg: u32,
+}
+
+@inline
+priv fn is_eager_prefix_scalar(types: [compiler.BirTypeNode], ty: u32) -> bool {
+    ty.to_u64() < types.len() && types[ty.to_u64()] is .Unit | .Bool | .Scalar
+}
+
+@inline
+priv fn eager_prefix_reg_def(defined: [bool], r: u32) -> bool {
+    r.to_u64() < defined.len() && defined[r.to_u64()]
+}
+
+priv fn is_eager_prefix_param_place(
+    orig: compiler.BirFunction, own: compiler.FnOwnership,
+    types: [compiler.BirTypeNode], place: compiler.BirPlace,
+) -> bool {
+    if place.projections.len() != 0 { return false }
+    let su = place.root.to_u64()
+    if su >= orig.params.len() || su >= orig.slots.len() || su >= own.slots.len() { return false }
+    let sl = orig.slots[su]
+    sl.kind is .ParamValue | .ParamBorrow
+        && !own.slots[su].borrowed
+        && is_eager_prefix_scalar(types, sl.ty)
+}
+
+priv fn eager_prefix_callee_ok(
+    orig: compiler.BirFunction, callees: [compiler.UnitCallee], callee: u32,
+) -> bool {
+    if callee == orig.def { return false }
+    for we in orig.wired {
+        if we.key == callee { return false }
+    }
+    for c in callees {
+        if c.def == callee {
+            return !c.may_park && c.fails is .None && !c.caller_site
+        }
+    }
+    false
+}
+
+priv fn eager_prefix_block_has_site(live: SuspendLiveness, bi: u64) -> bool {
+    for st in live.sites {
+        if st.bb_idx.to_u64() == bi { return true }
+    }
+    false
+}
+
+priv fn eager_prefix_inst_ok(
+    orig: compiler.BirFunction, own: compiler.FnOwnership, types: [compiler.BirTypeNode],
+    callees: [compiler.UnitCallee], bi: u64, ii: u64, phase: EagerPrefixPhase,
+    mut defined: Vec<bool>,
+) -> bool {
+    let inst = orig.blocks[bi].insts[ii]
+    let io = own.blocks[bi].insts[ii]
+    if io.changes.len() != 0 || io.dead_uses.len() != 0 || io.single_use_dead.len() != 0 {
+        return false
+    }
+    let own_ok = match inst.ownership {
+        .None => true
+        .Some(.Copy { access: .Root { at }, .. }) => at.projections.len() == 0
+        .Some(.CopyReg { src: .Inspect, .. }) => true
+        _ => false
+    }
+    if !own_ok { return false }
+    let dst_opt: Option<u32> = match inst.op {
+        .Const { dst, .. } => .Some(dst)
+        .Copy { dst, src } =>
+            if eager_prefix_reg_def(defined.view_of(), src) { .Some(dst) } else { .None }
+        .LoadPlace { dst, place } =>
+            if is_eager_prefix_param_place(orig, own, types, place) { .Some(dst) } else { .None }
+        .Cast { dst, src, .. } =>
+            if eager_prefix_reg_def(defined.view_of(), src) { .Some(dst) } else { .None }
+        .Unary { dst, op, src, .. } => {
+            let ok = eager_prefix_reg_def(defined.view_of(), src)
+                && (phase is .Exit || (op is .BoolNot | .BitNot | .IntNegWrap | .FloatNeg
+                    | .TrailingZeros | .LeadingZeros | .PopCount | .SwapBytes))
+            if ok { .Some(dst) } else { .None }
+        }
+        .Binary { dst, op, lhs, rhs, .. } => {
+            let ok = eager_prefix_reg_def(defined.view_of(), lhs)
+                && eager_prefix_reg_def(defined.view_of(), rhs)
+                && (phase is .Exit || (op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+                    | .BitAnd | .BitOr | .BitXor | .IntAddWrap | .IntSubWrap | .IntMulWrap
+                    | .ShlWrap | .ShrWrap))
+            if ok { .Some(dst) } else { .None }
+        }
+        .Call { dst, callee, args } => {
+            if !(phase is .Exit) || !eager_prefix_callee_ok(orig, callees, callee) {
+                .None
+            } else {
+                let args_ok = for a in args {
+                    let aok = match a {
+                        .ByValue { reg, convention: .Read | .Move } =>
+                            eager_prefix_reg_def(defined.view_of(), reg)
+                        .ByPlace { place, convention: .Read } =>
+                            is_eager_prefix_param_place(orig, own, types, place)
+                        _ => false
+                    }
+                    if !aok { break false }
+                } else { true }
+                if args_ok { .Some(dst) } else { .None }
+            }
+        }
+        _ => .None
+    }
+    let .Some(dst) = dst_opt else { return false }
+    if io.unused_def is .Some(ud) && (phase is .Guard || ud != dst) { return false }
+    let du = dst.to_u64()
+    if du >= defined.len() || defined[du] || du >= own.regs.len() { return false }
+    if own.regs[du].borrowed || own.regs[du].needs_zero { return false }
+    if !is_eager_prefix_scalar(types, orig.reg_types[du]) { return false }
+    defined[du] = true
+    true
+}
+
+/// Ignore only empty forwarders. The ownership plan can do work even in a block
+/// with no instructions. Bound the walk by the graph size to reject cycles.
+priv fn eager_prefix_target(
+    orig: compiler.BirFunction, own: compiler.FnOwnership, first: u32,
+) -> Option<u64> {
+    let id = first
+    for _ in 0..orig.blocks.len() {
+        let bi = id.to_u64()
+        if bi >= orig.blocks.len() || orig.blocks[bi].id != id { return .None }
+        if own.blocks[bi].dead_on_entry.len() != 0 { return .None }
+        let blk = orig.blocks[bi]
+        if blk.insts.len() != 0 { return .Some(bi) }
+        let .Jump { target } = blk.term else { return .Some(bi) }
+        if blk.loop_origin is .Some { return .None }
+        id = target
+    }
+    .None
+}
+
+/// Returns a validated fast-exit prefix for `orig` when `EagerFrame` `start_uin` may safely run
+/// the guard and a returning successor before `frame_alloc`. Fails closed to `.None`.
+priv fn detect_eager_fast_exit(
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, orig: compiler.BirFunction,
+    live: SuspendLiveness, callees: [compiler.UnitCallee], steps: compiler.StepCount,
+    plan: FramePlan,
+) -> Option<EagerFastExit> {
+    if !(steps is .Off) || plan.needs_entry_shim { return .None }
+    if plan.is_recursive_scc && plan.exceeds_pinned_depth { return .None }
+    if !(orig.fork_role is .Ordinary) || orig.fails is .Some || orig.budget is .Some
+        || compiler.checks_contract(orig) || orig.blocks.len() < 3
+    {
+        return .None
+    }
+    let .Some(own) = orig.counted else { return .None }
+    if !compiler.counted_bounds_ok(own, orig) { return .None }
+    let types = m.types.view_of()
+    if !is_eager_prefix_scalar(types, orig.return_type) { return .None }
+    for i in 0..orig.params.len() {
+        let p = orig.params[i]
+        // Require identity param-slot indices so `start_uin` needs no slot remapping in verifier.
+        if p.slot.to_u64() != i || i >= orig.slots.len() { return .None }
+        let sl = orig.slots[i]
+        if sl.guarded { return .None }
+        if !(sl.kind is .ParamBorrow | .ParamInout)
+            && compiler.owns_buf_or_linear(m, p.ty, mut memo)
+        {
+            return .None
+        }
+    }
+    let .Some(gbi) = eager_prefix_target(orig, own, orig.blocks[0].id) else { return .None }
+    let b0 = orig.blocks[gbi]
+    if b0.insts.len() == 0 || b0.insts.len() > EAGER_PREFIX_MAX_GUARD_INSTS { return .None }
+    let .Branch { cond, then_bb, else_bb, .. } = b0.term else { return .None }
+    if then_bb == else_bb || then_bb == b0.id || else_bb == b0.id { return .None }
+    if eager_prefix_block_has_site(live, gbi) { return .None }
+    let defined = Vec.filled(orig.reg_types.len(), false)
+    for ii in 0..b0.insts.len() {
+        if !eager_prefix_inst_ok(orig, own, types, callees, gbi, ii, .Guard, mut defined) {
+            return .None
+        }
+    }
+    if !eager_prefix_reg_def(defined.view_of(), cond) { return .None }
+    for (cand_id, on_true) in [(then_bb, true), (else_bb, false)] {
+        let .Some(ebi) = eager_prefix_target(orig, own, cand_id) else { continue }
+        let eb = orig.blocks[ebi]
+        let .Return { value, .. } = eb.term else { continue }
+        if eb.insts.len() > EAGER_PREFIX_MAX_EXIT_INSTS { continue }
+        if eager_prefix_block_has_site(live, ebi) { continue }
+        let edef = defined.clone()
+        let ok = for ii in 0..eb.insts.len() {
+            if !eager_prefix_inst_ok(orig, own, types, callees, ebi, ii, .Exit, mut edef) {
+                break false
+            }
+        } else { true }
+        if ok && eager_prefix_reg_def(edef.view_of(), value) {
+            return .Some(EagerFastExit {
+                guard_bb_idx: gbi, exit_bb_idx: ebi, exit_on_true: on_true,
+                cond_reg: cond, ret_reg: value,
+            })
+        }
+    }
+    .None
+}
+
+priv fn emit_eager_prefix_block(
+    mut b: FunctionBuilder, orig: compiler.BirFunction, own: compiler.FnOwnership,
+    bi: u64, mut maps: compiler.BirIdMap, mut cert: SplitCert,
+) {
+    let blk = orig.blocks[bi]
+    let ob = own.blocks[bi]
+    for ii in 0..blk.insts.len() {
+        let inst = blk.insts[ii]
+        let (d0, _) = compiler.op_defs(inst.op)
+        if d0 is .Some(od) {
+            let nd = builder_new_reg(mut b, orig.reg_types[od.to_u64()])
+            maps.regs[od.to_u64()] = nd
+            cert.val_map.push(SplitValEntry {
+                orig_reg: od, target: .Reg { unit: .Start, reg: nd },
+            })
+        }
+        let io = match ob.insts[ii].unused_def {
+            .Some(ud) => compiler.InstOwnership {
+                dead_uses: [], single_use_dead: [],
+                unused_def: .Some(maps.regs[ud.to_u64()]), changes: [],
+            }
+            .None => empty_inst_ownership()
+        }
+        let mapped = compiler.BirInst {
+            ownership: compiler.BirIds.map_ids(inst.ownership, maps),
+            origin: inst.origin,
+            op: compiler.BirIds.map_ids(inst.op, maps),
+            body_start: inst.body_start,
+            body_len: inst.body_len,
+        }
+        let gii = builder_push_full(mut b, move mapped, move io)
+        cert.op_map.push(SplitOpEntry {
+            orig_bb: blk.id, orig_ii: ii.to_u32(), unit: .Start, gen_bb: b.cur_bb, gen_ii: gii,
+        })
+    }
+}
+
+/// Emits the hoisted guard in `b.cur_bb`, branches to `eager_fast_ret` on the early-return edge,
+/// and leaves `b.cur_bb` positioned at the fresh `eager_alloc` block for the slow path.
+priv fn emit_eager_fast_exit(
+    mut b: FunctionBuilder, orig: compiler.BirFunction, fe: EagerFastExit, mut cert: SplitCert,
+) {
+    let .Some(own) = orig.counted else { return }
+    let .Branch { weights, .. } = orig.blocks[fe.guard_bb_idx].term else { return }
+    let .Return { origin: ret_origin, .. } = orig.blocks[fe.exit_bb_idx].term else { return }
+    let maps = compiler.BirIdMap {
+        regs: Vec.filled(orig.reg_types.len(), std.u32.MAX), slots: [], types: [], defs: [],
+    }
+    emit_eager_prefix_block(mut b, orig, own, fe.guard_bb_idx, mut maps, mut cert)
+    let fast_bb = builder_new_block(mut b, "eager_fast_ret")
+    let slow_bb = builder_new_block(mut b, "eager_alloc")
+    let cond = maps.regs[fe.cond_reg.to_u64()]
+    let (tbb, ebb) = if fe.exit_on_true { (fast_bb, slow_bb) } else { (slow_bb, fast_bb) }
+    builder_set_term(mut b, .Branch { cond, then_bb: tbb, else_bb: ebb, weights })
+    builder_switch_block(mut b, fast_bb)
+    emit_eager_prefix_block(mut b, orig, own, fe.exit_bb_idx, mut maps, mut cert)
+    let rv = maps.regs[fe.ret_reg.to_u64()]
+    builder_set_term(mut b, .Return { value: rv, origin: ret_origin })
+    builder_switch_block(mut b, slow_bb)
+}
+
+/// Verifies every op of the guard and exit blocks is mapped into `start_ops` in strict order.
+priv fn verify_eager_prefix_op_order(
+    orig: compiler.BirFunction, fe: EagerFastExit, start_ops: Map<u64, (u32, u32)>,
+) -> u64 fails { compiler.BodyGap } {
+    let count: u64 = 0
+    for bi in [fe.guard_bb_idx, fe.exit_bb_idx] {
+        let prev: Option<(u32, u32)> = .None
+        for ii in 0..orig.blocks[bi].insts.len() {
+            let (gb, gi) = start_ops.get_cloned((bi << 32) | ii) ?? fail compiler.BodyGap {
+                reason: "missing eager fast-exit op ($bi, $ii) in start op_map",
+            }
+            if prev is .Some((pb, pi)) && (gb != pb || gi <= pi) {
+                fail compiler.BodyGap {
+                    reason: "eager fast-exit op ($bi, $ii) out of order in start_uin",
+                }
+            }
+            prev = .Some((gb, gi))
+            count += 1
+        }
+    }
+    count
+}
+
+/// Verifies `start.blocks[gen_bb]` holds `lead` already-checked prefix ops followed by the exact
+/// mapped instructions of `orig.blocks[orig_bi]`, binding each original def to its single
+/// generated register in `maps` and rejecting extra ops or alternate operand mappings.
+priv fn verify_eager_prefix_block_exact(
+    orig: compiler.BirFunction, start: compiler.BirFunction,
+    orig_bi: u64, gen_bb: u32, lead: u64,
+    start_val: Map<u32, u32>, start_ops: Map<u64, (u32, u32)>,
+    mut maps: compiler.BirIdMap, mut bound_defs: u64,
+) fails { compiler.BodyGap } {
+    let oblk = orig.blocks[orig_bi]
+    let gblk = start.blocks[gen_bb.to_u64()]
+    if gblk.insts.len() != lead + oblk.insts.len() {
+        fail compiler.BodyGap { reason: "eager fast-exit block contains extra synthesized ops" }
+    }
+    for ii in 0..oblk.insts.len() {
+        let gii = lead + ii
+        let .Some((gb, gi)) = start_ops.get_cloned((orig_bi << 32) | ii) else {
+            fail compiler.BodyGap { reason: "eager fast-exit missing op ($orig_bi, $ii)" }
+        }
+        if gb != gen_bb || gi.to_u64() != gii {
+            fail compiler.BodyGap { reason: "eager fast-exit op ($orig_bi, $ii) misplaced" }
+        }
+        let oinst = oblk.insts[ii]
+        let ginst = gblk.insts[gii]
+        let (od0, _) = compiler.op_defs(oinst.op)
+        let (gd0, _) = compiler.op_defs(ginst.op)
+        match (od0, gd0) {
+            (.Some(od), .Some(gd)) => {
+                if !register_matches_orig(start_val, gd, od) {
+                    fail compiler.BodyGap {
+                        reason: "eager fast-exit def reg $gd does not match orig reg $od",
+                    }
+                }
+                maps.regs[od.to_u64()] = gd
+                bound_defs += 1
+            }
+            (.None, .None) => ()
+            _ => fail compiler.BodyGap { reason: "eager fast-exit op def mismatch" }
+        }
+        let want_op = compiler.BirIds.map_ids(oinst.op, maps)
+        let want_own = compiler.BirIds.map_ids(oinst.ownership, maps)
+        if !packed_equal(want_op, ginst.op) || !packed_equal(want_own, ginst.ownership) {
+            fail compiler.BodyGap {
+                reason: "eager fast-exit op ($orig_bi, $ii) diverges from mapped original",
+            }
+        }
+    }
+}
+
+/// Verifies the exact hoisted guard sequence (only the leading `RtCellAddr(.Tls)` cache on
+/// ordinary entry block 0, or zero leading ops on recursive `depth_enter`), exact mapped operand
+/// and value-map bindings, branch polarity, and fast-return block, returning `slow_bb`.
+priv fn account_eager_fast_exit_edges(
+    orig: compiler.BirFunction, start: compiler.BirFunction, facts: UnitVerifyFacts,
+    step_def: u32, start_val: Map<u32, u32>, start_ops: Map<u64, (u32, u32)>,
+    fe: EagerFastExit, cur: u32, mut forbid: Set<u32>, mut acc: EdgeSet,
+) -> u32 fails { compiler.BodyGap } {
+    if (facts.rt.frame_alloc is .Some(ad) && block_calls_def(start, cur, ad))
+        || block_calls_def(start, cur, step_def)
+    {
+        fail compiler.BodyGap { reason: "eager fast-exit guard calls frame_alloc or step_uin" }
+    }
+    let gblk = start.blocks[cur.to_u64()]
+    let lead: u64 = if cur == 0u32 { 1u64 } else { 0u64 }
+    if lead == 1u64 {
+        if gblk.insts.len() == 0
+            || !(gblk.insts[0].op is .RtCellAddr { cell: .Tls, .. })
+            || !(gblk.insts[0].ownership is .None)
+        {
+            fail compiler.BodyGap {
+                reason: "eager fast-exit entry must begin with a single TLS-base cache op",
+            }
+        }
+    }
+    let maps = compiler.BirIdMap {
+        regs: Vec.filled(orig.reg_types.len(), std.u32.MAX), slots: [], types: [], defs: [],
+    }
+    let bound_defs: u64 = 0
+    verify_eager_prefix_block_exact(
+        orig, start, fe.guard_bb_idx, cur, lead, start_val, start_ops, mut maps, mut bound_defs,
+    )?
+    let .Branch { cond, then_bb, else_bb, .. } = gblk.term else {
+        fail compiler.BodyGap { reason: "eager start_uin missing fast-exit guard branch" }
+    }
+    let want_cond = maps.regs[fe.cond_reg.to_u64()]
+    if want_cond == std.u32.MAX || cond != want_cond {
+        fail compiler.BodyGap { reason: "eager fast-exit guard condition mismatch" }
+    }
+    let (fast_bb, slow_bb) = if fe.exit_on_true { (then_bb, else_bb) } else { (else_bb, then_bb) }
+    if fast_bb == slow_bb || fast_bb == cur || slow_bb == cur
+        || forbid.contains(fast_bb) || forbid.contains(slow_bb)
+    {
+        fail compiler.BodyGap { reason: "eager fast-exit branch targets overlap" }
+    }
+    verify_eager_prefix_block_exact(
+        orig, start, fe.exit_bb_idx, fast_bb, 0u64,
+        start_val, start_ops, mut maps, mut bound_defs,
+    )?
+    if start_val.len() != bound_defs {
+        fail compiler.BodyGap { reason: "eager fast-exit has unexpected extra start val_map entry" }
+    }
+    let .Return { value, .. } = start.blocks[fast_bb.to_u64()].term else {
+        fail compiler.BodyGap { reason: "eager fast-exit block must end in Return" }
+    }
+    let want_ret = maps.regs[fe.ret_reg.to_u64()]
+    if want_ret == std.u32.MAX || value != want_ret {
+        fail compiler.BodyGap { reason: "eager fast-exit return value mismatch" }
+    }
+    insert_all_block_edges(mut acc, start, cur)
+    insert_all_block_edges(mut acc, start, fast_bb)
+    let _ = forbid.insert(fast_bb)
+    let _ = forbid.insert(slow_bb)
+    slow_bb
+}

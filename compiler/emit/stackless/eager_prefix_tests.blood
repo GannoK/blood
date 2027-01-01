@@ -1,0 +1,298 @@
+/// Tests for `eager_prefix.blood`: pure early-return hoisting before `EagerFrame` `frame_alloc`
+/// and verifier rejection of branch-polarity and return-value mutants.
+namespace blood.emit
+
+priv fn build_eager_prefix_fixture(
+    h: TestHarnessEnv, tag: str,
+) -> (compiler.UnitInput, LivenessContext) fails { compiler.BodyGap } {
+    let m = create_scalar_module()
+    // 0=n (u64), 1=pinned local (u64); types: 0=Unit 1=u64 2=Bool
+    // bb 0: if n <= 20 { goto bb 1 } else { goto bb 2 }
+    // bb 1: return sync_leaf(n)
+    // bb 2: s1 = 7; addr = atomic_addr(s1); task_suspend_now(); return addr
+    let f = spk_fn(
+        0, [spk_pm(0, 1, .Read)], 1,
+        [spk_sl(0, 1, .ParamValue), spk_sl(1, 1, .Local)],
+        [1, 1, 2, 1, 1, 1, 1, 0],
+        [
+            spk_b(0, [
+                spk_ld(0, 0),
+                spk_u(1, 20),
+                spk_bin(2, .Le, 0, 1),
+            ], .Branch { cond: 2, then_bb: 1, else_bb: 2, weights: .None }),
+            spk_b(1, [
+                spk_ld(3, 0),
+                spk_i(.Call {
+                    dst: 4, callee: 2, args: [.ByValue { reg: 3, convention: .Read }],
+                }),
+            ], .Return { value: 4, origin: .None }),
+            spk_b(2, [
+                spk_u(5, 7),
+                spk_st(1, 5),
+                spk_i(.AtomicAddr { dst: 6, place: spk_r(1) }),
+                spk_i(.Call { dst: 7, callee: 1, args: [] }),
+            ], .Return { value: 6, origin: .None }),
+        ],
+        [.Init, .Uninit],
+    )
+    f.counted = .Some(spk_own(f, [.Init, .Uninit]))
+    let sync_syms = spk_syms("${tag}_sync")?
+    let sync_cal = spk_cal(
+        2, sync_syms, [compiler.BirFnParam { ty: 1, convention: .Read }], 1,
+    )
+    let u = spk_unit(
+        m, f, spk_syms(tag)?, spk_triple(), .Program,
+        [suspend_leaf_callee(h, 1)?, sync_cal], [],
+    )?
+    let sync_hash = compiler.SymbolHash { a: 0x9002, b: 0, c: 0, d: 0 }
+    stamp_unit_hash(mut u, 1, h.leaf_sym)
+    stamp_unit_hash(mut u, 2, sync_hash)
+    let known = Set.new<blood.link.UnitId>()
+    let _ = known.insert(blood.link.unit_id_symbol(sync_hash))
+    (u, LivenessContext { known_ids: known })
+}
+
+test "eager_prefix: hoists pure early return before frame_alloc and rejects mutants" {
+    let h = create_test_rt_env("epx")?
+    let (u, lctx) = build_eager_prefix_fixture(h, "epx_ok")?
+    let opts = SplitOptions {
+        liveness: lctx.clone(), rt_fn_syms: h.rt_fn_syms.clone(), verify: true,
+    }
+    let out = split_checked(u.clone(), .MayPark, h.env, opts)?
+    assert out.frame_plan.mode is .EagerFrame
+    assert out.cert.is_eager
+    let start_f = out.start.function
+    let .Branch { then_bb: fast_bb, else_bb: slow_bb, .. } = start_f.blocks[0].term else {
+        assert false
+        return
+    }
+    assert start_f.blocks[fast_bb.to_u64()].label == "eager_fast_ret"
+    assert start_f.blocks[slow_bb.to_u64()].label == "eager_alloc"
+    assert start_f.blocks[fast_bb.to_u64()].term is .Return
+    // Entry block 0 calls neither frame_alloc nor step_uin before branching to fast return.
+    let bb0_calls = for inst in start_f.blocks[0].insts {
+        if inst.op is .Call { break true }
+    } else { false }
+    assert !bb0_calls
+    // Zero extra slots beyond param 0 and local_ret.
+    assert start_f.slots.len() == 2u64
+
+    let plan = stackless_plan_from_env(u, h.env)
+    let vopts = VerifySplitOptions { liveness: lctx, mode: .Some(.MayPark) }
+
+    // Mutant 1: invert guard branch polarity -> rejected.
+    let bad_pol = out.start.clone()
+    if bad_pol.function.blocks[0].term is .Branch { cond, then_bb, else_bb, weights } {
+        bad_pol.function.blocks[0].term = .Branch {
+            cond, then_bb: else_bb, else_bb: then_bb, weights,
+        }
+    }
+    let rej_pol = try {
+        verify_split_unit(u, bad_pol, out.step, plan, out.cert, vopts)?
+        false
+    } catch { compiler.BodyGap { .. } => true }
+    assert rej_pol
+
+    // Mutant 2: return param-load reg instead of sync_leaf result -> rejected.
+    let bad_ret = out.start.clone()
+    let wrong_r: Option<u32> = for inst in bad_ret.function.blocks[fast_bb.to_u64()].insts {
+        if inst.op is .LoadPlace { dst, .. } { break .Some(dst) }
+    } else { .None }
+    let .Some(wr) = wrong_r else {
+        assert false
+        return
+    }
+    bad_ret.function.blocks[fast_bb.to_u64()].term = .Return { value: wr, origin: .None }
+    let rej_ret = try {
+        verify_split_unit(u, bad_ret, out.step, plan, out.cert, vopts)?
+        false
+    } catch { compiler.BodyGap { .. } => true }
+    assert rej_ret
+
+    let .RtCellAddr { dst: cached_tls, .. } = start_f.blocks[0].insts[0].op else {
+        assert false
+        return
+    }
+    let no_rc = compiler.RcFlags { borrowed: false, needs_zero: false }
+
+    // Mutant 3: append unmapped RtStoreU64(cached_tls, 440, 0) to entry guard -> rejected.
+    let bad_tls = out.start.clone()
+    let r_off = bad_tls.function.reg_types.len().to_u32()
+    let r_zero = r_off + 1u32
+    bad_tls.function.reg_types.push(1u32)
+    bad_tls.function.reg_types.push(1u32)
+    bad_tls.function.blocks[0].insts.push(spk_u(r_off, 440u64))
+    bad_tls.function.blocks[0].insts.push(spk_u(r_zero, 0u64))
+    bad_tls.function.blocks[0].insts.push(
+        spk_i(.RtStoreU64 { base: cached_tls, off: r_off, val: r_zero }),
+    )
+    if bad_tls.function.counted is .Some(own_t) {
+        let ot = own_t.clone()
+        ot.regs.push(no_rc)
+        ot.regs.push(no_rc)
+        ot.blocks[0].insts.push(empty_inst_ownership())
+        ot.blocks[0].insts.push(empty_inst_ownership())
+        ot.blocks[0].insts.push(empty_inst_ownership())
+        bad_tls.function.counted = .Some(ot)
+    }
+    let rej_tls = try {
+        verify_split_unit(u, bad_tls, out.step, plan, out.cert, vopts)?
+        false
+    } catch { compiler.BodyGap { .. } => true }
+    assert rej_tls
+
+    // Mutant 4: append Const Bool(true), alias orig cond r2 in val_map, branch on it -> rejected.
+    let bad_cond = out.start.clone()
+    let r_true = bad_cond.function.reg_types.len().to_u32()
+    bad_cond.function.reg_types.push(2u32)
+    bad_cond.function.blocks[0].insts.push(spk_i(.Const { dst: r_true, value: .Bool(true) }))
+    if bad_cond.function.counted is .Some(own_c) {
+        let oc = own_c.clone()
+        oc.regs.push(no_rc)
+        oc.blocks[0].insts.push(empty_inst_ownership())
+        bad_cond.function.counted = .Some(oc)
+    }
+    if bad_cond.function.blocks[0].term is .Branch { then_bb, else_bb, weights, .. } {
+        bad_cond.function.blocks[0].term = .Branch { cond: r_true, then_bb, else_bb, weights }
+    }
+    let bad_cert = out.cert.clone()
+    bad_cert.val_map.push(SplitValEntry {
+        orig_reg: 2u32, target: .Reg { unit: .Start, reg: r_true },
+    })
+    let rej_cond = try {
+        verify_split_unit(u, bad_cond, out.step, plan, bad_cert, vopts)?
+        false
+    } catch { compiler.BodyGap { .. } => true }
+    assert rej_cond
+
+    // Mutant 5: extra .Start val_map entry (without extra guard op) -> rejected.
+    let bad_vmap_cert = out.cert.clone()
+    bad_vmap_cert.val_map.push(SplitValEntry {
+        orig_reg: 0u32, target: .Reg { unit: .Start, reg: cached_tls },
+    })
+    let rej_vmap = try {
+        verify_split_unit(u, out.start, out.step, plan, bad_vmap_cert, vopts)?
+        false
+    } catch { compiler.BodyGap { .. } => true }
+    assert rej_vmap
+
+    // Mutant 6: orig callee requires caller_site while start.callees omits it -> rejected.
+    let u_cs = u.clone()
+    u_cs.callees[1].caller_site = true
+    let rej_cs = try {
+        verify_split_unit(u_cs, out.start, out.step, plan, out.cert, vopts)?
+        false
+    } catch { compiler.BodyGap { .. } => true }
+    assert rej_cs
+
+    let bad = out.start.clone()
+    bad.callees[1].caller_site = true
+    let rej_start_cs = try {
+        verify_split_unit(u, bad, out.step, plan, out.cert, vopts)?
+        false
+    } catch { compiler.BodyGap { .. } => true }
+    assert rej_start_cs
+
+    let swapped = out.start.clone()
+    swapped.callees[1].syms = spk_syms("epx_other_sync")?
+    let rej_sym = try {
+        verify_split_unit(u, swapped, out.step, plan, out.cert, vopts)?
+        false
+    } catch { compiler.BodyGap { .. } => true }
+    assert rej_sym
+
+    let counted = u.clone()
+    counted.steps = .Shared
+    let rej_steps = try {
+        verify_split_unit(counted, out.start, out.step, plan, out.cert, vopts)?
+        false
+    } catch { compiler.BodyGap { .. } => true }
+    assert rej_steps
+
+    let parked = out.start.clone()
+    parked.callees[1].may_park = true
+    let rej_park = try {
+        verify_split_unit(u, parked, out.step, plan, out.cert, vopts)?
+        false
+    } catch { compiler.BodyGap { .. } => true }
+    assert rej_park
+}
+
+test "eager_prefix checks the mapped guard operand and original parking plan" {
+    let h = create_test_rt_env("epx_guard")?
+    let (u, ctx) = build_eager_prefix_fixture(h, "epx_guard")?
+    let other = u.function.reg_types.len().to_u32()
+    u.function.reg_types.push(2u32)
+    u.function.blocks[0].insts.push(spk_i(.Const { dst: other, value: .Bool(false) }))
+    u.function.counted = .Some(spk_own(u.function, [.Init, .Uninit]))
+    let opts = SplitOptions { liveness: ctx.clone(), rt_fn_syms: h.rt_fn_syms.clone() }
+    let out = split_checked(u.clone(), .MayPark, h.env, opts)?
+    let plan = stackless_plan_from_env(u, h.env)
+    let vopts = VerifySplitOptions { liveness: ctx, mode: .Some(.MayPark) }
+
+    // Substitute an existing bool. Leave the instruction counts and both maps intact.
+    let wrong = out.start.clone()
+    let entry = wrong.function.blocks[0]
+    let .Const { dst, value: .Bool(false) } = entry.insts[entry.insts.len() - 1].op else {
+        assert false
+        return
+    }
+    let .Branch { then_bb, else_bb, weights, .. } = entry.term else {
+        assert false
+        return
+    }
+    wrong.function.blocks[0].term = .Branch { cond: dst, then_bb, else_bb, weights }
+    expect_verify_reject(
+        u, wrong, out.step, plan, out.cert, "eager fast-exit guard condition mismatch", vopts,
+    )
+
+    // The input and output declarations still agree. Only the resolved unit changed mode.
+    let (def, sym) = u.sym_hashes[1]
+    assert def == 2u32
+    let _ = plan.may_park_ids.insert(blood.link.unit_id_symbol(sym))
+    let rejected = try {
+        verify_split_unit(u, out.start, out.step, plan, out.cert, vopts)?
+        false
+    } catch { compiler.BodyGap { .. } => true }
+    assert rejected
+}
+
+test "eager_prefix follows empty jumps after a recursive depth check" {
+    let h = create_test_rt_env("jump")?
+    let (u, lctx) = build_eager_prefix_fixture(h, "jump_exit")?
+    let sym = compiler.tsym(0xC80A)
+    let id = blood.link.unit_id_symbol(sym)
+    let _ = h.env.may_park_ids.insert(id)
+    let _ = h.env.recursive_may_park_ids.insert(id)
+    stamp_unit_hash(mut u, 0, sym)
+    let guard = u.function.blocks[0].clone()
+    guard.id = 3
+    guard.term = .Branch { cond: 2, then_bb: 4, else_bb: 2, weights: .None }
+    u.function.blocks[0] = spk_b(0, [], .Jump { target: 3 })
+    u.function.blocks.push(guard)
+    u.function.blocks.push(spk_b(4, [], .Jump { target: 1 }))
+    u.function.counted = .Some(spk_own(u.function, [.Init, .Uninit]))
+    let opts = SplitOptions {
+        liveness: lctx.clone(), rt_fn_syms: h.rt_fn_syms.clone(), verify: true,
+    }
+    let out = split_checked(u.clone(), .MayPark, h.env, opts)?
+    assert out.frame_plan.is_recursive_scc
+    assert out.cert.is_eager
+    assert out.start.function.blocks.any({ b => b.label == "eager_fast_ret" })
+    assert out.start.function.blocks.any({ b => b.label == "bounce_park" })
+
+    // A nonempty jump block may not be bypassed, even on the path to a synchronous call.
+    let changed = u.clone()
+    changed.function.blocks[4].insts.push(spk_u(8, 1))
+    changed.function.reg_types.push(1)
+    changed.function.counted = .Some(spk_own(changed.function, [.Init, .Uninit]))
+    let slow = split_checked(changed.clone(), .MayPark, h.env, opts)?
+    assert !slow.start.function.blocks.any({ b => b.label == "eager_fast_ret" })
+    let plan = stackless_plan_from_env(changed, h.env)
+    let vopts = VerifySplitOptions { liveness: lctx, mode: .Some(.MayPark) }
+    let rejected = try {
+        verify_split_unit(changed, out.start, out.step, plan, out.cert, vopts)?
+        false
+    } catch { compiler.BodyGap { .. } => true }
+    assert rejected
+}
