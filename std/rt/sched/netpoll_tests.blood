@@ -208,7 +208,7 @@ priv fn netpoll_test_inflight(slot: u64) -> u32 {
 
 priv fn netpoll_test_deliver(np: u64, udata: u64, ev: u8) -> u64 {
     let batch = FdBatch { tasks: [0; 64], gens: [0; 64], evs: [0; 64] }
-    fd_deliver_event_with(np, udata, ev, fd_batch_addr(batch))
+    fd_deliver_event_with(np, udata, ev, fd_batch_addr(batch), 0)
 }
 
 priv fn netpoll_test_lease_ok(fd: i32, dir: u32) -> NetpollLease {
@@ -584,7 +584,7 @@ priv fn netpoll_test_join(tid: u64) {
 
 test "netpoll: layouts, offsets, scratch bounds, cache-line isolation, and POOL_PAGE alignment" {
     assert std.mem.size_of<FdSlot>() == 64
-    assert std.mem.size_of<NetpollLease>() == 24
+    assert std.mem.size_of<NetpollLease>() == 40
     assert std.mem.size_of<FdBatch>() == FD_BATCH_BYTES
     assert FD_BATCH_BYTES == 1088
     assert std.mem.size_of<PollerTimespec>() == 16
@@ -594,13 +594,18 @@ test "netpoll: layouts, offsets, scratch bounds, cache-line isolation, and POOL_
     assert NETPOLL_OFF_OS_STATE == 128 && (NETPOLL_OFF_OS_STATE & 127) == 0
     assert NETPOLL_OFF_HOOK_FREE_P + 8 <= NETPOLL_OFF_OS_LOCK
     assert NETPOLL_OFF_OS_LOCK == 256 && (NETPOLL_OFF_OS_LOCK & 127) == 0
-    assert NETPOLL_OFF_ACTIVE_FDS + 8 <= NETPOLL_OFF_CTL
+    assert NETPOLL_OFF_ACTIVE_FDS + 8 <= NETPOLL_OFF_FD_WATCH
+    assert NETPOLL_OFF_FD_WATCH + 4 <= NETPOLL_OFF_CTL
     assert NETPOLL_OFF_CTL == 384 && (NETPOLL_OFF_CTL & 127) == 0
     assert NETPOLL_OFF_CTL + 128 == NETPOLL_HDR_BYTES && NETPOLL_HDR_BYTES == 512
     assert NETPOLL_OFF_KBUF == 512 && (NETPOLL_OFF_KBUF & 127) == 0
-    assert NETPOLL_OFF_KBUF + POLLER_KBUF_BYTES == NETPOLL_OFF_BATCH && NETPOLL_OFF_BATCH == 1536
+    assert NETPOLL_OFF_KBUF + POLLER_KBUF_BYTES == NETPOLL_OFF_BATCH
+    assert NETPOLL_OFF_BATCH == 4608
     assert (NETPOLL_OFF_BATCH & 127) == 0
-    assert NETPOLL_OFF_BATCH + FD_BATCH_BYTES == 2624 && 2624 <= NETPOLL_NATIVE_MAP_BYTES
+    assert NETPOLL_OFF_BATCH + FD_BATCH_BYTES == 5696
+    assert NETPOLL_OFF_READY == 5696
+    assert NETPOLL_OFF_READY + NETPOLL_READY_LEN + 8 <= NETPOLL_NATIVE_MAP_BYTES
+    assert POLLER_DARWIN_BATCH <= NETPOLL_OS_BATCH
 
     // Test scratch 4048..4064 is disjoint from 2304..3584 and 4064..4096.
     assert TASK_ROOT_BASE == 2304 && TASK_ROOT_END == 3584
@@ -618,6 +623,9 @@ test "netpoll: layouts, offsets, scratch bounds, cache-line isolation, and POOL_
     assert POLL_WAKE_WORD - POLL_LEADER_STATE == NETPOLL_CTL_WAKE_WORD
     assert POLL_EPOCH - POLL_LEADER_STATE == NETPOLL_CTL_EPOCH_WAKE_SEQ
     assert NETPOLL_CTL_EPOCH_WAITERS == NETPOLL_CTL_EPOCH_WAKE_SEQ + 4
+    assert NETPOLL_CTL_DRAIN_SEQ == NETPOLL_CTL_EPOCH_WAITERS + 4
+    assert (NETPOLL_OFF_CTL + NETPOLL_CTL_DRAIN_SEQ) % 64 == 0
+    assert NETPOLL_OFF_CTL + NETPOLL_CTL_DRAIN_SEQ + 8 <= NETPOLL_HDR_BYTES
     assert POLL_EPOCH + 8 <= POOL_PAGE_BYTES
 
     if std.os.target_os() != 3 {
@@ -641,6 +649,9 @@ test "netpoll: pure FSM, gen wrap/skip, udata, timeout, and event-mask codecs" {
     assert netpoll_wake_action(.Waking) is .Coalesced
     assert netpoll_wake_action(.Draining) is .Coalesced
 
+    let (g0, w0) = fd_next_gen(0)
+    assert g0 == 2
+    assert !w0
     let (g1, w1) = fd_next_gen(1)
     assert g1 == 2 && !w1
     let (g2, w2) = fd_next_gen(0xFF_FFFF_FFFD)
@@ -935,6 +946,7 @@ test "netpoll: post-fence POLL_NEXT_DUE_NS, 0-FD timer wake, earlier-timer inter
     netpoll_set_hooks(NetpollHooks {})
 
     // 2. 0-FD timer-only wait opens OS poller, publishes ctl only (no racy page mirror), and fires.
+    let before_lead = netpoll_drain_seq()
     let t1 = netpoll_test_new_running()
     let g1 = task_arm_wait(t1)
     let due1 = timer_deadline_after(15_000_000)
@@ -950,8 +962,24 @@ test "netpoll: post-fence POLL_NEXT_DUE_NS, 0-FD timer wake, earlier-timer inter
     }
     task_mount_state(t1)
     assert task_disarm_wait(t1, g1) == WAIT_WON_TIMEOUT
+    assert netpoll_drain_seq() != before_lead
     task_finish(t1)
     assert atomic_load_at<u64>(ctl + NETPOLL_CTL_NEXT_DUE, .Acquire) == std.u64.MAX
+
+    // A rescue poll can also drain the only timer between two empty samples.
+    assert !netpoll_has_waiters()
+    let before_poll = netpoll_drain_seq()
+    let solo = netpoll_test_new_running()
+    let gen = task_arm_wait(solo)
+    assert netpoll_timer_arm(solo, gen, sched_now_ns())
+    assert task_commit_park_with(solo, PARK_PARK) is .Parked
+    let (woken, _) = netpoll_poll_now_status(page)
+    assert woken == 1
+    assert !netpoll_has_waiters()
+    assert netpoll_drain_seq() != before_poll
+    task_mount_state(solo)
+    assert task_disarm_wait(solo, gen) == WAIT_WON_TIMEOUT
+    task_finish(solo)
 
     // 3. Earlier timer interrupts a leader sleeping on a 5 s 0-FD timer.
     let t_far = netpoll_test_new_running()
@@ -1340,4 +1368,164 @@ test "netpoll: follower enter/leave Dekker and poll_now RECHECK during Draining"
     assert (netpoll_wait_finish(np, t2, gt2, a2) & NETPOLL_IO_R) != 0
     task_finish(t2)
     for fd in [r1, wr1, r2, wr2] { netpoll_test_close(fd) }
+}
+
+test "netpoll: grouped IO resumes retain each task through full and partial flushes" {
+    if !poller_os_is_posix() { return }
+    let s = netpoll_test_zero(NETPOLL_STATE_BYTES)
+    defer {
+        netpoll_test_reset()
+        rt_free_host(s)
+    }
+    netpoll_test_install_enq(s)
+    let ready = netpoll_test_zero(NETPOLL_READY_LEN + 8)
+    defer rt_free_host(ready)
+    let batch = FdBatch { tasks: [0; 64], gens: [0; 64], evs: [0; 64] }
+    let ba = fd_batch_addr(batch)
+    let count = NETPOLL_READY_CAP + 1
+    for i in 0..count {
+        let t = netpoll_test_new_running()
+        let g = task_arm_wait(t)
+        task_retain_ref(t)
+        assert task_commit_park_with(t, PARK_PARK) is .Parked
+        rt_store_u64(ba, i * 8, t)
+        rt_store_u64(ba, FD_BATCH_GENS_OFF + i * 8, g)
+        rt_store_u8(ba, FD_BATCH_EVS_OFF + i, NETPOLL_IO_R.to_u8())
+    }
+    assert fd_fire_batch_raw(ba, count, false, ready) == count
+    let enqueued = s + NETPOLL_STATE_ENQ_CNT
+    assert atomic_load_at<u64>(enqueued, .Acquire) == NETPOLL_READY_CAP
+    assert rt_load_u64(ready, NETPOLL_READY_LEN) == 1
+    assert netpoll_test_refs(rt_load_u64(ready, 0)) == 2
+    flush_ready_tasks(ready)
+    assert atomic_load_at<u64>(enqueued, .Acquire) == count
+    for i in 0..count {
+        let t = rt_load_u64(ba, i * 8)
+        assert netpoll_test_refs(t) == 1
+        task_mount_state(t)
+        let g = rt_load_u64(ba, FD_BATCH_GENS_OFF + i * 8)
+        assert task_disarm_wait(t, g) == wait_won_io(NETPOLL_IO_R.to_u8())
+        task_finish(t)
+    }
+}
+
+test "netpoll: a ready pipe competes after one due chunk and the tail still drains" {
+    if !poller_os_is_posix() { return }
+    let s = netpoll_test_zero(NETPOLL_STATE_BYTES)
+    let page = netpoll_test_page()
+    let tasks_a = netpoll_test_zero(TIMER_DRAIN_CHUNK * 8)
+    defer {
+        netpoll_test_reset()
+        rt_free_host(tasks_a)
+        rt_free_host(page)
+        rt_free_host(s)
+    }
+    netpoll_test_install_enq(s)
+    netpoll_bind_page(page)
+    let np = netpoll_ensure()
+    netpoll_test_set_clock(1)
+    sched_set_clock_hook(task_hook_code(netpoll_test_hook_clock))
+    let (rd, wr) = netpoll_test_pipe()
+    let (reader, gen, _, receipt) = netpoll_test_park_on_fd(np, rd, NETPOLL_READ, 3)
+    for i in 0..TIMER_DRAIN_CHUNK {
+        let t = netpoll_test_new_running()
+        let g = task_arm_wait(t)
+        let _ = timer_arm(np, t, g, 2)
+        assert task_commit_park_with(t, PARK_PARK) is .Parked
+        rt_store_u64(tasks_a, i << 3, t)
+    }
+
+    // The reader owns timer 65. IO wins its wait before the tail drops the timer ref.
+    netpoll_test_write_n(wr, 1, 'r')
+    netpoll_test_set_clock(4)
+    let _ = netpoll_poll_now(page)
+    assert timer_len(np) == 0
+    assert atomic_load_at<u64>(s + NETPOLL_STATE_ENQ_CNT, .Acquire) == TIMER_DRAIN_CHUNK + 1
+    assert netpoll_test_refs(reader) == 1
+    task_mount_state(reader)
+    assert (netpoll_wait_finish(np, reader, gen, receipt) & NETPOLL_IO_R) != 0
+    task_finish(reader)
+    for i in 0..TIMER_DRAIN_CHUNK {
+        let t = rt_load_u64(tasks_a, i << 3)
+        task_mount_state(t)
+        let g = wait_state_gen(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire))
+        assert task_disarm_wait(t, g) == WAIT_WON_TIMEOUT
+        task_finish(t)
+    }
+    netpoll_test_close(rd)
+    netpoll_test_close(wr)
+}
+
+test "netpoll: an armed timer vetoes the longer fd watchdog sleep" {
+    if !poller_os_is_posix() { return }
+    let np = netpoll_ensure()
+    assert netpoll_watch_fd_only(np)
+    netpoll_end_fd_watch(np)
+    let t = netpoll_test_new_running()
+    let g = task_arm_wait(t)
+    assert timer_arm(np, t, g, 1)
+    assert !netpoll_watch_fd_only(np)
+    assert atomic_load_at<u32>(np + NETPOLL_OFF_FD_WATCH, .SeqCst) == 0
+    timer_cancel(np, t)
+    let _ = task_disarm_wait(t, g)
+    task_finish(t)
+}
+
+test "sleep: preserve the cancel hook receipt through park and same-task reuse" {
+    if !poller_os_is_posix() { return }
+    let s = netpoll_test_zero(NETPOLL_STATE_BYTES)
+    let prev_cur = tls_get(TLS_CUR_TASK)
+    let prev_depth = tls_get(TLS_CALL_DEPTH)
+    defer {
+        tls_set(TLS_CALL_DEPTH, prev_depth)
+        tls_set(TLS_CUR_TASK, prev_cur)
+        netpoll_test_reset()
+        rt_free_host(s)
+    }
+    netpoll_test_install_enq(s)
+    let np = netpoll_ensure()
+    let t = netpoll_test_new_running()
+    tls_set(TLS_CUR_TASK, t)
+    rt_store_u64(s, NETPOLL_STATE_C_MODE, 3)
+    assert arm_sleep_timer(std.u64.MAX, .Cancellable) is .Park
+    let gen = atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Relaxed) >> 8
+    let why = task_take_park_reason(t)
+    tls_set(TLS_CUR_TASK, 0)
+    assert task_commit_park_with(t, why) is .Parked
+    assert task_wake(t, gen, WAIT_WON_CANCEL) is .WonEnqueue
+    task_mount_state(t)
+    tls_set(TLS_CUR_TASK, t)
+    assert finish_sleep_timer(.Cancellable)
+    assert timer_len(np) == 0
+    assert rt_load_u64(s, NETPOLL_STATE_C_UNREG_HUB) == 0xCAFE_0000
+    assert rt_load_u64(t, TASK_OFF_W_PREV) == 0
+    assert rt_load_u64(t, TASK_OFF_W_NEXT) == 0
+
+    rt_store_u64(s, NETPOLL_STATE_C_MODE, 4)
+    assert arm_sleep_timer(1, .Cancellable) is .Ready
+    assert !finish_sleep_timer(.Cancellable)
+    assert rt_load_u64(s, NETPOLL_STATE_C_UNREG_HUB) == 0xCAFE_0001
+    rt_store_u64(s, NETPOLL_STATE_C_MODE, 1)
+    assert arm_sleep_timer(1, .Cancellable) is .Cancelled
+    assert atomic_load_at<u64>(s + NETPOLL_STATE_C_UNREG_CNT, .Acquire) == 2
+    assert timer_len(np) == 0
+    tls_set(TLS_CUR_TASK, 0)
+    task_finish(t)
+}
+
+test "netpoll: only FIFO workers group immediate polls outside exports" {
+    if !poller_os_is_posix() || std.perf.steps() != 0 { return }
+    let depth = tls_get(std.sync.TLS_EXPORT_DEPTH)
+    defer tls_set(std.sync.TLS_EXPORT_DEPTH, depth)
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 0)
+    let np = netpoll_ensure()
+    let ready = np + NETPOLL_OFF_READY
+    assert netpoll_ready_scratch(np, 0, 2, .Direct) == 0
+    assert netpoll_ready_scratch(np, 0, 2, .Rescue) == 0
+    assert netpoll_ready_scratch(np, 0, 1, .Fifo) == 0
+    assert netpoll_ready_scratch(np, 0, 2, .Fifo) == ready
+    assert netpoll_ready_scratch(np, 1, 2, .Direct) == ready
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 1)
+    assert netpoll_ready_scratch(np, 0, 2, .Fifo) == 0
+    assert netpoll_ready_scratch(np, 1, 2, .Direct) == 0
 }

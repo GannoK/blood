@@ -467,12 +467,36 @@ test "PoolJob codec: 8-path round-trip, POOL_RESUME_FALLBACK OOM, and InjReserve
     assert !pool_spill_and_inject_on(page, d1, live, 999, env, 0, 0)
     assert std.rt.atomic_load_at<u64>(d1 + DQ_TOP, .Acquire) == 0
     assert std.rt.atomic_load_at<u64>(dq_stamp_addr(d1, 0), .Acquire) == keep_st
+    // A shrinking worker must leave this Fresh stamp intact on OOM, even as it
+    // publishes its runnext. Retrying after recovery must transfer the job once.
+    let rn = wire_test_new_task(TASK_STATE_RUNNABLE, live_other, 0x74, page)
+    pool_st(live_other, 1)
+    pool_st(d1 + DQ_RUNNEXT, rn)
+    pool_st(d1 + DQ_BOTTOM, 1)
+    let mask = std.rt.atomic_swap_at<u64>(page + POOL_P_MASK_OFF, 2, .SeqCst)
+    pool_return_local_on(page, 1, d1)
+    assert pool_ld(d1 + DQ_TOP) == 0
+    assert pool_ld(dq_stamp_addr(d1, 0)) == keep_st
+    assert pool_ld(d1 + DQ_RUNNEXT) == 0
+    assert pool_resume_fallback_pop_one(page, 0, 0, 0, false) == rn
+    task_abort_stranded(rn)
+    pool_st(d1 + DQ_BOTTOM, (RING_SLOTS >> 1) + 1)
     // Restore seq -> spill succeeds and preserves both the moved job and the new job.
     pool_st(page + SEG_INJ_NEXT_SEQ, saved_seq)
     assert pool_spill_and_inject_on(page, d1, live, 999, env, 0, 0)
     assert std.rt.atomic_load_at<u64>(d1 + DQ_TOP, .Acquire) == 1
     assert pool_inj_take_on(page, 0, 0, 0).code == 888
     assert pool_inj_take_on(page, 0, 0, 0).code == 999
+    let head = pool_ld(d1 + DQ_TOP)
+    sq_append_local_migrated(d1, d1_blk, head, spj, 0x3333)
+    pool_st(d1 + DQ_BOTTOM, head + 1)
+    pool_return_local_on(page, 1, d1)
+    assert pool_ld(d1 + DQ_TOP) == head + 1
+    let returned = pool_inj_take_on(page, 0, 0, 0)
+    assert returned.code == spj.code
+    assert returned.e1 == 0x3333
+    assert seg_inj_len(page) == 0
+    std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, mask, .SeqCst)
 }
 
 test "P-before-claim, pool_init_slot_with RUNNEXT/DQ_LIFE, and TLS_PIN_DEPTH firewalls" {
@@ -743,6 +767,27 @@ test "stackless wiring: hooks, CancelHub, delayed done, scope abort, reoffer, an
             assert std.rt.atomic_load_at<u32>(gate, .Acquire) == 1u32
             assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
 
+            // The zero-worker root must honor a due batch before another FIFO resume.
+            let root_stats = pool_slot_stats_addr(page, 0)
+            let root_hits = wire_test_zero(16)
+            pool_st(live, 2)
+            let bat = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+            let fg = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+            rt_store_u64(bat, TASK_OFF_LEAF, wire_test_make_inc_frame(root_hits))
+            rt_store_u64(fg, TASK_OFF_LEAF, wire_test_make_inc_frame(root_hits + 8))
+            pool_batch_push_on(page, bat)
+            pool_enqueue_resume_on(page, fg)
+            pool_st(root_stats + ST_BATCH_SINCE, POOL_BATCH_FAIR_K)
+            assert pool_root_pump_one(page)
+            assert pool_ld(root_hits) == 1
+            assert pool_ld(root_hits + 8) == 0
+            assert pool_ld(root_stats + ST_BATCH_SINCE) == 0
+            assert pool_root_pump_one(page)
+            assert pool_ld(root_hits + 8) == 1
+            assert pool_ld(root_stats + ST_BATCH_SINCE) == 1
+            assert (pool_ld(live) & LIVE_COUNT) == 0
+            rt_free_host(root_hits)
+
             // CAP=0-only: mocks task_suspend_now() + manual TLS_CONT_* and hand-built frames.
             if stackless_compiler_cap() == 0u32 {
                 // 4. Path 8 (delayed done): fresh slice parks (live stays 1), then resume
@@ -848,12 +893,10 @@ test "stackless wiring: hooks, CancelHub, delayed done, scope abort, reoffer, an
             let tw2 = wire_test_new_task(TASK_STATE_RUNNING, 0, 0, page)
             let gw1 = task_arm_wait(tw1)
             let gw2 = task_arm_wait(tw2)
-            fs_lock(b + FUTEX_OFF_LOCK)
-            futex_count_inc(b)
+            futex_bucket_lock(b, 2)
             futex_link_node_locked(b, tw1, word, W_FUTEX)
-            futex_count_inc(b)
             futex_link_node_locked(b, tw2, word, W_FUTEX)
-            fs_unlock(b + FUTEX_OFF_LOCK)
+            futex_bucket_unlock(b, 0)
             // wake_one picks tw1 (leaving tw1 with w_kind == W_NONE, w_key == word, WON_SIGNAL).
             assert !task_futex_wake_one(word)
             assert task_w_kind(tw1) == W_NONE && rt_load_u64(tw1, TASK_OFF_W_KEY) == word
@@ -866,10 +909,9 @@ test "stackless wiring: hooks, CancelHub, delayed done, scope abort, reoffer, an
 
             let tw3 = wire_test_new_task(TASK_STATE_RUNNING, 0, 0, page)
             let gw3 = task_arm_wait(tw3)
-            fs_lock(b + FUTEX_OFF_LOCK)
-            futex_count_inc(b)
+            futex_bucket_lock(b, 1)
             futex_link_node_locked(b, tw3, word, W_FUTEX)
-            fs_unlock(b + FUTEX_OFF_LOCK)
+            futex_bucket_unlock(b, 0)
             let _ = pool_hook_entry(POOL_HOOK_FUTEX_WAKE_ALL, page, word, 0, 0)
             assert task_disarm_wait(tw3, gw3) == WAIT_WON_SIGNAL
             task_finish(tw3)
@@ -1134,10 +1176,9 @@ test "0-worker POOL_NONE root pump: delayed foreign wake, slot-0 P release, and 
                         let _ = task_arm_wait(t)
                         let tab = futex_tab_ensure()
                         let b = futex_bucket_at(tab, gate_a)
-                        fs_lock(b + FUTEX_OFF_LOCK)
-                        futex_count_inc(b)
+                        futex_bucket_lock(b, 1)
                         futex_link_node_locked(b, t, gate_a, W_FUTEX)
-                        fs_unlock(b + FUTEX_OFF_LOCK)
+                        futex_bucket_unlock(b, 0)
                         task_set_park_reason(t, PARK_PARK)
                         let fr = wire_test_make_signal_frame(gate_b)
                         task_suspend_now()
@@ -2461,6 +2502,19 @@ priv fn inj_test_mk_resume(live: u64, tp: u64) -> PoolJob {
     }
 }
 
+test "batch classification confirms long slices on the same carrier" {
+    let suspect = pool_batch_next(0, 2_000_000, .First, .None)
+    assert suspect == TASK_FLAG_BATCH_SUSPECT
+    assert pool_batch_next(suspect, 2_000_000, .Cpu(5), .Some(200_005)) == 0
+    let batch = pool_batch_next(suspect, 6_000_000, .Cpu(5), .Some(5_000_005))
+    assert batch == TASK_FLAG_BATCH
+    assert pool_batch_next(batch, 1_200_000, .Cpu(0), .Some(500_000)) == batch
+    assert pool_batch_next(batch, 1_200_000, .Cpu(0), .Some(499_999)) == 0
+    assert pool_batch_next(suspect, 1_200_000, .Cpu(10), .Some(9)) == suspect
+    assert pool_batch_next(suspect, 1_200_000, .Cpu(10), .None) == suspect
+    assert pool_batch_next(suspect, 1_200_000, .Wall, .None) == batch
+}
+
 test "seg_inj: POOL_INJ_FRESH_COUNT stays exact across push, pop, batch, and teardown" {
     if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
     let page = wire_test_zero(POOL_PAGE_BYTES)
@@ -2479,6 +2533,18 @@ test "seg_inj: POOL_INJ_FRESH_COUNT stays exact across push, pop, batch, and tea
         if r != 0 { pool_ring_free(r, RING_BLOCK_BYTES) }
     }
     assert inj_test_fresh_cnt(page) == 0 && !pool_inj_has_fresh_on(page)
+    // On a sole worker even a same-scope burst must stay FIFO across take boundaries.
+    let saved_target = pool_ld(page + POOL_TARGET_OFF)
+    pool_st(page + POOL_TARGET_OFF, 1)
+    for k in 0u64..4u64 {
+        assert seg_inj_push(page, inj_test_mk_resume(live_buf, 0x5000 + k * 64), 1) is .Some(_)
+    }
+    for k in 0u64..4u64 {
+        let (head, extras) = pool_inj_take_batch_on(page, 0, 1, true)
+        assert head.e0 == 0x5000 + k * 64
+        assert extras == 0
+    }
+    pool_st(page + POOL_TARGET_OFF, saved_target)
     // Resume-only queue keeps fresh count at 0 and skips fresh-only probes.
     assert seg_inj_push(page, inj_test_mk_resume(live_buf, 0x4000), 1) is .Some(_)
     assert seg_inj_push(page, inj_test_mk_resume(live_buf, 0x4040), 2) is .Some(_)
@@ -2651,7 +2717,7 @@ test "DQ_RUNNEXT: streak cap and tick poll count fallback dispatch and poll inje
             let c_rn = buf + 8
             let c_dq = buf + 16
             let c_inj = buf + 24
-            std.rt.atomic_store_at<u64>(live, 5, .SeqCst)
+            std.rt.atomic_store_at<u64>(live, 7, .SeqCst)
 
             // 1. Streak-cap fallback to DQ_RUNNEXT sets DQ_RUNNEXT_STREAK = 1 (not 0).
             let t1 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
@@ -2695,10 +2761,30 @@ test "DQ_RUNNEXT: streak cap and tick poll count fallback dispatch and poll inje
             assert std.rt.atomic_load_at<u64>(c_rn, .Acquire) == 2
             assert rt_load_u64(d1, DQ_RUNNEXT_STREAK) == 0
 
-            // 4. With injector now empty, streak cap runs local deque before DQ_RUNNEXT.
+            // Keep both competitors runnable across a real tick. The first tick in step 2
+            // preferred the injector, so this tick must take the oldest ring entry.
+            let yielding = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+            rt_store_u64(yielding, TASK_OFF_LEAF, wire_test_make_inc_frame(c_inj))
+            assert seg_inj_push(page, job_from_resume_task(yielding, code), 2) is .Some(_)
+            rt_store_u64(d1, DQ_TICK, POOL_INJ_POLL_TICK - 1)
             rt_store_u64(d1, DQ_RUNNEXT_STREAK, POOL_RUNNEXT_MAX_STREAK)
             assert pool_worker_step_local_on(page, 1, d1)
-            assert std.rt.atomic_load_at<u64>(c_dq, .Acquire) == 1
+            assert pool_ld(c_dq) == 1
+            assert pool_ld(c_inj) == 1
+            assert pool_ld(d1 + DQ_RUNNEXT) == t_rn
+            assert pool_inj_run_on(page, 0, 0, 0, 1, 0, true)
+            assert pool_ld(c_inj) == 2
+
+            // 4. With injector now empty, streak cap runs local deque before DQ_RUNNEXT.
+            let local = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+            rt_store_u64(local, TASK_OFF_LEAF, wire_test_make_inc_frame(c_dq))
+            let bottom = pool_ld(d1 + DQ_BOTTOM)
+            let ring = rt_load_u64(d1, DQ_RING)
+            sq_append_local_migrated(d1, ring, bottom, job_from_resume_task(local, code), 0)
+            std.rt.atomic_store_at<u64>(d1 + DQ_BOTTOM, bottom + 1, .Release)
+            rt_store_u64(d1, DQ_RUNNEXT_STREAK, POOL_RUNNEXT_MAX_STREAK)
+            assert pool_worker_step_local_on(page, 1, d1)
+            assert std.rt.atomic_load_at<u64>(c_dq, .Acquire) == 2
             assert std.rt.atomic_load_at<u64>(c_rn, .Acquire) == 2
             assert rt_load_u64(d1, DQ_RUNNEXT_STREAK) == 0
 
@@ -2707,6 +2793,175 @@ test "DQ_RUNNEXT: streak cap and tick poll count fallback dispatch and poll inje
             assert std.rt.atomic_load_at<u64>(c_rn, .Acquire) == 3
             assert rt_load_u64(d1, DQ_RUNNEXT_STREAK) == 1
             assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0
+
+            // 6. Batch FIFO order, live-filtered drain, and bounded checkpoint fairness.
+            let c_bat = buf + 32
+            let st1 = pool_slot_stats_addr(page, 1)
+            std.rt.atomic_store_at<u64>(live, 3, .SeqCst)
+            let tb1 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+            let tb2 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+            pool_batch_push_on(page, tb1)
+            pool_batch_push_on(page, tb2)
+            assert pool_batch_count_on(page) == 2
+            assert pool_batch_pop_on(page) == tb1
+            assert pool_batch_pop_on(page) == tb2
+            assert pool_batch_count_on(page) == 0
+            rt_store_u64(tb1, TASK_OFF_LEAF, wire_test_make_inc_frame(c_bat))
+            rt_store_u64(tb2, TASK_OFF_LEAF, wire_test_make_inc_frame(c_rn))
+            pool_batch_push_on(page, tb1)
+            std.rt.atomic_store_at<u64>(d1 + DQ_RUNNEXT, tb2, .Release)
+            pool_st(st1 + ST_BATCH_SINCE, POOL_BATCH_FAIR_K)
+            rt_store_u64(d1, DQ_TICK, 7)
+            rt_store_u64(d1, DQ_RUNNEXT_STREAK, POOL_RUNNEXT_MAX_STREAK)
+            assert pool_worker_step_local_on(page, 1, d1)
+            assert std.rt.atomic_load_at<u64>(c_bat, .Acquire) == 1
+            assert pool_ld(st1 + ST_BATCH_SINCE) == 0
+            assert rt_load_u64(d1, DQ_RUNNEXT_STREAK) == POOL_RUNNEXT_MAX_STREAK
+            // Next step takes the preserved checkpoint and drains DQ_RUNNEXT.
+            assert pool_worker_step_local_on(page, 1, d1)
+            assert std.rt.atomic_load_at<u64>(c_rn, .Acquire) == 4
+            assert pool_ld(st1 + ST_BATCH_SINCE) == 1
+            let tb3 = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+            let other = buf + 48
+            pool_st(other, 1)
+            let foreign = wire_test_new_task(TASK_STATE_RUNNABLE, other, 0, page)
+            pool_batch_push_on(page, foreign)
+            pool_batch_push_on(page, tb3)
+            let drained = pool_batch_drain_live_on(page, live)
+            assert drained == tb3
+            assert pool_batch_count_on(page) == 1
+            task_mount_state(tb3)
+            let _ = task_flags_replace_inner(tb3, TASK_BATCH_HINT_MASK, TASK_FLAG_BATCH_SUSPECT)
+            task_finish(tb3)
+
+            // Charge actual runnext dispatches and retain a coincident injector tick.
+            let count = buf + 40
+            assert pool_batch_pop_on(page) == foreign
+            assert pool_batch_count_on(page) == 0
+            task_mount_state(foreign)
+            task_finish(foreign)
+
+            pool_st(live, POOL_BATCH_FAIR_K + 2)
+            pool_st(st1 + ST_BATCH_SINCE, 0)
+            rt_store_u64(d1, DQ_RUNNEXT_STREAK, 0)
+            rt_store_u64(d1, DQ_TICK, POOL_INJ_POLL_TICK - POOL_BATCH_FAIR_K - 1)
+            let due = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+            rt_store_u64(due, TASK_OFF_LEAF, wire_test_make_inc_frame(c_bat))
+            pool_batch_push_on(page, due)
+            for i in 0u64..POOL_BATCH_FAIR_K {
+                let fg = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+                rt_store_u64(fg, TASK_OFF_LEAF, wire_test_make_inc_frame(count))
+                pool_enqueue_resume_on(page, fg)
+                assert pool_worker_step_local_on(page, 1, d1)
+                assert pool_ld(st1 + ST_BATCH_SINCE) == i + 1
+            }
+            assert pool_ld(count) == POOL_BATCH_FAIR_K
+            let tail = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+            rt_store_u64(tail, TASK_OFF_LEAF, wire_test_make_inc_frame(count))
+            assert seg_inj_push(page, job_from_resume_task(tail, code), 3) is .Some(_)
+            assert pool_worker_step_local_on(page, 1, d1)
+            assert pool_ld(c_bat) == 2
+            assert rt_load_u64(d1, DQ_TICK) == POOL_INJ_POLL_TICK - 1
+            assert pool_worker_step_local_on(page, 1, d1)
+            assert rt_load_u64(d1, DQ_TICK) == 0
+            assert pool_ld(count) == POOL_BATCH_FAIR_K + 1
+            assert (pool_ld(live) & LIVE_COUNT) == 0
+
+            // A second detached slot lost its token with a Fresh packet left on OOM.
+            // Keep an injector competitor present when the peer turn reaches that slot.
+            pool_st(page + POOL_WIDTH_OFF, 3)
+            pool_st(page + POOL_TARGET_OFF, 3)
+            assert pool_init_slot_on(page, 2)
+            pool_st(page + POOL_SPAWNED_OFF, 3)
+            let d2 = page_deque_at(page, 2)
+            let hit = buf + 56
+            let (jc, je, jp) = rt_job_parts_fn(|| -> () {
+                let _ = std.rt.atomic_fetch_add_at<u64>(hit, 1, .SeqCst)
+            })
+            assert jp <= JOB_INLINE
+            pool_st(live, 2)
+            let fresh = job_from_fresh_packet(live, jc, je, jp, JOB_ROOT_SLOT0_TAG, 0)
+            sq_append_local_migrated(d2, rt_load_u64(d2, DQ_RING), 0, fresh, 0)
+            atomic_store_at<u64>(d2 + DQ_BOTTOM, 1, .Release)
+            let rival = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+            rt_store_u64(rival, TASK_OFF_LEAF, wire_test_make_inc_frame(count))
+            assert seg_inj_push(page, job_from_resume_task(rival, code), 4) is .Some(_)
+            assert !pool_slot_holds_p(page, 2)
+            pool_st(st1 + ST_TICK_TURN, 7)
+            rt_store_u64(d1, DQ_TICK, POOL_INJ_POLL_TICK - 1)
+            assert pool_worker_step_local_on(page, 1, d1)
+            assert pool_ld(hit) == 1
+            assert pool_ld(d2 + DQ_TOP) == 1
+            assert pool_ld(count) == POOL_BATCH_FAIR_K + 1
+            assert pool_inj_run_on(page, 0, 0, 0, 1, 0, true)
+            assert pool_ld(count) == POOL_BATCH_FAIR_K + 2
+            assert (pool_ld(live) & LIVE_COUNT) == 0
+            let _ = std.u64.black_box(je)
+        })?
+        std.test.assert_msg(wire_test_child_ok(status), "child status=$status msg=$msg")
+    }
+}
+
+test "mixed wake runs keep lane order and spill only the unaccepted suffix" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    let page = wire_test_page()
+    defer {
+        assert seg_inj_teardown(page)
+        rt_free_host(page)
+    }
+    let tasks_a = wire_test_zero(8 * 8)
+    defer rt_free_host(tasks_a)
+    let live = wire_test_zero(64)
+    defer rt_free_host(live)
+    for i in 0..8 {
+        let t = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+        if i == 2 || i == 3 || i == 6 { task_flags_set_if_clear(t, TASK_FLAG_BATCH) }
+        rt_store_u64(tasks_a, i << 3, t)
+    }
+    // Exhaust the sequence partway through the second foreground run.
+    pool_st(page + SEG_INJ_NEXT_SEQ, std.u64.MAX - 3)
+    pool_push_classified_resumes(page, tasks_a, 8, task_resume_thunk_addr(), 1)
+    assert seg_inj_len(page) == 3
+    assert pool_batch_count_on(page) == 3
+    let (head, tail) = task_fallback_take_next(pool_resume_fallback_drain(page))
+    assert head == rt_load_u64(tasks_a, 5 * 8)
+    assert tail == rt_load_u64(tasks_a, 7 * 8)
+    assert task_fallback_take_next(tail).1 == 0
+    for i in [0u64, 1, 4] {
+        let job = pool_inj_take_on(page, 0, 0, 0, true)
+        assert job.e0 == rt_load_u64(tasks_a, i << 3)
+    }
+    for i in [2u64, 3, 6] {
+        assert pool_batch_pop_on(page) == rt_load_u64(tasks_a, i << 3)
+    }
+    for i in 0..8 {
+        let t = rt_load_u64(tasks_a, i << 3)
+        task_mount_state(t)
+        task_finish(t)
+    }
+}
+
+test "netpoll: the first timer interrupts an active fd watchdog" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg) = std.test.child_report({ =>
+            let page = wire_test_page()
+            let np = netpoll_ensure()
+            let before = atomic_swap_at<u64>(root_at(ROOT_POOL_PAGE), page, .SeqCst)
+            defer {
+                atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), before, .SeqCst)
+                rt_free_host(page)
+            }
+            let t = netpoll_test_new_running()
+            let g = task_arm_wait(t)
+            assert netpoll_watch_fd_only(np)
+            assert timer_arm(np, t, g, 5)
+            assert atomic_load_at<u32>(page + POOL_RESCUE_GEN_OFF, .SeqCst) == 1
+            assert atomic_load_at<u32>(page + POOL_RESCUE_NEEDED_OFF, .SeqCst) == 1
+            netpoll_end_fd_watch(np)
+            timer_cancel(np, t)
+            assert task_disarm_wait(t, g) == WAIT_IDLE
+            task_finish(t)
         })?
         std.test.assert_msg(wire_test_child_ok(status), "child status=$status msg=$msg")
     }

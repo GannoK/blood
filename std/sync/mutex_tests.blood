@@ -1886,3 +1886,104 @@ test "Mutex and Shared export-depth heap unwind node: busy try_with, nested, and
     assert std.rt.tls_get(TLS_HELD_MUTEX) == base_held
     assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == base_uch
 }
+
+test "Mutex WOKEN and waiter-owned WAITERS encoding preserves is_locked and poison" {
+    let m = Mutex.new<u64>(7u64)
+    let (sa, oa, _va) = mutex_addrs<u64>(m)
+    let with_waiter = MUTEX_LOCKED | MUTEX_WAITER_ONE
+    std.rt.atomic_store_at<u32>(sa, with_waiter, Ordering.Release)
+    assert m.is_locked()
+    assert !m.is_poisoned()
+    // Unlocking with a queued waiter and no active spinner sets WOKEN and keeps WAITERS intact.
+    mutex_unlock_slow(sa, oa, 0u64, with_waiter, false)
+    assert std.rt.atomic_load_at<u32>(sa, Ordering.Acquire) == (MUTEX_WOKEN | MUTEX_WAITER_ONE)
+    assert !m.is_locked()
+    // Task-facing try_with acquires an unlocked word with queued waiters, clearing WOKEN while
+    // preserving WAITERS. Subsequent attempts wait for a queued acquisition.
+    let saw_state: u32 = 0u32
+    let got = m.try_with { mut v =>
+        saw_state = std.rt.atomic_load_at<u32>(sa, Ordering.Acquire)
+        v += 1u64
+        v
+    }
+    assert got == .Some(8u64)
+    assert saw_state == (MUTEX_LOCKED | MUTEX_WAITER_ONE | MUTEX_HANDOFF)
+    let reserved = MUTEX_WOKEN | MUTEX_WAITER_ONE | MUTEX_HANDOFF
+    assert std.rt.atomic_load_at<u32>(sa, Ordering.Acquire) == reserved
+    assert m.try_with { mut v => v } is .None
+    // Shared.try_with_mutex matches on unlocked-with-waiters and rejects a held word.
+    let sm = Shared.new_mutex<u64>(10u64)
+    let sm_off = std.rt.shared_off_for(std.mem.align_of<Mutex<u64>>())
+    let sm_v: view SharedWrap<Mutex<u64>> = shared_view_at<SharedWrap<Mutex<u64>>>(sm.ptr + sm_off)
+    let (ssa, _soa, _sva) = mutex_addrs<u64>(sm_v.inner)
+    std.rt.atomic_store_at<u32>(ssa, MUTEX_WOKEN | MUTEX_WAITER_ONE, Ordering.Release)
+    let sgot = sm.try_with_mutex { mut v =>
+        v += 5u64
+        v
+    }
+    assert sgot == .Some(15u64)
+    assert std.rt.atomic_load_at<u32>(ssa, Ordering.Acquire) == reserved
+    assert sm.try_with_mutex { mut v => v } is .None
+    std.rt.atomic_store_at<u32>(ssa, MUTEX_LOCKED | MUTEX_WAITER_ONE, Ordering.Release)
+    assert sm.try_with_mutex { mut v => v } is .None
+    std.rt.atomic_store_at<u32>(ssa, MUTEX_UNLOCKED, Ordering.Release)
+    Shared.release_mutex<u64>(move sm)
+    // Held word with waiters stays busy for Mutex.try_with.
+    std.rt.atomic_store_at<u32>(sa, MUTEX_LOCKED | MUTEX_WAITER_ONE, Ordering.Release)
+    assert m.try_with { mut v => v } is .None
+    // Unlocking while WOKEN is already set clears LOCKED and leaves WOKEN and WAITERS intact.
+    let with_woken = MUTEX_LOCKED | MUTEX_WOKEN | (MUTEX_WAITER_ONE * 2u32)
+    std.rt.atomic_store_at<u32>(sa, with_woken, Ordering.Release)
+    assert m.is_locked()
+    mutex_unlock_slow(sa, oa, 0u64, with_woken, false)
+    let after_woken = MUTEX_WOKEN | (MUTEX_WAITER_ONE * 2u32)
+    assert std.rt.atomic_load_at<u32>(sa, Ordering.Acquire) == after_woken
+    // Poison is never masked or overwritten by mutex_unlock_slow.
+    std.rt.atomic_store_at<u32>(sa, MUTEX_POISONED, Ordering.Release)
+    assert !m.is_locked()
+    assert m.is_poisoned()
+    mutex_unlock_slow(sa, oa, 0u64, MUTEX_POISONED, false)
+    assert std.rt.atomic_load_at<u32>(sa, Ordering.Acquire) == MUTEX_POISONED
+    std.rt.atomic_store_at<u32>(sa, MUTEX_UNLOCKED, Ordering.Release)
+    assert Mutex.into_inner<u64>(move m) == 8u64
+}
+
+@timeout(ms: 10000)
+test "Mutex and Shared allow at most one try overtake of a queued waiter" {
+    if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
+    let sm = Shared.new_mutex<u64>(0)
+    defer Shared.release_mutex(move sm)
+    let (sa, oa, _) = sm.with(|m: Mutex<u64>| { mutex_addrs<u64>(m) })
+    provide { std.sys.Threads.Live } {
+        mutex_lock_task(sa, oa, 0)
+        let .Ok(th) = std.sys.Thread.spawn((sa, oa), { move pair =>
+            mutex_lock_task(pair.0, pair.1, 0)
+            mutex_unlock_impl(pair.0, pair.1, 0)
+            1u64
+        }) else {
+            mutex_unlock_impl(sa, oa, 0)
+            assert false
+            return
+        }
+        let until = std.rt.monotonic_ns() + 2_000_000_000
+        while std.rt.atomic_load_at<u32>(sa, .Acquire) == 1 && std.rt.monotonic_ns() < until {
+            std.rt.park_u32_timeout(sa, MUTEX_LOCKED, 100_000)
+        }
+        let queued = std.rt.atomic_load_at<u32>(sa, .Acquire) & MUTEX_WAITER_MAX
+        let overtakes: u32 = 0
+        std.rt.park_u32_timeout(sa, MUTEX_LOCKED | queued, 1_000_000)
+        mutex_unlock_impl(sa, oa, 0)
+        for _ in 0..64 {
+            let a = sm.try_with_mutex { mut _v => std.rt.atomic_load_at<u32>(sa, .Relaxed) }
+            let b = sm.with(|m: Mutex<u64>| {
+                m.try_with { mut _v => std.rt.atomic_load_at<u32>(sa, .Relaxed) }
+            })
+            if ((a ?? 0u32) & MUTEX_WAITER_MAX) != 0 { overtakes += 1 }
+            if ((b ?? 0u32) & MUTEX_WAITER_MAX) != 0 { overtakes += 1 }
+            if (std.rt.atomic_load_at<u32>(sa, .Acquire) & MUTEX_WAITER_MAX) == 0 { break }
+        }
+        assert std.sys.Thread.join(move th) == 1
+        assert queued == MUTEX_WAITER_ONE
+        assert overtakes <= 1
+    }
+}

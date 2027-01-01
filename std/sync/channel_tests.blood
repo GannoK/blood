@@ -62,12 +62,12 @@ test "Channel<u64>: bounded try_send/try_recv/recv/drain/close/into_vec (pure VM
 test "Channel<u64>: waiter count skips futex wakes when no receiver is parked (pure VM)" {
     let ch = Channel.unbounded<u64>();
     let sink = ch.sink();
-    assert ch.wake_count() == 0u32;
+    assert chan_not_empty_seq<u64>(ch) == 0u32
 
     for i in 0u64..50u64 {
         assert sink.try_send(i).is_ok();
     }
-    assert ch.wake_count() == 0u32;
+    assert chan_not_empty_seq<u64>(ch) == 0u32
 
     let out: Vec<u64> = Vec.new<u64>();
     assert ch.drain(mut out) == 50u64;
@@ -76,7 +76,7 @@ test "Channel<u64>: waiter count skips futex wakes when no receiver is parked (p
     for i in 50u64..80u64 {
         assert sink.send(i).is_ok();
     }
-    assert ch.wake_count() == 0u32;
+    assert chan_not_empty_seq<u64>(ch) == 0u32
 
     let rem = Channel.into_vec<u64>(move ch);
     assert rem.len() == 30u64 && rem[0] == 50u64 && rem[29] == 79u64;
@@ -187,8 +187,10 @@ priv fn run_native_mpsc(move ch: Channel<u64>, per: u64, mode: MpscRecv) needs {
     let rem_len = ch.len()
     std.test.assert_msg(closed && rem_len == 0u64, "mpsc end: closed=${closed} len=${rem_len} want=true/0")
     if use_drain {
-        let wakes = ch.wake_count().to_u64()
-        std.test.assert_msg(wakes <= total, "mpsc wakes: got=${wakes} want<=${total}")
+        // `not_empty` is bumped at most once per send plus once on close.
+        let wakes = chan_not_empty_seq<u64>(ch).to_u64()
+        let cap_wakes = total + 1u64
+        std.test.assert_msg(wakes <= cap_wakes, "mpsc wakes: got=${wakes} want<=${cap_wakes}")
     }
     let got_ready = Atomic.into_inner(move ready)
     let got_done = Atomic.into_inner(move done)
@@ -1332,15 +1334,18 @@ priv fn chan_unwind_repair(node: MutexUnwindNode, wake_words: bool) {
     }
 }
 
-/// Sleeps `ns` on the channel's wake-count word, which nothing in these tests changes, so a peer
-/// thread has time to reach its `park_u32`. Early futex returns just park again.
-priv fn chan_settle(a: ChanAddrs, ns: u64) {
-    let deadline = std.rt.monotonic_ns() + ns;
+/// Sleeps `ns` on a private unchanged word so a peer thread has time to reach its `park_u32`.
+/// Early futex returns just park again.
+priv fn chan_settle(_a: ChanAddrs, ns: u64) {
+    let nap = Atomic.new<u32>(0u32)
+    let nap_a = atomic_addr_of(nap)
+    let deadline = std.rt.monotonic_ns() + ns
     loop {
-        let now = std.rt.monotonic_ns();
+        let now = std.rt.monotonic_ns()
         if now >= deadline { break }
-        std.rt.park_point(a.wc, std.rt.atomic_load_at<u32>(a.wc, Ordering.Acquire), .Some(deadline - now));
+        std.rt.park_point(nap_a, 0u32, .Some(deadline - now))
     }
+    let _ = Atomic.into_inner<u32>(move nap)
 }
 
 /// One forked child: a peer parks in a production `recv` (empty unbounded channel) or `send` (full
@@ -1399,7 +1404,7 @@ test "Channel<u64>: uncontended bounded send/recv/try_send/drain never wakes not
             assert (ch.recv() ?? 999u64) == i
         }
         // `recv` took every item on its fast path: no receiver parked, so zero wakes fired.
-        assert ch.wake_count() == 0u32;
+        assert chan_not_empty_seq<u64>(ch) == 0u32
         assert chan_full_wake_pending(ch) == 0u32 && chan_not_full_seq<u64>(ch) == 0u32;
 
         for k in 0u64..cap { assert ch.try_send(k).is_ok() }
@@ -1631,14 +1636,14 @@ test "Channel.recv_timeout: fast paths, linear payloads, and deadline under VM f
         assert saw_closed && dt_cl >= 20_000_000u64 && dt_cl < 500_000_000u64;
         Channel.release<u64>(move ch_cl);
 
-        // Send after deadline still times out at the deadline and does not bump wake_count on timeout.
+        // Send after deadline still times out without bumping not_empty on timeout.
         let ch_late = Channel.unbounded<u64>();
         let t_late: u64 = std.tasks.fiber_now();
         let (timed_out, dt_late, wc_at_timeout): (bool, u64, u32) = scope {
             let s = fork { std.tasks.fiber_sleep(50_000_000u64); let _ = ch_late.send(7u64) };
             let ok: bool = ch_late.recv_timeout(20_000_000u64) is .Err(RecvTimeoutError.Timeout)
             let elapsed: u64 = std.tasks.fiber_now() - t_late;
-            let wc: u32 = ch_late.wake_count();
+            let wc: u32 = chan_not_empty_seq<u64>(ch_late)
             let _ = std.tasks.Task.join(move s);
             (ok, elapsed, wc)
         };
@@ -3093,6 +3098,17 @@ test "Channel: adaptive per-ring spin halves to floor, probes periodically, and 
     assert chan_ring_spin_next(p, false) == CHAN_SPIN_MIN_ITERS;
     assert chan_ring_spin_budget(0u32) == 4096u32;
     assert chan_ring_spin_budget(0xFFFFu32) == 4096u32;
+    assert CHAN_SPIN_INIT_ITERS == 256u32
+    assert chan_ring_spin_next(CHAN_SPIN_INIT_ITERS, true) == CHAN_SPIN_ITERS
+    let ch = Channel.new<u64>(4u64)
+    let rp = chan_ring_ptr<u64>(ch.ptr)
+    if rp != 0u64 {
+        let rs = std.rt.atomic_load_at<u32>(rp + RING_RECV_SPIN_OFF, Ordering.Relaxed)
+        let ss = std.rt.atomic_load_at<u32>(rp + RING_SEND_SPIN_OFF, Ordering.Relaxed)
+        assert rs == CHAN_SPIN_INIT_ITERS
+        assert ss == CHAN_SPIN_INIT_ITERS
+    }
+    let _ = Channel.into_vec<u64>(move ch)
 }
 
 // ---- a cancelled scope ends a blocked `recv` or `send` ----
@@ -3562,6 +3578,7 @@ test "Channel<u64>: cancelled parked sender decrements full_wake_pending and rel
             let pre_res = ch.send(66u64);
             let _ = std.rt.exchange_scope(.Some(pre_prev));
             assert pre_res.is_err();
+            settle_until(addrs, 500u64, { => parked_senders(fwp_a) == CHAN_WAKE_PARK_INC })
             assert (std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) & CHAN_WAKE_PARK_MASK) == CHAN_WAKE_PARK_INC;
             assert chan_not_full_seq<u64>(ch) != seq_pre;
             assert (ch.recv() ?? 0u64) == 7u64

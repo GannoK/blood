@@ -119,7 +119,17 @@ pub const TASK_READY_BUDGET_SHIFT: u32 = 18
 pub const TASK_READY_BUDGET_MASK: u32 = 0xFF << 18
 pub const TASK_FLAG_SCOPE_TRACKED: u32 = 1 << 26
 pub const TASK_FLAG_SCOPE_ABORTING: u32 = 1 << 27
-pub const TASK_FLAGS_RESERVED_MASK: u32 = 0xF000_0000
+/// Scheduling hint: a long slice confirmed after a previous long wall slice.
+/// Cleared below 500 us. May remain set at `task_free`.
+pub const TASK_FLAG_BATCH: u32 = 1 << 28
+/// Sticky `CancelHub` registration on the task's owning `ScopeFrame.hub`.
+/// Always cleared before `task_free`.
+pub const TASK_FLAG_C_STICKY: u32 = 1 << 29
+pub const TASK_FLAGS_RESERVED_MASK: u32 = 0xC000_0000
+/// Bit 30 is reserved to the scheduler while live. General flag writers cannot
+/// address it and task_finish must clear it before the slab's reserved-bit check.
+priv const TASK_FLAG_BATCH_SUSPECT: u32 = 1 << 30
+priv const TASK_BATCH_HINT_MASK: u32 = TASK_FLAG_BATCH | TASK_FLAG_BATCH_SUSPECT
 
 pub const PARK_NONE: u32 = 0
 pub const PARK_PARK: u32 = 1
@@ -134,6 +144,7 @@ pub const W_IO: u32 = 2
 pub const W_WAITLINE: u32 = 3
 pub const W_JOIN: u32 = 4
 pub const W_WASM_WAITABLE: u32 = 5
+pub const W_SLOT: u32 = 6
 
 pub const TASK_STATE_RUNNABLE: u32 = 0
 pub const TASK_STATE_RUNNING: u32 = 1
@@ -143,6 +154,10 @@ pub const TASK_STATE_DONE: u32 = 4
 
 pub const WAIT_IDLE: u8 = 0
 pub const WAIT_ARMED: u8 = 1
+/// Internal `wait_state` tag for a cancellable armed wait under a sticky `CancelHub` link.
+/// [[wait_state_tag]] maps this back to [[WAIT_ARMED]] so external `== WAIT_ARMED` checks stay
+/// unchanged; only [[task_wake_cancel_sticky]] distinguishes it from non-cancellable `WAIT_ARMED`.
+priv const WAIT_ARMED_CANCEL: u8 = 0x21
 pub const WAIT_WON_SIGNAL: u8 = 2
 pub const WAIT_WON_TIMEOUT: u8 = 3
 pub const WAIT_WON_CANCEL: u8 = 4
@@ -160,26 +175,34 @@ pub const TASK_CANCEL_LINKED: u8 = 1
 pub const TASK_CANCEL_CANCELLED: u8 = 2
 
 // ---- ROOT_FRAME_SLAB tail slots (2304..3584 of 4096 B; slab bins end at 2240) ----
-// 2304..2336: atomic hook-table pointers, clock hook, and test-only retired hook-node MPSC head.
-// 2336..2560: cache-line isolation gap before parked-task counter stripes.
-// 2560..3584: 8 x 128 B cache-line-padded wrapping u64 parked-task counter stripes (64/128 B safe).
+// 2304..2344: atomic hook-table pointers, clock hook, retired hook-node head, and sticky hub delta.
+// 2344..2560: cache-line isolation gap before parked-task counter stripes.
+// 2560..3584: 8 x 128 B parked-task counter stripes: +0 is a shared atomic wrapping u64 stripe,
+//   and +64..+128 holds 8 single-writer wrapping u64 deltas for detached root-pool slots 1..=64
+//   (slots 1..=8 each occupy their own 128 B-spaced 64 B cache line at +64).
 
 priv const TASK_ROOT_BASE: u64 = FRAME_SLAB_ROOT_TAIL_OFF
 priv const TASK_ROOT_REG_HOOKS_PTR: u64 = TASK_ROOT_BASE
 priv const TASK_ROOT_WL_HOOKS_PTR: u64 = TASK_ROOT_BASE + 8
 priv const TASK_ROOT_CLOCK_HOOK: u64 = TASK_ROOT_BASE + 16
 priv const TASK_ROOT_RETIRED_HOOKS: u64 = TASK_ROOT_BASE + 24
+priv const TASK_ROOT_STICKY_HUB_DELTA: u64 = TASK_ROOT_BASE + 32
 priv const TASK_ROOT_PARKED_BASE: u64 = TASK_ROOT_BASE + 256
 priv const TASK_PARKED_STRIPES: u64 = 8
 priv const TASK_PARKED_STRIPE_MASK: u64 = 7
 priv const TASK_PARKED_STRIPE_SHIFT: u64 = 7
 priv const TASK_PARKED_STRIPE_STRIDE: u64 = 128
+priv const TASK_PARKED_OWN_OFF: u64 = 64
+priv const TASK_PARKED_OWN_GROUPS: u64 = 8
+priv const TASK_PARKED_OWN_SLOTS: u64 = 64
+priv const TASK_PARKED_OWN_TAG: u64 = 1
 priv const TASK_ROOT_END: u64 = TASK_ROOT_PARKED_BASE + 1024
 priv const TASK_STRIPE_HASH_MUL: u64 = 0x9E37_79B9_7F4A_7C15
 
 priv const TASK_NOTIFY_SPINS: u32 = 64
 priv const TASK_REG_ACTIVE_MASK: u32 =
     TASK_FLAG_W_LINKED | TASK_FLAG_C_LINKED | TASK_FLAG_C_FIRING | TASK_FLAG_HAS_TIMER
+        | TASK_FLAG_C_STICKY
 
 // ---- Layout mirrors and closed-ADT FSM ----
 
@@ -270,6 +293,12 @@ priv const TASK_REG_ACTIVE_MASK: u32 =
 
 @inline @overflow(wrap) priv fn task_flags_replace(t: u64, mask: u32, val: u32) -> u32 {
     if (mask & (TASK_FLAG_ALLOC_MASK | TASK_FLAGS_RESERVED_MASK)) != 0 { task_fatal() }
+    task_flags_replace_inner(t, mask, val)
+}
+
+@inline @overflow(wrap) priv fn task_flags_replace_inner(t: u64, mask: u32, val: u32) -> u32 {
+    let forbidden = TASK_FLAG_ALLOC_MASK | (TASK_FLAGS_RESERVED_MASK ^ TASK_FLAG_BATCH_SUSPECT)
+    if (mask & forbidden) != 0 { task_fatal() }
     let at = t + TASK_OFF_FLAGS
     let cur = atomic_load_at<u32>(at, .Relaxed)
     loop () {
@@ -325,6 +354,13 @@ pub fn task_fsm_step(s: TaskState, ev: TaskEvent) -> (TaskState, TaskEffect) {
         if eff is .Illegal { return .Illegal }
         let want = task_encode_state(next_st)
         if cur == want { return eff }
+        // Only the winning notifier can leave Parked. Its Acquire read observes the
+        // owner's final commit, and nobody can mount until we publish and enqueue.
+        // Running can still race CommitPark or Finish, so it keeps the CAS below.
+        if eff is .WonEnqueue {
+            atomic_store_at<u32>(at, want, .Release)
+            return eff
+        }
         let (prev, ok) = atomic_cas_at<u32>(at, cur, want, .AcqRel, .Acquire)
         if ok { return eff }
         cur = prev
@@ -525,46 +561,80 @@ priv fn task_fresh_call_depth_word(b: u8) -> u64 { b.to_u64() << TLS_FRESH_BUDGE
     if p != 0 { p } else { task_root_pool_page() }
 }
 
-@inline(always) @overflow(wrap) priv fn task_parked_stripe() -> u64 {
+/// Returns a tagged counter address inside `r`'s parked-task stripes: bit 0 is set iff this OS
+/// thread is a detached `PoolTasks` worker exclusively owning root-pool slot `1..=64`, allowing
+/// a single-writer `Relaxed` load+store without a locked RMW. Slot deltas are never zeroed on
+/// worker retirement, and `pool_worker_unregister` orders reuse before a successor spawns.
+@inline(always) @overflow(wrap) priv fn task_parked_target(r: u64) -> u64 {
     let tls = rt_tls_addr<RtTls>()
     let hint = rt_load_u64(tls, TLS_POOL_SLOT_HINT)
-    if hint != 0 {
+    if std.os.target_os() != 3 && hint >= 2 && hint <= TASK_PARKED_OWN_SLOTS + 1 {
+        let flags = rt_load_u64(tls, TLS_FLAGS)
+        if (flags & (POOL_WORKER_BIT | BLK_WORKER_BIT)) == POOL_WORKER_BIT {
+            let sp = rt_load_u64(tls, TLS_POOL_SLOT_PAGE)
+            if sp != 0 && sp == atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Relaxed) {
+                let idx = hint - 2
+                let stripe = idx & TASK_PARKED_STRIPE_MASK
+                let grp = idx >> 3
+                let off = TASK_ROOT_PARKED_BASE + (stripe << TASK_PARKED_STRIPE_SHIFT)
+                    + TASK_PARKED_OWN_OFF + (grp << 3)
+                return (r + off) | TASK_PARKED_OWN_TAG
+            }
+        }
+    }
+    let stripe = if hint != 0 {
         (hint - 1) & TASK_PARKED_STRIPE_MASK
     } else {
         ((tls >> 6) * TASK_STRIPE_HASH_MUL) >> 61
     }
+    r + TASK_ROOT_PARKED_BASE + (stripe << TASK_PARKED_STRIPE_SHIFT)
 }
 
-/// Increments this carrier's parked-task stripe in `ROOT_FRAME_SLAB` (ensuring the root exists
-/// even under direct/nocache allocation) and returns the stripe address for same-line rollback.
+/// Increments this carrier's parked-task counter in `ROOT_FRAME_SLAB` (ensuring the root exists
+/// even under direct/nocache allocation) and returns the tagged address for same-thread rollback.
 @inline @overflow(wrap) priv fn task_parked_inc() -> u64 {
     let r = fs_root_ensure()
-    let at = r + TASK_ROOT_PARKED_BASE + (task_parked_stripe() << TASK_PARKED_STRIPE_SHIFT)
-    let _ = atomic_fetch_add_at<u64>(at, 1, .Relaxed)
-    at
+    let tok = task_parked_target(r)
+    if (tok & TASK_PARKED_OWN_TAG) != 0 {
+        let at = tok ^ TASK_PARKED_OWN_TAG
+        atomic_store_at<u64>(at, atomic_load_at<u64>(at, .Relaxed) + 1, .Relaxed)
+    } else {
+        let _ = atomic_fetch_add_at<u64>(tok, 1, .Relaxed)
+    }
+    tok
 }
 
-@inline(always)
-priv fn task_parked_dec_at(at: u64) { let _ = atomic_fetch_sub_at<u64>(at, 1, .Relaxed) }
+@inline(always) @overflow(wrap)
+priv fn task_parked_dec_at(tok: u64) {
+    if (tok & TASK_PARKED_OWN_TAG) != 0 {
+        let at = tok ^ TASK_PARKED_OWN_TAG
+        atomic_store_at<u64>(at, atomic_load_at<u64>(at, .Relaxed) - 1, .Relaxed)
+    } else {
+        let _ = atomic_fetch_sub_at<u64>(tok, 1, .Relaxed)
+    }
+}
 
 @inline @overflow(wrap) priv fn task_parked_dec() {
     let r = atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
     if r == 0 { task_fatal() }
-    let at = r + TASK_ROOT_PARKED_BASE + (task_parked_stripe() << TASK_PARKED_STRIPE_SHIFT)
-    let _ = atomic_fetch_sub_at<u64>(at, 1, .Relaxed)
+    task_parked_dec_at(task_parked_target(r))
 }
 
-/// Wrapping sum of the 8 128-byte-padded parked-task stripes in `ROOT_FRAME_SLAB`, clamped to `0`
-/// when a concurrent scan observes a negative signed sum. Concurrent reads are diagnostic only and
-/// may undercount or overcount; exact only at externally synchronized quiescence. Never gate
-/// liveness or teardown on a non-quiescent read. Invariant across lazy `ROOT_POOL_PAGE` publish.
+/// Wrapping sum of the 8 shared atomic stripes and 64 per-slot single-writer parked-task deltas
+/// in `ROOT_FRAME_SLAB`, clamped to `0` when a concurrent scan observes a negative signed sum.
+/// Concurrent reads are diagnostic only and may undercount or overcount; exact only at externally
+/// synchronized quiescence. Never gate liveness or teardown on a non-quiescent read. Invariant
+/// across lazy `ROOT_POOL_PAGE` publish.
 @overflow(wrap) pub fn sched_parked_count() -> u64 {
     let r = atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
     if r == 0 { return 0 }
     let sum: u64 = 0
     for i in 0..TASK_PARKED_STRIPES {
-        let off = TASK_ROOT_PARKED_BASE + (i << TASK_PARKED_STRIPE_SHIFT)
-        sum += atomic_load_at<u64>(r + off, .Relaxed)
+        let base = r + TASK_ROOT_PARKED_BASE + (i << TASK_PARKED_STRIPE_SHIFT)
+        sum += atomic_load_at<u64>(base, .Relaxed)
+        for g in 0..TASK_PARKED_OWN_GROUPS {
+            sum += atomic_load_at<u64>(base + TASK_PARKED_OWN_OFF + (g << 3), .Relaxed)
+        }
     }
     if (sum >> 63) != 0 { 0 } else { sum }
 }
@@ -578,7 +648,7 @@ priv fn task_parked_dec_at(at: u64) { let _ = atomic_fetch_sub_at<u64>(at, 1, .R
 
 @inline(always) @overflow(wrap) pub fn task_set_w_kind(t: u64, kind: u32) {
     task_check_ptr(t)
-    if kind > W_WASM_WAITABLE { task_fatal() }
+    if kind > W_SLOT { task_fatal() }
     let _ = task_flags_replace(t, TASK_W_KIND_MASK, kind << TASK_W_KIND_SHIFT)
 }
 
@@ -653,12 +723,16 @@ pub fn task_ensure_ext(t: u64) -> u64 {
 /// after initializing all mandatory fields and strictly BEFORE invoking any hook or fallible
 /// `ext_alloc`, so reentrant calls return `t` and recoverable traps can reclaim `t`. Live
 /// `ready_budget` stays in `TLS_CALL_DEPTH[32..39]` with zero atomic RMWs.
-@overflow(wrap) pub fn task_ensure_current() -> u64 {
+@inline @overflow(wrap) pub fn task_ensure_current() -> u64 {
     let cur = tls_get(TLS_CUR_TASK)
     if cur > TASK_SENTINEL_FRESH {
         task_check_ptr(cur)
         return cur
     }
+    task_ensure_current_cold(cur)
+}
+
+@cold @overflow(wrap) priv fn task_ensure_current_cold(cur: u64) -> u64 {
     if cur != TASK_SENTINEL_FRESH { task_fatal() }
     let t = task_alloc()
     atomic_store_at<u32>(t + TASK_OFF_STATE, TASK_STATE_RUNNING, .Relaxed)
@@ -732,7 +806,27 @@ priv fn wait_state_pack(g: u64, tag: u8) -> u64 { (g << 8) | tag.to_u64() }
 
 @inline(always) @overflow(wrap) priv fn wait_state_gen(ws: u64) -> u64 { ws >> 8 }
 
-@inline(always) @overflow(wrap) priv fn wait_state_tag(ws: u64) -> u8 { (ws & 0xFF).to_u8() }
+@inline(always) @overflow(wrap) priv fn wait_state_tag(ws: u64) -> u8 {
+    let raw = (ws & 0xFF).to_u8()
+    if raw == WAIT_ARMED_CANCEL { WAIT_ARMED } else { raw }
+}
+
+/// Records the process-constant wrapping byte delta `ScopeFrame.hub - ScopeFrame.live` so sticky
+/// `CancelHub` teardown always recovers the owning hub from `Task.live` even if a nested scope
+/// overwrote `Task.saved_cancel_hub` during a non-cancellable park.
+@inline @overflow(wrap) pub fn task_record_sticky_hub_delta(delta: u64) {
+    let r = fs_root_ensure()
+    let at = r + TASK_ROOT_STICKY_HUB_DELTA
+    if atomic_load_at<u64>(at, .Relaxed) == 0 {
+        atomic_store_at<u64>(at, delta, .Release)
+    }
+}
+
+/// Returns the cached `ScopeFrame.hub - ScopeFrame.live` delta (`0` if never recorded).
+@inline @overflow(wrap) pub fn task_sticky_hub_delta() -> u64 {
+    let r = atomic_load_at<u64>(root_at(ROOT_FRAME_SLAB), .Acquire)
+    if r == 0 { 0 } else { atomic_load_at<u64>(r + TASK_ROOT_STICKY_HUB_DELTA, .Acquire) }
+}
 
 @inline(always) priv fn task_valid_reason(r: u8) -> bool {
     (r & WAIT_NOTIFYING_BIT) == 0
@@ -754,24 +848,39 @@ priv fn task_await_not_notifying_inner(t: u64, stall_flag: u64) -> u64 {
 
 @inline priv fn task_await_not_notifying(t: u64) -> u64 { task_await_not_notifying_inner(t, 0) }
 
+@inline(always) @overflow(wrap) priv fn task_clear_notif(t: u64) {
+    if atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire) != TASK_STATE_RUNNING {
+        if task_step_state(t, .ClearNotif) is .Illegal { task_fatal() }
+    }
+}
+
 /// Arms `Idle(g) -> Armed(g + 1)` after awaiting `WAIT_NOTIFYING_BIT` and clearing pending notif.
 /// Uses `Release` (not `SeqCst`): arming is single-owner and Dekker ordering lives on the waiter
 /// source (such as `FutexBucket.count`), while wakers synchronize via `AcqRel` CAS on `wait_state`.
 @overflow(wrap) pub fn task_arm_wait(t: u64) -> u64 {
+    task_arm_wait_inner(t, 0)
+}
+
+// Only a direct slot with a verified owning hub may arm cancellable in one step.
+// Its flags RMW must order this publication against hub detach before the fired check.
+@inline @overflow(wrap) priv fn task_arm_wait_inner(t: u64, sticky_hub: u64) -> u64 {
     task_check_ptr(t)
     let flags = atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire)
-    if (flags & (TASK_FLAG_W_LINKED | TASK_FLAG_C_LINKED | TASK_FLAG_C_FIRING)) != 0 {
+    if (flags & TASK_FLAG_W_LINKED) != 0 { task_fatal() }
+    if (flags & TASK_FLAG_C_STICKY) == 0
+        && (flags & (TASK_FLAG_C_LINKED | TASK_FLAG_C_FIRING)) != 0
+    {
         task_fatal()
     }
     let ws = task_await_not_notifying(t)
-    if wait_state_tag(ws) != WAIT_IDLE || task_step_state(t, .ClearNotif) is .Illegal {
-        task_fatal()
-    }
+    if wait_state_tag(ws) != WAIT_IDLE { task_fatal() }
+    task_clear_notif(t)
     let prev_gen = wait_state_gen(ws)
     if prev_gen >= TASK_WAIT_GEN_MAX { rt_trap(TRAP_INTEGER_OVERFLOW | TRAP_FLAG_FATAL, 0) }
     let gen = prev_gen + 1
     atomic_store_at<u64>(t + TASK_OFF_W_EXTRA, gen << 8, .Relaxed)
-    atomic_store_at<u64>(t + TASK_OFF_WAIT_STATE, wait_state_pack(gen, WAIT_ARMED), .Release)
+    let tag = if sticky_hub != 0 { WAIT_ARMED_CANCEL } else { WAIT_ARMED }
+    atomic_store_at<u64>(t + TASK_OFF_WAIT_STATE, wait_state_pack(gen, tag), .Release)
     gen
 }
 
@@ -781,12 +890,13 @@ priv fn task_disarm_wait_inner(t: u64, gen: u64, stall_flag: u64) -> u8 {
     let at = t + TASK_OFF_WAIT_STATE
     let spins: u32 = 0
     let armed = wait_state_pack(gen, WAIT_ARMED)
+    let armed_c = wait_state_pack(gen, WAIT_ARMED_CANCEL)
     let idle = wait_state_pack(gen, WAIT_IDLE)
     loop () {
         let seen = atomic_load_at<u64>(at, .Acquire)
         if wait_state_gen(seen) != gen { task_fatal() }
-        if seen == armed {
-            if atomic_cas_at<u64>(at, armed, idle, .AcqRel, .Acquire).1 { return WAIT_IDLE }
+        if seen == armed || seen == armed_c {
+            if atomic_cas_at<u64>(at, seen, idle, .AcqRel, .Acquire).1 { return WAIT_IDLE }
             continue()
         }
         if (seen & WAIT_NOTIFYING_BIT.to_u64()) != 0 {
@@ -796,7 +906,7 @@ priv fn task_disarm_wait_inner(t: u64, gen: u64, stall_flag: u64) -> u8 {
         }
         if seen == idle { return WAIT_IDLE }
         atomic_store_at<u64>(at, idle, .Release)
-        if task_step_state(t, .ClearNotif) is .Illegal { task_fatal() }
+        task_clear_notif(t)
         return wait_state_tag(seen)
     }
 }
@@ -813,13 +923,54 @@ priv fn task_wake_claim(t: u64, gen: u64, reason: u8) -> (bool, WakeResult) {
     if !task_valid_reason(reason) { task_fatal() }
     if gen == 0 || gen > TASK_WAIT_GEN_MAX { return (false, .LostStale) }
     let at = t + TASK_OFF_WAIT_STATE
-    let (seen, won) = atomic_cas_at<u64>(
-        at, wait_state_pack(gen, WAIT_ARMED),
-        wait_state_pack(gen, WAIT_NOTIFYING_BIT | reason), .AcqRel, .Acquire,
-    )
-    if won { return (true, .WonPending) }
-    let loss: WakeResult = if wait_state_gen(seen) != gen { .LostStale } else { .LostAlreadyWon }
-    (false, loss)
+    let armed = wait_state_pack(gen, WAIT_ARMED)
+    let armed_c = wait_state_pack(gen, WAIT_ARMED_CANCEL)
+    let want = wait_state_pack(gen, WAIT_NOTIFYING_BIT | reason)
+    let cur = atomic_load_at<u64>(at, .Acquire)
+    loop () {
+        if cur != armed && cur != armed_c {
+            let loss: WakeResult = if wait_state_gen(cur) != gen {
+                .LostStale
+            } else {
+                .LostAlreadyWon
+            }
+            return (false, loss)
+        }
+        let (seen, won) = atomic_cas_at<u64>(at, cur, want, .AcqRel, .Acquire)
+        if won { return (true, .WonPending) }
+        cur = seen
+        continue()
+    }
+}
+
+/// Upgrades `t`'s `wait_state` from `Armed(gen)` to `ArmedCancel(gen)` with `SeqCst` ordering so
+/// the subsequent `SeqCst` load of `CancelHub.fired` forms a strict 4-op Dekker pair with
+/// `cancel_hub_detach_tree` and [[task_wake_cancel_sticky]]. Returns `false` if already won.
+@inline @overflow(wrap) pub fn task_enable_wait_cancel(t: u64, gen: u64) -> bool {
+    task_check_ptr(t)
+    if gen == 0 || gen > TASK_WAIT_GEN_MAX { task_fatal() }
+    let at = t + TASK_OFF_WAIT_STATE
+    let armed = wait_state_pack(gen, WAIT_ARMED)
+    let armed_c = wait_state_pack(gen, WAIT_ARMED_CANCEL)
+    atomic_cas_at<u64>(at, armed, armed_c, .SeqCst, .Acquire).1
+}
+
+/// Sticky-cancel counterpart of [[task_wake]]: reads `t.wait_state` directly (never `t.w_extra`)
+/// with `SeqCst` and wins strictly when the raw tag is `WAIT_ARMED_CANCEL`, never waking
+/// `WAIT_IDLE` or a non-cancellable `WAIT_ARMED` wait. Caller holds `t`'s sticky `Task.refs` ref.
+@overflow(wrap) pub fn task_wake_cancel_sticky(t: u64) -> WakeResult {
+    task_check_ptr(t)
+    let at = t + TASK_OFF_WAIT_STATE
+    let cur = atomic_load_at<u64>(at, .SeqCst)
+    loop () {
+        if (cur & 0xFF).to_u8() != WAIT_ARMED_CANCEL { return .LostStale }
+        let gen = wait_state_gen(cur)
+        let want = wait_state_pack(gen, WAIT_NOTIFYING_BIT | WAIT_WON_CANCEL)
+        let (seen, won) = atomic_cas_at<u64>(at, cur, want, .SeqCst, .Acquire)
+        if won { return task_wake_complete(t, gen, WAIT_WON_CANCEL) }
+        cur = seen
+        continue()
+    }
 }
 
 /// Phases 2 and 3 of [[task_wake]]: steps `Task.state` after winning `Armed -> Notifying` (failing
@@ -947,8 +1098,15 @@ pub fn task_commit_park(t: u64) -> TaskEffect {
 @overflow(wrap) pub fn task_finish(t: u64) {
     task_check_ptr(t)
     let flags = atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire)
+    if (flags & TASK_FLAG_C_STICKY) != 0 {
+        let _ = task_call_hook_io(task_reg_hook_load(TASK_REG_OFF_CANCEL_UNREG), t, 0)
+        flags = atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire)
+    }
     if (flags & TASK_REG_ACTIVE_MASK) != 0 { task_fatal() }
     let _ = task_await_not_notifying(t)
+    if (flags & TASK_FLAG_BATCH_SUSPECT) != 0 {
+        let _ = task_flags_replace_inner(t, TASK_FLAG_BATCH_SUSPECT, 0)
+    }
     let tab = task_reg_hooks_ptr()
     if (flags & TASK_FLAG_SCOPE_TRACKED) != 0 {
         task_call_hook(task_reg_hook_from(tab, TASK_REG_OFF_SCOPE_UNTRACK), t)

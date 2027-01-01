@@ -537,6 +537,22 @@ pub fn futex_hooks_dormant() -> bool {
         && std.rt.atomic_load_at<u64>(root_at(ROOT_FUTEX_TAB), .Acquire) == 0u64
 }
 
+/// Hookable single-waiter wake identical to [[std.rt.wake_one_u32]] minus the leading
+/// `fence(.SeqCst)` inside [[task_futex_wake_one_after_sc]].
+///
+/// Strict caller contract: the caller MUST have just published the predicate with a `.SeqCst`
+/// atomic store or RMW (or `std.sync.fence(.SeqCst)`) sequenced before this call.
+@inline
+pub fn wake_one_u32_after_sc(addr: u64) {
+    if std.perf.steps() != 0u64 || futex_hooks_dormant() {
+        wake_one_u32_raw(addr)
+        return
+    }
+    if task_futex_wake_one_after_sc(addr) || stackless_compiler_cap() == 0u32 {
+        wake_one_u32_raw(addr)
+    }
+}
+
 /// Decision returned by [[task_park_u32_timeout_entry]] and [[task_park_u32_timeout_step]].
 @derive(Copy)
 priv enum TaskParkStep {
@@ -751,19 +767,11 @@ pub fn sched_deadline_from(now: u64, ns: u64) -> u64 {
 /// Clamps `std.u64.MAX` to `std.u64.MAX - 1` so a timer is always registered. Caller must verify
 /// `task_can_park()` and compute `due_ns` from a validated [[sched_now_ns]] sample; no-op under the
 /// BIR VM (`std.perf.steps() != 0`).
-@overflow(wrap)
+@inline
 pub fn task_sleep_until(due_ns: u64) {
     if std.perf.steps() != 0u64 { return }
-    let due = if due_ns == std.u64.MAX { std.u64.MAX - 1u64 } else { due_ns }
-    let t = task_ensure_current()
-    let gen = task_arm_wait(t)
-    let _ = netpoll_timer_arm(t, gen, due)
-    if wait_state_tag(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire)) == WAIT_ARMED {
-        task_set_park_reason(t, PARK_PARK)
-        task_suspend_now()
-    }
-    netpoll_timer_cancel(t)
-    let _ = task_disarm_wait(t, gen)
+    if arm_sleep_timer(due_ns, .Uncancellable) is .Park { task_suspend_now() }
+    let _ = finish_sleep_timer(.Uncancellable)
 }
 
 /// Cancellable cooperative sleep until absolute `due_ns` using the global `Netpoll` timer heap and
@@ -773,27 +781,61 @@ pub fn task_sleep_until(due_ns: u64) {
 /// [[sched_now_ns]] sample; under the BIR VM (`std.perf.steps() != 0`) returns the current cancel
 /// state without parking. Returns `true` iff woken by cancellation (or already cancelled on entry),
 /// `false` once `due_ns` elapses.
-@overflow(wrap)
+@inline
 pub fn task_sleep_cancel_until(due_ns: u64) -> bool {
     if std.perf.steps() != 0u64 { return cancel_scope_state() == CANCEL_SCOPE_CANCELLED }
+    let arm = arm_sleep_timer(due_ns, .Cancellable)
+    if arm is .Cancelled { return true }
+    if arm is .Park { task_suspend_now() }
+    finish_sleep_timer(.Cancellable)
+}
+
+@derive(Copy) priv enum SleepMode { Uncancellable, Cancellable }
+@derive(Copy) priv enum SleepArm { Cancelled, Ready, Park }
+
+priv fn arm_sleep_timer(due_ns: u64, mode: SleepMode) -> SleepArm {
     let due = if due_ns == std.u64.MAX { std.u64.MAX - 1u64 } else { due_ns }
     let t = task_ensure_current()
     let gen = task_arm_wait(t)
-    let (c_st, c_hub) = task_cancel_arm_hook(t, gen)
-    if c_st == TASK_CANCEL_CANCELLED {
+    let (status, hub) = if mode is .Cancellable {
+        task_cancel_arm_hook(t, gen)
+    } else {
+        (TASK_CANCEL_NONE, 0u64)
+    }
+    if status == TASK_CANCEL_CANCELLED {
         futex_clear_cancel_override(t)
         let _ = task_disarm_wait(t, gen)
-        return true
+        return .Cancelled
     }
     let _ = netpoll_timer_arm(t, gen, due)
-    if wait_state_tag(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire)) == WAIT_ARMED {
-        task_set_park_reason(t, PARK_PARK)
-        task_suspend_now()
+    // A sleep never links a wait node. Timer and cancellation use t_heap_idx and
+    // c_prev/c_next. Keep the exact hook receipt in the two idle wait links so
+    // no local survives suspension. Leave w_key and the armed generation alone.
+    if mode is .Cancellable {
+        rt_store_u64(t, TASK_OFF_W_PREV, hub)
+        rt_store_u64(t, TASK_OFF_W_NEXT, status.to_u64())
     }
+    if wait_state_tag(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire)) != WAIT_ARMED {
+        return .Ready
+    }
+    task_set_park_reason(t, PARK_PARK)
+    .Park
+}
+
+@overflow(wrap) priv fn finish_sleep_timer(mode: SleepMode) -> bool {
+    let t = task_current_ptr()
+    task_check_ptr(t)
+    let gen = atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Relaxed) >> 8
     netpoll_timer_cancel(t)
-    if c_st == TASK_CANCEL_LINKED {
-        task_cancel_unreg_hook(t, c_hub)
-        futex_clear_cancel_override(t)
+    if mode is .Cancellable {
+        let hub = rt_load_u64(t, TASK_OFF_W_PREV)
+        let status = rt_load_u64(t, TASK_OFF_W_NEXT)
+        rt_store_u64(t, TASK_OFF_W_PREV, 0)
+        rt_store_u64(t, TASK_OFF_W_NEXT, 0)
+        if status == TASK_CANCEL_LINKED.to_u64() {
+            task_cancel_unreg_hook(t, hub)
+            futex_clear_cancel_override(t)
+        }
     }
     task_disarm_wait(t, gen) == WAIT_WON_CANCEL
 }

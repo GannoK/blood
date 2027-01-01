@@ -604,8 +604,9 @@ priv layer HalfDropTasks: Tasks {
     fn carrier_limit() -> u64 { 64u64 }
 }
 
-/// Hostile `Tasks` layer that invokes `job()` twice on chunk 0 and drops chunk 1, attempting to
-/// spoof a plain completion count of 2 while leaving chunk 1 uninitialized.
+/// Hostile `Tasks` layer that invokes `job()` twice on the first fork and drops later forks,
+/// attempting to spoof a plain completion count while leaving a forked chunk uninitialized
+/// (width 3 ensures at least two forks when run 0 executes inline on the caller).
 priv layer DupAndDropTasks: Tasks {
     fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 1u64) }
     fn scope_exit(frame: ScopeFrame) { det_scope_exit(frame) }
@@ -620,7 +621,7 @@ priv layer DupAndDropTasks: Tasks {
     fn cancel(token: CancelToken) { det_cancel(token) }
     fn is_cancelled(token: CancelToken) -> bool { det_is_cancelled(token) }
     fn yield_now(frame: ScopeFrame) -> u64 { det_yield(frame) }
-    fn width() -> u64 { 2u64 }
+    fn width() -> u64 { 3u64 }
     fn carrier_limit() -> u64 { 64u64 }
 }
 
@@ -989,13 +990,17 @@ test "par_split partitions evenly without u64 multiplication overflow" {
     }
     assert prev == big
 
-    // Verify cell_or lockout prevents a late unstarted worker from claiming its chunk bit,
-    // and that `started` and `done` sit on distinct 128-byte-aligned cache lines.
-    assert std.mem.align_of<ParState>() == 128u64
+    // A 64-byte-aligned frame can start halfway through a 128-byte cache line.
+    // Counter spacing must still isolate the two words in either position.
+    assert std.mem.align_of<ParState>() == 64u64
+    assert std.mem.size_of<LineCell>() == 128u64
     assert std.mem.size_of<ParState>() == 256u64
-    let st = ParState { started: LineCell { c: ScopeCell { cell: 0u64 } }, done: LineCell { c: ScopeCell { cell: 0u64 } } }
-    assert (cell_addr(st.started.c) & 127u64) == 0u64
-    assert (cell_addr(st.done.c) & 127u64) == 0u64
+    let st = ParState {
+        started: LineCell { c: ScopeCell { cell: 0u64 } },
+        done: LineCell { c: ScopeCell { cell: 0u64 } },
+    }
+    assert (cell_addr(st.started.c) & 63u64) == 0u64
+    assert (cell_addr(st.done.c) & 63u64) == 0u64
     assert (cell_addr(st.started.c) / 128u64) != (cell_addr(st.done.c) / 128u64)
     assert cell_claim_bit(st.started.c, 1u64)
     assert cell_claim_bit(st.done.c, 1u64)
@@ -1856,7 +1861,13 @@ pub layer std.rt.HeldCleanupTasks: Tasks {
     fn scope_enter(parent: CancelToken, limit: Option<u64>) -> ScopeFrame { det_scope_enter(parent, limit, 1) }
     fn scope_exit(frame: ScopeFrame) {
         if frame.on_exit is .Drain {
-            while cleaning.load(std.sync.Ordering.Acquire) != 2 { let _ = std.u64.black_box(0) }
+            let want = cell_load(frame.live, std.sync.Ordering.Acquire)
+            blocking_admitted_check(want >= 1u64)
+            while cleaning.load(std.sync.Ordering.Acquire) != want { let _ = std.u64.black_box(0) }
+            return
+        }
+        if (std.rt.tls_get(std.rt.TLS_FLAGS) & std.rt.BLK_WORKER_BIT) == 0u64 {
+            det_scope_exit(frame)
             return
         }
         blocking_admitted_check(std.rt.exchange_scope(.None).parent_addr != cancel_hub_slot_addr(frame.hub))
@@ -1926,7 +1937,7 @@ pub layer std.rt.QueuedExitTasks: Tasks {
     fn cancel(token: CancelToken) { det_cancel(token) }
     fn is_cancelled(token: CancelToken) -> bool { det_is_cancelled(token) }
     fn yield_now(frame: ScopeFrame) -> u64 { det_yield(frame) }
-    fn width() -> u64 { 2 }
+    fn width() -> u64 { 3 }
     fn carrier_limit() -> u64 { 64u64 }
 }
 
@@ -1937,12 +1948,12 @@ pub fn std.rt.cancel_with_queued_job() {
     let page = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), std.sync.Ordering.Acquire)
     std.rt.atomic_store_at<u64>(page + std.rt.BLK_TOTAL_OFF, std.rt.BLOCKING_DEFAULT_CAP, std.sync.Ordering.Release)
     std.rt.atomic_store_at<u64>(page + std.rt.BLK_IDLE_OFF, 0, std.sync.Ordering.Release)
-    let rows: Vec<u64> = [1, 2, 3, 4, 5, 6]
+    let rows: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9]
     provide { std.rt.QueuedExitTasks } {
         scope {
             let parent = scope_token()
             let _ = par_map_dynamic(rows.view_of(), 3, |i: u64| -> str {
-                if i == 2 { parent.cancel() }
+                if i == 2 || i == 5 { parent.cancel() }
                 pool_long_word(i)
             })
         }
@@ -3452,7 +3463,7 @@ test "recover_cancel_hub and scope_unwind drain locking waiter before unlocking 
     std.rt.cancel_wait_unwind()
     assert std.rt.tls_get(std.rt.TLS_CANCEL_WAIT) == o_a
     assert hub_waiters_are(h_a, [o_a]) && hub_lock_is_free(h_a)
-    std.rt.scope_unlink_linked(node_addr(x1.hub.inner.recovery))
+    std.rt.scope_unlink_linked(node_addr(x1.hub.inner.recovery.node))
     det_scope_exit(x1)
 
     // 2. Direct recover_cancel_hub even when TLS_EXPORT_DEPTH has not been lowered yet still drains
@@ -3474,7 +3485,7 @@ test "recover_cancel_hub and scope_unwind drain locking waiter before unlocking 
     std.rt.tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64)
     std.rt.cancel_wait_unwind()
     assert std.rt.tls_get(std.rt.TLS_CANCEL_WAIT) == o_a
-    std.rt.scope_unlink_linked(node_addr(x2.hub.inner.recovery))
+    std.rt.scope_unlink_linked(node_addr(x2.hub.inner.recovery.node))
     det_scope_exit(x2)
 
     // 3. End-to-end scope_unwind with X on STATE_ACTIVE_SCOPE and half-spliced LOCKING waiter N3.
@@ -3495,7 +3506,7 @@ test "recover_cancel_hub and scope_unwind drain locking waiter before unlocking 
     assert cell_load(n3.inner.linked_hub, std.sync.Ordering.Acquire) == 0u64
     assert std.rt.tls_get(std.rt.TLS_CANCEL_WAIT) == o_a
     assert cell32_load(x3.hub.inner.linked, std.sync.Ordering.Acquire) == 0u32
-    assert cell_load(x3.hub.inner.recovery.prev, std.sync.Ordering.Relaxed) == SCOPE_UNLINKED
+    assert cell_load(x3.hub.inner.recovery.node.prev, std.sync.Ordering.Relaxed) == SCOPE_UNLINKED
     det_scope_exit(x3)
 
     // 4. Half-linked sibling S1 (linked == 1) at head of P.children ahead of linked X4 (linked == 2,
@@ -3604,7 +3615,7 @@ test "same-depth scope_task_cancel_key guard rolls back half-link before older w
     assert cell32_load(c1.hub.inner.linked, std.sync.Ordering.Acquire) == 0u32
     assert hub_lock_is_free(p_a) && hub_children_are(p_a, [k_a])
     assert cell_load(k.hub.inner.sibling_prev, std.sync.Ordering.Relaxed) == 0u64
-    std.rt.scope_unlink_linked(node_addr(c1.hub.inner.recovery))
+    std.rt.scope_unlink_linked(node_addr(c1.hub.inner.recovery.node))
     det_scope_exit(c1)
 
     // 2b. Detached LOCKING guard alone (no waiter on P) rolls back C1b and unlocks P before recover_cancel_hub,
@@ -3630,7 +3641,7 @@ test "same-depth scope_task_cancel_key guard rolls back half-link before older w
     assert std.rt.tls_get(std.rt.TLS_CANCEL_WAIT) == 0u64
     std.rt.recover_cancel_hub(c1b_a)
     assert cell32_load(c1b.hub.inner.linked, std.sync.Ordering.Acquire) == 0u32
-    std.rt.scope_unlink_linked(node_addr(c1b.hub.inner.recovery))
+    std.rt.scope_unlink_linked(node_addr(c1b.hub.inner.recovery.node))
     det_scope_exit(c1b)
 
     // 3. Same scenario end-to-end through scope_unwind (cancel_wait_unwind then recover_cancel_hub).
@@ -3677,7 +3688,7 @@ test "same-depth scope_task_cancel_key guard rolls back half-link before older w
     assert std.rt.tls_get(std.rt.TLS_CANCEL_WAIT) == 0u64
     std.rt.scope_unwind(0u64)
     assert cell32_load(c3.hub.inner.linked, std.sync.Ordering.Acquire) == 0u32
-    assert cell_load(c3.hub.inner.recovery.prev, std.sync.Ordering.Relaxed) == SCOPE_UNLINKED
+    assert cell_load(c3.hub.inner.recovery.node.prev, std.sync.Ordering.Relaxed) == SCOPE_UNLINKED
     assert hub_lock_is_free(p_a) && hub_children_are(p_a, [k_a])
     det_scope_exit(c3)
 
@@ -4257,7 +4268,8 @@ priv layer ForwardHubCancelTasks: Tasks {
         let child = det_scope_enter(token, std.Option<u64>.None, 7u64)
         defer det_scope_exit(child)
         let ctok = ScopeFrame.token(child)
-        assert child.parent_cancel_addr != hub_a && child.hub.inner.parent_hub_addr == hub_a
+        assert cell_load(child.cancel_cell, .Acquire) != hub_a
+        assert child.hub.inner.parent_hub_addr == hub_a
         assert !det_is_cancelled(ctok)
         let prev = std.rt.exchange_scope(.Some(token))
         defer { let _ = std.rt.exchange_scope(.Some(prev)) }
@@ -4331,7 +4343,8 @@ priv layer ForwardHubCancelPoolTasks: Tasks {
         let child = det_scope_enter(token, std.Option<u64>.None, 7u64)
         defer pool_scope_exit(child)
         let ctok = ScopeFrame.token(child)
-        assert child.parent_cancel_addr != hub_a && child.hub.inner.parent_hub_addr == hub_a
+        assert cell_load(child.cancel_cell, .Acquire) != hub_a
+        assert child.hub.inner.parent_hub_addr == hub_a
         assert !det_is_cancelled(ctok)
         let prev = std.rt.exchange_scope(.Some(token))
         defer { let _ = std.rt.exchange_scope(.Some(prev)) }
@@ -4365,7 +4378,7 @@ priv fn check_hub_token_scope_entry() {
 
     let child = det_scope_enter(hub_tok, std.Option<u64>.None, 3u64)
     defer det_scope_exit(child)
-    assert child.parent_cancel_addr == parent_cell_a && child.parent_cancel_addr != parent_hub_a
+    assert parent_cell_a != parent_hub_a
     assert cell_load(child.cancel_cell, std.sync.Ordering.Acquire) == parent_cell_a
     assert child.hub.inner.parent_hub_addr == parent_hub_a
     let child_tok = ScopeFrame.token(child)
@@ -4377,12 +4390,14 @@ priv fn check_hub_token_scope_entry() {
     let locked_seen = std.rt.atomic_load_at<u32>(pa.lock_a, std.sync.Ordering.Acquire) != 0u32
     let live_while_locked = !det_is_cancelled(child_tok) && !det_is_cancelled(hub_tok)
     let child_locked = det_scope_enter(hub_tok, std.Option<u64>.None, 4u64)
-    let child_locked_ok = child_locked.parent_cancel_addr == parent_cell_a
-        && cell_load(child_locked.cancel_cell, std.sync.Ordering.Acquire) == parent_cell_a
-        && !det_is_cancelled(ScopeFrame.token(child_locked))
+    let child_locked_ok = cell_load(child_locked.cancel_cell, .Acquire) == parent_cell_a
+    let child_live = !det_is_cancelled(ScopeFrame.token(child_locked))
     std.rt.mutex_unlock_at(pa.lock_a, pa.owner_a)
     det_scope_exit(child_locked)
-    assert locked_seen && live_while_locked && child_locked_ok
+    assert locked_seen
+    assert live_while_locked
+    assert child_locked_ok
+    assert child_live
 
     // Parent hub linkage remains intact and ancestor cancellation reaches and wakes the child.
     let waiter = std.rt.cancel_wait_futex_node(0u64)
@@ -4411,6 +4426,89 @@ test "scope entry stores parent cancel cell for hub-backed tokens natively under
         scope {
             let t = fork { () }
             assert !CancelToken.is_cancelled(scope_token())
+            Task.cancel(move t)
+            assert CancelToken.is_cancelled(scope_token())
+        }
+    }
+}
+
+test "deferred outcome stays disjoint from recovery across promotion and nested exports" {
+    if std.perf.steps() != 0 || std.os.target_os() >= 3u8 { return }
+    assert std.mem.size_of<ScopeNode>() == 24
+    assert std.mem.size_of<HubRecovery>() == 48
+    let dep = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH)
+    defer std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, dep)
+    std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 0)
+    let f = det_scope_enter(make_cancel_token(0, 0), .None, 9)
+    let hub = scope_hub_deferred(f)
+    let ca = cell_addr(f.cancel_cell)
+    let base = node_addr(f.hub.inner.recovery.node)
+    assert claim_deferred_outcome(f.hub, 0) == 0
+    let cell = claim_deferred_outcome(f.hub, ca)
+    assert cell >= base + 8
+    assert cell + 32 <= base + 48
+    assert (cell & 15) == 8
+    for i: u64 in 0..4 {
+        std.rt.atomic_store_at<u64>(cell + i * 8, 100 + i, .Relaxed)
+    }
+    assert claim_deferred_outcome(f.hub, ca) == 0
+    std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 1)
+    assert scope_hub_ready(f) == hub
+    cancel_hub_ensure_linked(hub)
+    assert scope_hub_ready(f) == hub
+    assert cell_load(f.hub.inner.recovery.node.prev, .Acquire) == SCOPE_UNLINKED
+    let inner = det_scope_enter(make_cancel_token(ca, hub), .None, 10)
+    let _ = scope_hub_ready(inner)
+    assert claim_deferred_outcome(inner.hub, cell_addr(inner.cancel_cell)) == 0
+    pool_scope_exit(inner)
+    std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 0)
+    for i: u64 in 0..4 {
+        assert std.rt.atomic_load_at<u64>(cell + i * 8, .Relaxed) == 100 + i
+    }
+    pool_scope_exit(f)
+}
+
+test "pool fork keeps the first small result live across siblings and consumes the slot once" {
+    if std.perf.steps() != 0 || std.os.target_os() >= 3u8 { return }
+    provide { Tasks = PoolTasks } {
+        let _ = Tasks.width()
+        let cap = std.rt.stackless_compiler_cap()
+        let cap_ok = (cap & (std.rt.STACKLESS_CAP_LLVM | std.rt.STACKLESS_CAP_DEVASM)) != 0
+            && (cap & std.rt.STACKLESS_CAP_CDYLIB) == 0
+        let has_ok = std.rt.stackless_has_cap(
+            std.rt.STACKLESS_CAP_LLVM | std.rt.STACKLESS_CAP_DEVASM,
+        ) && !std.rt.stackless_has_cap(std.rt.STACKLESS_CAP_CDYLIB)
+        assert has_ok == cap_ok
+        let bypass = std.rt.CACHE_SAN_ACTIVE
+            | std.rt.CACHE_PROF_SITES_ON
+            | std.rt.CACHE_PROF_LIVE_ON
+        let eligible = cap_ok
+            && std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) == 0
+            && (std.rt.rt_sanitize_flags() & bypass) == 0
+        scope {
+            let a: Task<u64, NoError> = fork { 17u64 }
+            let first = a.inner.cell
+            let b: Task<u64, NoError> = fork { 23u64 }
+            let second = b.inner.cell
+            let bv = b.join_ok()
+            let av = a.join_ok()
+            let c: Task<u64, NoError> = fork { 29u64 }
+            let third = c.inner.cell
+            let cv = c.join_ok()
+            assert first != second
+            assert ((first & 15) == 8) == eligible
+            if eligible {
+                assert (second & 15) == 0
+                assert (third & 15) == 0
+            }
+            assert av == 17
+            assert bv == 23
+            assert cv == 29
+        }
+        scope {
+            let t: Task<u64, NoError> = fork { 41u64 }
+            let tc = t.inner.cell
+            assert ((tc & 15) == 8) == eligible
             Task.cancel(move t)
             assert CancelToken.is_cancelled(scope_token())
         }
@@ -6247,4 +6345,49 @@ test "CancelHub task_waiters 16-stripe promote, link, unlink, fire, retire, and 
     assert std.rt.task_disarm_wait(base, g_sf) == std.rt.WAIT_IDLE
     det_scope_exit(sf)
     assert cell_load(sf.hub.inner.task_stripes, std.sync.Ordering.Acquire) == 0u64
+}
+
+test "CancelHub sticky link reuses registration and ignores masked waits" {
+    if std.perf.steps() != 0u64 || std.os.target() is .Wasm { return }
+    if std.rt.stackless_has_cap(std.rt.STACKLESS_CAP_CDYLIB) { return }
+    let saved_dep = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH)
+    defer std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, saved_dep)
+    std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 0u64)
+    let raw = std.rt.cell_alloc(std.rt.TASK_BYTES + 64u64)
+    assert raw != 0u64
+    defer std.rt.cell_free(raw)
+    let t = (raw + 63u64) & (63u64 ^ std.u64.MAX)
+    let sf = det_scope_enter(make_cancel_token(0u64, 0u64), .None, 93u64)
+    let tok = ScopeFrame.token(sf)
+    let hub_a = tok.parent_addr
+    let live_a = cancel_hub_live_at(hub_a)
+    assert live_a != 0u64
+    stripe_test_init_task(t, hub_a)
+    std.rt.atomic_store_at<u64>(t + std.rt.TASK_OFF_LIVE, live_a, std.sync.Ordering.Release)
+    let g1 = std.rt.task_arm_wait(t)
+    let prev1 = std.rt.exchange_scope(.Some(tok))
+    let (cs1, ch1) = std.rt.cancel_task_arm(t, g1)
+    let _ = std.rt.exchange_scope(.Some(prev1))
+    assert cs1 == std.rt.TASK_CANCEL_LINKED
+    assert ch1 == hub_a
+    let f1 = std.rt.atomic_load_at<u32>(t + std.rt.TASK_OFF_FLAGS, std.sync.Ordering.Acquire)
+    assert (f1 & std.rt.TASK_FLAG_C_STICKY) != 0u32
+    assert std.rt.task_disarm_wait(t, g1) == std.rt.WAIT_IDLE
+    // Re-arm on the same owning hub reuses the sticky link without extra ref.
+    let g2 = std.rt.task_arm_wait(t)
+    let prev2 = std.rt.exchange_scope(.Some(tok))
+    let (cs2, _) = std.rt.cancel_task_arm(t, g2)
+    let _ = std.rt.exchange_scope(.Some(prev2))
+    assert cs2 == std.rt.TASK_CANCEL_LINKED
+    assert std.rt.atomic_load_at<u32>(t + std.rt.TASK_OFF_REFS, std.sync.Ordering.Acquire) == 2u32
+    assert std.rt.task_disarm_wait(t, g2) == std.rt.WAIT_IDLE
+    // Firing while armed in a plain (non-cancellable) wait does not cancel it.
+    let g3 = std.rt.task_arm_wait(t)
+    det_cancel(tok)
+    assert std.rt.task_disarm_wait(t, g3) == std.rt.WAIT_IDLE
+    std.rt.cancel_task_unregister(t, hub_a)
+    stripe_test_assert_detached(t)
+    let f_end = std.rt.atomic_load_at<u32>(t + std.rt.TASK_OFF_FLAGS, std.sync.Ordering.Acquire)
+    assert (f_end & std.rt.TASK_FLAG_C_STICKY) == 0u32
+    det_scope_exit(sf)
 }

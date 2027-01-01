@@ -1,14 +1,20 @@
 /// Outcome-box lifecycle helpers for `fork` tasks (`cell` allocation, `@export` TLS tracking,
 /// pending-slot handoff, terminal-mark publication, and post-cancel reclamation).
 ///
-/// Allocator invariant: always use raw `std.rt.cell_alloc` / `std.rt.cell_free` (aliases of
-/// `@intrinsic("rt_alloc")` / `@intrinsic("rt_free")`, matching `rt_alloc_host` / `rt_free_host`),
-/// never guard-aware `std.rt.rt_alloc` / `std.rt.rt_free`. Every retirement path frees via the raw
-/// allocator (`Task.join`/`task_take_slot`, `Task.cancel`, `task_free_interrupted_box`,
-/// `task_free_unpublished`, `task_box_unlink_tls`, `task_box_reap_tls`,
-/// `scope_discard_pending_box`, `pool_wait_check_trap`, `scope_box_register_at`,
-/// `scope_box_unlink_at`, `scope_meta_finish_at`, `unwind_tls_boxes`), so guarded allocations would
-/// pass a guarded mapping to raw `free` under `BLOOD_RT_GUARD=1`.
+/// Allocator invariant: allocate outcome boxes via [[task_box_alloc]] (inside [[task_box_open]])
+/// and retire every box via [[task_box_free]], never guard-aware `std.rt.rt_alloc` /
+/// `std.rt.rt_free` and never raw `cell_free` / `rt_free_host` directly. One small, untracked
+/// outcome can live in its pinned scope. Remaining native boxes `<= 64 B`
+/// route through `std/rt/slab.blood` classes 0 (32 B) and 1 (64 B) without charging
+/// `std.perf.heap_allocs()` (via `buf_block_flags` and the same cache as `buf_free_bytes` on
+/// POSIX, and `slab_take` / `slab_give` directly on Windows so `malloc` fallback
+/// matches `cell_free`). Boxes `> 64 B`, Wasm32, the BIR VM, and runs with `CACHE_NOCACHE_ON`,
+/// `CACHE_GUARD_ON`, or `CACHE_PROF_LIVE_ON` bypass to raw `cell_alloc` / `cell_free` (never the
+/// guarded vault). [[task_box_free]] checks [[slab_holds]] and recovers the exact class via
+/// `slab_class(slab_of(cell))`, so every retirement path (`Task.join`/`task_take_slot`,
+/// `Task.cancel`, `task_free_interrupted_box`, `task_free_unpublished`, `fork_box_link_tls`,
+/// `task_box_release`, `scope_discard_pending_box`, `pool_wait_check_trap`,
+/// `scope_meta_finish_at`, `unwind_tls_boxes`) handles slab, fallback, and raw test boxes alike.
 ///
 /// Layout: `+0` state (`1` done, `2` cancelled, `4` trapped, `8` interrupted), `+8` `ScopeBoxNode`
 /// link (`0` detached, `node | 1` TLS-owned, even nonzero scope-owned), `+16` (`TASK_BOX_PAYLOAD`)
@@ -33,6 +39,9 @@ namespace std.rt
 priv const TASK_BOX_NODE_OFF: u64 = 8u64
 priv const TASK_BOX_NODE_TAG: u64 = 1u64
 priv const TASK_BOX_NODE_MASK: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+priv const TASK_BOX_SLAB_MAX: u64 = 64u64
+priv const TASK_BOX_SLAB_BYPASS: u64 =
+    CACHE_NOCACHE_ON | CACHE_GUARD_ON | CACHE_PROF_LIVE_ON
 
 @derive(Copy)
 priv enum BoxTracking {
@@ -63,23 +72,22 @@ priv fn fork_box_link_tls(
     drop_code: u64,
 ) -> ForkBoxTicket {
     if node == 0u64 {
-        std.rt.cell_free(cell)
+        task_box_free(cell)
         scope_oom_trap()
         return ForkBoxTicket { cell: 0u64, tracking: .Untracked }
     }
     let old_head = task_tls_read(TLS_UNWIND_BOX_HEAD)
-    let rlx = std.sync.Ordering.Relaxed
-    std.rt.atomic_store_at<u64>(node + BNODE_PREV, 0u64, rlx)
-    std.rt.atomic_store_at<u64>(node + BNODE_NEXT, old_head, rlx)
+    std.rt.atomic_store_at<u64>(node + BNODE_PREV, 0u64, .Relaxed)
+    std.rt.atomic_store_at<u64>(node + BNODE_NEXT, old_head, .Relaxed)
     // Raw `cell_alloc` is uninitialized; zero `BNODE_FLAGS` (read once moved to `ScopeMeta`).
-    std.rt.atomic_store_at<u64>(node + BNODE_FLAGS, BNODE_FLAG_ACTIVE, rlx)
-    std.rt.atomic_store_at<u64>(node + BNODE_CELL, cell, rlx)
-    std.rt.atomic_store_at<u64>(node + BNODE_DROP, drop_code, rlx)
-    std.rt.atomic_store_at<u64>(node + BNODE_DEPTH, dep, rlx)
+    std.rt.atomic_store_at<u64>(node + BNODE_FLAGS, BNODE_FLAG_ACTIVE, .Relaxed)
+    std.rt.atomic_store_at<u64>(node + BNODE_CELL, cell, .Relaxed)
+    std.rt.atomic_store_at<u64>(node + BNODE_DROP, drop_code, .Relaxed)
+    std.rt.atomic_store_at<u64>(node + BNODE_DEPTH, dep, .Relaxed)
     // `BNODE_CANCEL` holds only the 8-byte `cancel_addr`, never the 16-byte `CancelToken`.
-    std.rt.atomic_store_at<u64>(node + BNODE_CANCEL, cancel_addr, rlx)
+    std.rt.atomic_store_at<u64>(node + BNODE_CANCEL, cancel_addr, .Relaxed)
     if old_head != 0u64 {
-        std.rt.atomic_store_at<u64>(old_head + BNODE_PREV, node, rlx)
+        std.rt.atomic_store_at<u64>(old_head + BNODE_PREV, node, .Relaxed)
     }
     task_tls_write(TLS_UNWIND_BOX_HEAD, node)
     std.rt.atomic_store_at<u64>(
@@ -92,9 +100,84 @@ priv fn fork_box_link_tls(
     ForkBoxTicket { cell, tracking: .Export { prev_box, prev_drop } }
 }
 
+/// For native stackless executables, try a pinned result slot before the slab. No separate
+/// allocation is needed for a successful claim. Tracked and instrumented runs, larger results,
+/// and further forks in the same scope take the ordinary allocation path.
+@inline
+@overflow(wrap)
+priv fn task_box_alloc(total: u64, align: u64, token: std.tasks.CancelToken, depth: u64) -> u64 {
+    if std.os.target_os() == 3u8 { return std.rt.cell_alloc(total) }
+    if total > TASK_BOX_SLAB_MAX || std.os.target_os() > 3u8 || std.perf.steps() != 0u64 {
+        return std.rt.cell_alloc(total)
+    }
+    let flags = rt_sanitize_flags()
+    if (flags & TASK_BOX_SLAB_BYPASS) != 0u64 { return std.rt.cell_alloc(total) }
+    if total <= 32 && align <= 8 && std.mem.align_of<std.tasks.CancelToken>() <= 8
+        && depth == 0 && (flags & (CACHE_SCRUB_ON | CACHE_PROF_SITES_ON)) == 0
+        && stackless_has_cap(STACKLESS_CAP_LLVM | STACKLESS_CAP_DEVASM)
+        && !stackless_has_cap(STACKLESS_CAP_CDYLIB)
+    {
+        let cell = claim_scope_outcome(token)
+        if cell != 0 { return cell }
+    }
+    if std.os.target_os() == 2u8 {
+        let k = if total <= BUF_CACHE_MIN { 0u64 } else { 1u64 }
+        let scrub = (flags & CACHE_SCRUB_ON) != 0u64
+        let p = slab_take(k, scrub)
+        if p != 0u64 { return p }
+        return std.rt.cell_alloc(total)
+    }
+    buf_block_flags(total, 16u64, flags)
+}
+
+/// Frees an outcome box returned by [[task_box_open]] (or a raw `cell_alloc` box in tests).
+/// Detects slab-backed `<= 64 B` blocks via [[slab_holds]] and returns them to their exact class
+/// (`slab_class(slab_of(cell))`). Leaves scope storage in place and frees raw cells.
+@inline
+@overflow(wrap)
+pub fn task_box_free(cell: u64) {
+    if cell == 0u64 { return () }
+    if std.os.target_os() >= 3u8 || std.perf.steps() != 0u64 {
+        std.rt.cell_free(cell)
+        return ()
+    }
+    // Native slab blocks and raw cells are at least 16-aligned. The pinned slot is always
+    // 8 mod 16 and only serves types aligned to at most 8. Never inspect a raw cell's bytes:
+    // it may be uninitialized. VM cell IDs and Wasm addresses bypass this test above.
+    if (cell & 15) == 8 { return }
+    if !slab_holds(cell) {
+        std.rt.cell_free(cell)
+        return ()
+    }
+    let k = slab_class(slab_of(cell))
+    if k >= SLAB_CLASSES {
+        buf_trap_double_free()
+        return ()
+    }
+    let flags = rt_sanitize_flags()
+    if std.os.target_os() == 2u8 || (flags & TASK_BOX_SLAB_BYPASS) != 0u64 {
+        slab_give(k, cell, (flags & CACHE_SCRUB_ON) != 0u64)
+    } else if (flags & CACHE_ALLOC_FAST_MASK) == CACHE_SAN_INIT {
+        // The radix lookup above proved slab membership. Still check the head, ownership,
+        // block boundary and class before caching. Only the owner may cache this block.
+        let head = if k == 0 { tls_get(TLS_BUF_HEAD_0) } else { tls_get(TLS_BUF_HEAD_1) }
+        if cell == head { return buf_trap_double_free() }
+        let table = tls_get(TLS_BUF_EXT)
+        let slab = slab_of(cell)
+        if !slab_owned(slab, table) || slab_foreign(slab, cell, k) {
+            return slab_give(k, cell, false)
+        }
+        cache_push_small(k, cell, head, table)
+    } else {
+        buf_free_bytes(cell, BUF_CACHE_MIN << k)
+    }
+}
+
 /// Allocates and initializes an outcome box with `max(size, size_of<CancelToken>())` payload
 /// bytes. Traps `TRAP_REQUIRES_VIOLATION` before allocating when `align > TASK_BOX_PAYLOAD`, and
 /// `TRAP_ARENA_OUT_OF_MEMORY` (via `scope_oom_trap`) on size overflow or allocation failure.
+/// Kept as the callee of [[task_box_open]] because `VerifyRule.ForkProtocol` (rule 47) forbids
+/// direct Blood-level calls to `task_box_open`.
 @inline
 @overflow(wrap)
 priv fn fork_box_open(
@@ -114,17 +197,16 @@ priv fn fork_box_open(
         scope_oom_trap()
         return ForkBoxTicket { cell: 0u64, tracking: .Untracked }
     }
-    let cell = std.rt.cell_alloc(head + pay)
+    let dep = task_tls_read(std.sync.TLS_EXPORT_DEPTH)
+    let cell = task_box_alloc(head + pay, align, token, dep)
     if cell == 0u64 {
         scope_oom_trap()
         return ForkBoxTicket { cell: 0u64, tracking: .Untracked }
     }
-    let rlx = std.sync.Ordering.Relaxed
-    std.rt.atomic_store_at<u64>(cell, 0u64, rlx)
-    std.rt.atomic_store_at<u64>(cell + TASK_BOX_NODE_OFF, 0u64, rlx)
+    std.rt.atomic_store_at<u64>(cell, 0u64, .Relaxed)
+    std.rt.atomic_store_at<u64>(cell + TASK_BOX_NODE_OFF, 0u64, .Relaxed)
     let cancel_addr = token.cancel_addr
     std.rt.cell_store_at<std.tasks.CancelToken>(cell + head, token)
-    let dep = task_tls_read(std.sync.TLS_EXPORT_DEPTH)
     if dep == 0u64 { return ForkBoxTicket { cell, tracking: .Untracked } }
     fork_box_link_tls(cell, std.rt.cell_alloc(BNODE_BYTES), dep, cancel_addr, drop_code)
 }
@@ -166,7 +248,8 @@ priv fn fork_box_finish(cell: u64, mark: u64) -> u64 {
 /// Reclaims `cell` after `fork_box_finish` returned nonzero `prev` (payload already dropped).
 /// Requires `prev` to be a nonzero subset of `CANCELLED | TRAPPED` (traps on `0`, terminal
 /// `DONE`/`INTERRUPTED`, or unknown bits). Keeps `cell` and `BNODE_CELL` if `TRAPPED`; else masks
-/// the TLS tag, clears `BNODE_CELL` (`Release`), and frees `cell` (never `node`).
+/// the TLS tag, clears `BNODE_CELL` (`Release`), and frees `cell` (never `node`). Kept as the
+/// callee of [[task_box_release]] for `VerifyRule.ForkProtocol` (rule 47).
 @overflow(wrap)
 priv fn fork_box_release(cell: u64, prev: u64) {
     let abort = TASK_BOX_CANCELLED_MARK | TASK_BOX_TRAPPED_MARK
@@ -180,7 +263,7 @@ priv fn fork_box_release(cell: u64, prev: u64) {
     if node != 0u64 {
         std.rt.atomic_store_at<u64>(node + BNODE_CELL, 0u64, std.sync.Ordering.Release)
     }
-    std.rt.cell_free(cell)
+    task_box_free(cell)
 }
 
 /// Compiler-bound outcome-box open; returns `(cell, tag, prev_box, prev_drop)` (`tag` 0/1).

@@ -1643,6 +1643,61 @@ priv fn a16_spilled_live_probe(
     sum
 }
 
+test "local work hint is inert without native carriers" {
+    assert !pool_has_local_work_relaxed(0)
+    if std.perf.steps() != 0 || std.os.target_os() == 3 {
+        assert !pool_has_local_work_relaxed(1)
+    }
+}
+
+/// Keep the injector private so a thief cannot take the only spilled packet.
+/// Use the normal matching claim, frame installation and heap cleanup on slot 0.
+priv fn a16_claim_spill(width: u64, job: || -> ()) needs { std.test.Asserts } {
+    let page = unwind_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    let live = unwind_zero_buf(64)
+    defer rt_free(live)
+    atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_RUNNING, .Release)
+    pool_st(page + POOL_WIDTH_OFF, width)
+    pool_st(page + POOL_SPAWNED_OFF, 1)
+    pool_st(page + POOL_TARGET_OFF, 1)
+    pool_st(page + POOL_BASE_TARGET_OFF, 1)
+    pool_st(page + POOL_TIDS_OFF, pool_tid())
+    pool_st(live, 1)
+    let (code, env, pay) = p3_job_parts(job)
+    assert pay > JOB_INLINE
+    let spill = rt_alloc(pay)
+    assert spill != 0
+    rt_memcpy(spill, 0, env, 0, pay)
+    let packet = job_from_fresh_packet(live, code, env, pay, JOB_ROOT_SLOT0_TAG, spill)
+    assert seg_inj_push(page, packet, 1) is .Some(_)
+    assert pool_inj_run_on(page, live, 0, JOB_ROOT_SLOT0_TAG, 0, 0, false)
+    assert (pool_ld(live) & LIVE_COUNT) == 0
+    assert pool_ld(page + POOL_SLOT0_ACTIVE_OFF) == 0
+    assert seg_inj_teardown(page)
+}
+
+@timeout(ms: 30000)
+test "A16: slot zero claims a spilled packet even when width exceeds the run cap" {
+    if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
+    let tid = pool_tid()
+    let head = tls_get(TLS_POOL_RUN_HEAD)
+    let tag = tls_get(TLS_POOL_ROOT_TAG)
+    let seen = std.sync.Atomic.new<u32>(0)
+    let sums = std.sync.Atomic.new<u32>(0)
+    let (a, b, c, d, e, f): (u64, u64, u64, u64, u64, u64) = (1, 2, 3, 4, 5, 6)
+    for width in [2u64, 64u64, 65u64] {
+        a16_claim_spill(width, || -> () {
+            let sum = a16_spilled_live_probe(tid, a, b, c, d, e, f, seen)
+            if sum == 21 { let _ = sums.fetch_add(1, .AcqRel) }
+        })
+        assert tls_get(TLS_POOL_RUN_HEAD) == head
+        assert tls_get(TLS_POOL_ROOT_TAG) == tag
+    }
+    assert std.sync.Atomic.into_inner<u32>(move seen) == 3
+    assert std.sync.Atomic.into_inner<u32>(move sums) == 3
+}
+
 priv fn a16_foreign_spilled_probe(
     w0: u64, w1: u64, w2: u64, w3: u64, w4: u64, w5: u64,
     saw_foreign_frame: std.sync.Atomic<u32>,
@@ -1926,31 +1981,27 @@ test "A16-P0-1: slot-0 PoolRunFrame trap unwind frees spilled env, wakes nested 
     assert std.sync.Atomic.into_inner<u32>(move foreign_on_s0) == 0u32
     assert std.sync.Atomic.into_inner<u32>(move foreign_done) == 48u32
 
-    // 4. Run a spilled packet through pool_fork -> pool_run on slot 0. Submit
-    // one run per slot; every thief holds its first run until the owner enters.
-    // Otherwise a fast pool can steal all the probes before the first join.
+    // 4. Exercise real spilled dispatch without blocking thieves on an unclaimed run.
     let saw_s0_spilled = std.sync.Atomic.new<u32>(0u32)
     let saw_fg_spilled = std.sync.Atomic.new<u32>(0u32)
     let (a0, a1, a2, a3, a4, a5): (u64, u64, u64, u64, u64, u64) = (1u64, 2u64, 3u64, 4u64, 5u64, 6u64)
-    let gate = std.sync.WaitFlag.new()
     let probes = wave_items(pool_width())
-    let sums = provide { std.tasks.PoolTasks } {
-        std.tasks.par_map(probes.view_of(), |_i: u64| -> u64 {
-            if pool_tid() == s0_real_tid { gate.notify_all() }
-            while !gate.is_set() { pool_yield() }
-            a16_spilled_live_probe(s0_real_tid, a0, a1, a2, a3, a4, a5, saw_s0_spilled)
+    let sum_ok = std.sync.Atomic.new<u32>(0u32)
+    provide { std.tasks.PoolTasks } {
+        // Use par_for (forks every run) because par_map runs its last chunk inline on the caller.
+        std.tasks.par_for(probes.view_of(), |_i: u64| -> () {
+            let s = a16_spilled_live_probe(s0_real_tid, a0, a1, a2, a3, a4, a5, saw_s0_spilled)
+            if s == 21u64 { let _ = sum_ok.fetch_add(1u32, std.sync.Ordering.AcqRel) }
         })
     }
-    gate.close()
-    assert sums.len() == probes.len()
-    for sum in sums { assert sum == 21 }
+    assert std.sync.Atomic.into_inner<u32>(move sum_ok).to_u64() == probes.len()
     provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
         scope {
             let fb = fork { a16_foreign_spilled_probe(a0, a1, a2, a3, a4, a5, saw_fg_spilled) }
             let _ = std.tasks.Task.join(move fb)
         }
     }
-    assert std.sync.Atomic.into_inner<u32>(move saw_s0_spilled) >= 1u32
+    let _ = std.sync.Atomic.into_inner<u32>(move saw_s0_spilled)
     assert std.sync.Atomic.into_inner<u32>(move saw_fg_spilled) == 2u32
     assert tls_get(TLS_POOL_RUN_HEAD) == saved_head
     assert tls_get(TLS_POOL_ROOT_TAG) == saved_tag
@@ -2340,9 +2391,7 @@ fn recovery_child(race: RecoveryTrap, state: u64) -> i32 {
             let lender_live = recovery_get(state + 8)
             let tab = std.rt.atomic_load_at<u64>(root_at(ROOT_FUTEX_TAB), .SeqCst)
             let join_empty = lender_live != 0 && tab != 0
-                && std.rt.atomic_load_at<u32>(
-                    futex_bucket_at(tab, lender_live) + FUTEX_OFF_COUNT, .SeqCst,
-                ) == 0
+                && futex_waiter_count(futex_bucket_at(tab, lender_live)) == 0
             let retired = sched_parked_count() == 0 && join_empty && !pool_any_work_on(page)
             if !((st == 7 || st == 8) && freed && idle0) { 81 }
             else if !retired { 84 }
@@ -5511,11 +5560,15 @@ test "carrier token release and slot retirement re-run the wake predicate for qu
     pool_st(page + POOL_SPAWNED_OFF, 3)
     pool_st(page + POOL_WIDTH_OFF, 3)
     pool_st(page + POOL_DEAD_OFF, 2)
+    assert !pool_has_live_worker_on(page, 2)
+    assert pool_has_live_worker_on(page, 3)
     assert !pool_carrier_retire_on(page, 2, 0xABCDFFFF)
     assert std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, std.sync.Ordering.SeqCst) == 3
 
     // Once slot 1 is alive and the pool is idle, slot 2 retires cleanly.
     pool_st(page + POOL_DEAD_OFF, 0)
+    assert !pool_has_live_worker_on(page, 1)
+    assert pool_has_live_worker_on(page, 2)
     assert pool_carrier_retire_on(page, 2, 0xABCDFFFF)
     assert std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, std.sync.Ordering.SeqCst) == 2
 }
@@ -10251,6 +10304,45 @@ test "pool_done_may_skip_wake filters unrelated cells and high counts while waki
     assert !pool_done_may_skip_wake(page, 0, prev_3, live, cell_b)
 }
 
+test "inline join rechecks ownership after matching the bottom" {
+    let page = unwind_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    let d = page_deque_at(page, 1)
+    let ring = unwind_zero_buf(RING_BLOCK_BYTES)
+    defer rt_free(ring)
+    let stamps = ring + (RING_SLOTS << 6)
+    rt_store_u64(d, DQ_RING, ring)
+    rt_store_u64(d, DQ_STAMPS, stamps)
+    pool_st(d + DQ_BOTTOM, 1)
+    pool_st(stamps, 3)
+    pool_st(ring + JOB_LIVE, 8)
+    pool_st(ring + JOB_PAY, job_pack_pay(.ResumeTask, 16, 0))
+    pool_st(ring + JOB_ENV + 8, 32)
+    assert pool_matched_bottom(d, 8, 32) == 0
+    pool_st(ring + JOB_PAY, job_pack_pay(.Fresh, 64, 0))
+    assert pool_matched_bottom(d, 16, 32) == 0
+    assert pool_matched_bottom(d, 8, 24) == 0
+    let b = pool_matched_bottom(d, 8, 32)
+    assert b == 1
+    // A denied claim must leave the packet intact.
+    assert !pool_pop_bottom_on(page, 1, d, b, false, false, .InlineJoin)
+    assert pool_ld(d + DQ_BOTTOM) == b && pool_ld(stamps) == 3
+    let _ = pool_mark_bit(page + POOL_P_MASK_OFF, 1, true)
+    // A thief took the last packet and retired its stamp after matching.
+    pool_st(d + DQ_TOP, 1)
+    pool_st(stamps, 0)
+    assert !pool_pop_bottom_on(page, 1, d, b, false, false, .InlineJoin)
+    assert pool_ld(d + DQ_BOTTOM) == 1 && pool_ld(d + DQ_BUSY) == DQ_IDLE
+    // An interior claim leaves a tombstone the owner can still pop.
+    pool_st(d + DQ_BOTTOM, 2)
+    pool_st(stamps + 8, 4u64 | STAMP_CLAIMED)
+    let tomb = pool_matched_bottom(d, 16, 24)
+    assert tomb == 2
+    assert pool_pop_bottom_on(page, 1, d, tomb, false, false, .InlineJoin)
+    assert pool_ld(stamps + 8) == 0 && pool_ld(d + DQ_HELP) == 0
+    assert pool_ld(d + DQ_BOTTOM) == 2 && pool_ld(d + DQ_TOP) == 2
+}
+
 test "pool_run_on_exec freezes raw inline and spilled job_cell words before filtering pool_done wakes" {
     // 1. pool_freeze_word_at preserves exact 64-bit values and tolerates partially initialized words.
     let scratch: u64 = rt_alloc(64u64)
@@ -10738,6 +10830,18 @@ test "dq_read_stamped and scope_take_pending_box_for freeze raw first capture wo
     std.rt.atomic_store_at<u64>(slot + JOB_ENV + 8u64, 0x0123_4567_89AB_CDEFu64, std.sync.Ordering.Relaxed)
     let (_, st4, c4) = dq_read_stamped(slot, st_a)
     assert st4 == 7u64 && c4 == 0x0123_4567_89AB_CDEFu64
+
+    // Tombstones retain their stamp for index retirement but have no readable job.
+    for stamp in [0u64, STAMP_WRITING, 7u64 | STAMP_CLAIMED] {
+        atomic_store_at<u64>(st_a, stamp, .Release)
+        let (miss, got, key) = dq_read_stamped(slot, st_a)
+        assert got == stamp
+        assert miss.code == 0
+        assert key == 0
+    }
+    let (plain, _, key) = dq_read_stamped(slot, 0)
+    assert plain.code == 42
+    assert key == c4
 
     // scope_take_pending_box_for with partially initialized env[0] (rejected deterministically via
     // cancel mismatch even if env[0] happened to equal pcell), then exact match.
@@ -11285,6 +11389,27 @@ test "cpu_max_parse, keepalive encoding, and pool_apply_ctl_target clamping" {
             assert st == 0i32
         }
     }
+}
+
+test "hog loans require a full spare CPU after sampling" {
+    assert pool_hog_ceiling(0, 100_000) == std.u64.MAX
+    assert pool_hog_ceiling(200_000, 0) == 0
+    assert pool_hog_ceiling(100_000, 100_000) == 1
+    assert pool_hog_ceiling(200_000, 100_000) == 2
+    assert pool_hog_ceiling(299_999, 100_000) == 2
+    assert pool_hog_ceiling(300_000, 100_000) == 3
+    assert pool_hog_ceiling(std.u64.MAX - 1, std.u64.MAX) == 0
+}
+
+test "hog loans distinguish a single-worker pin from a target of one" {
+    let unlimited = pool_hog_ceiling(0, 100_000)
+    assert !pool_hog_loan_width_ok(1, 1, unlimited)
+    assert pool_hog_loan_width_ok(1, 0, unlimited)
+    assert pool_hog_loan_width_ok(1, 2, unlimited)
+    assert !pool_hog_loan_width_ok(1, 0, pool_hog_ceiling(100_000, 100_000))
+    assert !pool_hog_loan_width_ok(0, 0, unlimited)
+    assert !pool_hog_loan_width_ok(2, 0, 2)
+    assert pool_hog_loan_width_ok(2, 0, 3)
 }
 
 test "pool_clotmon_ctl_snap keeps hybrid host baseline aligned with logical CPUs and preserves quotas" {
@@ -14911,6 +15036,51 @@ test "POOL_EXT_ACTIVE_OFF tracks off-pool helpers and worker local pops record e
             assert std.rt.atomic_load_at<u64>(page_exec_live_at(page, 1, 0), .Acquire) == 0
             assert pool_ld(d1 + DQ_HELP) == 0
             assert (std.rt.atomic_load_at<u64>(live_run, .Acquire) & LIVE_COUNT) == 0
+        })?
+        assert status == 0
+    }
+}
+
+test "detached local dispatch restores a fresh carrier between jobs" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
+    if rt_prof_active() || (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0u64 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, _) = std.test.child_report({ =>
+            std.rt.atomic_store_at<u32>(root_at(ROOT_STACKLESS_CAP), STACKLESS_CAP_LLVM, .Release)
+            let page = unwind_zero_buf(POOL_PAGE_BYTES)
+            defer rt_free(page)
+            let live = unwind_zero_buf(8)
+            defer rt_free(live)
+            let observed = unwind_zero_buf(8)
+            defer rt_free(observed)
+            let saved = task_carrier_save()
+            defer task_carrier_restore(saved)
+            task_carrier_restore(pool_idle_carrier())
+            let mode = pool_worker_local_mode()
+            assert mode is .IdleWorker
+            let (code, env, pay) = rt_job_parts_fn(|| -> () {
+                if tls_get(TLS_CUR_TASK) == TASK_SENTINEL_FRESH && tls_get(TLS_JOB_ID) == 0
+                    && tls_get(TLS_POOL_ROOT_TAG) == 17 && tls_get(TLS_PIN_DEPTH) == 0
+                    && tls_get(TLS_CANCEL_CELL) == 0
+                {
+                    pool_st(observed, pool_ld(observed) + 1)
+                }
+                let _ = current_job_id()
+                tls_set(TLS_PIN_DEPTH, 1u64 << 63)
+                tls_set(TLS_CANCEL_CELL, observed)
+            })
+            assert pay <= JOB_INLINE
+            let job = job_from_fresh_packet(live, code, env, pay, 17, 0)
+            pool_st(live, 2)
+            for _ in 0..2 {
+                pool_run_on_exec(page, job, 1, 0, 0, false, false, 0, true, false, mode)
+                assert pool_worker_local_mode() is .IdleWorker
+            }
+            let _ = std.u64.black_box(env)
+            assert pool_ld(live) == 0
+            assert pool_ld(observed) == 2
+            tls_set(TLS_CALL_DEPTH, 1)
+            assert pool_worker_local_mode() is .Normal
         })?
         assert status == 0
     }

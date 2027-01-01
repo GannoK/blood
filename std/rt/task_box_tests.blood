@@ -65,7 +65,7 @@ priv fn tb_check_untracked(tok: std.tasks.CancelToken) {
         let mark = if sz == 8u64 { TASK_BOX_INTERRUPTED_MARK } else { TASK_BOX_DONE_MARK }
         assert fork_box_finish(tk.cell, mark) == 0u64
         assert tb_load(tk.cell) == mark
-        std.rt.cell_free(tk.cell)
+        task_box_free(tk.cell)
     }
 
     // Cancel-first untracked retirement for both DONE (2 -> 3) and INTERRUPTED (2 -> 10).
@@ -96,7 +96,7 @@ priv fn tb_check_untracked(tok: std.tasks.CancelToken) {
         fork_box_release(tk.cell, prev)
         assert tb_load(tk.cell) == init_st + mark
         assert tb_load(node + BNODE_CELL) == tk.cell
-        std.rt.cell_free(tk.cell)
+        task_box_free(tk.cell)
         std.rt.cell_free(node)
     }
 }
@@ -118,7 +118,7 @@ test "task_box (vm): typed CancelToken round-trip and untracked lifecycle" {
             }
             std.tasks.Task.join_ok(move w)
             assert tb_load(cell) == TASK_BOX_DONE_MARK
-            std.rt.cell_free(cell)
+            task_box_free(cell)
             assert std.rt.fibers_active()
             tb_check_untracked(tok)
         }
@@ -146,9 +146,51 @@ test "task_box (native): constants, raw CancelToken layout, and untracked lifecy
         let tk = fork_box_open(0u64, 1u64, tok, 0u64)
         assert tb_load(tk.cell + std.tasks.TASK_BOX_PAYLOAD) == tok.cancel_addr
         assert tb_load(tk.cell + std.tasks.TASK_BOX_PAYLOAD + 8u64) == tok.parent_addr
-        std.rt.cell_free(tk.cell)
+        task_box_free(tk.cell)
     }
     std.tasks.CancelSource.close(move src)
+}
+
+test "task_box (native): only an eligible first result borrows the pinned scope" {
+    if std.perf.steps() != 0 || std.os.target_os() >= 3u8 { return }
+    let dep = task_tls_read(std.sync.TLS_EXPORT_DEPTH)
+    defer task_tls_write(std.sync.TLS_EXPORT_DEPTH, dep)
+    task_tls_write(std.sync.TLS_EXPORT_DEPTH, 0)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let _ = std.tasks.Tasks.width()
+        scope {
+            let tok = std.tasks.scope_token()
+            let wide = fork_box_open(16, 16, tok, 0)
+            let large = fork_box_open(17, 8, tok, 0)
+            assert (wide.cell & 15) == 0
+            assert (large.cell & 15) == 0
+            task_box_free(large.cell)
+            task_box_free(wide.cell)
+
+            let a = fork_box_open(16, 8, tok, 0)
+            let cap = stackless_compiler_cap()
+            let cap_ok = (cap & (STACKLESS_CAP_LLVM | STACKLESS_CAP_DEVASM)) != 0
+                && (cap & STACKLESS_CAP_CDYLIB) == 0
+            let has_ok = stackless_has_cap(STACKLESS_CAP_LLVM | STACKLESS_CAP_DEVASM)
+                && !stackless_has_cap(STACKLESS_CAP_CDYLIB)
+            assert has_ok == cap_ok
+            let bypass = TASK_BOX_SLAB_BYPASS | CACHE_SCRUB_ON | CACHE_PROF_SITES_ON
+            let eligible = cap_ok && (rt_sanitize_flags() & bypass) == 0
+            assert ((a.cell & 15) == 8) == eligible
+            assert tb_load(a.cell + TASK_BOX_NODE_OFF) == 0
+            assert tb_load(a.cell + std.tasks.TASK_BOX_PAYLOAD) == tok.cancel_addr
+            assert tb_load(a.cell + std.tasks.TASK_BOX_PAYLOAD + 8) == tok.parent_addr
+
+            // Cancel first, then let the interrupted worker retire the uninitialized payload.
+            tb_store(a.cell, TASK_BOX_CANCELLED_MARK)
+            let prior = fork_box_finish(a.cell, TASK_BOX_INTERRUPTED_MARK)
+            assert prior == TASK_BOX_CANCELLED_MARK
+            fork_box_release(a.cell, prior)
+            let b = fork_box_open(0, 1, tok, 0)
+            assert (b.cell & 15) == 0
+            task_box_free(b.cell)
+        }
+    }
 }
 
 test "task_box (native): nested TLS tracking, handoff tag gating, and scope/unwind interop" {
@@ -216,7 +258,7 @@ test "task_box (native): nested TLS tracking, handoff tag gating, and scope/unwi
         fork_box_handoff(t1)
         assert task_tls_read(TLS_PENDING_BOX) == 0xAAA0u64
         assert task_tls_read(TLS_PENDING_DROP) == 0xBBB0u64
-        std.rt.cell_free(t1.cell)
+        task_box_free(t1.cell)
 
         // Cancel-first release on TLS-owned t2 masks bit 0, clears BNODE_CELL, keeps n2 for reap.
         tb_store(t2.cell, TASK_BOX_CANCELLED_MARK)
@@ -258,6 +300,39 @@ test "task_box (native): nested TLS tracking, handoff tag gating, and scope/unwi
     }
     std.tasks.CancelSource.close(move s2)
     std.tasks.CancelSource.close(move s1)
+}
+
+test "task boxes return each small slab class to its owner across cache overflow" {
+    if std.perf.steps() != 0 || std.os.target_os() >= 2u8 { return }
+    if (rt_sanitize_flags() & CACHE_ALLOC_FAST_MASK) != CACHE_SAN_INIT { return }
+    let src = std.tasks.CancelSource.new()
+    {
+        let tok = src.token()
+        let dep = task_tls_read(std.sync.TLS_EXPORT_DEPTH)
+        defer task_tls_write(std.sync.TLS_EXPORT_DEPTH, dep)
+        task_tls_write(std.sync.TLS_EXPORT_DEPTH, 0)
+        for size: u64 in [16u64, 48u64] {
+            let cells: std.Vec<u64> = []
+            let off = if size == 16 { TLS_BUF_HEAD_0 } else { TLS_BUF_HEAD_1 }
+            for _i: u64 in 0..300 {
+                cells.push(fork_box_open(size, 16, tok, 0).cell)
+            }
+            for cell in cells {
+                let cached = slab_holds(cell) && slab_owned(slab_of(cell), tls_get(TLS_BUF_EXT))
+                task_box_free(cell)
+                if cached {
+                    let head = tls_get(off)
+                    assert head == cell
+                    assert cache_link_depth(head) <= 256
+                }
+            }
+            let next = fork_box_open(size, 16, tok, 0)
+            assert tb_load(next.cell) == 0
+            assert tb_load(next.cell + TASK_BOX_NODE_OFF) == 0
+            task_box_free(next.cell)
+        }
+    }
+    std.tasks.CancelSource.close(move src)
 }
 
 test "task_box (native): concurrent finish vs cancel and trap stamp" {
@@ -309,7 +384,7 @@ test "task_box (native): concurrent finish vs cancel and trap stamp" {
                             assert tb_load(cell + std.tasks.TASK_BOX_PAYLOAD) == 0xBEEF_0000u64 + i
                         }
                         tb_store(node + BNODE_CELL, 0u64)
-                        std.rt.cell_free(cell)
+                        task_box_free(cell)
                         let _ = std.rt.atomic_fetch_add_at<u64>(
                             stats + 8u64, 1u64, std.sync.Ordering.Relaxed,
                         )
@@ -358,7 +433,7 @@ test "task_box (native): concurrent finish vs cancel and trap stamp" {
             let st = tb_load(cell)
             assert st == TASK_BOX_DONE_MARK || st == (TASK_BOX_DONE_MARK | TASK_BOX_TRAPPED_MARK)
             assert tb_load(node + BNODE_CELL) == cell
-            std.rt.cell_free(cell)
+            task_box_free(cell)
             std.rt.cell_free(node)
         }
         assert tb_load(stats + 16u64) == tb_load(stats + 24u64)
@@ -421,4 +496,39 @@ test "task_box (native): align, overflow, OOM, and invalid-argument traps" {
             fork_box_release(0u64, TASK_BOX_CANCELLED_MARK)
         })
     }
+}
+
+test "task_box: slab routing for <= 64 B leaves heap_allocs unchanged" {
+    if std.perf.steps() != 0u64 || std.os.target_os() >= 3u8 { return () }
+    let src = std.tasks.CancelSource.new()
+    {
+        let tok = src.token()
+        let saved_dep = task_tls_read(std.sync.TLS_EXPORT_DEPTH)
+        defer { task_tls_write(std.sync.TLS_EXPORT_DEPTH, saved_dep) }
+        task_tls_write(std.sync.TLS_EXPORT_DEPTH, 0u64)
+        let a0 = std.perf.heap_allocs()
+        let c32 = fork_box_open(16u64, 16u64, tok, 0u64).cell
+        let c64 = fork_box_open(48u64, 16u64, tok, 0u64).cell
+        let c80 = fork_box_open(64u64, 16u64, tok, 0u64).cell
+        assert std.perf.heap_allocs() == a0
+        let flags = rt_sanitize_flags()
+        if (flags & TASK_BOX_SLAB_BYPASS) == 0u64 {
+            assert slab_holds(c32)
+            assert slab_class(slab_of(c32)) == 0u64
+            assert slab_holds(c64)
+            assert slab_class(slab_of(c64)) == 1u64
+        } else {
+            assert !slab_holds(c32)
+            assert !slab_holds(c64)
+        }
+        assert !slab_holds(c80)
+        task_box_free(c32)
+        task_box_free(c64)
+        task_box_free(c80)
+        let raw = std.rt.cell_alloc(32u64)
+        assert raw != 0u64
+        task_box_free(raw)
+        task_box_free(0u64)
+    }
+    std.tasks.CancelSource.close(move src)
 }

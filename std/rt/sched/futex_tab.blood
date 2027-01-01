@@ -8,11 +8,11 @@
 ///   allocated in the narrow race before the locked recheck increments `failed_reg`.
 /// - C++20 `SeqCst` Dekker ordering: [[futex_tab_ensure]] observes `ROOT_FUTEX_TAB` with `SeqCst`
 ///   on both the fast-path load and the losing CAS so a non-publishing waiter is ordered after the
-///   publisher CAS in `S`. Waiters lock `b.lock` (raw spin-futex `fs_lock`), update
-///   `b.sole_join_cell` (test-then-store, `SeqCst`), and increment `b.count` (`SeqCst`) strictly
-///   before the locked `SeqCst` predicate recheck (rolling back on mismatch). Wakers emit
-///   `fence(SeqCst)` after the caller's store, load `ROOT_FUTEX_TAB`, `b.os_waiters`,
-///   `ROOT_OS_WAITERS_PREINIT`, and `b.count` with `SeqCst`, and lock `b.lock` when `b.count > 0`.
+///   publisher CAS in `S`. Waiters reserve a count in the bucket's `SeqCst` lock CAS, update
+///   `b.sole_join_cell` (test-then-store, `SeqCst`), then recheck the predicate with `SeqCst`
+///   (rolling back on mismatch). Wakers emit `fence(SeqCst)` after the caller's store, load
+///   `ROOT_FUTEX_TAB`, `b.os_waiters`, `ROOT_OS_WAITERS_PREINIT`, and the packed count with
+///   `SeqCst`, and lock the bucket when its count is nonzero.
 /// - Mixed OS + task waiters: [[futex_os_waiter_enter]] tries to initialize `ROOT_FUTEX_TAB` when
 ///   stackless capability is active so a long-lived sleeping OS thread (such as `main`) lands in
 ///   one bucket instead of pinning `ROOT_OS_WAITERS_PREINIT`; on map failure it reuses any
@@ -22,10 +22,14 @@
 ///   `wake_all` return `need_os_wake = true` whenever `b.os_waiters > 0 || preinit > 0`, avoiding
 ///   colliding-key OS-waiter starvation with zero cost on pure-stackless workloads.
 /// - Bounded batching & lock discipline: [[task_futex_wake_one]] re-offers past
-///   `LostStale | LostAlreadyWon | Done`; after a full 32-slot first batch, both `wake_one` and
+///   `LostStale | LostAlreadyWon | Done`; after a full 128-slot first batch, both `wake_one` and
 ///   `wake_all`/`wake_join` snapshot `b.count` in O(1) to bound subsequent scans to the FIFO
-///   prefix. No enqueue, allocation, or [[task_drop_ref]] runs under `b.lock` (only fatal invariant
-///   traps). Unlink clears `W_LINKED | TASK_W_KIND_MASK` in one CAS and preserves `T.w_key`.
+///   prefix. No enqueue or allocation runs under `b.lock` (only fatal invariant traps). Bucket
+///   links borrow the task's scheduler ref: wakers call [[task_wake]] (lock-free, zero alloc)
+///   strictly before clearing `W_LINKED | TASK_W_KIND_MASK` (`AcqRel`), and [[futex_unlink_task]]
+///   waits on `b.lock` while `W_LINKED` is set before [[task_finish]] can drop the scheduler ref.
+///   On `.WonEnqueue`, the waker owns the `Runnable` token until enqueue; on all other outcomes
+///   the task is never touched after `W_LINKED` clears. Unlink preserves `T.w_key`.
 /// - Sticky join bit: [[task_join_park]] sets `LIVE_TASK_WAIT_BIT` (load-first `SeqCst`) under
 ///   `b.lock` before recheck and never clears it. [[task_futex_wake_join]] treats `live` and
 ///   `job_cell` as opaque keys.
@@ -35,11 +39,9 @@ namespace std.rt
 priv const FUTEX_BUCKET_BITS_NATIVE: u64 = 14
 priv const FUTEX_BUCKET_BITS_WASM: u64 = 8
 priv const FUTEX_BUCKET_BYTES: u64 = 64
-priv const FUTEX_WAKE_BATCH_CAP: u64 = 32
+priv const FUTEX_WAKE_BATCH_CAP: u64 = 128
 
 // ---- FutexBucket byte offsets (64 B total, align 64) ----
-priv const FUTEX_OFF_LOCK: u64 = 0
-priv const FUTEX_OFF_COUNT: u64 = 4
 priv const FUTEX_OFF_HEAD: u64 = 8
 priv const FUTEX_OFF_TAIL: u64 = 16
 priv const FUTEX_OFF_OS_WAITERS: u64 = 24
@@ -47,7 +49,6 @@ priv const FUTEX_OFF_SOLE_JOIN: u64 = 32
 priv const FUTEX_OFF_FAILED_REG: u64 = 40
 
 priv const FUTEX_HASH_MULT: u64 = 0x9E37_79B9_7F4A_7C15
-priv const FUTEX_BATCH_ENQ_OFF: u64 = FUTEX_WAKE_BATCH_CAP * 8
 
 // ---- Direct WaitFlag arm/finish status codes ----
 pub const FUTEX_FLAG_SUSPEND: u8 = 0
@@ -57,8 +58,8 @@ pub const FUTEX_FLAG_RETRY: u8 = 3
 
 /// Exact 64-byte, 64-byte-aligned layout mirror of one `FutexTable` bucket (accessed by address).
 @repr(C) @align(64) @interior_mut priv struct FutexBucket {
-    priv lock: u32,
-    priv count: u32,
+    priv state: u32,
+    priv excess: u32,
     priv head: u64,
     priv tail: u64,
     priv os_waiters: u32,
@@ -68,18 +69,16 @@ pub const FUTEX_FLAG_RETRY: u8 = 3
     priv pad: [u8; 16],
 }
 
-/// Bounded 32-slot stack snapshot of unlinked waiters and their `WonEnqueue` flags.
-@repr(C) @interior_mut priv struct FutexWakeBatch { priv tasks: [u64; 32], priv enq: [u8; 32] }
-
-/// Bounded 32-slot stack drop list for `task_futex_wake_one` re-offer losers.
-@repr(C) @interior_mut priv struct FutexDropBatch { priv tasks: [u64; 32] }
+/// Bounded stack snapshot of unlinked `.WonEnqueue` waiters awaiting resume enqueue outside
+/// `b.lock`. Non-enqueue outcomes are never stored or touched after `W_LINKED` clears.
+@repr(C) @interior_mut priv struct FutexWakeBatch { priv tasks: [u64; 128] }
 
 priv fn futex_wake_batch_addr(b: FutexWakeBatch) -> u64 = @intrinsic("atomic_addr")
-priv fn futex_drop_batch_addr(b: FutexDropBatch) -> u64 = @intrinsic("atomic_addr")
 
 /// Wait predicate evaluated once before allocation (`Acquire`) and once under `b.lock` (`SeqCst`).
 @derive(Copy) priv enum FutexPred {
     U32 { addr: u64, expect: u32 },
+    U32Mask { addr: u64, mask: u32, expect: u32 },
     Epoch { wake_addr: u64, expect_u32: u32, epoch_addr: u64, expect_u64: u64, poison_addr: u64 },
     WaitFlagUnset { state_addr: u64 },
 }
@@ -183,6 +182,7 @@ priv fn futex_bucket_at(tab: u64, addr: u64) -> u64 { tab + (futex_bucket_index(
 @inline priv fn futex_pred_matches_acq(pred: FutexPred) -> bool {
     match pred {
         .U32 { addr, expect } => atomic_load_at<u32>(addr, .Acquire) == expect,
+        .U32Mask { addr, mask, expect } => (atomic_load_at<u32>(addr, .Acquire) & mask) == expect,
         .Epoch { wake_addr, expect_u32, epoch_addr, expect_u64, poison_addr } => {
             atomic_load_at<u32>(wake_addr, .Acquire) == expect_u32
                 && atomic_load_at<u64>(epoch_addr, .Acquire) == expect_u64
@@ -196,6 +196,7 @@ priv fn futex_bucket_at(tab: u64, addr: u64) -> u64 { tab + (futex_bucket_index(
 @inline priv fn futex_pred_matches_sc(pred: FutexPred) -> bool {
     match pred {
         .U32 { addr, expect } => atomic_load_at<u32>(addr, .SeqCst) == expect,
+        .U32Mask { addr, mask, expect } => (atomic_load_at<u32>(addr, .SeqCst) & mask) == expect,
         .Epoch { wake_addr, expect_u32, epoch_addr, expect_u64, poison_addr } => {
             atomic_load_at<u32>(wake_addr, .SeqCst) == expect_u32
                 && atomic_load_at<u64>(epoch_addr, .SeqCst) == expect_u64
@@ -223,17 +224,95 @@ priv fn futex_bucket_at(tab: u64, addr: u64) -> u64 { tab + (futex_bucket_index(
 
 // ---- Bucket count, sole_join_cell, and intrusive list helpers (under b.lock) ----
 
-@inline(always) @overflow(wrap) priv fn futex_count_inc(b: u64) {
-    if atomic_fetch_add_at<u32>(b + FUTEX_OFF_COUNT, 1, .SeqCst) == std.u32.MAX { futex_fatal() }
+/// The low bits are locked and contended. Only the owner changes the upper 30 bits;
+/// contenders can set the wake bit but must preserve the entire reservation count.
+priv const FUTEX_LOCKED: u32 = 1
+priv const FUTEX_CONTENDED: u32 = 2
+priv const FUTEX_COUNT_SHIFT: u32 = 2
+
+/// Lock-free readers only distinguish zero, one, and many. Keep any excess
+/// in the next word under the lock so the exact batch bound still fits a u32.
+priv const FUTEX_COUNT_MAX_PACKED: u32 = std.u32.MAX >> FUTEX_COUNT_SHIFT
+priv const FUTEX_OFF_EXCESS: u64 = 4
+
+@inline @overflow(wrap) priv fn futex_count_locked(b: u64) -> u32 {
+    let count = atomic_load_at<u32>(b, .Relaxed) >> FUTEX_COUNT_SHIFT
+    if count < FUTEX_COUNT_MAX_PACKED { return count }
+    count + cell_load_at<u32>(b + FUTEX_OFF_EXCESS)
 }
 
-/// Decrements `b.count` strictly while holding `b.lock` (all writers hold `b.lock`, so a plain
-/// `Relaxed` load plus `Release` store avoids a locked RMW while keeping `futex_count_inc` `SeqCst`
-/// for the Dekker handshake with lock-free wakers).
-@inline(always) @overflow(wrap) priv fn futex_count_dec(b: u64) {
-    let cur = atomic_load_at<u32>(b + FUTEX_OFF_COUNT, .Relaxed)
-    if cur == 0 { futex_fatal() }
-    atomic_store_at<u32>(b + FUTEX_OFF_COUNT, cur - 1, .Release)
+@cold @overflow(wrap)
+priv fn futex_reserve_large(b: u64, cur: u32, reserve: u32, wake: u32) -> bool {
+    let next = (FUTEX_COUNT_MAX_PACKED << FUTEX_COUNT_SHIFT) | FUTEX_LOCKED | wake
+    let (_, won) = atomic_cas_at<u32>(b, cur, next, .SeqCst, .Relaxed)
+    if !won { return false }
+    let count = (cur >> FUTEX_COUNT_SHIFT) + cell_load_at<u32>(b + FUTEX_OFF_EXCESS)
+    if reserve > std.u32.MAX - count { futex_fatal() }
+    cell_store_at<u32>(b + FUTEX_OFF_EXCESS, count + reserve - FUTEX_COUNT_MAX_PACKED)
+    true
+}
+
+@inline(always) priv fn futex_waiter_count(b: u64) -> u32 {
+    atomic_load_at<u32>(b, .SeqCst) >> FUTEX_COUNT_SHIFT
+}
+
+@inline(always) @overflow(wrap)
+priv fn futex_bucket_acquire(b: u64, cur: u32, reserve: u32, wake: u32) -> bool {
+    if reserve > ((std.u32.MAX - cur) >> FUTEX_COUNT_SHIFT) {
+        return futex_reserve_large(b, cur, reserve, wake)
+    }
+    let next = (cur + (reserve << FUTEX_COUNT_SHIFT)) | FUTEX_LOCKED | wake
+    atomic_cas_at<u32>(b, cur, next, .SeqCst, .Relaxed).1
+}
+
+/// Publish the provisional waiter in S at lock acquisition. A join wake that still sees
+/// the old sole-cell hint precedes its replacement in S, hence also the predicate recheck.
+@inline priv fn futex_bucket_lock(b: u64, reserve: u32) {
+    let cur = atomic_load_at<u32>(b, .Relaxed)
+    if (cur & FUTEX_LOCKED) == 0 && futex_bucket_acquire(b, cur, reserve, 0) { return }
+    futex_bucket_lock_slow(b, reserve)
+}
+
+@cold priv fn futex_bucket_lock_slow(b: u64, reserve: u32) {
+    let spins: u32 = 0
+    while spins < FS_LOCK_SPINS {
+        let cur = atomic_load_at<u32>(b, .Relaxed)
+        if (cur & FUTEX_LOCKED) == 0 {
+            if futex_bucket_acquire(b, cur, reserve, 0) { return }
+        } else if (cur & FUTEX_CONTENDED) != 0 {
+            break
+        }
+        spin_loop_hint()
+        spins += 1
+    }
+    loop () {
+        let cur = atomic_load_at<u32>(b, .Relaxed)
+        if (cur & FUTEX_LOCKED) == 0 {
+            // A slow owner passes the wake on to sleepers behind it.
+            if futex_bucket_acquire(b, cur, reserve, FUTEX_CONTENDED) { return }
+        } else {
+            let marked = cur | FUTEX_CONTENDED
+            if cur == marked || atomic_cas_at<u32>(b, cur, marked, .Relaxed, .Relaxed).1 {
+                park_u32_raw(b, marked)
+            }
+        }
+        continue()
+    }
+}
+
+/// Charge all unlinks (or a rejected registration) at once. The swap observes any
+/// concurrent contention mark; the count cannot change between the load and swap.
+@inline @overflow(wrap) priv fn futex_bucket_unlock(b: u64, removed: u64) {
+    let count = futex_count_locked(b)
+    if removed > count.to_u64() { futex_fatal() }
+    let left = count - removed.to_u32()
+    let packed = if left > FUTEX_COUNT_MAX_PACKED { FUTEX_COUNT_MAX_PACKED } else { left }
+    if count > FUTEX_COUNT_MAX_PACKED {
+        cell_store_at<u32>(b + FUTEX_OFF_EXCESS, left - packed)
+    }
+    let next = packed << FUTEX_COUNT_SHIFT
+    let prev = atomic_swap_at<u32>(b, next, .Release)
+    if (prev & FUTEX_CONTENDED) != 0 { wake_one_u32_raw(b) }
 }
 
 @inline(always) @overflow(wrap) priv fn futex_charge_failed_reg(b: u64) {
@@ -264,22 +343,19 @@ priv fn futex_flags_w_kind(flags: u32) -> u32 { (flags & TASK_W_KIND_MASK) >> TA
 /// waiter with a non-zero `join_cell`.
 @inline @overflow(wrap) priv fn futex_refresh_sole_join_locked(b: u64) {
     let want: u64 = 0
-    if atomic_load_at<u32>(b + FUTEX_OFF_COUNT, .Relaxed) == 1 {
-        let head = rt_load_u64(b, FUTEX_OFF_HEAD)
-        let is_sole = head != 0 && rt_load_u64(b, FUTEX_OFF_TAIL) == head
-        if is_sole && futex_node_w_kind(head) == W_JOIN {
-            let ext = rt_load_u64(head, TASK_OFF_SAVED_EXT)
-            if ext != 0 { want = rt_load_u64(ext, TASK_EXT_OFF_JOIN_CELL) }
-        }
+    let head = rt_load_u64(b, FUTEX_OFF_HEAD)
+    if head != 0 && rt_load_u64(b, FUTEX_OFF_TAIL) == head && futex_node_w_kind(head) == W_JOIN {
+        let ext = rt_load_u64(head, TASK_OFF_SAVED_EXT)
+        if ext != 0 { want = rt_load_u64(ext, TASK_EXT_OFF_JOIN_CELL) }
     }
     futex_set_sole_join_locked(b, want)
 }
 
-/// Appends `t` to `b.tail` under `b.lock`, retaining one `Task.refs` reference. Caller must have
-/// already called [[task_arm_wait]] so `t.w_extra` holds `gen << 8`.
+/// Appends `t` to `b.tail` under `b.lock` without bumping `Task.refs` (`W_LINKED` pins `t` until
+/// unlink clears it under `b.lock`). Caller must have already called [[task_arm_wait]] so
+/// `t.w_extra` holds `gen << 8`.
 @inline @overflow(wrap) priv fn futex_link_node_locked(b: u64, t: u64, key: u64, kind: u32) {
     let tail = rt_load_u64(b, FUTEX_OFF_TAIL)
-    task_retain_ref(t)
     rt_store_u64(t, TASK_OFF_W_KEY, key)
     rt_store_u64(t, TASK_OFF_W_PREV, tail)
     rt_store_u64(t, TASK_OFF_W_NEXT, 0)
@@ -292,49 +368,53 @@ priv fn futex_flags_w_kind(flags: u32) -> u32 { (flags & TASK_W_KIND_MASK) >> TA
     rt_store_u64(b, FUTEX_OFF_TAIL, t)
 }
 
-/// Unlinks `t` from `b` under `b.lock`, decrements `b.count` (`Release`), and returns `wait_gen`.
+/// Unlinks `t` under the bucket lock. The caller accounts for the removal at unlock.
 /// Clears `TASK_FLAG_W_LINKED | TASK_W_KIND_MASK` (`AcqRel`) in one CAS strictly last so a
 /// concurrently resumed task cannot reuse `w_prev`/`w_next`/`w_extra` early and needs no second
 /// flags CAS on finish. Preserves `t.w_key` for resume reload and abort-time signal re-offer.
-@inline @overflow(wrap) priv fn futex_unlink_node_locked(b: u64, t: u64) -> u64 {
-    let wgen = atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Relaxed) >> 8
+/// The scan already read nxt under b.lock. No wake can change either link while
+/// we hold the lock, and only the wake itself needs the generation.
+@inline @overflow(wrap) priv fn futex_unlink_node_locked(b: u64, t: u64, nxt: u64) {
     let prev = rt_load_u64(t, TASK_OFF_W_PREV)
-    let nxt = rt_load_u64(t, TASK_OFF_W_NEXT)
-    if prev != 0 { rt_store_u64(prev, TASK_OFF_W_NEXT, nxt) }
-    else { rt_store_u64(b, FUTEX_OFF_HEAD, nxt) }
-    if nxt != 0 { rt_store_u64(nxt, TASK_OFF_W_PREV, prev) }
-    else { rt_store_u64(b, FUTEX_OFF_TAIL, prev) }
-    rt_store_u64(t, TASK_OFF_W_PREV, 0)
-    rt_store_u64(t, TASK_OFF_W_NEXT, 0)
-    futex_count_dec(b)
+    if prev != 0 {
+        rt_store_u64(prev, TASK_OFF_W_NEXT, nxt)
+        rt_store_u64(t, TASK_OFF_W_PREV, 0)
+    } else {
+        rt_store_u64(b, FUTEX_OFF_HEAD, nxt)
+    }
+    if nxt != 0 {
+        rt_store_u64(nxt, TASK_OFF_W_PREV, prev)
+        rt_store_u64(t, TASK_OFF_W_NEXT, 0)
+    } else {
+        rt_store_u64(b, FUTEX_OFF_TAIL, prev)
+    }
     let old = task_flags_replace(t, TASK_FLAG_W_LINKED | TASK_W_KIND_MASK, 0)
     if (old & TASK_FLAG_W_LINKED) == 0 { futex_fatal() }
-    wgen
 }
 
-/// Unlinks `t` from `FutexBucket(key)` if still linked as `W_FUTEX` or `W_JOIN`, dropping its
-/// `Task.refs` strictly outside `b.lock`. Revalidates `W_LINKED`, `w_kind`, and `w_key` under
-/// `b.lock`. Idempotent and lock-free when already unlinked by a waker or carrying another kind.
+/// Unlinks `t` from `FutexBucket(key)` if still linked as `W_FUTEX` or `W_JOIN`. Acquiring
+/// `b.lock` while `W_LINKED` is set also waits out any concurrent waker finishing [[task_wake]]
+/// before clearing `W_LINKED`. Revalidates `W_LINKED`, `w_kind`, and `w_key` under `b.lock`.
+/// Idempotent and lock-free when already unlinked by a waker or carrying another kind.
 @overflow(wrap) priv fn futex_unlink_task(t: u64, key: u64) {
     let f0 = atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire)
     if (f0 & TASK_FLAG_W_LINKED) == 0 || !futex_is_bucket_kind(f0) { return }
     let tab = atomic_load_at<u64>(root_at(ROOT_FUTEX_TAB), .Acquire)
     if tab == 0 { futex_fatal() }
     let b = futex_bucket_at(tab, key)
-    fs_lock(b + FUTEX_OFF_LOCK)
+    futex_bucket_lock(b, 0)
     let f1 = atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire)
     if (f1 & TASK_FLAG_W_LINKED) == 0 || !futex_is_bucket_kind(f1) {
-        fs_unlock(b + FUTEX_OFF_LOCK)
+        futex_bucket_unlock(b, 0)
         return
     }
     if rt_load_u64(t, TASK_OFF_W_KEY) != key {
-        fs_unlock(b + FUTEX_OFF_LOCK)
+        futex_bucket_unlock(b, 0)
         futex_fatal()
     }
-    let _ = futex_unlink_node_locked(b, t)
+    futex_unlink_node_locked(b, t, rt_load_u64(t, TASK_OFF_W_NEXT))
     futex_refresh_sole_join_locked(b)
-    fs_unlock(b + FUTEX_OFF_LOCK)
-    task_drop_ref(t)
+    futex_bucket_unlock(b, 1)
 }
 
 /// `TaskRegHooks.abort_futex` callback: unlinks `t` (`W_FUTEX` or `W_JOIN`) from its `FutexBucket`
@@ -372,18 +452,16 @@ priv fn futex_abort_task(t: u64) {
     tab: u64, t: u64, gen: u64, key: u64, pred: FutexPred, opts: FutexArmOpts,
 ) -> FutexArmed {
     let b = futex_bucket_at(tab, key)
-    fs_lock(b + FUTEX_OFF_LOCK)
+    futex_bucket_lock(b, 1)
     futex_set_sole_join_locked(b, 0)
-    futex_count_inc(b)
     if !futex_pred_matches_sc(pred) {
-        futex_count_dec(b)
         futex_refresh_sole_join_locked(b)
         if opts.was_fresh { futex_charge_failed_reg(b) }
-        fs_unlock(b + FUTEX_OFF_LOCK)
+        futex_bucket_unlock(b, 1)
         return futex_armed_imm(task_disarm_wait(t, gen), TASK_CANCEL_NONE)
     }
     futex_link_node_locked(b, t, key, W_FUTEX)
-    fs_unlock(b + FUTEX_OFF_LOCK)
+    futex_bucket_unlock(b, 0)
 
     let c_st: u8 = TASK_CANCEL_NONE
     let c_hub: u64 = 0
@@ -420,28 +498,26 @@ priv fn futex_finish_wait(t: u64, gen: u64, key: u64, a: FutexArmed) -> u8 {
 /// `TaskExt` outside `b.lock` and stored `join_cell`/`join_cap`. Sets sticky `LIVE_TASK_WAIT_BIT`
 /// (load-first `SeqCst` to skip `fetch_or` while preserving synchronization with the completer's
 /// `>= Release` RMW release sequence on `live`) and `sole_join_cell` under `b.lock` strictly
-/// before `b.count += 1` and the `SeqCst` [[pool_waited_seqcst]] recheck.
+/// before the `SeqCst` [[pool_waited_seqcst]] recheck.
 @overflow(wrap) priv fn futex_arm_join(
     tab: u64, t: u64, gen: u64, was_fresh: bool, live: u64, cell: u64, cap: u64,
 ) -> (bool, u8) {
     let b = futex_bucket_at(tab, live)
-    fs_lock(b + FUTEX_OFF_LOCK)
+    futex_bucket_lock(b, 1)
     if (atomic_load_at<u64>(live, .SeqCst) & LIVE_TASK_WAIT_BIT) == 0 {
         let _ = atomic_fetch_or_at<u64>(live, LIVE_TASK_WAIT_BIT, .SeqCst)
     }
-    let cur_cnt = atomic_load_at<u32>(b + FUTEX_OFF_COUNT, .Relaxed)
-    let want_sole = if cur_cnt == 0 && cell != 0 { cell } else { 0 }
+    let reserved = futex_waiter_count(b)
+    let want_sole = if reserved == 1 && cell != 0 { cell } else { 0 }
     futex_set_sole_join_locked(b, want_sole)
-    futex_count_inc(b)
     if pool_waited_seqcst(live, cell, cap) {
-        futex_count_dec(b)
         futex_refresh_sole_join_locked(b)
         if was_fresh { futex_charge_failed_reg(b) }
-        fs_unlock(b + FUTEX_OFF_LOCK)
+        futex_bucket_unlock(b, 1)
         return (false, task_disarm_wait(t, gen))
     }
     futex_link_node_locked(b, t, live, W_JOIN)
-    fs_unlock(b + FUTEX_OFF_LOCK)
+    futex_bucket_unlock(b, 0)
     (true, WAIT_ARMED)
 }
 
@@ -464,6 +540,7 @@ priv fn futex_finish_bucket(t: u64, gen: u64, key: u64) -> u8 {
 @overflow(wrap) priv fn futex_unreg_cancel_from_task(t: u64) {
     let active = TASK_FLAG_C_LINKED | TASK_FLAG_C_FIRING
     let flags = atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire)
+    if (flags & TASK_FLAG_C_STICKY) != 0 { return }
     if (flags & active) != 0 {
         let hub_a = if (flags & TASK_FLAG_C_HUB_IN_EXT) != 0 {
             let ext = rt_load_u64(t, TASK_OFF_SAVED_EXT)
@@ -541,21 +618,62 @@ pub fn futex_wait_flag_finish_untimed() -> (u8, u64) {
 
 // ---- Public stackless park entry points ----
 
-/// Parks the current stackless task on `addr` while `*addr == expect` (32-bit), until woken or
-/// `deadline_ns` (`u64.MAX` = unbounded). Returns `WAIT_IDLE` on predicate mismatch (allocating
-/// 0 bytes when already mismatched) or the winning `WAIT_WON_*` tag.
-pub fn task_futex_park_u32(addr: u64, expect: u32, deadline_ns: u64) -> u8 {
+/// Shared pre-suspend helper for [[task_futex_park_u32]] and [[futex_park_arm_u32]].
+@inline @overflow(wrap) priv fn futex_arm_u32_inner(
+    addr: u64, mask: u32, expect: u32, deadline_ns: u64,
+) -> (u64, u64, FutexArmed) {
     futex_check_u32_addr(addr)
-    if std.perf.steps() != 0u64 { return WAIT_IDLE }
-    if atomic_load_at<u32>(addr, .Acquire) != expect { return WAIT_IDLE }
-    if deadline_ns != std.u64.MAX && deadline_ns <= sched_now_ns() { return WAIT_WON_TIMEOUT }
+    if std.perf.steps() != 0u64 { return (0, 0, futex_armed_imm(WAIT_IDLE, TASK_CANCEL_NONE)) }
+    if (atomic_load_at<u32>(addr, .Acquire) & mask) != expect {
+        return (0, 0, futex_armed_imm(WAIT_IDLE, TASK_CANCEL_NONE))
+    }
+    if deadline_ns != std.u64.MAX && deadline_ns <= sched_now_ns() {
+        return (0, 0, futex_armed_imm(WAIT_WON_TIMEOUT, TASK_CANCEL_NONE))
+    }
     let tab = futex_tab_ensure()
     let was_fresh = tls_get(TLS_CUR_TASK) == TASK_SENTINEL_FRESH
     let t = task_ensure_current()
     let gen = task_arm_wait(t)
-    let pred = FutexPred.U32 { addr, expect }
+    let pred = if mask == 0xFFFF_FFFFu32 {
+        FutexPred.U32 { addr, expect }
+    } else {
+        FutexPred.U32Mask { addr, mask, expect }
+    }
     let opts = FutexArmOpts { was_fresh, deadline_ns }
     let a = futex_arm_pred(tab, t, gen, addr, pred, opts)
+    (t, gen, a)
+}
+
+/// Pre-suspend half of a direct untimed, non-cancellable stackless `u32` futex park while
+/// `(*addr & mask) == expect`. Returns `true` iff the caller MUST immediately call
+/// [[task_suspend_now]] followed by [[futex_park_finish_u32]]; returns `false` (with zero active
+/// registrations) on predicate mismatch, under the BIR VM, or when already woken before suspend.
+@overflow(wrap) pub fn futex_park_arm_u32(addr: u64, mask: u32, expect: u32) -> bool {
+    let (t, gen, a) = futex_arm_u32_inner(addr, mask, expect, std.u64.MAX)
+    if !a.armed { return false }
+    if wait_state_tag(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire)) != WAIT_ARMED {
+        let _ = futex_finish_bucket(t, gen, addr)
+        return false
+    }
+    task_set_park_reason(t, PARK_PARK)
+    true
+}
+
+/// Resume-side half of [[futex_park_arm_u32]]; recovers `t` from `TLS_CUR_TASK`, `addr` from
+/// `t.w_key`, and `gen` from `t.w_extra` so zero locals stay live across [[task_suspend_now]].
+@overflow(wrap) pub fn futex_park_finish_u32() {
+    let t = task_current_ptr()
+    task_check_ptr(t)
+    let addr = rt_load_u64(t, TASK_OFF_W_KEY)
+    let gen = atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Relaxed) >> 8
+    let _ = futex_finish_bucket(t, gen, addr)
+}
+
+/// Parks the current stackless task on `addr` while `*addr == expect` (32-bit), until woken or
+/// `deadline_ns` (`u64.MAX` = unbounded). Returns `WAIT_IDLE` on predicate mismatch (allocating
+/// 0 bytes when already mismatched) or the winning `WAIT_WON_*` tag.
+pub fn task_futex_park_u32(addr: u64, expect: u32, deadline_ns: u64) -> u8 {
+    let (t, gen, a) = futex_arm_u32_inner(addr, 0xFFFF_FFFFu32, expect, deadline_ns)
     if !a.armed { return a.tag }
     if wait_state_tag(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire)) == WAIT_ARMED {
         task_set_park_reason(t, PARK_PARK)
@@ -611,6 +729,141 @@ pub fn task_futex_park_epoch(
         let (res, next_addr) = futex_wait_flag_finish_untimed()
         if res != FUTEX_FLAG_RETRY { break res == FUTEX_FLAG_SET }
         continue(next_addr)
+    }
+}
+
+/// Status codes returned by [[task_slot_park_arm]].
+pub const TASK_SLOT_ARMED: u8 = 0
+pub const TASK_SLOT_BUSY: u8 = 1
+pub const TASK_SLOT_CANCELLED: u8 = 2
+
+/// Reclaims `t` from a 1-slot direct waiter word `slot_a`, or waits for the winning
+/// [[task_slot_wake]] to finish reading `t.w_extra` and calling [[task_wake]] before clearing
+/// `TASK_FLAG_W_LINKED`. Pins `t` without touching `Task.refs` (same invariant as `FutexBucket`).
+@overflow(wrap) priv fn task_slot_unlink(t: u64, slot_a: u64) {
+    if (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_W_LINKED) == 0 { return }
+    if slot_a == 0 { futex_fatal() }
+    let (_, reclaimed) = atomic_cas_at<u64>(slot_a, t, 0, .AcqRel, .Acquire)
+    if reclaimed {
+        let _ = task_flags_replace(t, TASK_FLAG_W_LINKED | TASK_W_KIND_MASK, 0)
+        return
+    }
+    let spins: u32 = 0
+    while (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_W_LINKED) != 0 {
+        task_backoff(mut spins)
+    }
+}
+
+/// Called only in an unmasked live scope. A sticky link belongs to the task's frozen
+/// live word, even when a nested scope has replaced its saved TLS hub. Other hooks
+/// retain full control over registration.
+@inline @overflow(wrap) priv fn task_slot_sticky_hub(t: u64) -> u64 {
+    let sticky = TASK_FLAG_C_STICKY | TASK_FLAG_C_LINKED
+    if (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & sticky) != sticky { return 0 }
+    if task_reg_hook_load(TASK_REG_OFF_CANCEL_ARM) != pool_cancel_arm_code() {
+        return 0
+    }
+    let (hub, live) = cancel_scope_hub_live()
+    if live != 0 && atomic_load_at<u64>(t + TASK_OFF_LIVE, .Relaxed) == live { hub } else { 0 }
+}
+
+/// Arms the current stackless task into a caller-owned 8-byte-aligned 1-slot waiter word `slot_a`
+/// (reusing `t.w_key`, `t.w_extra`, and the embedded/sticky `CancelHub` link). On
+/// [[TASK_SLOT_ARMED]], the caller MUST perform a non-parking `SeqCst` predicate recheck, call
+/// [[task_suspend_now]] only if still waiting, and ALWAYS call [[task_slot_park_finish]] before
+/// returning or arming another wait. `slot_a` must outlive the wait and any
+/// [[task_abort_registrations]] call (e.g. a borrowed refcounted `Channel` / `Receiver`).
+@overflow(wrap) pub fn task_slot_park_arm(slot_a: u64) -> u8 {
+    futex_check_u64_addr(slot_a)
+    if std.perf.steps() != 0u64 || std.os.target_os() == 3u8 { return TASK_SLOT_BUSY }
+    if atomic_load_at<u64>(slot_a, .Relaxed) != 0 { return TASK_SLOT_BUSY }
+    let cs = cancel_scope_state()
+    if cs == CANCEL_SCOPE_CANCELLED { return TASK_SLOT_CANCELLED }
+    let t = task_ensure_current()
+    let hub = if cs == CANCEL_SCOPE_LIVE { task_slot_sticky_hub(t) } else { 0 }
+    let gen = task_arm_wait_inner(t, hub)
+    rt_store_u64(t, TASK_OFF_W_KEY, slot_a)
+    let mask = TASK_FLAG_W_LINKED | TASK_W_KIND_MASK
+    let want = TASK_FLAG_W_LINKED | (W_SLOT << TASK_W_KIND_SHIFT)
+    // Detach flips C_LINKED to C_FIRING on this same word. If we go first, its
+    // AcqRel RMW acquires our ArmedCancel publication. If it goes first, we see
+    // C_LINKED clear and roll back. Keep the SC fired check and ancestor walk.
+    let prev = if hub != 0 {
+        atomic_fetch_or_at<u32>(t + TASK_OFF_FLAGS, want, .SeqCst)
+    } else {
+        task_flags_replace(t, mask, want)
+    }
+    if (prev & mask) != 0 { futex_fatal() }
+    if cs != CANCEL_SCOPE_NONE {
+        let cancelled = if hub != 0 {
+            (prev & TASK_FLAG_C_LINKED) == 0 || cancel_sticky_fired(hub, exchange_scope(.None))
+        } else {
+            task_cancel_arm_hook(t, gen).0 == TASK_CANCEL_CANCELLED
+        }
+        if cancelled {
+            futex_clear_cancel_override(t)
+            let _ = task_flags_replace(t, mask, 0)
+            rt_store_u64(t, TASK_OFF_W_KEY, 0)
+            let _ = task_disarm_wait(t, gen)
+            return TASK_SLOT_CANCELLED
+        }
+    }
+    let (_, won) = atomic_cas_at<u64>(slot_a, 0, t, .SeqCst, .Relaxed)
+    if !won {
+        futex_unreg_cancel_from_task(t)
+        let _ = task_flags_replace(t, mask, 0)
+        rt_store_u64(t, TASK_OFF_W_KEY, 0)
+        let _ = task_disarm_wait(t, gen)
+        return TASK_SLOT_BUSY
+    }
+    task_set_park_reason(t, PARK_PARK)
+    TASK_SLOT_ARMED
+}
+
+/// Finishes a [[TASK_SLOT_ARMED]] wait (whether or not [[task_suspend_now]] ran). Pass `0` for
+/// `slot_a` after resuming to recover it from `t.w_key` without keeping `slot_a` live across
+/// suspend.
+@overflow(wrap) pub fn task_slot_park_finish(slot_a: u64) -> bool {
+    let t = task_current_ptr()
+    task_check_ptr(t)
+    let key = if slot_a != 0 { slot_a } else { rt_load_u64(t, TASK_OFF_W_KEY) }
+    let gen = atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Relaxed) >> 8
+    task_slot_unlink(t, key)
+    let _ = task_flags_replace(t, TASK_W_KIND_MASK, 0)
+    rt_store_u64(t, TASK_OFF_W_KEY, 0)
+    futex_unreg_cancel_from_task(t)
+    let _ = task_disarm_wait(t, gen)
+    task_set_park_reason(t, PARK_NONE)
+    true
+}
+
+/// Wakes the single stackless task parked in `slot_a` via [[task_slot_park_arm]], returning `true`
+/// iff this call claimed the slot and won `wait_state`. Clears `TASK_FLAG_W_LINKED` strictly after
+/// reading `t.w_extra` and finishing [[task_wake]]. An enqueue winner retires the slot kind
+/// at the same time; otherwise the owner retires it on finish or abort.
+@overflow(wrap) pub fn task_slot_wake(slot_a: u64) -> bool {
+    if slot_a == 0 || std.perf.steps() != 0u64 || std.os.target_os() == 3u8 { return false }
+    let t = atomic_swap_at<u64>(slot_a, 0, .AcqRel)
+    if t == 0 { return false }
+    let gen = atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Relaxed) >> 8
+    let res = task_wake(t, gen, WAIT_WON_SIGNAL)
+    // Only WonEnqueue owns the unqueued Runnable token. Clear the key before the kind
+    // so an abort cannot reoffer a channel signal as a futex wake. Pending and losing
+    // wakers can race the owner and must leave both fields for finish or abort.
+    let mask = TASK_FLAG_W_LINKED
+    if res is .WonEnqueue {
+        rt_store_u64(t, TASK_OFF_W_KEY, 0)
+        mask = mask | TASK_W_KIND_MASK
+    }
+    let prev = task_flags_replace(t, mask, 0)
+    if (prev & TASK_FLAG_W_LINKED) == 0 { futex_fatal() }
+    match res {
+        .WonEnqueue => {
+            task_enqueue_resume_hook(t)
+            true
+        }
+        .WonPending => true
+        .LostStale | .LostAlreadyWon | .Done => false
     }
 }
 
@@ -782,67 +1035,74 @@ pub fn task_join_park(live: u64, cell: u64, cap: u64) -> u8 {
     }
 }
 
-/// Computes `(more, next_rem_cap)` under `b.lock` after one 32-slot batch. Snapshots `b.count` in
-/// O(1) after a full first batch; `b.count >= remaining_matching`, so every pre-existing FIFO
+/// Computes `(more, next_rem_cap)` under `b.lock` after one 128-slot batch. Snapshots `b.count` in
+/// O(1) before unlock and subtracts this batch, so every pre-existing FIFO
 /// waiter is covered while continuous tail arrivals cannot cause an unbounded loop.
 @inline(always) @overflow(wrap) priv fn futex_next_batch_cap(
     b: u64, first: bool, cnt: u64, lim: u64, has_next: bool, rem_cap: u64,
 ) -> (bool, u64) {
     if !has_next || cnt != lim { return (false, rem_cap) }
-    let next_cap = if first { atomic_load_at<u32>(b + FUTEX_OFF_COUNT, .Relaxed).to_u64() }
-        else { rem_cap - cnt }
+    let available = if first { futex_count_locked(b).to_u64() } else { rem_cap }
+    if cnt > available { futex_fatal() }
+    let next_cap = available - cnt
     (next_cap > 0, next_cap)
 }
 
-@overflow(wrap) priv fn futex_fire_batch(ba: u64, cnt: u64) {
-    if cnt == 1 {
-        let t = rt_load_u64(ba, 0)
-        if rt_load_u8(ba, FUTEX_BATCH_ENQ_OFF) != 0 { task_enqueue_resume_hook(t) }
-        task_drop_ref(t)
-        return
-    }
-    let enq_cnt: u64 = 0
-    for i in 0..cnt {
-        if rt_load_u8(ba, FUTEX_BATCH_ENQ_OFF + i) != 0 { enq_cnt += 1 }
-    }
-    if enq_cnt == cnt {
-        task_enqueue_resume_batch_hook(ba, cnt)
-    } else if enq_cnt > 0 {
-        let eb = FutexDropBatch { tasks: [0; 32] }
-        let ea = futex_drop_batch_addr(eb)
-        let k: u64 = 0
-        for i in 0..cnt {
-            if rt_load_u8(ba, FUTEX_BATCH_ENQ_OFF + i) != 0 {
-                rt_store_u64(ea, k << 3, rt_load_u64(ba, i << 3))
-                k += 1
-            }
-        }
-        task_enqueue_resume_batch_hook(ea, k)
-    }
-    for i in 0..cnt {
-        task_drop_ref(rt_load_u64(ba, i << 3))
-    }
+/// Wakes `cur` strictly before clearing `W_LINKED` under `b.lock`, returning whether the caller
+/// now exclusively owns `cur`'s `Runnable` token for enqueue outside `b.lock`.
+@inline(always) @overflow(wrap)
+priv fn futex_wake_and_unlink_locked(b: u64, cur: u64, nxt: u64, reason: u8) -> WakeResult {
+    let wgen = atomic_load_at<u64>(cur + TASK_OFF_W_EXTRA, .Relaxed) >> 8
+    let res = task_wake(cur, wgen, reason)
+    futex_unlink_node_locked(b, cur, nxt)
+    res
 }
 
-/// Unlinks and wakes every waiter in `b` matching `filter` in bounded 32-slot stack batches,
-/// capped by an O(1) `b.count` snapshot after a full first batch.
+/// Unlinks and wakes every waiter in `b` matching `filter`. Handles a single-node bucket without
+/// materializing the 1 KiB `FutexWakeBatch` on the stack, and otherwise drains in bounded
+/// `FUTEX_WAKE_BATCH_CAP`-slot batches capped by an O(1) `b.count` snapshot after batch 1.
 @overflow(wrap) priv fn futex_wake_matching(b: u64, filter: FutexWakeFilter, reason: u8) {
-    let batch = FutexWakeBatch { tasks: [0; 32], enq: [0; 32] }
+    if futex_waiter_count(b) <= 1 {
+        futex_bucket_lock(b, 0)
+        let head = rt_load_u64(b, FUTEX_OFF_HEAD)
+        if head == 0 {
+            futex_bucket_unlock(b, 0)
+            return
+        }
+        if rt_load_u64(head, TASK_OFF_W_NEXT) == 0 {
+            let enq: u64 = 0
+            let matched = futex_node_matches(head, filter)
+            if matched {
+                if futex_wake_and_unlink_locked(b, head, 0, reason) is .WonEnqueue { enq = head }
+                futex_refresh_sole_join_locked(b)
+            }
+            futex_bucket_unlock(b, if matched { 1 } else { 0 })
+            if enq != 0 { task_enqueue_resume_hook(enq) }
+            return
+        }
+        futex_bucket_unlock(b, 0)
+    }
+    futex_wake_matching_batch(b, filter, reason)
+}
+
+@overflow(wrap) priv fn futex_wake_matching_batch(b: u64, filter: FutexWakeFilter, reason: u8) {
+    let batch = FutexWakeBatch { tasks: [0; 128] }
     let ba = futex_wake_batch_addr(batch)
     let first = true
     let rem_cap: u64 = std.u64.MAX
     loop () {
         let cnt: u64 = 0
+        let enq_cnt: u64 = 0
         let lim = if rem_cap < FUTEX_WAKE_BATCH_CAP { rem_cap } else { FUTEX_WAKE_BATCH_CAP }
-        fs_lock(b + FUTEX_OFF_LOCK)
+        futex_bucket_lock(b, 0)
         let cur = rt_load_u64(b, FUTEX_OFF_HEAD)
         while cur != 0 && cnt < lim {
             let nxt = rt_load_u64(cur, TASK_OFF_W_NEXT)
             if futex_node_matches(cur, filter) {
-                let wgen = futex_unlink_node_locked(b, cur)
-                let is_enq: u8 = if task_wake(cur, wgen, reason) is .WonEnqueue { 1 } else { 0 }
-                rt_store_u64(ba, cnt << 3, cur)
-                rt_store_u8(ba, FUTEX_BATCH_ENQ_OFF + cnt, is_enq)
+                if futex_wake_and_unlink_locked(b, cur, nxt, reason) is .WonEnqueue {
+                    rt_store_u64(ba, enq_cnt << 3, cur)
+                    enq_cnt += 1
+                }
                 cnt += 1
             }
             cur = nxt
@@ -851,63 +1111,59 @@ pub fn task_join_park(live: u64, cell: u64, cap: u64) -> u8 {
         let (more, next_cap) = futex_next_batch_cap(b, first, cnt, lim, cur != 0, rem_cap)
         first = false
         rem_cap = next_cap
-        fs_unlock(b + FUTEX_OFF_LOCK)
-        if cnt > 0 { futex_fire_batch(ba, cnt) }
+        futex_bucket_unlock(b, cnt)
+        if enq_cnt == 1 {
+            task_enqueue_resume_hook(rt_load_u64(ba, 0))
+        } else if enq_cnt > 1 {
+            task_enqueue_resume_batch_hook(ba, enq_cnt)
+        }
         if !more { break }
         continue()
     }
 }
 
 /// Scans `b` for one winning `W_FUTEX` waiter on `addr`, re-offering past `LostStale`,
-/// `LostAlreadyWon`, and `Done` waiters and dropping losers outside `b.lock`. After the first full
-/// 32-loser batch, snapshots `b.count` in O(1) so continuous timed-out newcomers cannot keep
-/// `wake_one` looping forever.
+/// `LostAlreadyWon`, and `Done` waiters without holding a bucket `Task.refs` ref or stack drop
+/// array. After the first full `FUTEX_WAKE_BATCH_CAP`-loser batch, snapshots `b.count` in O(1) so
+/// continuous timed-out newcomers cannot keep `wake_one` looping forever.
 @overflow(wrap) priv fn futex_wake_one_bucket(b: u64, addr: u64) {
-    let drops = FutexDropBatch { tasks: [0; 32] }
-    let da = futex_drop_batch_addr(drops)
     let first = true
     let rem_cap: u64 = std.u64.MAX
     loop () {
-        let drop_cnt: u64 = 0
+        let lost_cnt: u64 = 0
         let lim = if rem_cap < FUTEX_WAKE_BATCH_CAP { rem_cap } else { FUTEX_WAKE_BATCH_CAP }
-        let winner: u64 = 0
-        let winner_enq = false
-        fs_lock(b + FUTEX_OFF_LOCK)
+        let won = false
+        let winner_enq: u64 = 0
+        futex_bucket_lock(b, 0)
         let cur = rt_load_u64(b, FUTEX_OFF_HEAD)
-        while cur != 0 && drop_cnt < lim {
+        while cur != 0 && lost_cnt < lim {
             let nxt = rt_load_u64(cur, TASK_OFF_W_NEXT)
             if rt_load_u64(cur, TASK_OFF_W_KEY) == addr && futex_node_w_kind(cur) == W_FUTEX {
-                let wgen = futex_unlink_node_locked(b, cur)
-                match task_wake(cur, wgen, WAIT_WON_SIGNAL) {
+                match futex_wake_and_unlink_locked(b, cur, nxt, WAIT_WON_SIGNAL) {
                     .WonEnqueue => {
-                        winner = cur
-                        winner_enq = true
+                        won = true
+                        winner_enq = cur
                         break
                     }
                     .WonPending => {
-                        winner = cur
+                        won = true
                         break
                     }
                     .LostStale | .LostAlreadyWon | .Done => {
-                        rt_store_u64(da, drop_cnt << 3, cur)
-                        drop_cnt += 1
+                        lost_cnt += 1
                     }
                 }
             }
             cur = nxt
         }
-        if winner != 0 || drop_cnt > 0 { futex_refresh_sole_join_locked(b) }
-        let (more, next_cap) = if winner == 0 {
-            futex_next_batch_cap(b, first, drop_cnt, lim, cur != 0, rem_cap)
+        if won || lost_cnt > 0 { futex_refresh_sole_join_locked(b) }
+        let (more, next_cap) = if !won {
+            futex_next_batch_cap(b, first, lost_cnt, lim, cur != 0, rem_cap)
         } else { (false, rem_cap) }
         first = false
         rem_cap = next_cap
-        fs_unlock(b + FUTEX_OFF_LOCK)
-        if winner != 0 {
-            if winner_enq { task_enqueue_resume_hook(winner) }
-            task_drop_ref(winner)
-        }
-        for i in 0..drop_cnt { task_drop_ref(rt_load_u64(da, i << 3)) }
+        futex_bucket_unlock(b, lost_cnt + (if won { 1u64 } else { 0u64 }))
+        if winner_enq != 0 { task_enqueue_resume_hook(winner_enq) }
         if !more { return }
         continue()
     }
@@ -920,15 +1176,25 @@ pub fn task_join_park(live: u64, cell: u64, cap: u64) -> u8 {
 /// store the new value before calling.
 @overflow(wrap) pub fn task_futex_wake_one(addr: u64) -> bool {
     std.sync.fence(.SeqCst)
+    task_futex_wake_one_after_sc(addr)
+}
+
+/// Identical to [[task_futex_wake_one]] minus the leading `fence(.SeqCst)`.
+///
+/// Strict caller contract: the caller MUST have just executed a `.SeqCst` atomic store or RMW on
+/// the predicate word (or `std.sync.fence(.SeqCst)`) sequenced before this call. A `.Release` store
+/// or RMW is unsound and can lose wakes via StoreLoad reordering. Pairs in the C++20 `SeqCst` total
+/// order `S` with [[futex_bucket_lock]] + [[futex_pred_matches_sc]] and [[futex_os_waiter_enter]].
+@overflow(wrap) pub fn task_futex_wake_one_after_sc(addr: u64) -> bool {
     let tab = atomic_load_at<u64>(root_at(ROOT_FUTEX_TAB), .SeqCst)
     if tab == 0 { return true }
     let b = futex_bucket_at(tab, addr)
     let has_os = futex_has_os_waiters(b)
-    if atomic_load_at<u32>(b + FUTEX_OFF_COUNT, .SeqCst) > 0 { futex_wake_one_bucket(b, addr) }
+    if futex_waiter_count(b) > 0 { futex_wake_one_bucket(b, addr) }
     has_os
 }
 
-/// Wakes every `W_FUTEX` stackless waiter on `addr` in 32-slot batches. Returns `true` iff the
+/// Wakes every `W_FUTEX` stackless waiter on `addr` in 128-slot batches. Returns `true` iff the
 /// caller must also issue `wake_all_u32_raw(addr)`. Caller must store the new value before calling.
 @overflow(wrap) pub fn task_futex_wake_all(addr: u64) -> bool {
     std.sync.fence(.SeqCst)
@@ -936,7 +1202,7 @@ pub fn task_join_park(live: u64, cell: u64, cap: u64) -> u8 {
     if tab == 0 { return true }
     let b = futex_bucket_at(tab, addr)
     let has_os = futex_has_os_waiters(b)
-    if atomic_load_at<u32>(b + FUTEX_OFF_COUNT, .SeqCst) > 0 {
+    if futex_waiter_count(b) > 0 {
         futex_wake_matching(b, FutexWakeFilter.FutexKey { addr }, WAIT_WON_SIGNAL)
     }
     has_os
@@ -955,7 +1221,7 @@ pub fn task_join_park(live: u64, cell: u64, cap: u64) -> u8 {
     let tab = atomic_load_at<u64>(root_at(ROOT_FUTEX_TAB), .SeqCst)
     if tab == 0 { return }
     let b = futex_bucket_at(tab, live)
-    if atomic_load_at<u32>(b + FUTEX_OFF_COUNT, .SeqCst) == 0 { return }
+    if futex_waiter_count(b) == 0 { return }
     if !is_trap && rem > 0 && job_cell != 0 {
         let sc = atomic_load_at<u64>(b + FUTEX_OFF_SOLE_JOIN, .SeqCst)
         if sc != 0 && sc != job_cell { return }

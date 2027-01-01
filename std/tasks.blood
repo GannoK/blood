@@ -105,6 +105,17 @@ pub struct CancelWaitNode {
     priv inner: CancelWaitCore,
 }
 
+/// The export record begins with the open-scope list node. Only its first word (`node.prev`)
+/// is read while unlinked. A deferred pool hub can lend the other five words to one outcome
+/// until scope exit. Keep the list sentinel and the independent ScopeMeta out of that storage.
+@repr(C) @interior_mut
+priv struct HubRecovery {
+    node: ScopeNode,
+    saved_cell: ScopeCell,
+    saved_hub: ScopeCell,
+    saved_mask: ScopeCell,
+}
+
 /// Inline cancellation waker hub embedded in `ScopeFrame` (`0 B` heap).
 /// Lock hierarchy is strictly top-down (`parent_hub.lock -> child_hub.lock`), and waiter link/unlink
 /// acquires only its own `hub.lock`. `sibling_next` / `sibling_prev` doubly link it on its parent's
@@ -131,10 +142,7 @@ priv struct CancelHub {
     task_waiters: ScopeCell,
     /// Lazily allocated 16 x 64 B cache-line-padded task-waiter stripes (0 until `lock` contends).
     task_stripes: ScopeCell,
-    recovery: ScopeNode,
-    saved_cell: ScopeCell,
-    saved_hub: ScopeCell,
-    saved_mask: ScopeCell,
+    recovery: HubRecovery,
     meta: ScopeMeta,
     _pin: std.Pinned,
 }
@@ -232,10 +240,14 @@ priv fn cancel_hub_new(parent_hub_addr: u64) -> CancelHub {
         coop_waiters: ScopeCell { cell: 0u64 },
         task_waiters: ScopeCell { cell: 0u64 },
         task_stripes: ScopeCell { cell: 0u64 },
-        recovery: ScopeNode { prev: ScopeCell { cell: SCOPE_UNLINKED }, cancel_at: 0, live_at: 0 },
-        saved_cell: ScopeCell { cell: 0 },
-        saved_hub: ScopeCell { cell: 0 },
-        saved_mask: ScopeCell { cell: 0 },
+        recovery: HubRecovery {
+            node: ScopeNode {
+                prev: ScopeCell { cell: SCOPE_UNLINKED }, cancel_at: 0, live_at: 0,
+            },
+            saved_cell: ScopeCell { cell: 0 },
+            saved_hub: ScopeCell { cell: 0 },
+            saved_mask: ScopeCell { cell: 0 },
+        },
         meta: ScopeMeta {
             next: ScopeCell { cell: 0u64 },
             live: ScopeCell { cell: 0u64 },
@@ -264,7 +276,7 @@ pub struct ScopeFrame {
     /// The mask word it was opened under in a native `defer`, else `0`. The shield begins once `hub` is
     /// on the unwind list and ends before `hub` leaves it, so a trap that skips the exit still ends it.
     priv outer_mask: u64 = 0u64
-    priv parent_cancel_addr: u64, max_concurrency: std.Option<u64>
+    max_concurrency: std.Option<u64>
     /// `live` counts every child not yet reaped: at most max_concurrency of the owner's forks run at
     /// once, an owner fork past it parks until one ends, and a scope's exit waits for them all
     /// ([[det_scope_exit]]), so no child or reaper outlives the frame whose cells it writes.
@@ -281,7 +293,7 @@ pub struct ScopeFrame {
 }
 /// `{ prev, cancel cell, live cell }`, written only through its address; `@interior_mut` so a
 /// `read` parameter of one is never emitted `readonly`.
-@interior_mut
+@repr(C) @interior_mut
 priv struct ScopeNode { prev: ScopeCell, cancel_at: u64, live_at: u64 }
 priv fn node_addr(n: ScopeNode) -> u64 { cell_addr(n.prev) }
 priv const SCOPE_UNLINKED: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
@@ -292,7 +304,7 @@ priv fn make_cancel_token(at: u64, parent: u64) -> CancelToken { CancelToken { c
 /// `std.tasks` can forge a raw heap address into `Tasks.join`.
 @derive(std.Eq, Copy) pub struct TaskCell { priv addr: u64 }
 priv fn make_task_cell(addr: u64) -> TaskCell { TaskCell { addr } }
-/// Decoded outcome state of a `Task`: either an inline result (`Ready`) or a heap outcome box (`Boxed`).
+/// A `Task` holds an inline result (`Ready`) or an addressable outcome box (`Boxed`).
 /// `Copy` only by its parts: a `Ready` holding a linear `T` is moved once into [[task_take_slot]].
 @derive(Copy)
 priv enum TaskSlot<T, E> {
@@ -332,7 +344,7 @@ priv struct TaskInner<T, E> { cancel_addr: u64, task_id: u64, cell: u64, outcome
 pub const TASK_BOX_DONE: u64 = 1u64
 pub const TASK_BOX_CANCELLED: u64 = 2u64
 pub const TASK_BOX_INTERRUPTED: u64 = 8u64
-/// Where the payload starts: past the state word, at the 16 bytes `rt_alloc` aligns to.
+/// Where the payload starts: past both the state word and the tracking link.
 pub const TASK_BOX_PAYLOAD: u64 = 16u64
 priv fn task_box_check(ok: bool) requires ok {}
 /// Unlinks any TLS-owned tracking node attached to an interrupted box and frees `cell_addr`
@@ -341,12 +353,12 @@ priv fn task_free_interrupted_box(cell_addr: u64) {
     if std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD) != 0u64 {
         std.rt.task_box_unlink_tls(cell_addr)
     }
-    std.rt.cell_free(cell_addr)
+    std.rt.task_box_free(cell_addr)
 }
 /// Drops the payload of a box its job finished, and frees the box.
 priv fn task_box_drop<T, E>(cell: TaskCell) {
     let _dead: std.Result<T, E> = std.rt.cell_load_at<std.Result<T, E>>(cell.addr + TASK_BOX_PAYLOAD)
-    std.rt.cell_free(cell.addr)
+    std.rt.task_box_free(cell.addr)
 }
 pub linear struct Task<T, E> { priv inner: TaskInner<T, E> }
 priv fn task_unwrap<T: ?Discard, E>(move t: Task<T, E>) -> TaskInner<T, E> = @intrinsic("atomic_into_inner");
@@ -392,7 +404,7 @@ priv fn task_take_slot<T: ?Discard, E>(move slot: TaskSlot<T, E>) -> std.Result<
             if std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD) != 0u64 {
                 std.rt.task_box_unlink_tls(cell.addr)
             }
-            std.rt.cell_free(cell.addr)
+            std.rt.task_box_free(cell.addr)
             out
         }
     }
@@ -524,7 +536,7 @@ pub fn Task.cancel<T, E>(move t: Task<T, E>) needs { Tasks } {
             if tls_owned { std.rt.task_box_unlink_tls(cell.addr) }
             else if scope_owned { std.rt.scope_box_unlink(live, cell.addr) }
             if prev == TASK_BOX_DONE { task_box_drop<T, E>(cell) }
-            else { std.rt.cell_free(cell.addr) }
+            else { std.rt.task_box_free(cell.addr) }
         }
     }
 }
@@ -611,7 +623,9 @@ priv fn det_next_rng(seed: u64) -> (u64, u64) {
 /// A deterministic scope under `parent` whose `yield_now` stream starts from `seed`: the one
 /// det_* entry other deterministic layers build on (`AltSeedTasks` in the tests). Its cancel word
 /// lives inline in `ScopeFrame.cancel_cell` (zero heap allocation, zero leak).
-@inline
+/// Inline the constructor so the caller can initialize the pinned destination directly,
+/// before any address of the new frame is published.
+@inline(always)
 priv fn det_scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>, seed: u64) -> ScopeFrame {
     // A native `defer` ignores a cancel from outside, and so must a scope opened there, or its owner
     // would wait for a task that already left. It gets no parent and starts a shield
@@ -622,7 +636,7 @@ priv fn det_scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>, s
     let parent_hub = if outer_mask != 0u64 { 0u64 } else { cancel_token_hub(parent) }
     let parent_cancel = if outer_mask != 0u64 { 0u64 } else { cancel_token_cell(parent) }
     ScopeFrame {
-        outer_mask, parent_cancel_addr: parent_cancel, max_concurrency,
+        outer_mask, max_concurrency,
         cancel_cell: ScopeCell { cell: parent_cancel },
         task_seq: ScopeCell { cell: 0u64 },
         rng_cell: ScopeCell { cell: seed },
@@ -657,6 +671,42 @@ priv fn scope_hub_deferred(f: ScopeFrame) -> u64 {
     hub_a
 }
 
+/// Only `scope_hub_deferred` publishes HUB_DEFERRED. It bypasses export registration.
+/// `scope_hub_ready` saves TLS and links the recovery node only from HUB_UNINIT. Promotion
+/// goes to PREPARED then LINKED, never back to UNINIT until retirement. Even an export
+/// entered later cannot install this recovery node. The pool fork node and ScopeMeta are
+/// separate and remain available throughout.
+///
+/// Of the five words after `prev`, choose four starting at 8 mod 16 (see `task_box_free`).
+/// The spare word is a one-shot claim. It never resets, even on cancel or after a join.
+/// The ordinary job publication and terminal marks still order the payload. The CAS only
+/// arbitrates storage, including concurrent forks and forks from loops.
+@inline
+@overflow(wrap)
+priv fn claim_deferred_outcome(hs: CancelHubSlot, cancel: u64) -> u64 {
+    if cell32_load(hs.inner.linked, .Acquire) != HUB_DEFERRED { return 0 }
+    if cell_load(hs.inner.cancel_at, .Acquire) != cancel { return 0 }
+    let base = node_addr(hs.inner.recovery.node)
+    if std.rt.atomic_load_at<u64>(base, .Relaxed) != SCOPE_UNLINKED { return 0 }
+    let (cell, claim) = if (base & 8) == 0 {
+        (base + 8, base + 40)
+    } else {
+        (base + 16, base + 8)
+    }
+    if std.rt.atomic_load_at<u64>(claim, .Relaxed) != 0 { return 0 }
+    let (_, won) = std.rt.atomic_cas_at<u64>(claim, 0, 1, .Relaxed, .Relaxed)
+    if won { cell } else { 0 }
+}
+
+/// `ForkOpen` takes the sealed token borrowed from the pinned frame. No worker or linear
+/// handle may outlive that scope, including a worker releasing a cancelled result.
+@inline
+priv fn std.rt.claim_scope_outcome(token: CancelToken) -> u64 {
+    if token.parent_addr == 0 || token.cancel_addr == 0 { return 0 }
+    let hs: view CancelHubSlot = cancel_hub_slot_view_at(token.parent_addr)
+    claim_deferred_outcome(hs, token.cancel_addr)
+}
+
 /// Lifts the mask `f` was opened under for its owner, until the exit.
 @inline
 priv fn scope_shield_begin(f: ScopeFrame) {
@@ -681,12 +731,17 @@ priv fn scope_hub_ready(f: ScopeFrame) -> u64 {
         && std.rt.current_task_owner_id() == f.owner
     {
         let depth = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH)
-        cell_store(f.hub.inner.saved_cell, std.rt.task_tls_read(std.rt.TLS_CANCEL_CELL), std.sync.Ordering.Relaxed)
-        cell_store(f.hub.inner.saved_hub, std.rt.task_tls_read(std.rt.TLS_CANCEL_HUB), std.sync.Ordering.Relaxed)
-        if std.perf.steps() == 0u64 { cell_store(f.hub.inner.saved_mask, std.rt.interrupt_mask_word(), std.sync.Ordering.Relaxed) }
+        let saved_cell = std.rt.task_tls_read(std.rt.TLS_CANCEL_CELL)
+        let saved_hub = std.rt.task_tls_read(std.rt.TLS_CANCEL_HUB)
+        cell_store(f.hub.inner.recovery.saved_cell, saved_cell, .Relaxed)
+        cell_store(f.hub.inner.recovery.saved_hub, saved_hub, .Relaxed)
+        if std.perf.steps() == 0 {
+            cell_store(f.hub.inner.recovery.saved_mask, std.rt.interrupt_mask_word(), .Relaxed)
+        }
         cell_store(f.hub.inner.meta.live, cell_addr(f.live), std.sync.Ordering.Relaxed)
         cell_store(f.hub.inner.meta.depth, depth, std.sync.Ordering.Relaxed)
-        std.rt.pool_scope_link(node_addr(f.hub.inner.recovery), ca, hub_a | std.rt.SCOPE_HUB_BIT)
+        let rec = node_addr(f.hub.inner.recovery.node)
+        std.rt.pool_scope_link(rec, ca, hub_a | std.rt.SCOPE_HUB_BIT)
     }
     cell_store(f.hub.inner.cancel_at, ca, std.sync.Ordering.Release)
     cell_store(f.hub.inner.live_at, cell_addr(f.live), .Release)
@@ -892,7 +947,7 @@ priv fn cancel_hub_detach_tree(
     if !inherited { std.rt.mutex_lock_no_hint_at(ha.lock_a, ha.owner_a) }
     defer std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
     if inherited { cancel_hub_rollback_half_link(ha) }
-    std.rt.atomic_store_at<u32>(ha.fired_a, 1u32, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(ha.fired_a, 1u32, std.sync.Ordering.SeqCst)
     let head = std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Relaxed)
     std.rt.atomic_store_at<u64>(ha.waiters_a, 0u64, std.sync.Ordering.Relaxed)
     // Detach cooperative WaitLine arms and stackless Task waiters under `ha.lock`, firing them
@@ -968,19 +1023,27 @@ pub fn std.rt.cancel_fire_detached_chains(coop_chain: u64, task_chain: u64) {
         std.rt.task_invariant_fatal()
         return
     }
+    // Pairs with `task_enable_wait_cancel`'s `SeqCst` CAS and `fired_a` `SeqCst` store/load.
+    std.sync.fence(std.sync.Ordering.SeqCst)
     let clear_mask = std.rt.TASK_FLAG_C_FIRING
         | std.rt.TASK_FLAG_C_DRAIN_WAIT
         | std.rt.TASK_FLAG_C_HUB_IN_EXT
+        | std.rt.TASK_FLAG_C_STICKY
     loop (t: u64 = task_chain) {
         if t == 0u64 { break }
         let next = std.rt.atomic_load_at<u64>(
             t + std.rt.TASK_OFF_C_NEXT, std.sync.Ordering.Relaxed,
         )
-        let gen = std.rt.atomic_load_at<u64>(
-            t + std.rt.TASK_OFF_W_EXTRA, std.sync.Ordering.Relaxed,
-        ) >> 8u64
         std.rt.atomic_store_at<u64>(t + std.rt.TASK_OFF_C_NEXT, 0u64, std.sync.Ordering.Relaxed)
-        let res = std.rt.task_wake(t, gen, std.rt.WAIT_WON_CANCEL)
+        let fl = std.rt.atomic_load_at<u32>(t + std.rt.TASK_OFF_FLAGS, std.sync.Ordering.Acquire)
+        let res = if (fl & std.rt.TASK_FLAG_C_STICKY) != 0u32 {
+            std.rt.task_wake_cancel_sticky(t)
+        } else {
+            let gen = std.rt.atomic_load_at<u64>(
+                t + std.rt.TASK_OFF_W_EXTRA, std.sync.Ordering.Relaxed,
+            ) >> 8u64
+            std.rt.task_wake(t, gen, std.rt.WAIT_WON_CANCEL)
+        }
         let prev = cancel_task_flags_replace(t, clear_mask, 0u32)
         if (prev & std.rt.TASK_FLAG_C_DRAIN_WAIT) != 0u32 {
             std.rt.wake_all_u32_raw(t + std.rt.TASK_OFF_FLAGS)
@@ -1120,9 +1183,13 @@ fn std.rt.recover_hub_slot(hs: CancelHubSlot) {
     }
     let self_a = cancel_hub_slot_addr(hs)
     std.rt.fire_native_tree(self_a, tid)
-    std.rt.tls_set(std.rt.TLS_CANCEL_CELL, cell_load(hs.inner.saved_cell, std.sync.Ordering.Relaxed))
-    std.rt.tls_set(std.rt.TLS_CANCEL_HUB, cell_load(hs.inner.saved_hub, std.sync.Ordering.Relaxed))
-    if std.perf.steps() == 0u64 { std.rt.interrupt_shield_leave(cell_load(hs.inner.saved_mask, std.sync.Ordering.Relaxed)) }
+    let saved_cell = cell_load(hs.inner.recovery.saved_cell, .Relaxed)
+    let saved_hub = cell_load(hs.inner.recovery.saved_hub, .Relaxed)
+    std.rt.tls_set(std.rt.TLS_CANCEL_CELL, saved_cell)
+    std.rt.tls_set(std.rt.TLS_CANCEL_HUB, saved_hub)
+    if std.perf.steps() == 0 {
+        std.rt.interrupt_shield_leave(cell_load(hs.inner.recovery.saved_mask, .Relaxed))
+    }
     cancel_hub_unlink_parent_with(hs, true, tid)
     cancel_hub_unlock_ancestors(self_a, tid)
     cancel_hub_retire_lockdep(hs, false)
@@ -1146,7 +1213,7 @@ pub fn std.rt.retire_cancel_hub(hs: CancelHubSlot) {
     cancel_hub_unlink_parent_with(hs, false, 0u64)
     cancel_hub_retire_lockdep(hs, true)
     if std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0 {
-        std.rt.scope_unlink_linked(node_addr(hs.inner.recovery))
+        std.rt.scope_unlink_linked(node_addr(hs.inner.recovery.node))
     }
 }
 
@@ -1799,18 +1866,42 @@ priv fn cancel_detach_task_list(head_a: u64, task_acc: u64) -> u64 {
     }
 }
 
+@derive(Copy)
+priv enum CancelLinkMode { Transient, Sticky }
+
+@inline
+priv fn cancel_hub_live_at(hub_a: u64) -> u64 {
+    let hs: view CancelHubSlot = cancel_hub_slot_view_at(hub_a)
+    cancel_hub_slot_live_addr(hs)
+}
+
 @inline
 @overflow(wrap)
 priv fn cancel_task_link_locked(
-    head_a: u64, t: u64, hub_a: u64, need_ext: bool, ext: u64, tag: u64,
+    head_a: u64,
+    t: u64,
+    gen: u64,
+    hub_a: u64,
+    need_ext: bool,
+    ext: u64,
+    tag: u64,
+    mode: CancelLinkMode,
 ) {
     std.rt.task_retain_ref(t)
-    let arm_mask = std.rt.TASK_FLAG_C_LINKED | std.rt.TASK_FLAG_C_HUB_IN_EXT
+    let arm_mask = std.rt.TASK_FLAG_C_LINKED
+        | std.rt.TASK_FLAG_C_HUB_IN_EXT
+        | std.rt.TASK_FLAG_C_STICKY
     if need_ext {
         std.rt.atomic_store_at<u64>(
             ext + std.rt.TASK_EXT_OFF_C_HUB_OVERRIDE, hub_a, std.sync.Ordering.Relaxed,
         )
-        let _ = cancel_task_flags_replace(t, arm_mask, arm_mask)
+        let want = std.rt.TASK_FLAG_C_LINKED | std.rt.TASK_FLAG_C_HUB_IN_EXT
+        let _ = cancel_task_flags_replace(t, arm_mask, want)
+    } else if mode is .Sticky {
+        // Mark `wait_state` cancellable before publishing `C_LINKED | C_STICKY` under the hub lock.
+        let _ = std.rt.task_enable_wait_cancel(t, gen)
+        let want = std.rt.TASK_FLAG_C_LINKED | std.rt.TASK_FLAG_C_STICKY
+        let _ = cancel_task_flags_replace(t, arm_mask, want)
     } else {
         let _ = cancel_task_flags_replace(t, arm_mask, std.rt.TASK_FLAG_C_LINKED)
     }
@@ -1849,8 +1940,25 @@ priv fn cancel_task_unlink_locked(head_a: u64, t: u64, tag: u64) {
     std.rt.atomic_store_at<u64>(t + std.rt.TASK_OFF_C_PREV, 0u64, std.sync.Ordering.Relaxed)
     std.rt.atomic_store_at<u64>(t + std.rt.TASK_OFF_C_NEXT, 0u64, std.sync.Ordering.Relaxed)
     let _ = cancel_task_flags_replace(
-        t, std.rt.TASK_FLAG_C_LINKED | std.rt.TASK_FLAG_C_HUB_IN_EXT, 0u32,
+        t,
+        std.rt.TASK_FLAG_C_LINKED | std.rt.TASK_FLAG_C_HUB_IN_EXT | std.rt.TASK_FLAG_C_STICKY,
+        0u32,
     )
+}
+
+/// The active token may name a hub through a tagged key or through its parent field.
+/// Return the scope's live word address too. Standalone sources have no live word.
+@inline
+priv fn std.rt.cancel_scope_hub_live() -> (u64, u64) {
+    let hub = cancel_token_hub(std.rt.exchange_scope(.None))
+    if hub == 0u64 { (0u64, 0u64) } else { (hub, cancel_hub_live_at(hub)) }
+}
+
+@inline
+priv fn std.rt.cancel_sticky_fired(hub: u64, tok: CancelToken) -> bool {
+    let ha = cancel_hub_addrs(hub)
+    std.rt.atomic_load_at<u32>(ha.fired_a, std.sync.Ordering.SeqCst) != 0u32
+        || det_is_cancelled(tok)
 }
 
 /// Arms stackless task `t` (whose wait generation `gen` is already recorded in `t.w_extra`) on
@@ -1861,12 +1969,12 @@ priv fn cancel_task_unlink_locked(head_a: u64, t: u64, tag: u64) {
 /// cache-line-padded stripes so uncontended scopes pay 0 B.
 @overflow(wrap)
 pub fn std.rt.cancel_task_arm(t: u64, gen: u64) -> (u8, u64) {
-    let _ = gen
     if t <= std.rt.TASK_SENTINEL_FRESH || (t & 63u64) != 0u64 {
         std.rt.task_invariant_fatal()
     }
     let f0 = std.rt.atomic_load_at<u32>(t + std.rt.TASK_OFF_FLAGS, std.sync.Ordering.Acquire)
-    if (f0 & (std.rt.TASK_FLAG_C_LINKED | std.rt.TASK_FLAG_C_FIRING)) != 0u32 {
+    let was_sticky = (f0 & std.rt.TASK_FLAG_C_STICKY) != 0u32
+    if !was_sticky && (f0 & (std.rt.TASK_FLAG_C_LINKED | std.rt.TASK_FLAG_C_FIRING)) != 0u32 {
         std.rt.task_invariant_fatal()
     }
     if std.perf.steps() != 0u64 || std.rt.interrupt_masked() {
@@ -1876,10 +1984,28 @@ pub fn std.rt.cancel_task_arm(t: u64, gen: u64) -> (u8, u64) {
         std.rt.task_tls_read(std.rt.TLS_CANCEL_CELL),
         std.rt.task_tls_read(std.rt.TLS_CANCEL_HUB),
     )
+    let hub_a = if tok.cancel_addr == 0u64 && tok.parent_addr == 0u64 {
+        0u64
+    } else {
+        cancel_token_hub(tok)
+    }
+    let t_live = std.rt.atomic_load_at<u64>(t + std.rt.TASK_OFF_LIVE, std.sync.Ordering.Relaxed)
+    if was_sticky {
+        if hub_a != 0u64 && t_live != 0u64 && cancel_hub_live_at(hub_a) == t_live {
+            if (f0 & std.rt.TASK_FLAG_C_LINKED) == 0u32 {
+                return (std.rt.TASK_CANCEL_CANCELLED, 0u64)
+            }
+            if std.rt.task_enable_wait_cancel(t, gen) && std.rt.cancel_sticky_fired(hub_a, tok) {
+                return (std.rt.TASK_CANCEL_CANCELLED, 0u64)
+            }
+            return (std.rt.TASK_CANCEL_LINKED, hub_a)
+        }
+        // Active hub changed (e.g. nested scope or no scope): detach the sticky owning-hub link.
+        std.rt.cancel_task_unregister(t, 0u64)
+    }
     if tok.cancel_addr == 0u64 && tok.parent_addr == 0u64 {
         return (std.rt.TASK_CANCEL_NONE, 0u64)
     }
-    let hub_a = cancel_token_hub(tok)
     if hub_a == 0u64 {
         return if det_is_cancelled(tok) {
             (std.rt.TASK_CANCEL_CANCELLED, 0u64)
@@ -1897,6 +2023,21 @@ pub fn std.rt.cancel_task_arm(t: u64, gen: u64) -> (u8, u64) {
     )
     let need_ext = hub_a != saved_hub
     let ext: u64 = if need_ext { std.rt.task_ensure_ext(t) } else { 0u64 }
+    let plain_native = std.os.target_os() != 3u8
+        && std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) == 0u64
+        && !std.rt.stackless_has_cap(std.rt.STACKLESS_CAP_CDYLIB)
+    // Match `hub.live_at == t.live` (not `saved_cancel_hub` alone) so a nested inner scope or
+    // standalone `CancelSource` is never kept sticky past its lifetime.
+    let mode: CancelLinkMode = if !need_ext
+        && plain_native
+        && t_live != 0u64
+        && cancel_hub_live_at(hub_a) == t_live
+    {
+        std.rt.task_record_sticky_hub_delta(hub_a - t_live)
+        .Sticky
+    } else {
+        .Transient
+    }
     let raw = std.rt.atomic_load_at<u64>(ha.task_stripes_a, std.sync.Ordering.Acquire)
     if raw != 0u64 {
         let s = cancel_stripe_for(raw, t)
@@ -1908,15 +2049,14 @@ pub fn std.rt.cancel_task_arm(t: u64, gen: u64) -> (u8, u64) {
             return (std.rt.TASK_CANCEL_CANCELLED, 0u64)
         }
         cancel_task_link_locked(
-            s + CANCEL_TASK_STRIPE_HEAD_OFF, t, hub_a, need_ext, ext, CANCEL_TASK_STRIPED_BIT,
+            s + CANCEL_TASK_STRIPE_HEAD_OFF, t, gen, hub_a, need_ext, ext,
+            CANCEL_TASK_STRIPED_BIT, mode,
         )
         std.rt.mutex_unlock_raw(s)
         return (std.rt.TASK_CANCEL_LINKED, hub_a)
     }
-    let cand: u64 = if std.os.target_os() != 3u8
+    let cand: u64 = if plain_native
         && std.rt.atomic_load_at<u32>(ha.lock_a, std.sync.Ordering.Relaxed) != 0u32
-        && std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) == 0u64
-        && !std.rt.stackless_has_cap(std.rt.STACKLESS_CAP_CDYLIB)
     {
         cancel_stripes_alloc()
     } else {
@@ -1936,7 +2076,7 @@ pub fn std.rt.cancel_task_arm(t: u64, gen: u64) -> (u8, u64) {
         std.rt.atomic_store_at<u64>(ha.task_stripes_a, cand, std.sync.Ordering.Release)
         cand = 0u64
     }
-    cancel_task_link_locked(ha.task_waiters_a, t, hub_a, need_ext, ext, 0u64)
+    cancel_task_link_locked(ha.task_waiters_a, t, gen, hub_a, need_ext, ext, 0u64, mode)
     std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
     if cand != 0u64 { std.rt.cell_free(cand) }
     (std.rt.TASK_CANCEL_LINKED, hub_a)
@@ -1952,8 +2092,20 @@ pub fn std.rt.cancel_task_unregister(t: u64, hub_a: u64) {
     }
     let flags_a = t + std.rt.TASK_OFF_FLAGS
     let f0 = std.rt.atomic_load_at<u32>(flags_a, std.sync.Ordering.Acquire)
-    if (f0 & std.rt.TASK_FLAG_C_LINKED) != 0u32 && hub_a != 0u64 {
-        let ha = cancel_hub_addrs(hub_a)
+    let eff_hub = if (f0 & std.rt.TASK_FLAG_C_LINKED) != 0u32
+        && (f0 & std.rt.TASK_FLAG_C_STICKY) != 0u32
+    {
+        let t_live = std.rt.atomic_load_at<u64>(
+            t + std.rt.TASK_OFF_LIVE, std.sync.Ordering.Relaxed,
+        )
+        let delta = std.rt.task_sticky_hub_delta()
+        if t_live == 0u64 || delta == 0u64 { std.rt.task_invariant_fatal() }
+        t_live + delta
+    } else {
+        hub_a
+    }
+    if (f0 & std.rt.TASK_FLAG_C_LINKED) != 0u32 && eff_hub != 0u64 {
+        let ha = cancel_hub_addrs(eff_hub)
         let raw = std.rt.atomic_load_at<u64>(ha.task_stripes_a, std.sync.Ordering.Acquire)
         let cp = if raw != 0u64 {
             std.rt.atomic_load_at<u64>(t + std.rt.TASK_OFF_C_PREV, std.sync.Ordering.Acquire)
@@ -2004,7 +2156,9 @@ pub fn std.rt.cancel_task_unregister(t: u64, hub_a: u64) {
         }
     }
     let _ = cancel_task_flags_replace(
-        t, std.rt.TASK_FLAG_C_HUB_IN_EXT | std.rt.TASK_FLAG_C_DRAIN_WAIT, 0u32,
+        t,
+        std.rt.TASK_FLAG_C_HUB_IN_EXT | std.rt.TASK_FLAG_C_DRAIN_WAIT | std.rt.TASK_FLAG_C_STICKY,
+        0u32,
     )
 }
 
@@ -2104,8 +2258,10 @@ pub fn sleep(d: std.time.Duration) needs { Tasks } fails { Cancelled } {
 
 @cold
 priv fn sleep_masked_os(ns: u64) {
-    let wake_word = ScopeCell32 { cell: 0 }
-    std.rt.park_point(cell32_addr(wake_word), 0, .Some(ns))
+    let wake_word = ScopeCell32 { cell: 0u32 }
+    let tok = std.rt.enter_blocking(.Readiness)
+    std.rt.park_u32_timeout_raw(cell32_addr(wake_word), 0u32, ns)
+    std.rt.exit_blocking(tok)
 }
 
 /// Byte offset of `CancelSource`'s inline cancel cell (`0` until cancelled, then `SCOPE_CANCELLED`).
@@ -2692,7 +2848,7 @@ priv fn task_free_unpublished(move t: Task<(), NoError>) {
     let node = std.rt.atomic_load_at<u64>(cell + 8u64, std.sync.Ordering.Acquire)
     if node != 0u64 && (node & 1u64) == 0u64 { return }
     std.rt.task_box_unlink_tls(cell)
-    std.rt.cell_free(cell)
+    std.rt.task_box_free(cell)
 }
 
 /// Releases a published task's outcome box as [[Task.join]] does once its wait returns: unlinked
@@ -3014,11 +3170,14 @@ priv fn task_forget(move t: Task<(), NoError>) { let _ = task_unwrap<(), NoError
 /// Upper bound on `par_map` / `par_for` worker chunks (`std.rt.POOL_SLOTS`), fitting per-chunk
 /// claim and completion bitmasks in one 64-bit atomic word.
 priv const PAR_MAX_RUNS: u64 = 64u64
-/// A [[ScopeCell]] alone on its own 128-byte Apple Silicon cache line, the padding the pool page
-/// uses (`std.rt.POOL_PAGE_BYTES`). Dynamic `par_*` keeps its tile counter, completion count and
-/// pending/started masks in these: every worker writes all four, so adjacent 8-byte stack cells
-/// would bounce one line between cores on each claim.
-@align(128) priv struct LineCell { c: ScopeCell }
+/// Keep hot counters 128 bytes apart even on 128-byte cache lines. The extra
+/// 64 bytes put this type in the next 64-byte size class without forcing an
+/// entire continuation frame above the frame slab's 64-byte alignment limit.
+@align(64)
+priv struct LineCell {
+    priv c: ScopeCell,
+    priv _pad: [u64; 8] = [0u64; 8],
+}
 /// Per-dispatch claim and completion masks for `par_map`, on distinct 128-byte cache lines.
 priv struct ParState { started: LineCell, done: LineCell }
 
@@ -3061,7 +3220,7 @@ priv fn par_scope_cells(f: ScopeFrame) -> ParScopeCells from {} {
         kids_at: cell_addr(f.hub.inner.children),
         linked_at: cell32_addr(f.hub.inner.linked),
         node_at: node_addr(f.node),
-        rec_at: node_addr(f.hub.inner.recovery),
+        rec_at: node_addr(f.hub.inner.recovery.node),
     }
 }
 
@@ -3192,28 +3351,117 @@ pub fn par_map<T: ?Discard, U>(items: [T], f: |T| -> U from {}) -> Vec<U> needs 
     let state = ParState { started: LineCell { c: ScopeCell { cell: 0u64 } }, done: LineCell { c: ScopeCell { cell: 0u64 } } }
     let started_at = cell_addr(state.started.c)
     let done_at = cell_addr(state.done.c)
+    let dynamic = !tracked && n >= runs * 4096u64
+    let chunks = if dynamic {
+        let by_w = runs * 8u64
+        let by_n = n / 1024u64
+        if by_w < by_n { by_w } else { by_n }
+    } else {
+        runs
+    }
+    let next = LineCell { c: ScopeCell { cell: 0u64 } }
+    let next_at = cell_addr(next.c)
     let frame = Tasks.scope_enter(parent, .None)
     frame.on_exit = .Drain
     let dispatch = Tasks.token(frame)
-    for r in 0..runs {
-        let lo = par_split(n, runs, r)
-        let run = items[lo..par_split(n, runs, r + 1u64)]
-        let dst = base + lo * size
-        let bit = 1u64 << r
-        task_forget(Tasks.fork(frame, || -> () {
-            if !cell_claim_bit_at(started_at, bit) { return }
-            // Publish last: restoring context and unlinking the local hub still borrow the dispatch.
-            defer { let _ = cell_claim_bit_at(done_at, bit) }
-            let local = Tasks.scope_enter(dispatch, .None)
-            defer par_scope_exit(local)
-            let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
-            defer { let _ = Tasks.scope_context(.Some(displaced)) }
-            let sz = std.mem.size_of<U>()
-            for i in 0..run.len {
-                std.rt.cell_store_at<U>(dst + i * sz, move f(run[i]))
-                if inited_at != 0u64 { std.rt.atomic_store_at<u64>(inited_at + r * 8u64, i + 1u64, std.sync.Ordering.Release) }
+    // Fork runs 1..runs first and run 0 inline on the caller, matching `run_workers`.
+    if dynamic {
+        for k in 0..runs {
+            let r = if k + 1u64 == runs { 0u64 } else { k + 1u64 }
+            let bit = 1u64 << r
+            if r == 0u64 {
+                if cell_claim_bit_at(started_at, bit) {
+                    {
+                        let local = Tasks.scope_enter(dispatch, .None)
+                        defer par_scope_exit(local)
+                        let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+                        defer { let _ = Tasks.scope_context(.Some(displaced)) }
+                        let sz = std.mem.size_of<U>()
+                        loop {
+                            let c = std.rt.atomic_fetch_add_at<u64>(
+                                next_at, 1u64, std.sync.Ordering.AcqRel,
+                            )
+                            if c >= chunks { break }
+                            let lo = par_split(n, chunks, c)
+                            let hi = par_split(n, chunks, c + 1u64)
+                            for i in lo..hi {
+                                std.rt.cell_store_at<U>(base + i * sz, move f(items[i]))
+                            }
+                        }
+                    }
+                    // Publish only after finishing all claimed chunks and exiting `local`.
+                    let _ = cell_claim_bit_at(done_at, bit)
+                }
+            } else {
+                task_forget(Tasks.fork(frame, || -> () {
+                    if !cell_claim_bit_at(started_at, bit) { return }
+                    {
+                        let local = Tasks.scope_enter(dispatch, .None)
+                        defer par_scope_exit(local)
+                        let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+                        defer { let _ = Tasks.scope_context(.Some(displaced)) }
+                        let sz = std.mem.size_of<U>()
+                        loop {
+                            let c = std.rt.atomic_fetch_add_at<u64>(
+                                next_at, 1u64, std.sync.Ordering.AcqRel,
+                            )
+                            if c >= chunks { break }
+                            let lo = par_split(n, chunks, c)
+                            let hi = par_split(n, chunks, c + 1u64)
+                            for i in lo..hi {
+                                std.rt.cell_store_at<U>(base + i * sz, move f(items[i]))
+                            }
+                        }
+                    }
+                    let _ = cell_claim_bit_at(done_at, bit)
+                }))
             }
-        }))
+        }
+    } else {
+        // Fork 0..runs-1 and run the last chunk inline to preserve FIFO-thief/LIFO-owner order.
+        for r in 0..runs {
+            let lo = par_split(n, runs, r)
+            let run = items[lo..par_split(n, runs, r + 1u64)]
+            let dst = base + lo * size
+            let bit = 1u64 << r
+            if r + 1u64 == runs {
+                if cell_claim_bit_at(started_at, bit) {
+                    defer { let _ = cell_claim_bit_at(done_at, bit) }
+                    let local = Tasks.scope_enter(dispatch, .None)
+                    defer par_scope_exit(local)
+                    let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+                    defer { let _ = Tasks.scope_context(.Some(displaced)) }
+                    let sz = std.mem.size_of<U>()
+                    for i in 0..run.len {
+                        std.rt.cell_store_at<U>(dst + i * sz, move f(run[i]))
+                        if inited_at != 0u64 {
+                            std.rt.atomic_store_at<u64>(
+                                inited_at + r * 8u64, i + 1u64, std.sync.Ordering.Release,
+                            )
+                        }
+                    }
+                }
+            } else {
+                task_forget(Tasks.fork(frame, || -> () {
+                    if !cell_claim_bit_at(started_at, bit) { return }
+                    // Publish last: restoring context and unlinking `local` borrow `dispatch`.
+                    defer { let _ = cell_claim_bit_at(done_at, bit) }
+                    let local = Tasks.scope_enter(dispatch, .None)
+                    defer par_scope_exit(local)
+                    let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+                    defer { let _ = Tasks.scope_context(.Some(displaced)) }
+                    let sz = std.mem.size_of<U>()
+                    for i in 0..run.len {
+                        std.rt.cell_store_at<U>(dst + i * sz, move f(run[i]))
+                        if inited_at != 0u64 {
+                            std.rt.atomic_store_at<u64>(
+                                inited_at + r * 8u64, i + 1u64, std.sync.Ordering.Release,
+                            )
+                        }
+                    }
+                }))
+            }
+        }
     }
     let quiet = par_scope_exit_quiet(frame)
     if !quiet {
@@ -3236,10 +3484,18 @@ pub fn par_map<T: ?Discard, U>(items: [T], f: |T| -> U from {}) -> Vec<U> needs 
                 cell_store(base_cell, 0u64, std.sync.Ordering.Release)
                 std.rt.unwind_cleanup_pop(cleanup_at)
             }
-            for r in 0..runs {
-                if (done_mask & (1u64 << r)) != 0u64 {
-                    for idx in par_split(n, runs, r)..par_split(n, runs, r + 1u64) {
-                        par_drop_slot<U>(base + idx * size)
+            if dynamic {
+                // `prev_started == done_mask` and `done_mask != 0` prove every started worker
+                // drained `next` past `chunks` and finished its claimed chunks.
+                if done_mask != 0u64 {
+                    for idx in 0..n { par_drop_slot<U>(base + idx * size) }
+                }
+            } else {
+                for r in 0..runs {
+                    if (done_mask & (1u64 << r)) != 0u64 {
+                        for idx in par_split(n, runs, r)..par_split(n, runs, r + 1u64) {
+                            par_drop_slot<U>(base + idx * size)
+                        }
                     }
                 }
             }
@@ -3250,6 +3506,7 @@ pub fn par_map<T: ?Discard, U>(items: [T], f: |T| -> U from {}) -> Vec<U> needs 
             let _ = std.u64.black_box(base_cell_at)
             let _ = std.u64.black_box(inited_at)
         }
+        let _ = cell_load(next.c, std.sync.Ordering.Relaxed)
         task_box_check(false)
     }
     if tracked {
@@ -3259,6 +3516,7 @@ pub fn par_map<T: ?Discard, U>(items: [T], f: |T| -> U from {}) -> Vec<U> needs 
         let _ = std.u64.black_box(base_cell_at)
         let _ = std.u64.black_box(inited_at)
     }
+    let _ = cell_load(next.c, std.sync.Ordering.Relaxed)
     Vec<U> { items: par_buf<U>(base, n, n) }
 }
 
@@ -3540,37 +3798,63 @@ pub fn par_for_chunks_mut<T: std.Portable>(mut items: [T], chunk_len: u64, f: |u
     let workers = if num_chunks < cap_w { num_chunks } else { cap_w }
     let whole = std.rt.SlicePin<T> { slice: items }
     let whole_addr = std.rt.slice_pin_addr<T>(whole)
-    let next = ScopeCell { cell: 0u64 }
-    let next_addr = cell_addr(next)
-    let started = ScopeCell { cell: 0u64 }
-    let started_at = cell_addr(started)
+    let next = LineCell { c: ScopeCell { cell: 0u64 } }
+    let next_addr = cell_addr(next.c)
+    let started = LineCell { c: ScopeCell { cell: 0u64 } }
+    let started_at = cell_addr(started.c)
     let frame = Tasks.scope_enter(parent, .None)
     frame.on_exit = .Drain
     let dispatch = Tasks.token(frame)
-    for r in 0..workers {
+    // Fork workers 1..workers first and run worker 0 inline on the caller.
+    for k in 0..workers {
+        let r = if k + 1u64 == workers { 0u64 } else { k + 1u64 }
         let bit = 1u64 << r
-        task_forget(Tasks.fork(frame, || -> () {
-            if !cell_claim_bit_at(started_at, bit) { return }
-            let local = Tasks.scope_enter(dispatch, .None)
-            defer par_scope_exit(local)
-            let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
-            defer { let _ = Tasks.scope_context(.Some(displaced)) }
-            loop {
-                let chunk_idx = std.rt.atomic_fetch_add_at<u64>(next_addr, 1u64, std.sync.Ordering.AcqRel)
-                if chunk_idx >= num_chunks { break }
-                let lo = chunk_idx * chunk_len
-                let rem = n - lo
-                let step = if rem < chunk_len { rem } else { chunk_len }
-                let base_slice: [T] = std.rt.cell_load_at<[T]>(whole_addr)
-                let sub = std.rt.SlicePin<T> { slice: base_slice[lo..lo + step] }
-                let chunk: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(sub))
-                f(chunk_idx, mut chunk)
+        if r == 0u64 {
+            if cell_claim_bit_at(started_at, bit) {
+                let local = Tasks.scope_enter(dispatch, .None)
+                defer par_scope_exit(local)
+                let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+                defer { let _ = Tasks.scope_context(.Some(displaced)) }
+                loop {
+                    let chunk_idx = std.rt.atomic_fetch_add_at<u64>(
+                        next_addr, 1u64, std.sync.Ordering.AcqRel,
+                    )
+                    if chunk_idx >= num_chunks { break }
+                    let lo = chunk_idx * chunk_len
+                    let rem = n - lo
+                    let step = if rem < chunk_len { rem } else { chunk_len }
+                    let base_slice: [T] = std.rt.cell_load_at<[T]>(whole_addr)
+                    let sub = std.rt.SlicePin<T> { slice: base_slice[lo..lo + step] }
+                    let chunk: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(sub))
+                    f(chunk_idx, mut chunk)
+                }
             }
-        }))
+        } else {
+            task_forget(Tasks.fork(frame, || -> () {
+                if !cell_claim_bit_at(started_at, bit) { return }
+                let local = Tasks.scope_enter(dispatch, .None)
+                defer par_scope_exit(local)
+                let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+                defer { let _ = Tasks.scope_context(.Some(displaced)) }
+                loop {
+                    let chunk_idx = std.rt.atomic_fetch_add_at<u64>(
+                        next_addr, 1u64, std.sync.Ordering.AcqRel,
+                    )
+                    if chunk_idx >= num_chunks { break }
+                    let lo = chunk_idx * chunk_len
+                    let rem = n - lo
+                    let step = if rem < chunk_len { rem } else { chunk_len }
+                    let base_slice: [T] = std.rt.cell_load_at<[T]>(whole_addr)
+                    let sub = std.rt.SlicePin<T> { slice: base_slice[lo..lo + step] }
+                    let chunk: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(sub))
+                    f(chunk_idx, mut chunk)
+                }
+            }))
+        }
     }
-    par_join_check(frame, started, std.rt.par_worker_mask(workers))
+    par_join_check(frame, started.c, std.rt.par_worker_mask(workers))
     let _ = whole.slice.len
-    let _ = cell_load(next, std.sync.Ordering.Relaxed)
+    let _ = cell_load(next.c, std.sync.Ordering.Relaxed)
 }
 
 /// Locks out future tile claims and returns `true` iff every submission retired and every
@@ -3579,6 +3863,51 @@ pub fn par_for_chunks_mut<T: std.Portable>(mut items: [T], chunk_len: u64, f: |u
 priv fn par_map_dynamic_lockout(next: ScopeCell, done_count: ScopeCell, pending: ScopeCell, num_chunks: u64) -> bool {
     let prev_next = cell_swap(next, num_chunks, std.sync.Ordering.SeqCst)
     let claimed = if prev_next > num_chunks { num_chunks } else { prev_next }
+    let got = cell_load(done_count, std.sync.Ordering.Acquire)
+    let live = cell_load(pending, std.sync.Ordering.Acquire)
+    live == 0u64 && claimed == got
+}
+
+/// Claims the next tile from `start_r`'s own subrange of `0..num_chunks`, then steals from
+/// subsequent workers' subranges modulo `workers`. Returns `num_chunks` once all are claimed.
+priv fn par_tiles_claim(
+    cursors_at: u64,
+    cur_stride: u64,
+    workers: u64,
+    num_chunks: u64,
+    start_r: u64,
+) -> u64 {
+    for off in 0..workers {
+        let sum = start_r + off
+        let s = if sum < workers { sum } else { sum - workers }
+        let lo = par_split(num_chunks, workers, s)
+        let span = par_split(num_chunks, workers, s + 1u64) - lo
+        let slot = cursors_at + s * cur_stride
+        if std.rt.atomic_load_at<u64>(slot, std.sync.Ordering.Relaxed) >= span { continue }
+        let idx = std.rt.atomic_fetch_add_at<u64>(slot, 1u64, std.sync.Ordering.AcqRel)
+        if idx < span { return lo + idx }
+    }
+    num_chunks
+}
+
+/// Per-subrange counterpart of [[par_map_dynamic_lockout]] for [[par_tiles]].
+priv fn par_tiles_lockout(
+    cursors_at: u64,
+    cur_stride: u64,
+    workers: u64,
+    num_chunks: u64,
+    done_count: ScopeCell,
+    pending: ScopeCell,
+) -> bool {
+    let claimed: u64 = 0u64
+    for s in 0..workers {
+        let lo = par_split(num_chunks, workers, s)
+        let span = par_split(num_chunks, workers, s + 1u64) - lo
+        let prev = std.rt.atomic_swap_at<u64>(
+            cursors_at + s * cur_stride, span, std.sync.Ordering.SeqCst,
+        )
+        claimed = claimed + (if prev > span { span } else { prev })
+    }
     let got = cell_load(done_count, std.sync.Ordering.Acquire)
     let live = cell_load(pending, std.sync.Ordering.Acquire)
     live == 0u64 && claimed == got
@@ -3683,8 +4012,10 @@ priv fn par_tiles<T: std.Shareable, U: std.Portable>(items: [T], chunk_len: u64,
         p
     }
     if tracked { cell_store(bits_cell, done_bits, std.sync.Ordering.Release) }
-    let next = LineCell { c: ScopeCell { cell: 0u64 } }
-    let next_addr = cell_addr(next.c)
+    // Space per-worker cursors 64 B apart when `workers <= 8` to avoid false sharing in 512 B.
+    let cursors = ParCounts64 { raw: [0u64; 64] }
+    let cursors_at = par_counts_addr(cursors)
+    let cur_stride = if workers <= 8u64 { 64u64 } else { 8u64 }
     let done_count = LineCell { c: ScopeCell { cell: 0u64 } }
     let done_count_addr = cell_addr(done_count.c)
     // Account for queued jobs before submitting any of them. A duplicated job
@@ -3696,36 +4027,108 @@ priv fn par_tiles<T: std.Shareable, U: std.Portable>(items: [T], chunk_len: u64,
     let frame = Tasks.scope_enter(parent, .None)
     frame.on_exit = .Drain
     let dispatch = Tasks.token(frame)
-    for r in 0..workers {
+    // Fork workers 1..workers first and run worker 0 inline on the caller.
+    for k in 0..workers {
+        let r = if k + 1u64 == workers { 0u64 } else { k + 1u64 }
         let bit = 1u64 << r
-        task_forget(Tasks.fork(frame, || -> () {
-            if !cell_claim_bit_at(started_at, bit) { return }
-            defer { let _ = std.rt.atomic_fetch_sub_at<u64>(pending_at, bit, std.sync.Ordering.AcqRel) }
-            let local = Tasks.scope_enter(dispatch, .None)
-            defer par_scope_exit(local)
-            let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
-            defer { let _ = Tasks.scope_context(.Some(displaced)) }
-            let sz = std.mem.size_of<U>()
-            loop {
-                let chunk_idx = std.rt.atomic_fetch_add_at<u64>(next_addr, 1u64, std.sync.Ordering.AcqRel)
-                if chunk_idx >= num_chunks { break }
-                let lo = chunk_idx * chunk_len
-                let rem = n - lo
-                let step = if rem < chunk_len { rem } else { chunk_len }
-                if cur_chunk_at != 0u64 {
-                    std.rt.atomic_store_at<u64>(cur_inited_at + r * 8u64, 0u64, std.sync.Ordering.Relaxed)
-                    std.rt.atomic_store_at<u64>(cur_chunk_at + r * 8u64, chunk_idx, std.sync.Ordering.Release)
+        if r == 0u64 {
+            if cell_claim_bit_at(started_at, bit) {
+                defer {
+                    let _ = std.rt.atomic_fetch_sub_at<u64>(
+                        pending_at, bit, std.sync.Ordering.AcqRel,
+                    )
                 }
-                for i in 0..step {
-                    std.rt.cell_store_at<U>(base + (lo + i) * sz, move f(items[lo + i]))
-                    if cur_inited_at != 0u64 { std.rt.atomic_store_at<u64>(cur_inited_at + r * 8u64, i + 1u64, std.sync.Ordering.Release) }
+                let local = Tasks.scope_enter(dispatch, .None)
+                defer par_scope_exit(local)
+                let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+                defer { let _ = Tasks.scope_context(.Some(displaced)) }
+                let sz = std.mem.size_of<U>()
+                loop {
+                    let chunk_idx = par_tiles_claim(
+                        cursors_at, cur_stride, workers, num_chunks, r,
+                    )
+                    if chunk_idx >= num_chunks { break }
+                    let lo = chunk_idx * chunk_len
+                    let rem = n - lo
+                    let step = if rem < chunk_len { rem } else { chunk_len }
+                    if cur_chunk_at != 0u64 {
+                        std.rt.atomic_store_at<u64>(
+                            cur_inited_at + r * 8u64, 0u64, std.sync.Ordering.Relaxed,
+                        )
+                        std.rt.atomic_store_at<u64>(cur_chunk_at + r * 8u64, chunk_idx, .Release)
+                    }
+                    for i in 0..step {
+                        std.rt.cell_store_at<U>(base + (lo + i) * sz, move f(items[lo + i]))
+                        if cur_inited_at != 0u64 {
+                            std.rt.atomic_store_at<u64>(
+                                cur_inited_at + r * 8u64, i + 1u64, .Release,
+                            )
+                        }
+                    }
+                    let word_addr = done_bits + (chunk_idx >> 6u64) * 8u64
+                    let _ = std.rt.atomic_fetch_or_at<u64>(
+                        word_addr, 1u64 << (chunk_idx & 63u64), .Release,
+                    )
+                    if cur_chunk_at != 0u64 {
+                        std.rt.atomic_store_at<u64>(
+                            cur_chunk_at + r * 8u64, 0xFFFF_FFFF_FFFF_FFFFu64, .Release,
+                        )
+                    }
+                    let _ = std.rt.atomic_fetch_add_at<u64>(
+                        done_count_addr, 1u64, std.sync.Ordering.AcqRel,
+                    )
                 }
-                let word_addr = done_bits + (chunk_idx >> 6u64) * 8u64
-                let _ = std.rt.atomic_fetch_or_at<u64>(word_addr, 1u64 << (chunk_idx & 63u64), std.sync.Ordering.Release)
-                if cur_chunk_at != 0u64 { std.rt.atomic_store_at<u64>(cur_chunk_at + r * 8u64, 0xFFFF_FFFF_FFFF_FFFFu64, std.sync.Ordering.Release) }
-                let _ = std.rt.atomic_fetch_add_at<u64>(done_count_addr, 1u64, std.sync.Ordering.AcqRel)
             }
-        }))
+        } else {
+            task_forget(Tasks.fork(frame, || -> () {
+                if !cell_claim_bit_at(started_at, bit) { return }
+                defer {
+                    let _ = std.rt.atomic_fetch_sub_at<u64>(
+                        pending_at, bit, std.sync.Ordering.AcqRel,
+                    )
+                }
+                let local = Tasks.scope_enter(dispatch, .None)
+                defer par_scope_exit(local)
+                let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+                defer { let _ = Tasks.scope_context(.Some(displaced)) }
+                let sz = std.mem.size_of<U>()
+                loop {
+                    let chunk_idx = par_tiles_claim(
+                        cursors_at, cur_stride, workers, num_chunks, r,
+                    )
+                    if chunk_idx >= num_chunks { break }
+                    let lo = chunk_idx * chunk_len
+                    let rem = n - lo
+                    let step = if rem < chunk_len { rem } else { chunk_len }
+                    if cur_chunk_at != 0u64 {
+                        std.rt.atomic_store_at<u64>(
+                            cur_inited_at + r * 8u64, 0u64, std.sync.Ordering.Relaxed,
+                        )
+                        std.rt.atomic_store_at<u64>(cur_chunk_at + r * 8u64, chunk_idx, .Release)
+                    }
+                    for i in 0..step {
+                        std.rt.cell_store_at<U>(base + (lo + i) * sz, move f(items[lo + i]))
+                        if cur_inited_at != 0u64 {
+                            std.rt.atomic_store_at<u64>(
+                                cur_inited_at + r * 8u64, i + 1u64, .Release,
+                            )
+                        }
+                    }
+                    let word_addr = done_bits + (chunk_idx >> 6u64) * 8u64
+                    let _ = std.rt.atomic_fetch_or_at<u64>(
+                        word_addr, 1u64 << (chunk_idx & 63u64), .Release,
+                    )
+                    if cur_chunk_at != 0u64 {
+                        std.rt.atomic_store_at<u64>(
+                            cur_chunk_at + r * 8u64, 0xFFFF_FFFF_FFFF_FFFFu64, .Release,
+                        )
+                    }
+                    let _ = std.rt.atomic_fetch_add_at<u64>(
+                        done_count_addr, 1u64, std.sync.Ordering.AcqRel,
+                    )
+                }
+            }))
+        }
     }
     let quiet = par_scope_exit_quiet(frame)
     if !quiet {
@@ -3754,7 +4157,9 @@ priv fn par_tiles<T: std.Shareable, U: std.Portable>(items: [T], chunk_len: u64,
     }
     let got = cell_load(done_count.c, std.sync.Ordering.Acquire)
     if got != num_chunks {
-        if par_map_dynamic_lockout(next.c, done_count.c, pending.c, num_chunks) {
+        if par_tiles_lockout(
+            cursors_at, cur_stride, workers, num_chunks, done_count.c, pending.c,
+        ) {
             if tracked {
                 cell_store(base_cell, 0u64, std.sync.Ordering.Release)
                 cell_store(bits_cell, 0u64, std.sync.Ordering.Release)
@@ -3795,7 +4200,7 @@ priv fn par_tiles<T: std.Shareable, U: std.Portable>(items: [T], chunk_len: u64,
         let _ = std.u64.black_box(cur_inited_at)
     }
     if n_words > 1u64 { std.rt.buf_free_sized(done_bits, n_words, 8u64) }
-    let _ = cell_load(next.c, std.sync.Ordering.Relaxed)
+    let _ = std.u64.black_box(par_counts_addr(cursors))
     let _ = cell_load(started.c, std.sync.Ordering.Relaxed)
     let _ = cell_load(done_inline.c, std.sync.Ordering.Relaxed)
     Vec<U> { items: par_buf<U>(base, n, n) }

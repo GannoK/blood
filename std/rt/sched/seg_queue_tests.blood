@@ -158,7 +158,7 @@ test "seg_queue: 105,000 FIFO items past 16,384 cap and oldest_ns progression" {
     if sq_bypass_cache() {
         assert pool_ld(page + SEG_INJ_FREE_CNT) == 0u64
     } else {
-        assert pool_ld(page + SEG_INJ_FREE_CNT) == 4u64
+        assert pool_ld(page + SEG_INJ_FREE_CNT) == SQ_FREE_CACHE_MAX
     }
 }
 
@@ -604,18 +604,18 @@ test "seg_queue: 4-segment cache, excess reclaim, teardown, and lock-drop revali
         assert pool_ld(page + SEG_INJ_FREE_CNT) == 0u64
         assert pool_ld(page + SEG_INJ_FREE_SEG) == 0u64
     } else {
-        assert pool_ld(page + SEG_INJ_FREE_CNT) == 4u64
+        assert pool_ld(page + SEG_INJ_FREE_CNT) == SQ_FREE_CACHE_MAX
         assert pool_ld(page + SEG_INJ_FREE_SEG) != 0u64
-        // Re-pushing 4 segments drains the cache cleanly without new allocations.
-        for i in 0u64..(SQ_SEG_SLOTS * 4u64) {
+        // Re-pushing SQ_FREE_CACHE_MAX segments drains the cache cleanly without new allocations.
+        for i in 0u64..(SQ_SEG_SLOTS * SQ_FREE_CACHE_MAX) {
             let tk = sq_t_push_ok(page, sq_t_job(1u64 + i, 1u64, 0u64, 0u32, 0u64, 0u64), i)
             assert tk.seg_id > 8u64
         }
         assert pool_ld(page + SEG_INJ_FREE_CNT) == 0u64
-        for _ in 0u64..(SQ_SEG_SLOTS * 4u64) {
+        for _ in 0u64..(SQ_SEG_SLOTS * SQ_FREE_CACHE_MAX) {
             assert seg_inj_pop_matching(page, 0u64, 0u64, 0u32, true, 0u64, mut cur) is .Some(_)
         }
-        assert pool_ld(page + SEG_INJ_FREE_CNT) == 4u64
+        assert pool_ld(page + SEG_INJ_FREE_CNT) == SQ_FREE_CACHE_MAX
     }
 
     // Teardown drains both live and cached segments and preserves NEXT_ID/NEXT_SEQ.
@@ -1524,5 +1524,96 @@ test "seg_inj_push_resume_batch: segment crossing, fresh count, and partial exha
         }
         assert jp.kind is .ResumeTask && jp.code == 0xBEEFu64 && jp.e0 == pool_ts[i]
     }
+    sq_t_assert_empty_clean(page)
+}
+
+test "seg_queue: LIFO cell-targeted pop hits tail and rewinds without tombstones" {
+    let page: u64 = sq_t_page()
+    defer {
+        let _ = seg_inj_teardown(page)
+        rt_free_host(page)
+    }
+    let total: u64 = SQ_SEG_SLOTS + 32u64
+    for i in 0u64..total {
+        let cell: u64 = 1000u64 + i
+        let _ = sq_t_push_ok(page, sq_t_job(5000u64 + i, 9u64, 8u64, 0u32, cell, 0u64), i)
+    }
+    let k: u64 = 0u64
+    while k < 64u64 {
+        let idx: u64 = total - 1u64 - k
+        let cur = sq_t_cursor()
+        let got = seg_inj_pop_matching(page, 9u64, 1000u64 + idx, 0u32, true, 16u64, mut cur)
+        assert got is .Some(j) && j.code == 5000u64 + idx
+        k += 1u64
+    }
+    assert pool_ld(page + SEG_INJ_TOMBSTONES) == 0u64
+    assert seg_inj_len(page) == total - 64u64
+}
+
+test "seg_queue: spills pin the segment and hide staged jobs until commit" {
+    let page = sq_t_page()
+    defer {
+        assert seg_inj_teardown(page)
+        rt_free_host(page)
+    }
+    let j = sq_t_job(91, 7, 8, 0, 100, 0)
+    let first = sq_t_push_ok(page, j, 10)
+    let .Some(stale) = seg_inj_reserve_one(page) else {
+        assert false
+        return
+    }
+    assert unwind_inj_quiesced(page, pool_tid(), 8)
+    seg_inj_cancel_reserved(page, stale)
+    sq_lock(page)
+    let r = sq_reserve_batch_locked(page, pool_ld(page + SEG_INJ_TAIL))
+    sq_unlock(page)
+    assert r.count == SPILL_BATCH_MAX + 1u64
+    assert seg_inj_take_exact(page, 7, first) is .Some(_)
+    assert !seg_inj_teardown(page)
+    assert !unwind_inj_quiesced(page, pool_tid(), 7)
+    sq_stage_spill(r, 0, sq_t_job(stale.seq, 7, 96, 0, 512, 101))
+    sq_stage_spill(r, 1, sq_t_resume(92, 7, 0, 1024, 102))
+    // Same index, generation and temporary stamp: still not an InjReserve.
+    seg_inj_cancel_reserved(page, stale)
+    assert pool_ld(r.seg + SQ_OFF_RSV_CNT) == r.count
+    assert !unwind_inj_quiesced(page, pool_tid(), 7)
+    let later = sq_t_push_ok(page, j, 30)
+    assert seg_inj_len(page) == 1u64
+    assert pool_inj_take_on(page, 7, 101, 0).code == 0u64
+    pool_st(page + SEG_INJ_NEXT_SEQ, SQ_U64_MAX)
+    pool_st(page + SEG_INJ_NEXT_ID, SQ_U64_MAX)
+    pool_st(page + SEG_INJ_GEN, SQ_U64_MAX)
+    sq_lock(page)
+    let ticket = sq_commit_batch_locked(page, r, 2, 1, j, 20)
+    sq_unlock(page)
+    assert seg_inj_len(page) == 4u64
+    assert unwind_inj_quiesced(page, pool_tid(), 8)
+    assert pool_ld(page + POOL_INJ_FRESH_COUNT) == 3u64
+    assert pool_ld(page + SEG_INJ_TOMBSTONES) == r.count - 3u64
+    assert pool_inj_take_on(page, 7, 101, 0).code == stale.seq
+    assert pool_inj_take_on(page, 7, 102, 0, true).code == 92u64
+    assert seg_inj_take_exact(page, 7, ticket) is .Some(_)
+    assert seg_inj_take_exact(page, 7, later) is .Some(_)
+    sq_t_assert_empty_clean(page)
+}
+
+test "seg_queue: last sequence number goes to the incoming fork" {
+    let page = sq_t_page()
+    defer {
+        assert seg_inj_teardown(page)
+        rt_free_host(page)
+    }
+    let j = sq_t_job(81, 7, 0, 0, 0, 0)
+    let first = sq_t_push_ok(page, j, 10)
+    pool_st(page + SEG_INJ_NEXT_SEQ, SQ_U64_MAX - 1u64)
+    sq_lock(page)
+    let r = sq_reserve_batch_locked(page, pool_ld(page + SEG_INJ_TAIL))
+    let ticket = sq_commit_batch_locked(page, r, 0, 0, j, 20)
+    sq_unlock(page)
+    assert r.count == 1u64
+    assert ticket.seq == SQ_U64_MAX
+    assert seg_inj_push(page, j, 30) is .None
+    assert seg_inj_take_exact(page, 7, first) is .Some(_)
+    assert seg_inj_take_exact(page, 7, ticket) is .Some(_)
     sq_t_assert_empty_clean(page)
 }

@@ -406,29 +406,35 @@ pub fn std.sys.pool_carrier_limit() -> u64 needs { std.os.Libc } {
 /// A small procfs, cgroupfs or PSI file as text (at most [[TELEMETRY_READ_MAX]] bytes), or `""`
 /// when it cannot be opened or any read fails (discarding partial bytes).
 fn telemetry_read_small(path: str) -> str needs { std.os.Libc } {
-    // Allocate the read buffer before opening so an OOM trap cannot jump past close_quiet and leak fd.
-    let buf: Vec<u8> = Vec.filled(TELEMETRY_READ_MAX, 0)
+    let buf = std.bytes.Bytes.new()
+    telemetry_read_into(path, mut buf)
+}
+
+// Reuse capacity across probes. Reserve before opening so growth cannot trap with a live fd.
+// Each read commits only the bytes returned, and UTF-8 conversion owns the result.
+priv fn telemetry_read_into(path: str, mut buf: std.bytes.Bytes) -> str needs { std.os.Libc } {
+    buf.clear()
+    buf.reserve(TELEMETRY_READ_MAX)
     let opened = try std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)
     let fd = match move opened {
         .Ok(v) => v
         .Err(_) => return ""
     }
-    let total: u64 = 0
-    loop {
-        if total >= TELEMETRY_READ_MAX { break }
-        let chunk = buf.slice_mut(total, TELEMETRY_READ_MAX)
-        let r = try std.os.read(fd, mut chunk)
+    while buf.len() < TELEMETRY_READ_MAX {
+        let left = TELEMETRY_READ_MAX - buf.len()
+        let r = try buf.read_from_fd_upto(fd, left)
         match r {
             .Ok(0) => { break }
-            .Ok(got) => { total += got }
+            .Ok(_) => {}
             .Err(_) => {
                 std.os.close_quiet(move fd)
+                buf.clear()
                 return ""
             }
         }
     }
     std.os.close_quiet(move fd)
-    std.text.from_utf8_lossy(buf.view_of()[0..total])
+    std.text.from_utf8_lossy(buf.view_of())
 }
 
 /// This process's cgroup v2 directory under `/sys/fs/cgroup` (from `/proc/self/cgroup`'s `0::`
@@ -470,13 +476,14 @@ fn telemetry_last_slash(s: str, end: u64) -> u64 {
 fn telemetry_sample_linux(mut snap: std.sys.TelemetrySnapshot) needs { std.os.Libc } {
     let root_len: u64 = 14
     let leaf = telemetry_cgroup_dir()
+    let buf = std.bytes.Bytes.new()
     let bind_len = leaf.len()
     let pids_bound = false
     let best_pids: u64 = 0
     let cur_len = leaf.len()
     loop {
         let cur = leaf[0..cur_len].clone()
-        let (q, p) = std.sys.parse_cgroup_cpu_max(telemetry_read_small("$cur/cpu.max"))
+        let (q, p) = std.sys.parse_cgroup_cpu_max(telemetry_read_into("$cur/cpu.max", mut buf))
         if q > 0 {
             if snap.quota_us == 0 || std.sys.telemetry_ratio_lt(q, p, snap.quota_us, snap.period_us) {
                 snap.quota_us = q
@@ -486,9 +493,9 @@ fn telemetry_sample_linux(mut snap: std.sys.TelemetrySnapshot) needs { std.os.Li
         }
         // Keep the level whose PID budget leaves the fewest carriers: its own usage, not the
         // leaf's, bounds the headroom when siblings share it.
-        let pmax = std.sys.parse_cgroup_pids_max(telemetry_read_small("$cur/pids.max"))
+        let pmax = std.sys.parse_cgroup_pids_max(telemetry_read_into("$cur/pids.max", mut buf))
         if pmax > 0 {
-            let pcur = std.sys.parse_cgroup_u64(telemetry_read_small("$cur/pids.current"))
+            let pcur = std.sys.parse_cgroup_u64(telemetry_read_into("$cur/pids.current", mut buf))
             let bound = std.sys.pids_carrier_bound(pmax, pcur)
             let tighter = !pids_bound || bound < best_pids || (bound == best_pids && std.sys.telemetry_sub_sat(pmax, pcur) < std.sys.telemetry_sub_sat(snap.pids_max, snap.pids_current))
             if tighter {
@@ -503,19 +510,23 @@ fn telemetry_sample_linux(mut snap: std.sys.TelemetrySnapshot) needs { std.os.Li
         cur_len = if slash <= root_len { root_len } else { slash }
     }
     let bind = leaf[0..bind_len].clone()
-    let stat = telemetry_read_small("$bind/cpu.stat")
+    let stat = telemetry_read_into("$bind/cpu.stat", mut buf)
     let (thr_n, thr_us) = std.sys.parse_cgroup_cpu_stat(stat)
     snap.nr_throttled = thr_n
     snap.throttled_us = thr_us
     snap.nr_periods = std.sys.parse_cgroup_stat_field(stat, "nr_periods")
-    if !pids_bound { snap.pids_current = std.sys.parse_cgroup_u64(telemetry_read_small("$leaf/pids.current")) }
-    let cpu_psi = telemetry_read_small("$leaf/cpu.pressure")
-    if cpu_psi == "" { cpu_psi = telemetry_read_small("/proc/pressure/cpu") }
+    if !pids_bound {
+        let current = telemetry_read_into("$leaf/pids.current", mut buf)
+        snap.pids_current = std.sys.parse_cgroup_u64(current)
+    }
+    let cpu_psi = telemetry_read_into("$leaf/cpu.pressure", mut buf)
+    if cpu_psi == "" { cpu_psi = telemetry_read_into("/proc/pressure/cpu", mut buf) }
     snap.psi_some_avg10_bp = std.sys.parse_psi_some_avg10_bp(cpu_psi)
-    let mem_psi = telemetry_read_small("$leaf/memory.pressure")
-    if mem_psi == "" { mem_psi = telemetry_read_small("/proc/pressure/memory") }
+    let mem_psi = telemetry_read_into("$leaf/memory.pressure", mut buf)
+    if mem_psi == "" { mem_psi = telemetry_read_into("/proc/pressure/memory", mut buf) }
     snap.mem_pressure_high = std.sys.parse_psi_some_avg10_bp(mem_psi) >= TELEMETRY_MEM_PRESSURE_BP
-    let (total, steal) = std.sys.parse_proc_stat_cpu_totals(telemetry_read_small("/proc/stat"))
+    let ticks = telemetry_read_into("/proc/stat", mut buf)
+    let (total, steal) = std.sys.parse_proc_stat_cpu_totals(ticks)
     snap.cpu_total_ticks = total
     snap.cpu_steal_ticks = steal
 }

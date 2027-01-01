@@ -73,7 +73,7 @@ priv const FS_CLS_128: u64 = 3
 priv const FS_TASK_BYTES: u64 = 128
 priv const FS_EXT_BYTES: u64 = 128
 priv const FS_TASK_FLAGS_OFF: u64 = 16
-priv const FS_TASK_FLAGS_RESERVED: u32 = 0xF000_0000
+priv const FS_TASK_FLAGS_RESERVED: u32 = 0xE000_0000
 priv const FS_EXT_FLAGS_RESERVED: u32 = 0xFFFF_FFFC
 
 priv const FS_KIND_FRAME: u32 = 1
@@ -102,8 +102,13 @@ priv const FS_LARGE_CLS_FIRST: u64 = 13
 priv const FS_SUPER_GROW_AFTER: u64 = 4
 priv const FS_SUPER_MAX_BYTES: u64 = 2097152
 
-// Global ROOT_FRAME_SLAB: 64 B header (+0 reserved for WasmSched* on Wasm32) + 34 x 64 B bins.
+// Global ROOT_FRAME_SLAB: 64 B header (+0 WasmSched* on Wasm32, +8..40 native TLS cache pool)
+// + 34 x 64 B bins.
 priv const FS_ROOT_HDR_BYTES: u64 = 64
+priv const FRAME_TLS_POOL_LOCK: u64 = 8
+priv const FRAME_TLS_POOL_FREE: u64 = 16
+priv const FRAME_TLS_POOL_CUR: u64 = 24
+priv const FRAME_TLS_POOL_END: u64 = 32
 priv const FS_ROOT_BYTES: u64 = 4096
 priv const FS_BIN_STRIDE: u64 = 64
 /// `2304..4096` is reserved for sibling `std.rt` scheduler metadata (hooks, striped parked
@@ -123,6 +128,10 @@ priv const FS_BIN_CHUNKS_HEAD: u64 = 56
 priv const FS_TLS_BYTES: u64 = FS_NUM_BINS * 16
 priv const FS_TLS_HIGH_WATER: u64 = 64
 priv const FS_TLS_BATCH: u64 = 32
+priv const FRAME_TLS_REFILL_PAGE: u64 = 4096
+priv const FRAME_TLS_RAMP_BATCH: u64 = 8
+priv const FRAME_TLS_PAGE_BYTES: u64 = 4096
+priv const FRAME_TLS_SLOT_BYTES: u64 = 576
 priv const FS_LOCK_SPINS: u32 = 64
 
 // ---- Pure geometry helpers ----
@@ -318,16 +327,97 @@ priv fn fs_root_init() -> u64 {
     old
 }
 
+@inline
+@overflow(wrap)
+priv fn frame_tls_take_locked(root: u64) -> u64 {
+    let head = rt_load_u64(root, FRAME_TLS_POOL_FREE)
+    if head != 0 {
+        rt_store_u64(root, FRAME_TLS_POOL_FREE, rt_load_u64(head, 0))
+        return head
+    }
+    let cur = rt_load_u64(root, FRAME_TLS_POOL_CUR)
+    let end = rt_load_u64(root, FRAME_TLS_POOL_END)
+    if cur + FRAME_TLS_SLOT_BYTES <= end {
+        rt_store_u64(root, FRAME_TLS_POOL_CUR, cur + FRAME_TLS_SLOT_BYTES)
+        return cur
+    }
+    0
+}
+
+@cold
+@overflow(wrap)
+priv fn frame_tls_alloc() -> u64 {
+    if std.os.target_os() == 3 { return rt_alloc_host(FS_TLS_BYTES) }
+    let root = fs_root_ensure()
+    let lock_at = root + FRAME_TLS_POOL_LOCK
+    fs_lock(lock_at)
+    let got = frame_tls_take_locked(root)
+    fs_unlock(lock_at)
+    if got != 0 { return got }
+    let (base, raw) = fs_os_map(FRAME_TLS_PAGE_BYTES, true)
+    if base == 0 { return 0 }
+    fs_lock(lock_at)
+    let retry = frame_tls_take_locked(root)
+    if retry != 0 {
+        fs_unlock(lock_at)
+        fs_os_unmap(raw, FRAME_TLS_PAGE_BYTES)
+        return retry
+    }
+    let slots = FRAME_TLS_PAGE_BYTES / FRAME_TLS_SLOT_BYTES
+    rt_store_u64(root, FRAME_TLS_POOL_CUR, base + FRAME_TLS_SLOT_BYTES)
+    rt_store_u64(root, FRAME_TLS_POOL_END, base + slots * FRAME_TLS_SLOT_BYTES)
+    fs_unlock(lock_at)
+    base
+}
+
+@cold
+@overflow(wrap)
+priv fn frame_tls_release(root: u64, cache: u64) {
+    if std.os.target_os() == 3 {
+        rt_free_host(cache)
+        return
+    }
+    if root == 0 { return }
+    let lock_at = root + FRAME_TLS_POOL_LOCK
+    fs_lock(lock_at)
+    rt_store_u64(cache, 0, rt_load_u64(root, FRAME_TLS_POOL_FREE))
+    rt_store_u64(root, FRAME_TLS_POOL_FREE, cache)
+    fs_unlock(lock_at)
+}
+
 @cold
 @overflow(wrap)
 priv fn fs_tls_ensure() -> u64 {
     let cur = tls_get(TLS_FRAME_CACHE)
     if cur != 0 { return cur }
-    let fresh = rt_alloc_host(FS_TLS_BYTES)
+    let fresh = frame_tls_alloc()
     if fresh == 0 { return 0 }
     zero_bytes(fresh, FS_TLS_BYTES)
     tls_set(TLS_FRAME_CACHE, fresh)
     fresh
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn frame_slab_refill_cap(cls_bytes: u64) -> u64 {
+    let by_page = FRAME_TLS_REFILL_PAGE / cls_bytes
+    let clamped = if by_page == 0 { 1 } else { by_page }
+    if clamped < FS_TLS_BATCH { clamped } else { FS_TLS_BATCH }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn frame_slab_refill_want_locked(ba: u64, cap: u64) -> u64 {
+    if cap <= FRAME_TLS_RAMP_BATCH { return cap }
+    if rt_load_u64(ba, FS_BIN_FREE_HEAD) != 0 { return cap }
+    if cell_load_at<u32>(ba + FS_BIN_CHUNK_COUNT) == 1 {
+        let ch = std.rt.atomic_load_at<u64>(ba + FS_BIN_CHUNKS_HEAD, .Relaxed)
+        let cur = rt_load_u64(ba, FS_BIN_BUMP_CUR)
+        if ch != 0 && cur >= ch && cur - ch < FRAME_TLS_REFILL_PAGE {
+            return FRAME_TLS_RAMP_BATCH
+        }
+    }
+    cap
 }
 
 // ---- Global bin operations (scrub & batch validation live in frame_slab_scrub.blood) ----
@@ -392,12 +482,14 @@ priv fn fs_bin_take_locked(
     }
     let first = cur
     cur += cls_bytes
-    let rest_head: u64 = 0
+    // Hand out fresh slots in address order. The last link can fit on this page
+    // even when filling the rest of that slot would touch the next one.
+    let rest_head = if n > 1 { cur } else { 0 }
     let rest_cnt: u64 = 0
     while rest_cnt + 1 < n {
-        rt_store_u64(cur, 0, rest_head)
-        rest_head = cur
         rest_cnt += 1
+        let next = if rest_cnt + 1 < n { cur + cls_bytes } else { 0 }
+        rt_store_u64(cur, 0, next)
         cur += cls_bytes
     }
     rt_store_u64(ba, FS_BIN_BUMP_CUR, cur)
@@ -430,13 +522,14 @@ priv fn fs_slab_alloc_slow(
 ) -> (u64, u8) {
     let root = fs_root_ensure()
     let cache = fs_tls_ensure()
-    let want = if cache != 0 { FS_TLS_BATCH } else { 1 }
     let cls_bytes = FS_CLASS_BYTES[cls]
+    let cap = if cache != 0 { frame_slab_refill_cap(cls_bytes) } else { 1 }
     let chunk_bytes = fs_chunk_bytes_for(cls)
     let ba = fs_bin_addr(root, bin)
     let lock_at = ba + FS_BIN_LOCK
     let got = loop () {
         fs_lock(lock_at)
+        let want = frame_slab_refill_want_locked(ba, cap)
         let res = fs_bin_take_locked(ba, cls, kind, cls_bytes, chunk_bytes, want, scrub)
         if res.0 != 0 || res.4 || res.5 != 0 {
             fs_unlock(lock_at)
@@ -461,7 +554,8 @@ priv fn fs_slab_alloc_slow(
         } else { (0, 0, 0) }
         if use_base == 0 { return (0, TRAP_ARENA_OUT_OF_MEMORY) }
         fs_lock(lock_at)
-        let retry = fs_bin_take_locked(ba, cls, kind, cls_bytes, chunk_bytes, want, scrub)
+        let rwant = frame_slab_refill_want_locked(ba, cap)
+        let retry = fs_bin_take_locked(ba, cls, kind, cls_bytes, chunk_bytes, rwant, scrub)
         if retry.0 != 0 || retry.4 || retry.5 != 0 {
             fs_unlock(lock_at)
             fs_os_unmap(use_raw, use_bytes)
@@ -477,7 +571,8 @@ priv fn fs_slab_alloc_slow(
         fs_bin_install_chunk(ba, use_base, use_raw, use_bytes, chunk_bytes, cls, kind, cls_bytes)
         rt_store_u64(ba, FS_BIN_SPARE_CUR, use_base + chunk_bytes)
         rt_store_u64(ba, FS_BIN_SPARE_END, use_base + use_bytes)
-        let fresh = fs_bin_take_locked(ba, cls, kind, cls_bytes, chunk_bytes, want, scrub)
+        let fwant = frame_slab_refill_want_locked(ba, cap)
+        let fresh = fs_bin_take_locked(ba, cls, kind, cls_bytes, chunk_bytes, fwant, scrub)
         fs_unlock(lock_at)
         if fresh.4 { return (0, TRAP_USE_AFTER_FREE) }
         if fresh.5 != 0 {
@@ -648,11 +743,39 @@ priv fn fs_use_direct(san: u64) -> bool { (san & (CACHE_NOCACHE_ON | CACHE_GUARD
 /// Zeroes the 32-byte `FrameHdr` and stamps immutable `size_cls` (`+28`) and alloc-policy `flags`
 /// (`+30`). Traps `requires_violation` if `align` is not a non-zero power of two, and
 /// `arena_out_of_memory` on size overflow or host OOM.
+@inline
 @overflow(wrap)
 pub fn frame_alloc(size: u64, align: u64) -> u64 {
     if !fs_is_pow2(align) { rt_trap(TRAP_REQUIRES_VIOLATION, 0) }
     let need = if size < FRAME_HDR_BYTES { FRAME_HDR_BYTES } else { size }
     let san = rt_sanitize_flags()
+    if (san & (CACHE_NOCACHE_ON | CACHE_GUARD_ON | CACHE_SCRUB_ON)) == 0 {
+        let cls = fs_select_class(need, align)
+        if cls < FS_NUM_CLASSES {
+            let cache = tls_get(TLS_FRAME_CACHE)
+            if cache != 0 {
+                let off = cls << 4
+                let head = rt_load_u64(cache, off)
+                if head != 0 {
+                    rt_store_u64(cache, off, rt_load_u64(head, 0))
+                    rt_store_u64(cache, off + 8, rt_load_u64(cache, off + 8) - 1)
+                    rt_store_u64(head, 0, 0)
+                    rt_store_u64(head, 8, 0)
+                    rt_store_u64(head, 16, 0)
+                    cell_store_at<u32>(head + 24, 0)
+                    cell_store_at<u16>(head + 28, cls.to_u16())
+                    cell_store_at<u16>(head + 30, 0)
+                    return head
+                }
+            }
+        }
+    }
+    frame_alloc_slow(need, align, san)
+}
+
+@cold
+@overflow(wrap)
+priv fn frame_alloc_slow(need: u64, align: u64, san: u64) -> u64 {
     let cls = if fs_use_direct(san) { FS_NUM_CLASSES } else { fs_select_class(need, align) }
     let (fp, cls_tag, flags): (u64, u16, u16) = if cls < FS_NUM_CLASSES {
         (fs_slab_alloc(FS_BIN_FRAME_BASE + cls, cls, FS_KIND_FRAME, san), cls.to_u16(), 0)
@@ -672,11 +795,35 @@ pub fn frame_alloc(size: u64, align: u64) -> u64 {
 
 /// Frees a `FrameStruct` returned by [[frame_alloc]] using its immutable `FrameHdr` policy bits at
 /// `fp + 28..32`. Never call on a `Task`, `TaskExt`, or `CapNode`.
+@inline
 @overflow(wrap)
 pub fn frame_free(fp: u64) {
     if fp == 0 { return }
     if (fp & 15) != 0 { rt_trap(TRAP_USE_AFTER_FREE, 0) }
     let san = rt_sanitize_flags()
+    if (san & (CACHE_NOCACHE_ON | CACHE_GUARD_ON | CACHE_SCRUB_ON)) == 0 {
+        let cls = cell_load_at<u16>(fp + 28).to_u64()
+        let flags = cell_load_at<u16>(fp + 30)
+        if (flags & (FRAME_HAS_RAW_BASE | FRAME_GUARDED)) == 0 && cls < FS_NUM_CLASSES {
+            let cache = tls_get(TLS_FRAME_CACHE)
+            if cache != 0 {
+                let off = cls << 4
+                let cnt = rt_load_u64(cache, off + 8)
+                if cnt < FS_TLS_HIGH_WATER {
+                    rt_store_u64(fp, 0, rt_load_u64(cache, off))
+                    rt_store_u64(cache, off, fp)
+                    rt_store_u64(cache, off + 8, cnt + 1)
+                    return
+                }
+            }
+        }
+    }
+    frame_free_slow(fp, san)
+}
+
+@cold
+@overflow(wrap)
+priv fn frame_free_slow(fp: u64, san: u64) {
     let scrub = (san & CACHE_SCRUB_ON) != 0
     if scrub {
         let (is_slab, bin, scls) = fs_scrub_claim_free(fp, FS_KIND_FRAME)
@@ -963,5 +1110,5 @@ pub fn frame_cache_flush() {
         }
         bin += 1
     }
-    rt_free_host(cache)
+    frame_tls_release(root, cache)
 }
