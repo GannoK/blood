@@ -990,12 +990,12 @@ static void flush_ptr_axis(LinuxShell *s) {
         if (is_finger) {
             uint32_t phase = s->axis_finger_mask == 0u
                 ? UI_WHEEL_PHASE_BEGAN : UI_WHEEL_PHASE_CHANGED;
-            s->axis_finger_mask |= moved_mask;
             wflag |= phase << UI_WHEEL_PHASE_SHIFT;
         }
-        ui_linux_push(s, (HostEvent){
+        bool queued = ui_linux_push(s, (HostEvent){
             .kind = EV_SCROLL, .mods = mods | wflag, .a = fp[1], .b = fp[0], .t_ns = ts,
         });
+        if (is_finger && queued) s->axis_finger_mask |= moved_mask;
     }
     if (stop_mask != 0u && s->axis_finger_mask != 0u && (!s->axis_has_source || is_finger)) {
         s->axis_finger_mask &= (uint8_t)~stop_mask;

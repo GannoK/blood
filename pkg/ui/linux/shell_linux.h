@@ -294,6 +294,9 @@ typedef struct LinuxShell {
     uint64_t  quit_pending_ns;
     bool      ev_hidden_pending;
     uint64_t  ev_hidden_pending_ns;
+    bool      scroll_end_pending; // latched terminal EV_SCROLL (ENDED/CANCELLED) on saturation
+    uint32_t  scroll_end_mods;
+    uint64_t  scroll_end_ns;
     LinuxPosts posts;
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     UiLinuxA11y *a11y;
@@ -332,7 +335,7 @@ UI_LINUX_INTERNAL int      ms_until(uint64_t when, uint64_t now);
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL bool     ui_linux_push_locked(LinuxShell *s, HostEvent ev);
 #endif
-UI_LINUX_INTERNAL void     ui_linux_push(LinuxShell *s, HostEvent ev);
+UI_LINUX_INTERNAL bool     ui_linux_push(LinuxShell *s, HostEvent ev);
 UI_LINUX_INTERNAL void     ui_linux_wake(LinuxShell *s);
 UI_LINUX_INTERNAL void     ui_linux_request_repaint(LinuxShell *s);
 UI_LINUX_INTERNAL int      ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pollfd *display, int timeout);
