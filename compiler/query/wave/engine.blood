@@ -605,7 +605,10 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(
         let behind = !at_pin || !same_files || cache.foreign || (cache.parent is .Some(seal) && seal.unverified_roots && !wave.unverified_roots)
         let did_install = false
         if durable && sealed && (cache.mode is .Incremental) && (behind || cache.stats.producers != 0 || cache.dirty.len() != 0) {
-            engine_install(mut cache, request, pin.fence, mut wave)
+            let install_pin: InstallPin = if !request.copy_answers &&
+                resident_lazy_body_bytes(wave) > cache.cache_cap_bytes
+            { .ForDemote } else { .Lazy }
+            engine_install(mut cache, request, pin.fence, mut wave, install_pin)
             did_install = true
         } else if seed_parent && sealed && (cache.mode is .Incremental) && wave.clean_at_parent.len() != 0 {
             if parent_stamp is .Some(base_pin) && cache.foreign && !(request.borrow_dir is .Some(dir) && dir == request.cache_dir) {
@@ -1197,17 +1200,100 @@ priv fn engine_commit(
     }
 }
 
-priv fn engine_install(mut cache: Cache, request: QueryRequest, current: blood_core.PublishFence, mut wave: Wave) needs { std.sys.Fs } {
+priv fn engine_install(
+    mut cache: Cache, request: QueryRequest, current: blood_core.PublishFence,
+    mut wave: Wave, pin: InstallPin = .Lazy,
+) needs { std.sys.Fs } {
     // K2 already committed. A discarded log must not change the pinned reader,
     // but callers still observe the fault count and kind on `cache.stats`.
     let moved: Vec<Relocation> = []
-    if (try install_log(mut cache, request, current, mut wave, mut moved)) is .Err(fault) {
+    let installed = try install_log(mut cache, request, current, mut wave, mut moved, .Lz4, pin)
+    if installed is .Err(fault) {
         for m in moved { cache.rows[m.row].memos[m.memo].outputs[m.output].blob = m.old }
         cache.stats.install_failures += 1
         cache.stats.install_fault = .Some(fault)
     } else {
         cache.stats.install_fault = .None
     }
+}
+
+/// Whether `install_log` pins the newly sealed packs before releasing `cache.lock`.
+@derive(Copy, Eq)
+priv enum InstallPin {
+    /// Leave pack mappings closed until a later reader opens them on demand.
+    Lazy
+    /// Best-effort OS-map every required memo and ordinal pack under `cache.lock` on POSIX so
+    /// demoted facets stay readable from the exact installed inodes after later retirement.
+    ForDemote
+}
+
+priv fn pack_map_pinned(m: PackMap, path: str, expect: PackExpect) -> bool {
+    (m.backing is .Mapped { .. }) && m.path == path && pack_id_matches(m.id, expect)
+}
+
+/// True when `cache` holds POSIX `PROT_READ` OS mappings (pinned under `cache.lock` for the
+/// installed `cache.image`) for every memo and ordinal pack needed to reopen a demoted facet.
+/// Returns `false` on Windows (open mappings block concurrent writer truncate/rename), WASM,
+/// path-based `ReadAt` backings, and borrowed-base images whose foreign base sits outside this
+/// cache's `cache.lock`.
+priv fn installed_packs_pinned(cache: Cache) -> bool {
+    if !(std.os.target() is .Linux | .MacOs) || !cache.packs_pinned { return false }
+    let .Some(image) = cache.image else { return false }
+    if image.borrowed is .Some(_) { return false }
+    let base_path = if image.prefix is .Some(_) {
+        let .Ok(p) = try std_prefix_pack_path(cache.std_proof_dir, "memo") else { return false }
+        p
+    } else {
+        pack_path(cache.pack_dir, "memo", .None)
+    }
+    if !pack_map_pinned(cache.maps.base, base_path, memo_base_expect(image)) { return false }
+    if image.tail is .Some(_) {
+        let tail_path = pack_path(cache.pack_dir, "memo", image.tail)
+        if !pack_map_pinned(cache.maps.tail, tail_path, memo_tail_expect(image)) { return false }
+    }
+    let frames = cache.ordinals.frames.len()
+    if frames == 0 { return true }
+    let split = cache.ordinals.base_path != cache.ordinals.path
+    let base_expect = if split {
+        if cache.ordinals.base_size == 0 { return false }
+        PackExpect { min_len: cache.ordinals.base_size, exact: true }
+    } else {
+        let min_len = std.num.max<u64>(INTERN_HEADER, cache.ordinals.size)
+        PackExpect { min_len, exact: false }
+    }
+    if !pack_map_pinned(cache.ordinals.base_map, cache.ordinals.base_path, base_expect) {
+        return false
+    }
+    if split && frames > 1 {
+        let tail_min = std.num.max<u64>(INTERN_HEADER, cache.ordinals.size)
+        let tail_expect = PackExpect { min_len: tail_min, exact: false }
+        if !pack_map_pinned(cache.ordinals.tail_map, cache.ordinals.path, tail_expect) {
+            return false
+        }
+    }
+    true
+}
+
+/// Best-effort pin of `image`'s memo and ordinal packs; caller must hold `cache.lock` for the
+/// installed seal. Never fails an already-published install: if any pack cannot be OS-mapped,
+/// `cache.packs_pinned` stays `false` so demotion retains the resident bytes.
+priv fn pin_installed_packs(mut cache: Cache, image: Image) needs { std.sys.Fs } {
+    cache.packs_pinned = false
+    if !(std.os.target() is .Linux | .MacOs) || image.borrowed is .Some(_) { return }
+    let res: Result<(), CacheFault> = try {
+        cache_ensure_memo_base(mut cache, image)?
+        if image.tail is .Some(_) { cache_ensure_memo_tail(mut cache, image)? }
+        let frames = cache.ordinals.frames.len()
+        if frames != 0 {
+            intern_ensure_map(mut cache.ordinals, true)?
+            if cache.ordinals.base_path != cache.ordinals.path && frames > 1 {
+                intern_ensure_map(mut cache.ordinals, false)?
+            }
+        }
+    }
+    if res is .Err(_) { return }
+    cache.packs_pinned = true
+    if !installed_packs_pinned(cache) { cache.packs_pinned = false }
 }
 
 /// Which installed body-lane lazy facets a demotion pass releases from `wave.computed`.
@@ -1221,7 +1307,8 @@ priv enum DemoteScope {
 }
 
 /// True when `cache` holds a clean, locally installed seal matching `cache.image` and
-/// `cache.opened`, so every stored `BlobRef` in `cache.rows` can reopen a demoted facet verbatim.
+/// `cache.opened` with its memo and ordinal packs OS-mapped under `cache.lock`, so every stored
+/// `BlobRef` in `cache.rows` can reopen a demoted facet even after a later fold or rotation.
 /// Allows `options_changed`/`instance_changed` because a successful `install_log` has just written
 /// and opened the new seal at the wave's target and cleared `cache.dirty`.
 priv fn can_demote_installed(cache: Cache, wave: Wave) -> bool {
@@ -1236,7 +1323,8 @@ priv fn can_demote_installed(cache: Cache, wave: Wave) -> bool {
         return false
     }
     match (cache.image, cache.parent, cache.opened) {
-        (.Some(img), .Some(seal), .Some(opened)) => seal.image == img && opened == seal
+        (.Some(img), .Some(seal), .Some(opened)) =>
+            seal.image == img && opened == seal && installed_packs_pinned(cache)
         _ => false
     }
 }
