@@ -10,9 +10,11 @@ trait Copy {}
 trait Portable {}
 enum Option<T> { None, Some(T) }
 fn buf_slice<T>(b: buf<T>, lo: u64, hi: u64) -> [T] = @intrinsic("buf_slice");
+fn buf_slice_mut<T>(mut b: buf<T>, lo: u64, hi: u64) -> [T] = @intrinsic("buf_slice_mut");
 fn buf_push<T>(mut b: buf<T>, move v: T) = @intrinsic("buf_push");
 fn buf_new<T>() -> buf<T> = @intrinsic("buf_new");
 fn slice_sub<T>(s: [T], lo: u64, hi: u64) -> [T] = @intrinsic("slice_sub");
+fn slice_split_at_mut<T>(mut s: [T], mid: u64) -> ([T], [T]) = @intrinsic("slice_split_at_mut");
 fn swap<T: ?Discard>(mut a: T, mut b: T) { let t = move a; a = move b; b = move t }
 namespace std.sync;
 @derive(Copy)
@@ -28,7 +30,15 @@ fn atom_store(
 ) = @intrinsic("atomic_store");
 fn slot_mut<T: ?Discard + std.Portable>(s: Slot<T>) -> T = @intrinsic("cell_lend_mut");
 fn raw_view<T: ?Discard>(addr: u64) -> view T = @intrinsic("cell_load_at");
-extern service ExtC { fn bump(mut x: u64) -> () = "bump"; }
+fn raw_slice_mut<T>(addr: u64) -> [T] = @intrinsic("rt_slice_mut_at");
+@repr(C)
+struct CRec { a: u64 }
+struct CRecPair { a: CRec, b: CRec }
+extern service ExtC {
+    fn bump(mut x: u64) -> () = "bump";
+    fn touch_rec(mut a: CRec, b: CRec) -> () = "touch_rec";
+    fn touch_u64(mut a: u64, mut b: u64) -> () = "touch_u64";
+}
 linear struct Cell<T> { slot: Slot<T> }
 fn Cell.new<T: ?Discard + std.Portable>(move v: T) -> Cell<T> {
     Cell<T> { slot: Slot<T> { value: move v } }
@@ -52,6 +62,60 @@ fn Wrap.with_bare<T: ?Discard + std.Portable, R: ?Discard>(
 ) -> R {
     body(mut slot_mut<T>(w.slot))
 }
+@inline
+fn Wrap.with_bare_try<T: ?Discard + std.Portable, R: ?Discard>(
+    w: view Wrap<T>, body: (mut T) -> R from { body } fails E,
+) -> R fails E {
+    body(mut slot_mut<T>(w.slot))?
+}
+@inline
+fn Wrap.with_open<T: ?Discard + std.Portable>(
+    w: view Wrap<T>, body: (mut T) -> (),
+) {
+    body(mut slot_mut<T>(w.slot))
+}
+@inline
+fn Wrap.with_open_try<T: ?Discard + std.Portable>(
+    w: view Wrap<T>, body: (mut T) -> () fails E,
+) fails E {
+    body(mut slot_mut<T>(w.slot))?
+}
+struct WrapOther<T> { slot: Slot<T>, other: u64 }
+@inline
+fn WrapOther.with_bare<T: ?Discard + std.Portable, R: ?Discard>(
+    w: WrapOther<T>, body: (mut T) -> R from { body },
+) -> R {
+    body(mut slot_mut<T>(w.slot))
+}
+@inline
+fn WrapOther.with_open<T: ?Discard + std.Portable>(
+    w: WrapOther<T>, body: (mut T) -> (),
+) {
+    body(mut slot_mut<T>(w.slot))
+}
+struct Holder { w: Wrap<u64>, other: u64 }
+struct NestPair { a: Wrap<u64>, b: u64 }
+@inline
+fn run_inline(body: () -> ()) { body() }
+@inline
+fn with_mut_wrap(mut w: Wrap<u64>, body: (mut Wrap<u64>) -> ()) { body(mut w) }
+fn noop_pair(mut x: u64, mut w: Wrap<u64>) {}
+fn noop_pair_rev(mut w: Wrap<u64>, mut x: u64) {}
+@inline
+fn noop_inline(mut x: u64, mut w: Wrap<u64>) {}
+@inline
+fn noop_spliced(mut x: u64, mut w: Wrap<u64>, body: () -> ()) { body() }
+fn noop_nest(mut x: NestPair, mut y: u64) {}
+fn noop_outer(mut y: u64, mut o: Wrap<NestPair>) {}
+fn noop_slice_wrap(mut r: [u8], mut w: Wrap<buf<u8>>) {}
+fn noop_buf(mut x: u64, mut b: buf<Wrap<u64>>) {}
+fn noop_arr(mut x: u64, mut a: [Wrap<u64>; 2]) {}
+fn write_wrap_u64(x: u64, mut w: Wrap<u64>) { w = Wrap<u64> { slot: Slot<u64> { value: x } } }
+fn write_wrap_rec(x: CRec, mut w: Wrap<CRec>) {
+    let v = x.a
+    w = Wrap<CRec> { slot: Slot<CRec> { value: CRec { a: v } } }
+}
+fn pick_outer(mut x: u64, outer: [u64]) -> [u64] from { outer } { x = x + 1u64; outer }
 struct BoxWrap<T> { inner: Cell<T> }
 linear struct RcCell<T> { ptr: u64 }
 fn RcCell.new<T: std.Portable>(move v: T) -> RcCell<T> { let _ = v; RcCell<T> { ptr: 64u64 } }
@@ -498,4 +562,659 @@ fn bad_two_defer() -> u8 fails { StrErr } {
     v[0]
 }
 """)?
+}
+
+priv fn assert_cell_lend_cases(
+    cases: [(str, str, str)],
+) needs { std.test.Asserts } fails { std.Malformed, NotFound, blood.Rejected } {
+    let diffs = ""
+    for (want, expected, src) in cases {
+        let got = try {
+            let pb = compile_probe_expanded_home("${PROBE_HEADER}\n${src}", want)?
+            let spliced = pb.cfg.ops.rows.any({ op => op is .Intrinsic { row: .CellLendMut, .. } })
+            let v = probe_actual(pb)
+            if !spliced && !v.starts_with("check:") && !v.starts_with("resolve:") {
+                "${v}(unspliced)"
+            } else {
+                v
+            }
+        } catch {
+            blood.Unsupported { feature, rule, .. } =>
+                "unsup:${blood.feature_name(feature)}:${rule}"
+            _ => ?
+        }
+        if got != expected {
+            diffs.push("$want: got=$got want=$expected; ")
+        }
+    }
+    assert diffs == ""
+}
+
+priv fn cell_lend_run_gate(
+    src: str, want: str,
+) -> (CheckedBody, GateRun, Vec<bool>)
+    needs { std.test.Asserts }
+    fails {
+        std.Malformed, NotFound, blood.Rejected, blood.Unsupported,
+        blood.cfg.WriteGap, compiler.InvalidBir, blood.prove.OwnInvalid,
+    }
+{
+    let pb = compile_probe_expanded_home("${PROBE_HEADER}\n${src}", want)?
+    assert "$want:${pb.verdict}" == "$want:accepted"
+    let checked = check_body_full(pb.cfg, pb.env, pb.callees, .None)?
+    let env = gate_env(checked.cfg, pb.env)?
+    env.type_facts = blood.cfg.type_arg_facts(checked.cfg, pb.env)
+    let planned = plan_cfg(
+        checked.cfg, pb.env, checked.domains, checked.mode, checked.flow,
+        checked.live, checked.facts, Map.new<blood.cfg.OpId, compiler.CSignature>(), mut env,
+    )?
+    let memo = compiler.abi_memo(env.module)
+    let lenders = plan_s2_lenders(
+        checked.cfg, env, checked.domains, checked.mode, checked.flow, mut memo,
+    )
+    let f = blood.cfg.emit_bir(env, planned)?
+    compiler.verify_fn(env.module, f)?
+    blood.prove.verify_bir_own(env.module, f)?
+    (checked, GateRun { planned, f, module: env.module }, lenders)
+}
+
+test "cell_lend_mut with_bare rejects non-writing mut overlap and keeps disjoint places" {
+    let cases: Vec<(str, str, str)> = [
+        (".bad_noop", "aliased_call_arguments", """
+fn bad_noop() {
+    let w = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }
+    w.with_bare { mut x => noop_pair(mut x, mut w) }
+}
+"""),
+        (".bad_noop_rev", "aliased_call_arguments", """
+fn bad_noop_rev() {
+    let w = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }
+    w.with_bare { mut x => noop_pair_rev(mut w, mut x) }
+}
+"""),
+        (".bad_noop_inline", "aliased_call_arguments", """
+fn bad_noop_inline() {
+    let w = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }
+    w.with_bare { mut x => noop_inline(mut x, mut w) }
+}
+"""),
+        (".bad_noop_view", "aliased_call_arguments", """
+fn bad_noop_view() {
+    let w = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }
+    let vw: view Wrap<u64> = w
+    vw.with_bare { mut x => noop_pair(mut x, mut w) }
+}
+"""),
+        (".bad_noop_reborrow", "aliased_call_arguments", """
+fn bad_noop_reborrow() {
+    let w = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }
+    w.with_bare { mut x => with_mut_wrap(mut w) { mut p => noop_pair(mut x, mut p) } }
+}
+"""),
+        (".bad_noop_slice", "aliased_call_arguments", """
+fn bad_noop_slice() {
+    let w = Wrap<buf<u8>> { slot: Slot<buf<u8>> { value: std.buf_new<u8>() } }
+    w.with_bare { mut b =>
+        let r = std.buf_slice_mut<u8>(mut b, 0u64, 0u64)
+        noop_slice_wrap(mut r, mut w)
+    }
+}
+"""),
+        (".bad_noop_buf", "aliased_call_arguments", """
+fn bad_noop_buf() {
+    let b = std.buf_new<Wrap<u64>>()
+    std.buf_push<Wrap<u64>>(mut b, Wrap<u64> { slot: Slot<u64> { value: 1u64 } })
+    b[0].with_bare { mut x => noop_buf(mut x, mut b) }
+}
+"""),
+        (".bad_noop_arr", "aliased_call_arguments", """
+fn bad_noop_arr() {
+    let a = [
+        Wrap<u64> { slot: Slot<u64> { value: 1u64 } },
+        Wrap<u64> { slot: Slot<u64> { value: 2u64 } },
+    ]
+    a[0].with_bare { mut x => noop_arr(mut x, mut a) }
+}
+"""),
+        (".bad_nest_xy", "aliased_call_arguments", """
+fn bad_nest_xy() {
+    let inner = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }
+    let outer = Wrap<NestPair> { slot: Slot<NestPair> { value: NestPair { a: inner, b: 2u64 } } }
+    outer.with_bare { mut x => x.a.with_bare { mut y => noop_nest(mut x, mut y) } }
+}
+"""),
+        (".bad_nest_outer", "aliased_call_arguments", """
+fn bad_nest_outer() {
+    let inner = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }
+    let outer = Wrap<NestPair> { slot: Slot<NestPair> { value: NestPair { a: inner, b: 2u64 } } }
+    outer.with_bare { mut x => x.a.with_bare { mut y => noop_outer(mut y, mut outer) } }
+}
+"""),
+        (".ok_holder_other", "accepted", """
+fn ok_holder_other() {
+    let h = Holder { w: Wrap<u64> { slot: Slot<u64> { value: 1u64 } }, other: 2u64 }
+    h.w.with_bare { mut x => both_mut(mut x, mut h.other) }
+}
+"""),
+        (".ok_wrap_other", "accepted", """
+fn ok_wrap_other() {
+    let w = WrapOther<u64> { slot: Slot<u64> { value: 1u64 }, other: 2u64 }
+    w.with_bare { mut x => both_mut(mut x, mut w.other) }
+}
+"""),
+        (".ok_disjoint_fields", "accepted", """
+fn ok_disjoint_fields() {
+    let w = Wrap<Pair> { slot: Slot<Pair> { value: Pair { a: 1u64, b: 2u64 } } }
+    w.with_bare { mut x => both_mut(mut x.a, mut x.b) }
+}
+"""),
+        (".ok_nest_sib", "accepted", """
+fn ok_nest_sib() {
+    let inner = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }
+    let outer = Wrap<NestPair> { slot: Slot<NestPair> { value: NestPair { a: inner, b: 2u64 } } }
+    outer.with_bare { mut x => x.a.with_bare { mut y => both_mut(mut x.b, mut y) } }
+}
+"""),
+        (".ok_arr_nested", "accepted", """
+fn ok_arr_nested() {
+    let a = [
+        Wrap<u64> { slot: Slot<u64> { value: 1u64 } },
+        Wrap<u64> { slot: Slot<u64> { value: 2u64 } },
+    ]
+    a[0].with_bare { mut x => a[1].with_bare { mut y => both_mut(mut x, mut y) } }
+}
+"""),
+        (".bad_split_left", "aliased_call_arguments", """
+fn bad_split_left(mut s: [Wrap<u64>]) {
+    let (left, _right) = std.slice_split_at_mut<Wrap<u64>>(mut s, 1u64)
+    left[0].with_open { mut x => noop_pair(mut x, mut left[0]) }
+}
+"""),
+        (".bad_split_left_copy", "aliased_call_arguments", """
+fn bad_split_left_copy(mut s: [Wrap<u64>]) {
+    let (left, _right) = std.slice_split_at_mut<Wrap<u64>>(mut s, 1u64)
+    let left2 = left
+    left[0].with_open { mut x => noop_pair(mut x, mut left2[0]) }
+}
+"""),
+        (".bad_split_whole", "live_view", """
+fn bad_split_whole() {
+    let b = std.buf_new<Wrap<u64>>()
+    std.buf_push<Wrap<u64>>(mut b, Wrap<u64> { slot: Slot<u64> { value: 1u64 } })
+    let s = std.buf_slice_mut<Wrap<u64>>(mut b, 0u64, 1u64)
+    let (left, _right) = std.slice_split_at_mut<Wrap<u64>>(mut s, 1u64)
+    left[0].with_bare { mut x => noop_buf(mut x, mut b) }
+}
+"""),
+        (".ok_split_right", "accepted", """
+fn ok_split_right(mut s: [Wrap<u64>]) {
+    let (left, right) = std.slice_split_at_mut<Wrap<u64>>(mut s, 1u64)
+    left[0].with_open { mut x => noop_pair(mut x, mut right[0]) }
+}
+"""),
+        (".bad_opaque_slice", "aliased_call_arguments", """
+fn bad_opaque_slice(addr: u64) {
+    let s1 = raw_slice_mut<Wrap<u64>>(addr)
+    let s2 = s1
+    s1[0].with_open { mut x => noop_pair(mut x, mut s2[0]) }
+}
+"""),
+    ]
+    assert_cell_lend_cases(cases)?
+    // Confirm `noop_spliced` actually creates a second `SplicedCallSite` (`check_spliced_call`).
+    let sp_src = "${PROBE_HEADER}\nfn bad_noop_spliced() {\n"
+    sp_src.push("    let w = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }\n")
+    sp_src.push("    w.with_bare { mut x => noop_spliced(mut x, mut w) {} }\n}\n")
+    let sp = compile_probe_expanded_home(sp_src, ".bad_noop_spliced")?
+    assert sp.cfg.spliced_calls.len() == 2 && sp.verdict == "aliased_call_arguments"
+}
+
+test "cell_lend_mut check_foreign_noalias rejects cell-pin overlap and fails closed" {
+    assert_cell_lend_cases([
+        (".bad_c_rec", "aliased_call_arguments", """
+fn bad_c_rec() needs { ExtC } {
+    let w = Wrap<CRec> { slot: Slot<CRec> { value: CRec { a: 1u64 } } }
+    w.with_bare { mut x => ExtC.touch_rec(mut x, w.slot.value) }
+}
+"""),
+        (".bad_c_rec_rev", "call_aliases", """
+fn bad_c_rec_rev() needs { ExtC } {
+    let w = Wrap<CRec> { slot: Slot<CRec> { value: CRec { a: 1u64 } } }
+    w.with_bare { mut x => ExtC.touch_rec(mut w.slot.value, x) }
+}
+"""),
+        (".bad_c_u64", "call_aliases", """
+fn bad_c_u64() needs { ExtC } {
+    let w = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }
+    w.with_bare { mut x => ExtC.touch_u64(mut x, mut w.slot.value) }
+}
+"""),
+        (".ok_c_other", "accepted", """
+fn ok_c_other() needs { ExtC } {
+    let w1 = Wrap<CRec> { slot: Slot<CRec> { value: CRec { a: 1u64 } } }
+    let w2 = Wrap<CRec> { slot: Slot<CRec> { value: CRec { a: 2u64 } } }
+    w1.with_bare { mut x => ExtC.touch_rec(mut x, w2.slot.value) }
+}
+"""),
+        (".ok_c_fields", "accepted", """
+fn ok_c_fields() needs { ExtC } {
+    let p = CRecPair { a: CRec { a: 1u64 }, b: CRec { a: 2u64 } }
+    let w = Wrap<CRecPair> { slot: Slot<CRecPair> { value: p } }
+    w.with_bare { mut x => ExtC.touch_rec(mut x.a, x.b) }
+}
+"""),
+    ])?
+    // Malformed `cell_pins`, `parent_words`, stride, path, or lender bounds fail closed.
+    let src = "${PROBE_HEADER}\nfn fc(s: Slot<u64>) { take_mut<u64>(mut slot_mut<u64>(s)) }"
+    let pb = compile_probe_closed_home(src, ".fc")?
+    let checked = check_body_full(pb.cfg, pb.env, pb.callees, .None)?
+    let d = checked.domains
+    let p0: OwnPathId = blood.Ordinal.of(0)
+    let oob_p: OwnPathId = blood.Ordinal.of(d.tree.paths.len())
+    let ws = checked.flow.slabs.loan_words_stride
+    let cur = StateCursor {
+        discover: false, leaves: [],
+        origins: origin_scratch_new(d.view_slots.len().to_u32(), ws), vacancies: [],
+    }
+    let cur0 = StateCursor {
+        discover: false, leaves: [],
+        origins: origin_scratch_new(d.view_slots.len().to_u32(), 0), vacancies: [],
+    }
+    assert check_cell_pin_lenders(d, checked.flow, cur0, [p0]) is .None
+    assert check_cell_pin_lenders(d, checked.flow, cur, [oob_p]) is .None
+    let bad_pw = checked.flow.clone()
+    bad_pw.loans.parent_words = []
+    assert check_cell_pin_lenders(d, bad_pw, cur, [p0]) is .None
+    let bad_pin = checked.flow.clone()
+    bad_pin.loans.cell_pins.push((9999, 0))
+    assert check_cell_pin_lenders(d, bad_pin, cur, [p0]) is .None
+    let (fc_cb, fc_pin) = checked.flow.loans.cell_pins[0]
+    let bad_off = checked.flow.clone()
+    bad_off.loans.metas[fc_pin.to_u64()].lender_off = bad_off.loans.lender_pool.len().to_u32()
+    let cur_cb = StateCursor {
+        discover: false, leaves: [],
+        origins: origin_scratch_new(d.view_slots.len().to_u32(), ws), vacancies: [],
+    }
+    let vs_path = d.view_slots[0]
+    flow_path_add_bit(d, mut cur_cb.origins, vs_path, fc_cb.to_u64())
+    assert check_cell_pin_lenders(d, bad_off, cur_cb, [vs_path]) is .None
+    let empty_r: Option<CellPinReach> = .Some(CellPinReach {})
+    assert check_cell_pin_overlap(d, checked.flow, .None, [], [], empty_r, [], [])
+    assert check_cell_pin_overlap(d, checked.flow, empty_r, [], [], .None, [], [])
+}
+
+test "cell_lend_mut with_bare guards move, swap, realloc, writes, and control-flow escapes" {
+    let cases: Vec<(str, str, str)> = [
+        (".bad_write_u64", "call_aliases", """
+fn bad_write_u64() {
+    let w = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }
+    w.with_bare { mut x => write_wrap_u64(x, mut w) }
+}
+"""),
+        (".bad_write_rec", "call_aliases", """
+fn bad_write_rec() {
+    let w = Wrap<CRec> { slot: Slot<CRec> { value: CRec { a: 1u64 } } }
+    w.with_bare { mut x => write_wrap_rec(x, mut w) }
+}
+"""),
+        (".bad_move_live", "call_aliases", """
+fn bad_move_live() -> u64 {
+    let w = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }
+    w.with_bare { mut x => let w2 = move w; x = x + 1u64; w2.slot.value }
+}
+"""),
+        (".bad_move_after", "call_aliases", """
+fn bad_move_after() -> u64 {
+    let w = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }
+    w.with_bare { mut x => x = x + 1u64; let w2 = move w; w2.slot.value }
+}
+"""),
+        (".bad_swap_live", "call_aliases", """
+fn bad_swap_live() {
+    let w = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }
+    let o = Wrap<u64> { slot: Slot<u64> { value: 2u64 } }
+    w.with_bare { mut x => std.swap<Wrap<u64>>(mut w, mut o); x = x + 1u64 }
+}
+"""),
+        (".bad_swap_after", "call_aliases", """
+fn bad_swap_after() {
+    let w = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }
+    let o = Wrap<u64> { slot: Slot<u64> { value: 2u64 } }
+    w.with_bare { mut x => x = x + 1u64; std.swap<Wrap<u64>>(mut w, mut o) }
+}
+"""),
+        (".bad_realloc_live", "call_aliases", """
+fn bad_realloc_live() {
+    let b = std.buf_new<Wrap<u64>>()
+    std.buf_push<Wrap<u64>>(mut b, Wrap<u64> { slot: Slot<u64> { value: 1u64 } })
+    b[0].with_bare { mut x =>
+        std.buf_push<Wrap<u64>>(mut b, Wrap<u64> { slot: Slot<u64> { value: 2u64 } })
+        x = x + 1u64
+    }
+}
+"""),
+        (".bad_realloc_after", "call_aliases", """
+fn bad_realloc_after() {
+    let b = std.buf_new<Wrap<u64>>()
+    std.buf_push<Wrap<u64>>(mut b, Wrap<u64> { slot: Slot<u64> { value: 1u64 } })
+    b[0].with_bare { mut x =>
+        x = x + 1u64
+        std.buf_push<Wrap<u64>>(mut b, Wrap<u64> { slot: Slot<u64> { value: 2u64 } })
+    }
+}
+"""),
+        (".bad_saved_exit", "view_escapes", """
+fn bad_saved_exit() -> u8 {
+    let w = Wrap<buf<u8>> { slot: Slot<buf<u8>> { value: std.buf_new<u8>() } }
+    let saved: [u8] = []
+    w.with_open { mut x => saved = std.buf_slice<u8>(x, 0u64, 1u64) }
+    saved[0]
+}
+"""),
+        (".bad_saved_relock", "view_escapes", """
+fn bad_saved_relock() -> u8 {
+    let w = Wrap<buf<u8>> { slot: Slot<buf<u8>> { value: std.buf_new<u8>() } }
+    let saved: [u8] = []
+    w.with_open { mut x => saved = std.buf_slice<u8>(x, 0u64, 1u64) }
+    w.with_open { mut x => std.buf_push<u8>(mut x, 9u8) }
+    saved[0]
+}
+"""),
+        (".bad_saved_defer", "view_escapes", """
+fn bad_saved_defer() {
+    let w = Wrap<buf<u8>> { slot: Slot<buf<u8>> { value: std.buf_new<u8>() } }
+    let saved: [u8] = []
+    defer { let _ = saved[0] }
+    defer w.with_open { mut x => saved = std.buf_slice<u8>(x, 0u64, 1u64) }
+}
+"""),
+        (".bad_saved_nested_cb", "view_escapes", """
+fn bad_saved_nested_cb() -> u8 {
+    let w = Wrap<buf<u8>> { slot: Slot<buf<u8>> { value: std.buf_new<u8>() } }
+    let saved: [u8] = []
+    w.with_open { mut x => run_inline() { saved = std.buf_slice<u8>(x, 0u64, 1u64) } }
+    saved[0]
+}
+"""),
+        (".bad_saved_fail_catch", "view_escapes", """
+fn bad_saved_fail_catch() -> u8 {
+    let w = Wrap<buf<u8>> { slot: Slot<buf<u8>> { value: std.buf_new<u8>() } }
+    let saved: [u8] = []
+    try {
+        w.with_open_try { mut x =>
+            saved = std.buf_slice<u8>(x, 0u64, 1u64)
+            fail StrErr { msg: "boom" }
+        }
+        0u8
+    } catch { StrErr { .. } => saved[0] }
+}
+"""),
+        (".bad_saved_errdefer", "view_escapes", """
+fn bad_saved_errdefer() fails { StrErr } {
+    let w = Wrap<buf<u8>> { slot: Slot<buf<u8>> { value: std.buf_new<u8>() } }
+    let saved: [u8] = []
+    errdefer { let _ = saved[0] }
+    w.with_open_try { mut x =>
+        saved = std.buf_slice<u8>(x, 0u64, 1u64)
+        fail StrErr { msg: "boom" }
+    }
+}
+"""),
+        (".bad_saved_break", "view_escapes", """
+fn bad_saved_break() -> u8 {
+    let w = Wrap<buf<u8>> { slot: Slot<buf<u8>> { value: std.buf_new<u8>() } }
+    let saved: [u8] = []
+    loop {
+        w.with_open { mut x => saved = std.buf_slice<u8>(x, 0u64, 1u64) }
+        break
+    }
+    saved[0]
+}
+"""),
+        (".bad_saved_continue", "view_escapes", """
+fn bad_saved_continue() -> u8 {
+    let w = Wrap<buf<u8>> { slot: Slot<buf<u8>> { value: std.buf_new<u8>() } }
+    let saved: [u8] = []
+    let i = 0u64
+    while i < 2u64 {
+        i = i + 1u64
+        w.with_open { mut x => saved = std.buf_slice<u8>(x, 0u64, 1u64) }
+        continue
+    }
+    saved[0]
+}
+"""),
+        (".bad_nonlocal_break", "check:region_escape_loop_control", """
+fn bad_nonlocal_break() {
+    let w = Wrap<u64> { slot: Slot<u64> { value: 0u64 } }
+    loop {
+        w.with_bare { mut x => x = 1u64; break }
+    }
+}
+"""),
+        (".bad_saved_return", "view_escapes", """
+fn bad_saved_return() -> [u8] {
+    let w = Wrap<buf<u8>> { slot: Slot<buf<u8>> { value: std.buf_new<u8>() } }
+    let saved: [u8] = []
+    w.with_open { mut x => saved = std.buf_slice<u8>(x, 0u64, 1u64); return }
+    saved
+}
+"""),
+        (".bad_view_str_esc", "view_escapes", """
+fn bad_view_str_esc() -> u64 {
+    let w = Wrap<str> { slot: Slot<str> { value: "hello" } }
+    let v: view str = ""
+    w.with_open { mut s => v = s }
+    let _ = v
+    0u64
+}
+"""),
+        (".bad_assign_borrowed_str", "moved_read_param", """
+fn bad_assign_borrowed_str(input: str) -> str {
+    let w = Wrap<str> { slot: Slot<str> { value: "init" } }
+    w.with_open { mut x => x = input }
+    w.slot.value
+}
+"""),
+        (".bad_assign_borrowed_str_try", "moved_read_param", """
+fn bad_assign_borrowed_str_try(input: str) -> str {
+    let w = Wrap<str> { slot: Slot<str> { value: "init" } }
+    w.with_bare_try { mut x => x = input }
+    w.slot.value
+}
+"""),
+        // `from { body }` blocks splicing via `ExpandCfgStop.Needs` (`Code.BlockExpand` in
+        // `stage/body.blood`), which `compile_probe_expanded_home` reports as `unsup:closure:0`.
+        (".bad_saved_bare_ceiling", "unsup:closure:0", """
+fn bad_saved_bare_ceiling() -> u8 {
+    let w = Wrap<buf<u8>> { slot: Slot<buf<u8>> { value: std.buf_new<u8>() } }
+    let saved: [u8] = []
+    w.with_bare_try { mut x => saved = std.buf_slice<u8>(x, 0u64, 1u64) }
+    saved[0]
+}
+"""),
+        (".bad_saved_arr_slice", "view_escapes", """
+fn bad_saved_arr_slice() -> u8 {
+    let w = Wrap<[u8; 4]> { slot: Slot<[u8; 4]> { value: [1u8, 2u8, 3u8, 4u8] } }
+    let saved: [u8] = []
+    w.with_open { mut x => saved = x[0..1] }
+    saved[0]
+}
+"""),
+        (".bad_saved_fail_defer", "view_escapes", """
+fn bad_saved_fail_defer() fails { StrErr } {
+    let w = Wrap<buf<u8>> { slot: Slot<buf<u8>> { value: std.buf_new<u8>() } }
+    let saved: [u8] = []
+    defer { let _ = saved[0] }
+    w.with_open_try { mut x =>
+        saved = std.buf_slice<u8>(x, 0u64, 1u64)
+        fail StrErr { msg: "boom" }
+    }
+}
+"""),
+        (".Wrap.with_open", "accepted", ""),
+        (".Wrap.with_open_try", "accepted", ""),
+        (".Wrap.with_bare", "accepted", ""),
+        (".Wrap.with_bare_try", "accepted", ""),
+        (".ok_errdefer_after_fail", "accepted", """
+fn ok_errdefer_after_fail(n: u64) -> u64 fails { StrErr } {
+    let w = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }
+    errdefer { w = Wrap<u64> { slot: Slot<u64> { value: 9u64 } } }
+    defer { w.with_bare { mut x => x = x + 1u64 } }
+    w.with_bare_try { mut x =>
+        x = x + 2u64
+        if n != 0u64 { fail StrErr { msg: "boom" } }
+    }
+    w.slot.value
+}
+"""),
+        (".ok_loop_break", "accepted", """
+fn ok_loop_break() -> u64 {
+    let w = Wrap<u64> { slot: Slot<u64> { value: 0u64 } }
+    let i = 0u64
+    while i < 3u64 {
+        i = i + 1u64
+        let done = w.with_bare { mut x =>
+            x = x + 1u64
+            x == 2u64
+        }
+        if done { break }
+        continue
+    }
+    w = Wrap<u64> { slot: Slot<u64> { value: 7u64 } }
+    w.slot.value
+}
+"""),
+    ]
+    assert_cell_lend_cases(cases)?
+}
+
+test "cell_lend_mut expands cell_pins and rejects overlap past 64 loans" {
+    let pad = "    let b = std.buf_new<u8>()\n"
+    for i in 0u64..70 {
+        pad.push("    let p$i = std.buf_slice<u8>(b, 0u64, 0u64)\n")
+        pad.push("    let _ = p$i\n")
+    }
+    let ok_src = "${PROBE_HEADER}\nfn many_ok() {\n"
+    ok_src.push("    let w = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }\n")
+    ok_src.push("    let vw: view Wrap<u64> = w\n")
+    ok_src.push(pad)
+    ok_src.push("    vw.with_bare { mut x => x = x + 1u64 }\n}\n")
+    let pb = compile_probe_expanded_home(ok_src, ".many_ok")?
+    assert pb.verdict == "accepted"
+    let n_ops = pb.cfg.ops.rows.len()
+    let checked = check_body_full(pb.cfg, pb.env, pb.callees, .None)?
+    let lw = checked.live.loan_stride.to_u64()
+    assert lw >= 2
+    assert checked.flow.loans.cell_pins.len() == 1
+    let (cb, pin) = checked.flow.loans.cell_pins[0]
+    let ci = cb.to_u64()
+    let pi = pin.to_u64()
+    assert ci >= 64 && pi >= 64
+    let seen_active = false
+    for oi in 0..n_ops {
+        if own_bit(checked.live.before_op_active, oi * lw, ci) {
+            assert own_bit(checked.live.before_op_active, oi * lw, pi)
+            seen_active = true
+        }
+    }
+    assert seen_active
+
+    let bad_src = "fn many_bad() {\n"
+    bad_src.push("    let w = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }\n")
+    bad_src.push("    let vw: view Wrap<u64> = w\n")
+    bad_src.push(pad)
+    bad_src.push("    vw.with_bare { mut x => noop_pair(mut x, mut w) }\n}\n")
+    assert_cell_lend_cases([(".many_bad", "aliased_call_arguments", bad_src)])?
+}
+
+test "cell_lend_mut marks direct non-owning Slot<u64> pin as slot loan and emits ScopeEnd" {
+    let (checked, run, lenders) = cell_lend_run_gate("""
+fn scoped_slot() -> u64 {
+    let out = 0u64
+    {
+        let s = Slot<u64> { value: 1u64 }
+        take_mut<u64>(mut slot_mut<u64>(s))
+        out = s.value
+    }
+    out
+}
+""", ".scoped_slot")?
+    assert checked.flow.loans.cell_pins.len() == 1
+    let (cb, pin) = checked.flow.loans.cell_pins[0]
+    let ci = cb.to_u64()
+    let pi = pin.to_u64()
+    assert check_slot_loan(checked.cfg, checked.domains, checked.flow.loans, pi)
+    assert !check_slot_loan(checked.cfg, checked.domains, checked.flow.loans, ci)
+    let pin_site = checked.flow.loans.metas[pi].site
+    for li in 0..checked.flow.loans.metas.len() {
+        if li != pi && checked.flow.loans.metas[li].site == pin_site {
+            assert !check_slot_loan(checked.cfg, checked.domains, checked.flow.loans, li)
+        }
+    }
+    // OOB lender_off on the companion pin fails closed.
+    let bad_loans = checked.flow.loans.clone()
+    bad_loans.metas[pi].lender_off = bad_loans.lender_pool.len().to_u32()
+    assert check_slot_loan(checked.cfg, checked.domains, bad_loans, pi)
+
+    let lp = checked.flow.loans.lender_pool[checked.flow.loans.metas[pi].lender_off.to_u64()]
+    let .Local { local: slot_loc } = checked.domains.tree.paths[blood.Ordinal.index(lp)].root
+        else { fail NotFound {} }
+    let sl = blood.Ordinal.index(slot_loc)
+    assert lenders[sl]
+    let .CellBorrow { anchor: .Some(anc), .. } = checked.flow.loans.metas[ci].source
+        else { fail NotFound {} }
+    assert !lenders[blood.Ordinal.index(anc)]
+    let s32 = sl.to_u32()
+    assert run.planned.plan.actions.any({ a =>
+        a is .Drop { of } && of.slot == s32 && of.kind is .ScopeEnd
+    })
+    assert gate_s2_raw_drops(run.f, s32) >= 1
+
+    // Pins behind a view handle or heap buffer element are not direct slot loans.
+    let view_fn = "fn via_view(vw: view Wrap<u64>) { take_mut<u64>(mut slot_mut<u64>(vw.slot)) }"
+    let vp = compile_probe_closed_home("${PROBE_HEADER}\n${view_fn}", ".via_view")?
+    assert vp.verdict == "accepted"
+    let vc = check_body_full(vp.cfg, vp.env, vp.callees, .None)?
+    let (_, vpin) = vc.flow.loans.cell_pins[0]
+    assert !check_slot_loan(vc.cfg, vc.domains, vc.flow.loans, vpin.to_u64())
+
+    let heap_fn = "fn via_heap(b: buf<WrapOther<u64>>) { b[0].with_bare { mut x => x = 1u64 } }"
+    let hp = compile_probe_expanded_home("${PROBE_HEADER}\n${heap_fn}", ".via_heap")?
+    assert hp.verdict == "accepted"
+    let hc = check_body_full(hp.cfg, hp.env, hp.callees, .None)?
+    let (_, hpin) = hc.flow.loans.cell_pins[0]
+    let hlp = hc.flow.loans.lender_pool[hc.flow.loans.metas[hpin.to_u64()].lender_off.to_u64()]
+    assert flow_crosses_heap_element(hc.domains, hlp)
+    assert !check_slot_loan(hc.cfg, hc.domains, hc.flow.loans, hpin.to_u64())
+
+    // Returning an outer view from a call while lending a non-owning Wrap<u64> still verifies.
+    let (wc, _, _) = cell_lend_run_gate("""
+fn outer_view_wrap(outer: [u64]) -> u64 {
+    let kept: [u64] = []
+    {
+        let w = Wrap<u64> { slot: Slot<u64> { value: 1u64 } }
+        w.with_open { mut x => kept = pick_outer(mut x, outer) }
+    }
+    kept[0]
+}
+""", ".outer_view_wrap")?
+    assert wc.flow.loans.cell_pins.len() == 1
+    let (dc, _, dlenders) = cell_lend_run_gate("""
+fn outer_view_direct(outer: [u64]) -> u64 {
+    let kept: [u64] = []
+    {
+        let w = WrapOther<u64> { slot: Slot<u64> { value: 1u64 }, other: 0u64 }
+        w.with_open { mut x => kept = pick_outer(mut x, outer) }
+    }
+    kept[0]
+}
+""", ".outer_view_direct")?
+    assert dc.flow.loans.cell_pins.len() == 1
+    let (_, dpin) = dc.flow.loans.cell_pins[0]
+    assert check_slot_loan(dc.cfg, dc.domains, dc.flow.loans, dpin.to_u64())
+    let dlp = dc.flow.loans.lender_pool[dc.flow.loans.metas[dpin.to_u64()].lender_off.to_u64()]
+    let .Local { local: dloc } = dc.domains.tree.paths[blood.Ordinal.index(dlp)].root
+        else { fail NotFound {} }
+    assert dlenders[blood.Ordinal.index(dloc)]
 }
