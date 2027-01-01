@@ -16,22 +16,14 @@ priv fn lli_fact_target_inst(f: backend.ir.Func, val: backend.ir.Val, want_ty: b
 // to `Func`'s compact `ValFact` side table; fall back to `Assume` for wrapping/signed
 // ranges or results not directly produced by a `Load`/`Call`/`CallIndirect`.
 priv fn lli_attach_range_fact(ctx: ImportState, mut f: backend.ir.Func, blk: backend.ir.BlockId, tid: u32, v: LliVal, rng: LliRangeMeta) {
-    if !rng.valid { return }
-    if lli_small_int_width(ctx.types, tid) != 0 || lli_is_half_ty(ctx, tid) { return }
-    let .Some(it) = lli_to_ir_ty(ctx.types, tid) else { return }
-    if it != .I8 && it != .I16 && it != .I32 && it != .I64 { return }
-    if v is .Scalar(val) {
-        let mask = it.mask64()
-        let lo = rng.lo & mask
-        let hi = rng.hi & mask
-        if lo < hi {
-            if lli_fact_target_inst(f, val, it) is .Some(did) {
-                f.set_fact(did, .URange(lo, hi))
-                return
-            }
+    let .Some((it, val, lo, hi)) = lli_normalize_range(ctx, tid, v, rng) else { return }
+    if lo < hi {
+        if lli_fact_target_inst(f, val, it) is .Some(did) {
+            f.set_fact(did, .URange(lo, hi))
+            return
         }
     }
-    lli_emit_range_assume(ctx, mut f, blk, tid, v, rng)
+    lli_emit_norm_range_assume(mut f, blk, it, val, lo, hi)
 }
 
 // Attach `!nonnull` (already gated on `noundef`) to `Func`'s compact `ValFact` side table,
@@ -102,15 +94,8 @@ priv fn lli_record_pending_range(
     v: LliVal,
     rng: LliRangeMeta,
 ) {
-    if !rng.valid { return }
-    if lli_small_int_width(ctx.types, tid) != 0 || lli_is_half_ty(ctx, tid) { return }
-    let .Some(it) = lli_to_ir_ty(ctx.types, tid) else { return }
-    if it != .I8 && it != .I16 && it != .I32 && it != .I64 { return }
-    let .Scalar(val) = v else { return }
+    let .Some((it, val, lo, hi)) = lli_normalize_range(ctx, tid, v, rng) else { return }
     if val.is_none() { return }
-    let mask = it.mask64()
-    let lo = rng.lo & mask
-    let hi = rng.hi & mask
     if lo == hi { return }
     if lo > hi && it.sext64(lo) >= it.sext64(hi) { return }
     let .Some(did) = lli_fact_target_inst(f, val, it) else { return }
@@ -1078,6 +1063,12 @@ priv fn lli_lower_gep(mut ctx: ImportState, m: backend.ir.Module, mut f: backend
         lli_expect_tag(mut ctx.lex, LLI_TAG_COMMA, "',' in getelementptr")?
         lli_parse_ty(mut ctx)?
     }
+    if ptr_tid != LLI_TID_PTR && (lli_to_ir_ty(ctx.types, ptr_tid) ?? .Void) != .Ptr {
+        if lli_resolve_vec(ctx.types, ptr_tid) is .Some(_) {
+            fail lli_unsup(ctx.lex, "vector getelementptr is not supported")
+        }
+        fail lli_malformed(ctx.lex, "getelementptr base must be a pointer")
+    }
     let base = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, ptr_tid, "gep base")?
     let const_off: i64 = 0
     let dyn = backend.ir.Val.none()
@@ -1087,7 +1078,14 @@ priv fn lli_lower_gep(mut ctx: ImportState, m: backend.ir.Module, mut f: backend
         ctx.lex.pos += 1
         if lli_cur_meta(ctx.lex) == lli_word_meta(7) { let _ = lli_eat_kw(mut ctx.lex, "inrange") }
         let itid = lli_parse_ty(mut ctx)?
+        if lli_resolve_vec(ctx.types, itid) is .Some(_) {
+            fail lli_unsup(ctx.lex, "vector getelementptr is not supported")
+        }
         let ity = lli_need_ir_ty(ctx, itid, "gep index")?
+        if !ity.is_int() || lli_is_half_ty(ctx, itid) {
+            fail lli_malformed(ctx.lex, "getelementptr index must be an integer")
+        }
+        let isw = lli_small_int_width(ctx.types, itid)
         let iv = backend.ir.Val.none()
         let c_opt: Option<u64> = .None
         let parsed_lit = false
@@ -1118,15 +1116,20 @@ priv fn lli_lower_gep(mut ctx: ImportState, m: backend.ir.Module, mut f: backend
         if first {
             let (sz, _) = lli_ty_layout(ctx, cur_tid)?
             if c_opt is .Some(raw) {
-                const_off = const_off + ity.sext64(raw) * sz.to_i64()
+                let idx_s = if isw != 0 { lli_narrow_sext64(raw, isw) } else { ity.sext64(raw) }
+                const_off = const_off + idx_s * sz.to_i64()
             } else if sz != 0 {
-                dyn = lli_gep_add_scaled(mut f, blk, dyn, iv, sz)
+                let sv = if isw != 0 { lli_small_sext(mut f, blk, iv, isw) } else { iv }
+                dyn = lli_gep_add_scaled(mut f, blk, dyn, sv, sz)
             }
             first = false
         } else {
             let crt = lli_resolve_ty(ctx.types, cur_tid)
             let ct = ctx.types.tys[crt.to_u64()]
             if ct.kind == .Struct {
+                if ity != .I32 || isw != 0 {
+                    fail lli_malformed(ctx.lex, "struct getelementptr index must be i32")
+                }
                 let .Some(raw) = c_opt else {
                     fail lli_malformed(ctx.lex, "struct getelementptr index must be constant")
                 }
@@ -1138,9 +1141,11 @@ priv fn lli_lower_gep(mut ctx: ImportState, m: backend.ir.Module, mut f: backend
             } else if ct.kind == .Array || ct.kind == .Vec {
                 let (esz, _) = lli_ty_layout(ctx, ct.b)?
                 if c_opt is .Some(raw) {
-                    const_off = const_off + ity.sext64(raw) * esz.to_i64()
+                    let idx_s = if isw != 0 { lli_narrow_sext64(raw, isw) } else { ity.sext64(raw) }
+                    const_off = const_off + idx_s * esz.to_i64()
                 } else if esz != 0 {
-                    dyn = lli_gep_add_scaled(mut f, blk, dyn, iv, esz)
+                    let sv = if isw != 0 { lli_small_sext(mut f, blk, iv, isw) } else { iv }
+                    dyn = lli_gep_add_scaled(mut f, blk, dyn, sv, esz)
                 }
                 cur_tid = ct.b
             } else {
@@ -1546,37 +1551,17 @@ priv fn lli_lower_mem_other(
                 }
                 bytes = f.iconst(blk, .I64, esz * count)
             }
-            if has_explicit_align && explicit_align != 0 && !lli_is_pow2(explicit_align) {
-                fail lli_malformed(ctx.lex, "dynamic alloca alignment must be a power of 2")
+            if has_explicit_align {
+                let _ = lli_check_slot_align(ctx.lex, explicit_align, "dynamic alloca")?
             }
             let al = if has_explicit_align && explicit_align > eal { explicit_align } else { eal }
-            if !lli_is_pow2(al) {
-                fail lli_malformed(ctx.lex, "dynamic alloca alignment must be a power of 2")
-            }
-            let al_log2 = lli_ctz64(al)
-            if al_log2 > backend.ir.MAX_ALIGN_LOG2.to_u64() {
-                fail lli_unsup(ctx.lex, "dynamic alloca alignment exceeds 1<<20")
-            }
-            res = .Scalar(backend.ir.emit1(mut f, blk, .DynAlloca, .Ptr, 0, al_log2.to_u8(), bytes.id, backend.ir.NONE, backend.ir.NONE))
+            let al2 = lli_check_slot_align(ctx.lex, al, "dynamic alloca")?
+            let no = backend.ir.NONE
+            res = .Scalar(backend.ir.emit1(mut f, blk, .DynAlloca, .Ptr, 0, al2, bytes.id, no, no))
         } else {
-            let max_slot: u64 = 0x7FFF_FFFF
-            if esz != 0 && count > max_slot / esz {
-                fail lli_unsup(ctx.lex, "alloca size exceeds maximum static stack slot size")
-            }
-            if has_explicit_align && explicit_align != 0 && !lli_is_pow2(explicit_align) {
-                fail lli_malformed(ctx.lex, "alloca alignment must be a power of 2")
-            }
             let al = if has_explicit_align && explicit_align != 0 { explicit_align } else { eal }
-            if al != 0 && !lli_is_pow2(al) {
-                fail lli_malformed(ctx.lex, "alloca alignment must be a power of 2")
-            }
-            let al_log2: u64 = if al <= 1 { 0 } else { lli_ctz64(al) }
-            if al_log2 > backend.ir.MAX_ALIGN_LOG2.to_u64() {
-                fail lli_unsup(ctx.lex, "alloca alignment exceeds 1<<20")
-            }
-            let total = esz * count
-            let slot_sz: u32 = if total == 0 { 1 } else { total.to_u32() }
-            let slot = f.add_slot(slot_sz, al_log2.to_u8())
+            let (slot_sz, al2) = lli_check_slot_layout(ctx.lex, esz, count, al, "alloca")?
+            let slot = f.add_slot(slot_sz, al2)
             res = .Scalar(f.stack_addr(blk, slot, 0))
         }
     } else if op_k == .AtomicRmw {
@@ -1646,12 +1631,15 @@ priv fn lli_lower_agg_inst(
         let (sub_tid, byte_off, flat_start) = lli_agg_sub_path(ctx, atid, idxs)?
         if av is .Slot(slot) {
             let p = f.stack_addr(blk, slot, 0)
-            let al2 = f.slots[slot.idx()].align_log2
+            let al2 = lli_mem_align_log2(f.slots[slot.idx()].align_log2)
             res = lli_load_ty(mut ctx, mut f, blk, sub_tid, p, byte_off, backend.ir.MEM_DROPPABLE, al2)?
         } else {
             let flat: Vec<backend.ir.Val> = []
             lli_val_to_flat(ctx, av, mut flat)?
             let cnt = lli_flat_count(ctx, sub_tid)?
+            if flat_start > flat.len() || cnt > flat.len() - flat_start {
+                fail lli_malformed(ctx.lex, "extractvalue field count mismatch")
+            }
             let out: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(cnt)
             for i in 0..cnt { out.push(flat[flat_start + i]) }
             res = lli_pack_flat(mut ctx, sub_tid, out)
@@ -1668,6 +1656,9 @@ priv fn lli_lower_agg_inst(
             idxs.push(lli_parse_u64_tok(mut ctx.lex)?)
         }
         let (sub_tid, byte_off, flat_start) = lli_agg_sub_path(ctx, atid, idxs)?
+        if !lli_ty_eq(mut ctx.types, etid, sub_tid) {
+            fail lli_malformed(ctx.lex, "insertvalue element type mismatch")
+        }
         if av is .Slot(src_slot) {
             let (dst_slot, sz, al2) = lli_alloc_slot_for_ty(ctx, mut f, atid)?
             let dst = f.stack_addr(blk, dst_slot, 0)
@@ -1683,7 +1674,11 @@ priv fn lli_lower_agg_inst(
             lli_val_to_flat(ctx, av, mut flat)?
             let eflat: Vec<backend.ir.Val> = []
             lli_val_to_flat(ctx, ev, mut eflat)?
-            for i in 0..eflat.len() {
+            let cnt = lli_flat_count(ctx, sub_tid)?
+            if eflat.len() != cnt || flat_start > flat.len() || cnt > flat.len() - flat_start {
+                fail lli_malformed(ctx.lex, "insertvalue field count mismatch")
+            }
+            for i in 0..cnt {
                 flat[flat_start + i] = eflat[i]
             }
             res = lli_pack_flat(mut ctx, atid, flat)

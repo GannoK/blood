@@ -942,14 +942,16 @@ priv fn lli_check_lifetime_slow(
     args: [LliVal],
     arg_tids: [u32],
     arg_imm_mask: u64,
-) -> backend.ir.Val fails { Error } {
+) -> (backend.ir.Val, Option<u64>) fails { Error } {
     let base: str = if is_start { "llvm.lifetime.start" } else { "llvm.lifetime.end" }
     lli_need_void_ret(ctx, ret_tid, name)?
     if args.is_empty() || args.len() > 2 {
         fail lli_malformed(ctx.lex, "$name expects 1 or 2 arguments")
     }
+    let sz_opt: Option<u64> = .None
     let pidx: u64 = if args.len() == 2 {
-        let _ = lli_need_int_imm(ctx, f, args[0], arg_imm_mask, 0, .I64, "size", name)?
+        let sz = lli_need_int_imm(ctx, f, args[0], arg_imm_mask, 0, .I64, "size", name)?
+        sz_opt = .Some(sz)
         1
     } else {
         // LLVM 22+ dropped the i64 size operand on llvm.lifetime.{start,end}.
@@ -957,7 +959,24 @@ priv fn lli_check_lifetime_slow(
     }
     let pv = lli_need_scalar_ty(ctx, f, args[pidx], .Ptr, "ptr", name)?
     lli_need_overload1(ctx, name, base, arg_tids[pidx])?
-    pv
+    (pv, sz_opt)
+}
+
+priv fn lli_lifetime_base_slot(f: backend.ir.Func, pv: backend.ir.Val) -> Option<u32> {
+    let cur = pv
+    let nvd = f.val_def.len()
+    for _ in 0..32 {
+        if cur.id == backend.ir.NONE || cur.idx() >= nvd { return .None }
+        let rv = f.resolve(cur)
+        if rv.id == backend.ir.NONE || rv.idx() >= nvd { return .None }
+        let d = f.val_def[rv.idx()]
+        if d.kind != .Inst { return .None }
+        let inst = f.insts[d.owner.to_u64()]
+        if inst.op == .StackAddr { return .Some(inst.a) }
+        if inst.op != .Copy && inst.op != .Bitcast && inst.op != .PtrAdd { return .None }
+        cur = backend.ir.Val { id: inst.a }
+    }
+    .None
 }
 
 priv fn lli_lower_mem_intrinsic(
@@ -992,21 +1011,26 @@ priv fn lli_lower_mem_intrinsic(
             }
         }
         let pv = backend.ir.Val.none()
+        let sz_opt: Option<u64> = .None
         // Inline check for the common 2-arg .p0 form; identical to lli_check_lifetime_slow.
         if is_p0 && ret_tid == LLI_TID_VOID && args.len() == 2 && arg_tids[1] == LLI_TID_PTR && (arg_imm_mask & 1) != 0 {
             if args[0] is .Scalar(sv) {
                 if args[1] is .Scalar(p0) {
                     if sv.id != backend.ir.NONE && p0.id != backend.ir.NONE && f.ty_of(sv) == .I64 && f.ty_of(p0) == .Ptr {
-                        let sd = f.val_def[sv.idx()]
-                        if sd.kind == .Inst && f.insts[sd.owner.to_u64()].op == .Iconst {
+                        if f.as_iconst(sv) is .Some(sz) {
                             pv = p0
+                            sz_opt = .Some(sz)
                         }
                     }
                 }
             }
         }
         if pv.id == backend.ir.NONE {
-            pv = lli_check_lifetime_slow(ctx, f, name, is_start, ret_tid, args, arg_tids, arg_imm_mask)?
+            let (spv, ssz) = lli_check_lifetime_slow(
+                ctx, f, name, is_start, ret_tid, args, arg_tids, arg_imm_mask
+            )?
+            pv = spv
+            sz_opt = ssz
         }
         let rv = f.resolve(pv)
         if rv.id != backend.ir.NONE && rv.idx() < f.val_def.len() {
@@ -1014,8 +1038,25 @@ priv fn lli_lower_mem_intrinsic(
             if d.kind == .Inst {
                 let inst = f.insts[d.owner.to_u64()]
                 if inst.op == .StackAddr && inst.b == 0 {
-                    let op: backend.ir.Op = if is_start { .LifetimeStart } else { .LifetimeEnd }
-                    let _ = backend.ir.emit0(mut f, blk, op, .Void, 0, 0, inst.a, backend.ir.NONE, backend.ir.NONE)
+                    // Whole-slot IR lifetime markers only apply when the 2-arg size
+                    // is non-negative and covers the entire slot. A dropped start falls
+                    // through to lli_lower_misc_intrinsic so all markers on that slot drop.
+                    let slot_sz = f.slots[inst.a.to_u64()].size.to_u64()
+                    let covers_slot = match sz_opt {
+                        .None => true,
+                        .Some(sz) => sz.to_i64() >= 0 && sz >= slot_sz,
+                    }
+                    if covers_slot {
+                        let op: backend.ir.Op = if is_start { .LifetimeStart } else { .LifetimeEnd }
+                        let no = backend.ir.NONE
+                        let _ = backend.ir.emit0(mut f, blk, op, .Void, 0, 0, inst.a, no, no)
+                    } else if is_start {
+                        return false
+                    }
+                } else if is_start {
+                    if lli_lifetime_base_slot(f, rv) is .Some(_) {
+                        return false
+                    }
                 }
             }
         }
@@ -1096,6 +1137,15 @@ priv fn lli_lower_misc_intrinsic(
     arg_tids: [u32],
     arg_imm_mask: u64,
 ) -> Option<LliVal> fails { Error } {
+    if name.starts_with("llvm.lifetime.start") {
+        let (pv, _) = lli_check_lifetime_slow(
+            ctx, f, name, true, ret_tid, args, arg_tids, arg_imm_mask
+        )?
+        if lli_lifetime_base_slot(f, pv) is .Some(slot) {
+            lli_mark_dropped_lt_slot(mut fctx, slot)
+        }
+        return .Some(.Empty)
+    }
     if name.starts_with("llvm.invariant.start") {
         lli_need_ret_ty(ctx, ret_tid, .Ptr, "ptr", name)?
         if args.len() != 2 { fail lli_malformed(ctx.lex, "$name expects 2 arguments") }
