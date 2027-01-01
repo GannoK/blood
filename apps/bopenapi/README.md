@@ -19,9 +19,11 @@ argument, I/O, schema diagnostic, or refused unsafe path.
 
 ## Safety
 
-Decodes `argv` via `std.os.args_bytes()` and `cli.decode_words`, and rejects
+Parses `argv` via `@derive(cli.Command)`, `cli.parse_versioned_bytes`, `cli.report`,
+and `std.path.OsPath` (with `std.path.host_flavor()`), and rejects
 empty paths, NUL/control bytes, invalid or keyword `--namespace` segments,
 invalid or Windows-reserved `--stem` values, non-directory `--out`, input/output
 collisions (by normalized path and `(dev, inode, inode_hi)`), and symlinks (via
-`std.sys.Fs.lstat`) on the input, `--out`, output files, or `bopenapi.manifest`.
+`std.sys.Fs.lstat`, stripping trailing separators and checking ancestors) on the
+input, `--out`, output files, or `bopenapi.manifest`.
 Writes are atomic via `std.sys.Fs.write_atomic`.
