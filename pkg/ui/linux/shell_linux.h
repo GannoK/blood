@@ -199,8 +199,16 @@ typedef struct LinuxShell {
     bool                  pending_exact;      // maximized (xdg-shell requires exact geometry)
     bool                  acked_exact;        // maximized or opposite-anchored layer axis
     double                ptr_x, ptr_y;
-    bool                  axis_fine;
-    int32_t               axis_discrete_y;
+    double                axis_val[2];      // pending wl_pointer.axis (0 = V, 1 = H)
+    int32_t               axis_disc[2];     // pending wl_pointer.axis_discrete (v5..v7)
+    int32_t               axis_v120[2];     // pending wl_pointer.axis_value120 (v8)
+    uint32_t              axis_source;      // WL_POINTER_AXIS_SOURCE_* when axis_has_source
+    uint8_t               axis_val_mask;    // bit per axis with wl_pointer.axis in frame
+    uint8_t               axis_disc_mask;   // bit per axis with axis_discrete in frame
+    uint8_t               axis_v120_mask;   // bit per axis with axis_value120 in frame
+    uint8_t               axis_stop_mask;   // bit per axis with axis_stop in frame
+    uint8_t               axis_finger_mask; // active FINGER gesture axes awaiting axis_stop
+    bool                  axis_has_source;
 
     // Keyboard: xkbcommon state, and key repeat on Wayland (X11 repeats on its own).
     struct xkb_context   *xkb_ctx;
