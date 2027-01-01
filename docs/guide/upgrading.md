@@ -31,7 +31,7 @@ blood pkg update [NAME] # package.lock only
 blood pkg fetch # fetch/verify package.lock
 ```
 
-- `source: .Blood` locks to `refs/tags/v<X.Y.Z>` (no `@ref`/`--tag`/`--branch`/`--rev`). Run `blood pkg update` (`--dry-run`, `--offline`; no `--frozen`) before `rewrite --to` (stale lock refs fail preview too); on older pins, prefix `BLOOD_TOOLCHAIN=local` (or `X.Y.Z`).
+- `source: .Blood` locks to `refs/tags/v<X.Y.Z>` (no `@ref`/`--tag`/`--branch`/`--rev`). Run `blood pkg update` (`--dry-run`, `--offline`; no `--frozen`) before `rewrite --to` (stale lock refs fail preview too); on older pins, prefix `BLOOD_TOOLCHAIN=local` (or `X.Y.Z`). If a manifest still declares `batches:`, run `blood rewrite --pass drop-batches --apply` before `blood pkg update`.
 - `blood pkg fetch` (`--offline`) keeps `package.lock`; `--frozen` checks cache offline.
 
 ## 4. `blood rewrite`
@@ -44,7 +44,7 @@ blood rewrite RULES.blood [--from A.B.C] [--apply] # Migration file
 ```
 
 - `--to`/`--pass`/`RULES.blood`: POSIX live fs (Windows exits 2); repeatable rel `--in DIR`; `--json` ok. `--list` rejects other flags.
-- `--to` composes all bundled `to-*.blood` in `(from, to]`, stops at a `bridge`, and bumps root-manifest `toolchain:` unless `--in`. It reads only `toolchain:`: pass `--from` if unpinned or pre-bumped (also `RULES.blood` with `from_before`). For trusted pins below `0.0.29`, prefix `BLOOD_TOOLCHAIN=local`.
+- `--to` composes all bundled `to-*.blood` in `(from, to]`, stops at a `bridge`, and bumps root-manifest `toolchain:` unless `--in`. It reads only `toolchain:`: pass `--from` if unpinned or pre-bumped (also `RULES.blood` with `from_before`). For trusted pins below `0.0.30`, prefix `BLOOD_TOOLCHAIN=local`.
 - Syntax-only `--pass`/`RULES.blood` commit per file; planned runs (`leading-dot`, manifest passes) and `--to` commit as one batch.
 - `--apply` needs a clean Git tree (incl. `package.lock`, untracked; commit it or pass `--allow-dirty`; 1 untracked `RULES.blood` ok).
 
@@ -58,7 +58,7 @@ Idempotent passes:
 | `leading-dot` | `E.V` to `.V` where type-check stays clean (batch) |
 | `callable-type` | Pipe closure types to `A -> R`; drops extra 1-param parens |
 | `attribute-syntax` | `=`-keyed attr args to `:`; drops empty `@attr()` parens |
-| `drop-batches` | Drops default-equivalent `batches:` in `package.blood` (else refuses; batch) |
+| `drop-batches` | Drops default-equivalent `batches:`, plus `.Leaf`-only batches on canonical test files (moves them to `.Test`, notes `blood build`); else refuses (batch) |
 | `ffi-links` | `Ffi` OS keys to `links` (batch) |
 
 `strip-priv` is disabled (reserved, idempotent; not in `--list`, exits 2).
@@ -74,7 +74,7 @@ Migration { rules: [
 ] }
 ```
 
-- Order: manifest `.Pass`, `.Rename`/`.Note`, `.Replace` (exact `pub`; `old_sig` stubs absent `pub fn`/`const`), `leading-dot`, syntax `.Pass`. `--to` overlays removed externals, isolates `.Replace`, holds pin if deferred, skipped, colliding, or unbound (`std`, present pkg, bare).
+- Order: manifest `.Pass`, `.Rename`/`.Note`, `.Replace` (exact `pub`; `old_sig`: reshaped `fn`, absent `fn`/`const`/`.Note` type), `leading-dot`, syntax `.Pass`. `--to` overlays removed externals, isolates `.Replace`, holds pin if deferred, skipped, colliding, or unbound (`std`, present pkg, bare).
 - `.Rename` re-stages (blocked: exit 1); skips `x.method()` (blocks unpaired local moves; notes external/merge; paired ok).
 
 ## 5. `blood lint --fix` and verify
