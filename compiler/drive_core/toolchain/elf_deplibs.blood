@@ -748,10 +748,10 @@ priv fn link_declared_libs(inputs: LinkInputs) -> Set<str> {
     declared
 }
 
-/// Materialize `optional=<name>` entries whose `<name>` actually appeared in linked ELF
-/// `.deplibs` sections (so `lld --no-dependent-libraries`, `ld.bfd`, and `gcc` all link them),
-/// and strip unreferenced optional entries so headless builds never pass missing `-l` flags.
-priv fn link_resolve_optional_libs(inputs: LinkInputs, deplibs: Vec<str>) -> LinkInputs {
+/// First manifest index of each eligible `optional=<name>` entry in `inputs.libs` (excluding names
+/// already required in `inputs.libs` or passed via explicit `-l` in `inputs.ld_flags`), or `None`
+/// when `inputs.libs` carries no `optional=` entries.
+priv fn link_optional_lib_slots(inputs: LinkInputs) -> Option<Map<str, u64>> {
     let has_opt = false
     let required = Set.new<str>()
     for l in inputs.libs {
@@ -761,16 +761,32 @@ priv fn link_resolve_optional_libs(inputs: LinkInputs, deplibs: Vec<str>) -> Lin
             let _ = required.insert_str_view(l)
         }
     }
-    if !has_opt { return inputs.clone() }
-    let dep_set = Set.new<str>()
-    for d in deplibs { let _ = dep_set.insert_str_view(d) }
+    if !has_opt { return .None }
     let explicit_ld = link_ld_flag_libs(inputs.ld_flags)
-    let added_opt = Set.new<str>()
+    let slots = Map.new<str, u64>()
+    for i in 0..inputs.libs.len() {
+        if link_optional_lib_name(inputs.libs[i]) is .Some(name)
+            && !required.contains(name)
+            && !explicit_ld.contains(name)
+            && slots.lookup_str(name) is .None
+        {
+            slots.insert_str_view(name, i)
+        }
+    }
+    .Some(slots)
+}
+
+/// Materialize `optional=<name>` entries whose first eligible slot in `opt_pos` is active in
+/// `dep_set`, stripping all other `optional=` entries while keeping required entries in order.
+priv fn link_materialize_optional_libs(
+    inputs: LinkInputs, opt_pos: Map<str, u64>, dep_set: Set<str>,
+) -> LinkInputs {
     let libs: Vec<str> = []
-    for l in inputs.libs {
+    for i in 0..inputs.libs.len() {
+        let l = inputs.libs[i]
         match link_optional_lib_name(l) {
             .Some(name) => {
-                if dep_set.contains(name) && !required.contains(name) && !explicit_ld.contains(name) && added_opt.insert_str_view(name) {
+                if opt_pos.lookup_str(name) is .Some(pos) && pos == i && dep_set.contains(name) {
                     libs.push(name)
                 }
             }
@@ -778,6 +794,16 @@ priv fn link_resolve_optional_libs(inputs: LinkInputs, deplibs: Vec<str>) -> Lin
         }
     }
     LinkInputs { libs, ..inputs.clone() }
+}
+
+/// Materialize `optional=<name>` entries whose `<name>` actually appeared in linked ELF
+/// `.deplibs` sections (so `lld --no-dependent-libraries`, `ld.bfd`, and `gcc` all link them),
+/// and strip unreferenced optional entries so headless builds never pass missing `-l` flags.
+priv fn link_resolve_optional_libs(inputs: LinkInputs, deplibs: Vec<str>) -> LinkInputs {
+    let .Some(opt_pos) = link_optional_lib_slots(inputs) else { return inputs.clone() }
+    let dep_set = Set.new<str>()
+    for d in deplibs { let _ = dep_set.insert_str_view(d) }
+    link_materialize_optional_libs(inputs, opt_pos, dep_set)
 }
 
 /// Scan `objs` for ELF `.deplibs` into `(deplibs, seen)` with reused scratch buffers and refuse
@@ -824,11 +850,13 @@ priv fn link_inputs_scan_elf_deplibs(plan: LinkPlan, inputs: LinkInputs, mut dis
     link_resolve_optional_libs(inputs, deplibs)
 }
 
-/// Validate and split an ELF `--staticlib` in manifest order, scanning direct objects and each
-/// leading bundled `lib_dirs` `.a` archive at most once. Pops active `inputs.libs` indices from a
-/// min-heap so newly activated `optional=` entries take their manifest slot, and stops at the
-/// first active shared or external library. Undeclared archive `.deplibs` are recorded per archive
-/// and checked against the final bundled prefix so demoted archives neither fail nor poison `seen`.
+/// Validate and split an ELF `--emit staticlib` in manifest order, scanning direct objects and each
+/// reachable `lib_dirs` `.a` archive at most once. Pops active `inputs.libs` indices from a
+/// min-heap using [[link_optional_lib_slots]] so activated `optional=` entries take their manifest
+/// slot. Tracks the earliest active shared or external slot as `ext_cut`, and keeps scanning later
+/// reachable `lib_dirs` archives while unactivated eligible `optional=` entries remain. Undeclared
+/// archive `.deplibs` are recorded per archive and checked against the final bundled prefix so
+/// external or demoted archives neither fail nor poison `seen`.
 priv fn link_staticlib_resolve_elf_plan(
     plan: LinkPlan, inputs: LinkInputs, mut disk: Disk,
 ) -> StaticlibLinkPlan needs { std.os.Libc } fails { LinkFault } {
@@ -836,28 +864,19 @@ priv fn link_staticlib_resolve_elf_plan(
     if staticlib_validate_inputs(plan.target, inputs) is .Some(stderr) {
         fail .Cc { at, exit: 1, stderr }
     }
-    let explicit_ld = link_ld_flag_libs(inputs.ld_flags)
     let declared = link_declared_libs(inputs)
-    let required = Set.new<str>()
+    let (has_opt, opt_pos) = match link_optional_lib_slots(inputs) {
+        .Some(slots) => (true, slots)
+        .None => (false, Map.new<str, u64>())
+    }
     let ready = std.BinaryHeap.new<std.Reverse<u64>>()
     let n = inputs.libs.len()
     for i in 0..n {
-        let l = inputs.libs[i]
-        if link_optional_lib_name(l) is .None {
-            let _ = required.insert_str_view(l)
+        if link_optional_lib_name(inputs.libs[i]) is .None {
             ready.push(std.Reverse.new(i))
         }
     }
-    let opt_pos = Map.new<str, u64>()
-    for i in 0..n {
-        if link_optional_lib_name(inputs.libs[i]) is .Some(name)
-            && !required.contains(name)
-            && !explicit_ld.contains(name)
-            && opt_pos.lookup_str(name) is .None
-        {
-            opt_pos.insert_str_view(name, i)
-        }
-    }
+    let queued_opts = Set.new<u64>()
     let cache = Map.new<str, StaticlibLibMatch>()
     let scanned = Set.new<str>()
     let deplibs: Vec<str> = []
@@ -873,18 +892,18 @@ priv fn link_staticlib_resolve_elf_plan(
         mut scratch, mut sec_buf, mut strtab_buf, mut deplibs, mut seen,
     )?
     for d in deplibs {
-        if opt_pos.lookup_str(d) is .Some(p) { ready.push(std.Reverse.new(p)) }
+        if opt_pos.lookup_str(d) is .Some(p) && queued_opts.insert(p) {
+            ready.push(std.Reverse.new(p))
+        }
     }
     let dirs = inputs.lib_dirs.view_of()
     while ready.pop() is .Some(std.Reverse { value: i }) {
+        if i >= ext_cut && queued_opts.len() == opt_pos.len() { break }
         let raw = inputs.libs[i]
         let name = link_optional_lib_name(raw) ?? raw.clone()
         match staticlib_lookup_lib(name, dirs, false, mut cache) {
-            .Invalid { path } => fail .Cc { at, exit: 1, stderr: staticlib_invalid_archive_msg(path) }
-            .Shared { .. } | .External => {
-                ext_cut = i
-                break
-            }
+            .Invalid { msg } => fail .Cc { at, exit: 1, stderr: msg }
+            .Shared { .. } | .External => if i < ext_cut { ext_cut = i }
             .Bundled { path, .. } => {
                 if !scanned.insert_str_view(path) { continue }
                 let local_deps: Vec<str> = []
@@ -897,16 +916,20 @@ priv fn link_staticlib_resolve_elf_plan(
                 for d in local_deps {
                     if d == "" { continue }
                     if !declared.contains(d) {
-                        let earlier = match first_undecl {
-                            .None => true
-                            .Some((prev_i, _)) => i < prev_i
+                        if i < ext_cut {
+                            let earlier = match first_undecl {
+                                .None => true
+                                .Some((prev_i, _)) => i < prev_i
+                            }
+                            if earlier { first_undecl = .Some((i, d.clone())) }
                         }
-                        if earlier { first_undecl = .Some((i, d.clone())) }
                         continue
                     }
-                    if seen.insert_str_view(d) {
-                        deplibs.push(d.clone())
-                        if opt_pos.lookup_str(d) is .Some(p) { ready.push(std.Reverse.new(p)) }
+                    if seen.insert_str_view(d)
+                        && opt_pos.lookup_str(d) is .Some(p)
+                        && queued_opts.insert(p)
+                    {
+                        ready.push(std.Reverse.new(p))
                     }
                 }
             }
@@ -918,7 +941,12 @@ priv fn link_staticlib_resolve_elf_plan(
             stderr: "undeclared ELF .deplibs library `$bad`: declare it in manifest `ffi` `libs`",
         }
     }
-    match staticlib_split_with_cache(plan.target, link_resolve_optional_libs(inputs, deplibs), mut cache) {
+    let split = if has_opt {
+        staticlib_split_with_cache(plan.target, link_materialize_optional_libs(inputs, opt_pos, seen), mut cache)
+    } else {
+        staticlib_split_with_cache(plan.target, inputs, mut cache)
+    }
+    match split {
         .Ok(sp) => sp
         .Err(stderr) => fail .Cc { at, exit: 1, stderr }
     }
