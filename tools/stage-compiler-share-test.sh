@@ -825,10 +825,49 @@ assert_ok "build-linux-compiler-release.sh calls resolve_pgo_train_jobs" \
     grep -q '^resolve_pgo_train_jobs "\$jobs" "\${BLOOD_PGO_TRAIN_JOBS:-}"$' "$blcr"
 assert_ok "build-linux-compiler-release.sh calls log_cpu_topology" grep -qx 'log_cpu_topology' "$blcr"
 assert_ok "build-linux-compiler-release.sh calls run_pgo_train" grep -qx '    run_pgo_train' "$blcr"
-assert_ok "build-linux-compiler-release.sh unsets BLOOD_PGO_TRAIN_JOBS and BLOOD_THREADS" \
-    grep -q '^unset .*BLOOD_PGO_TRAIN_JOBS BLOOD_THREADS' "$blcr"
-assert_ok "build-linux-compiler-release.sh unsets BLOOD_TOOLCHAIN_AUTO, BLOOD_NATIVE_TARGET, and BLOOD_LD" \
-    grep -q '^unset BLOOD_TOOLCHAIN_AUTO BLOOD_NATIVE_TARGET BLOOD_LD ' "$blcr"
+assert_ok "build-linux-compiler-release.sh calls scrub_release_env before exporting build env and building" \
+    awk '
+        /^scrub_release_env$/ && !s { s = NR }
+        /^export HOME="\$work\/home"/ && !h { h = NR }
+        /^run_seed_build\(\)/ && !b { b = NR }
+        END { exit !(s > 0 && h > s && b > s) }
+    ' "$blcr"
+{
+    printf 'set -eu\n'
+    sed -n '/^scrub_release_env() {$/,/^}$/p' "$blcr"
+    cat <<'SCRUB_EOF'
+jobs=4
+export jobs
+scrub_release_env
+for v in BLOOD_TOOLCHAIN_AUTO BLOOD_NATIVE_TARGET BLOOD_LD BLOOD_EMIT_RELOCS \
+         BLOOD_PGO_TRAIN_JOBS BLOOD_THREADS BLOOD_CC BLOOD_VERIFY BLOOD_TOOLCHAIN \
+         LLVM_PROFILE_FILE XDG_CACHE_HOME XDG_STATE_HOME CPATH LD_LIBRARY_PATH \
+         MULTI http_proxy https_proxy all_proxy no_proxy; do
+    if eval "[ -n \"\${$v+set}\" ]"; then
+        printf 'leaked %s\n' "$v" >&2
+        exit 1
+    fi
+done
+[ -n "${PATH:-}" ] || { echo "lost PATH" >&2; exit 1; }
+[ "${LC_ALL:-}" = "C" ] || { echo "lost LC_ALL" >&2; exit 1; }
+[ "${TZ:-}" = "UTC" ] || { echo "lost TZ" >&2; exit 1; }
+[ "${SOURCE_DATE_EPOCH:-}" = "123" ] || { echo "lost SOURCE_DATE_EPOCH" >&2; exit 1; }
+[ "${BLOOD_RELEASE_CLANG:-}" = "/usr/bin/clang" ] || { echo "lost BLOOD_RELEASE_CLANG" >&2; exit 1; }
+[ "${BLOOD_RELEASE_TARGET:-}" = "aarch64-unknown-linux-gnu" ] || { echo "lost BLOOD_RELEASE_TARGET" >&2; exit 1; }
+[ "$jobs" = "4" ] || { echo "clobbered lowercase jobs" >&2; exit 1; }
+SCRUB_EOF
+} > "$blcr_dir/scrub.sh" || exit 2
+run_ok "scrub_release_env strips inherited overrides and preserves allowlist" \
+    env -i PATH="$PATH" LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=123 \
+    BLOOD_RELEASE_CLANG=/usr/bin/clang BLOOD_RELEASE_TARGET=aarch64-unknown-linux-gnu \
+    BLOOD_TOOLCHAIN_AUTO=1 BLOOD_NATIVE_TARGET=wasm32-wasi BLOOD_LD=/bin/false \
+    BLOOD_EMIT_RELOCS=1 BLOOD_PGO_TRAIN_JOBS=9 BLOOD_THREADS=9 BLOOD_CC=/bin/false \
+    BLOOD_VERIFY=1 BLOOD_TOOLCHAIN=0.0.1 LLVM_PROFILE_FILE=/tmp/x \
+    XDG_CACHE_HOME=/tmp/x XDG_STATE_HOME=/tmp/x CPATH=/tmp/x LD_LIBRARY_PATH=/tmp/x \
+    MULTI="$(printf 'a\nPATH=/bad\nBLOOD_RELEASE_CLANG=/bad')" \
+    http_proxy=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 \
+    all_proxy=http://127.0.0.1:1 no_proxy=localhost \
+    sh "$blcr_dir/scrub.sh"
 assert_ok "build-linux-compiler-release.sh binds and defers INT trap (130)" \
     sh -c 'grep -qF "trap '\''trap \"\" HUP INT TERM; exit 130'\'' INT" "$1" && grep -qF "pgo_pending_sig=130'\'' INT" "$1"' _ "$blcr"
 

@@ -753,11 +753,26 @@ if [ "$use_lld" = 1 ]; then
     ln -s "$lld" "$work/cc/ld.lld" || die "cannot symlink $work/cc/ld.lld"
 fi
 
-unset BLOOD_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU BLOOD_STD_STORE BLOOD_OBJ_CACHE BLOOD_CC BLOOD_DEV_CC BLOOD_JOBS 2>/dev/null || true
-unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_PGO_TRAIN_JOBS BLOOD_THREADS BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE 2>/dev/null || true
-unset BLOOD_HOST_BLOOD BLOOD_AARCH64_RUN_SYSROOT 2>/dev/null || true
-unset BLOOD_VERIFY BLOOD_STD_SNAPSHOT BLOOD_LLVM_BIN BLOOD_LIBLLVM BLOOD_LLVM_DLL XDG_CACHE_HOME XDG_STATE_HOME 2>/dev/null || true
-unset BLOOD_TOOLCHAIN_AUTO BLOOD_NATIVE_TARGET BLOOD_LD 2>/dev/null || true
+# Replace inherited exported environment variables with an explicit allowlist of host essentials
+# and the generated wrapper's BLOOD_RELEASE_* settings (every documented input is already captured
+# in lowercase shell variables above). Reading awk ENVIRON avoids splitting multiline values;
+# matching uppercase names clears every ambient BLOOD_*, LLVM_*, XDG_*, and compiler/linker knob
+# without unsetting a lowercase script variable that happened to be inherited as exported.
+scrub_release_env() {
+    unset IFS
+    _env_names=$(awk 'BEGIN { for (k in ENVIRON) if (k ~ /^[A-Z][A-Z0-9_]*$/) print k }')
+    for _v in $_env_names; do
+        case $_v in
+            PATH|LC_ALL|TZ|SOURCE_DATE_EPOCH|\
+            BLOOD_RELEASE_CLANG|BLOOD_RELEASE_SYSROOT|BLOOD_RELEASE_COMPAT|\
+            BLOOD_RELEASE_USE_LLD|BLOOD_RELEASE_LLD|BLOOD_RELEASE_ISA_OBJ|\
+            BLOOD_RELEASE_ISA_LDS|BLOOD_RELEASE_FLAG_DIR|BLOOD_RELEASE_TARGET) ;;
+            *) unset "$_v" 2>/dev/null || true ;;
+        esac
+    done
+    unset http_proxy https_proxy all_proxy no_proxy _env_names _v 2>/dev/null || true
+}
+scrub_release_env
 export HOME="$work/home" TMPDIR="$work/tmp"
 export BLOOD_CALLS=off BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0
 export BLOOD_CC="$wrapper" BLOOD_JOBS="$jobs"
