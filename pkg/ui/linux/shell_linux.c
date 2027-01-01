@@ -184,9 +184,7 @@ UI_LINUX_INTERNAL uint64_t mono_ns(void) {
 }
 
 static inline bool is_scroll_end(HostEvent ev) {
-    if (ev.kind != EV_SCROLL) return false;
-    uint32_t phase = (ev.mods & UI_WHEEL_PHASE_MASK) >> UI_WHEEL_PHASE_SHIFT;
-    return phase == UI_WHEEL_PHASE_ENDED || phase == UI_WHEEL_PHASE_CANCELLED;
+    return ev.kind == EV_SCROLL && ui_inbox_is_terminal_scroll(ev.mods);
 }
 
 static void latch_scroll_end_locked(LinuxShell *s, uint32_t mods, uint64_t ts) {
@@ -196,31 +194,21 @@ static void latch_scroll_end_locked(LinuxShell *s, uint32_t mods, uint64_t ts) {
     s->scroll_end_ns = ts;
 }
 
-// Rank terminal EV_SCROLL (ENDED/CANCELLED) above ranks 1..3 so it stays in order ahead of later
-// gestures, yet remains evictable (and re-latchable) when only rank-0 slots and terminal scrolls
-// remain (so UI_EV_COMMIT never loses a slot).
-static uint32_t linux_inbox_evict_rank(HostEvent ev) {
-    return is_scroll_end(ev) ? 4u : ui_inbox_evict_rank(ev);
-}
-
-static bool evict_inbox_preserving_scroll_end_locked(LinuxShell *s) {
-    HostEvent evicted = { 0 };
-    if (!ui_inbox_evict_one_by(s->inbox, INBOX_CAP, s->head, &s->tail,
-                               linux_inbox_evict_rank, &evicted)) {
-        return false;
+// Re-latches an evicted terminal EV_SCROLL when no other terminal scroll remains queued.
+// Because ui_inbox_evict_rank places terminal scrolls at rank 4, eviction happens only when every
+// other slot is rank 0 (or another terminal scroll), so the re-latched close is intentionally
+// delivered after the never-drop event(s) that evicted it and ahead of latched UI_EV_HIDDEN/EV_QUIT.
+static void relatch_scroll_end_locked(LinuxShell *s, HostEvent evicted) {
+    for (uint32_t i = s->head; i != s->tail; i = (i + 1u) % INBOX_CAP) {
+        if (is_scroll_end(s->inbox[i])) return;
     }
-    if (is_scroll_end(evicted)) {
-        for (uint32_t i = s->head; i != s->tail; i = (i + 1u) % INBOX_CAP) {
-            if (is_scroll_end(s->inbox[i])) return true;
-        }
-        latch_scroll_end_locked(s, evicted.mods, evicted.t_ns);
-    }
-    return true;
+    latch_scroll_end_locked(s, evicted.mods, evicted.t_ns);
 }
 
 static bool flush_scroll_end_locked(LinuxShell *s);
 
-static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, HostEvent ev) {
+static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, HostEvent ev,
+                             HostEvent *evicted_out) {
     if (head != *tail) {
         HostEvent *prev = &ring[(*tail + INBOX_CAP - 1u) % INBOX_CAP];
         if (ev.kind == EV_RESIZE && prev->kind == EV_RESIZE && prev->mods == ev.mods) {
@@ -245,7 +233,7 @@ static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, Hos
     if (next == head) {
         if (ev.kind == EV_QUIT) return false;
         if (!ui_inbox_is_never_drop(ev.kind)) return false;
-        if (!ui_inbox_evict_one(ring, INBOX_CAP, head, tail)) return false;
+        if (!ui_inbox_evict_one_out(ring, INBOX_CAP, head, tail, evicted_out)) return false;
         next = (*tail + 1u) % INBOX_CAP;
     }
     ring[*tail] = ev;
@@ -254,14 +242,10 @@ static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, Hos
 }
 
 static bool push_core_locked(LinuxShell *s, HostEvent ev) {
+    HostEvent evicted = { 0 };
+    bool queued = push_ring_locked(s->inbox, s->head, &s->tail, ev, &evicted);
 #if UI_LINUX_HAS_SHELL
-    if (((s->tail + 1u) % INBOX_CAP) == s->head
-        && ev.kind != EV_QUIT && ui_inbox_is_never_drop(ev.kind)) {
-        if (!evict_inbox_preserving_scroll_end_locked(s)) return false;
-    }
-#endif
-    bool queued = push_ring_locked(s->inbox, s->head, &s->tail, ev);
-#if UI_LINUX_HAS_SHELL
+    if (is_scroll_end(evicted)) relatch_scroll_end_locked(s, evicted);
     if (ev.kind == EV_RESIZE) {
         // The window has this size even when the event finds no room, so none queued may keep an older one.
         if (!queued) stamp_resizes_locked(s, ev.a, ev.b);
@@ -368,7 +352,7 @@ static void sync_post_lead_locked(LinuxShell *s) {
 // A quit latches only while the ring is full, so the next pop always has room to queue it.
 static bool post_locked(LinuxShell *s, HostEvent ev) {
     LinuxPosts *p = &s->posts;
-    if ((ev.kind == EV_QUIT && p->quit_pending) || !push_ring_locked(p->ring, p->head, &p->tail, ev)) {
+    if ((ev.kind == EV_QUIT && p->quit_pending) || !push_ring_locked(p->ring, p->head, &p->tail, ev, NULL)) {
         if (ev.kind != EV_QUIT) return false;
         ui_inbox_latch_quit(&p->quit_pending, &p->quit_pending_mods, &p->quit_pending_ns, ev.mods, ev.t_ns);
     } else if (ev.kind == EV_RESIZE) {
@@ -386,7 +370,7 @@ static HostEvent pop_post_locked(LinuxShell *s) {
     if (p->lead > 0u) p->lead--;
     if (p->quit_pending) {
         (void)push_ring_locked(p->ring, p->head, &p->tail, (HostEvent){
-            .kind = EV_QUIT, .mods = p->quit_pending_mods, .t_ns = p->quit_pending_ns });
+            .kind = EV_QUIT, .mods = p->quit_pending_mods, .t_ns = p->quit_pending_ns }, NULL);
         p->quit_pending = false;
     }
     return ev;
@@ -2492,15 +2476,19 @@ uint64_t blood_ui_adopt(uint64_t host) {
     pthread_mutex_unlock(&g_linux_a11y_mu);
     if (old_a11y) ui_linux_a11y_destroy(old_a11y);
 #endif
+    bool ime_ok = true;
 #if UI_LINUX_HAS_TEXT_INPUT
-    if (s->kind == UI_SURFACE_WAYLAND) (void)wayland_sync_ime_cursor(s, (UiImeCursor){ 0 });
+    if (s->kind == UI_SURFACE_WAYLAND) {
+        (void)wayland_sync_ime_cursor(s, (UiImeCursor){ 0 });
+        ime_ok = !atomic_load_explicit(&s->dead, memory_order_acquire);
+    }
 #endif
     bool cursor_ok = true;
     if (s->kind == UI_SURFACE_XCB) cursor_ok = x11_set_cursor(s, UI_CURSOR_DEFAULT) != 0uLL;
     if (!cursor_ok) shell_die(s);
     reset_fd_watches(host);
     signal_wake(s);
-    return cursor_ok ? host : 0uLL;
+    return (ime_ok && cursor_ok) ? host : 0uLL;
 }
 uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) { return blood_linux_set_visible(host, visible); }
 
@@ -2740,6 +2728,7 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
 #if UI_LINUX_HAS_TEXT_INPUT
     if (s->kind == UI_SURFACE_WAYLAND && s->ti_cursor.active != 0u) {
         (void)wayland_sync_ime_cursor(s, s->ti_cursor);
+        if (atomic_load_explicit(&s->dead, memory_order_acquire)) return 0u;
     }
 #endif
     sync_x11_min_size(s);
