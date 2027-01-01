@@ -1255,11 +1255,14 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
             activated.push(demo.fake.headerState.focus)
           }
           const rc = origStep(handle, nowNs, kind, mods, a, b, headerPtr)
+          if (kind === EV.blur && demo.dropBOnBlur) demo.controlCount = 1
           const dv = new DataView(demo.fake.memory.buffer, headerPtr, 128)
-          dv.setUint32(HEADER.controls, 2, true)
+          dv.setUint32(HEADER.controls, demo.controlCount, true)
           dv.setUint32(HEADER.nameBytes, names.length, true)
           return rc
         }
+        demo.controlCount = 2
+        demo.dropBOnBlur = false
         demo.activated = activated
         return demo
       }
@@ -1320,14 +1323,58 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
 
       // Unowned programmatic Wasm focus (activeElement stays body) is not cleared by idle pause/resume.
       const envUnowned = setupEnv({ wasmFactory: () => makeTwoButtonWasm(ID_A) })
-      const hUnowned = await mount(envUnowned.makeRoot(200, 100), { wasm: mod, backend: 'canvas2d' })
+      const uOutside = envUnowned.makeEl('button')
+      envUnowned.body.appendChild(uOutside)
+      const uRoot = envUnowned.makeRoot(200, 100)
+      const hUnowned = await mount(uRoot, { wasm: mod, backend: 'canvas2d' })
       const uDemo = envUnowned.demos[0]
+      const uAccess = uRoot.children.find(n => n.classList.contains('blood-ui-access'))
+      const [uBtnA, uBtnB] = uAccess.children
       assert.equal(envUnowned.doc.activeElement, envUnowned.body)
       hUnowned.pause()
       const uSteps = uDemo.fake.calls.steps.length
       hUnowned.resume()
       assert.equal(uDemo.fake.calls.steps.length, uSteps)
       assert.equal(uDemo.fake.headerState.focus, ID_A)
+
+      // Unowned A + pause + window blur/refocus + focus B + resume keeps B across deferred EV.blur.
+      hUnowned.pause()
+      envUnowned.doc.hasFocus = () => false
+      emitEvent(envUnowned.win, 'blur', {})
+      envUnowned.doc.hasFocus = () => true
+      uBtnB.focus()
+      hUnowned.resume()
+      assert.equal(uBtnA.focusCalls, 0)
+      assert.equal(envUnowned.doc.activeElement, uBtnB)
+      assert.equal(uDemo.fake.headerState.focus, ID_B)
+      uAccess.onkeydown({ key: 'Enter', target: uBtnB, defaultPrevented: false, preventDefault() {} })
+      assert.deepEqual(uDemo.activated, [ID_B])
+
+      // Earlier external blur does not make an idle pause/resume clear later programmatic Wasm focus.
+      uOutside.focus()
+      assert.equal(uDemo.fake.headerState.focus, 0n)
+      uDemo.fake.headerState.focus = ID_A
+      uRoot.clientWidth = 220
+      emitEvent(envUnowned.win, 'resize', {})
+      assert.equal(envUnowned.doc.activeElement, uOutside)
+      hUnowned.pause()
+      const uProgSteps = uDemo.fake.calls.steps.length
+      hUnowned.resume()
+      assert.equal(uDemo.fake.calls.steps.length, uProgSteps)
+      assert.equal(uDemo.fake.headerState.focus, ID_A)
+
+      // If deferred EV.blur removes the newly focused B, resume does not focus the removed control.
+      uDemo.dropBOnBlur = true
+      hUnowned.pause()
+      emitEvent(envUnowned.win, 'blur', {})
+      uBtnB.focus()
+      const uDropSteps = uDemo.fake.calls.steps.length
+      hUnowned.resume()
+      const focusedB = uDemo.fake.calls.steps.slice(uDropSteps).some(
+        s => s.kind === EV.a11yAction && s.mods === A11Y_ACT.focus && s.a === Number(ID_B),
+      )
+      assert.equal(focusedB, false)
+      assert.equal(uAccess.children.length, 1)
       hUnowned.destroy()
     }
 

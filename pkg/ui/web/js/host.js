@@ -358,7 +358,7 @@ export function semantics(
   const pendingMoves = new Map()
   const pendingBlurDrops = new Map()
   const parked = new Set()
-  let syncing = false, destroyed = false, lastFocus = 0n, syncedFocus = 0n, blurring = null
+  let syncing = false, destroyed = false, lastFocus = 0n, syncedFocus = 0n, heldFocusId = 0n, blurring = null
   let lastSyncOwned = false, hadExternalBlur = false
   let focusVisibleSupported = false, unverifiedPointerFocus = null
   const focusEl = (el, pointerMode = !!(getPointerMode && getPointerMode())) => {
@@ -427,6 +427,10 @@ export function semantics(
       if (b === node) return id
     }
     return 0n
+  }
+  const liveUsable = id => {
+    const node = id !== 0n && !parked.has(id) ? nodes.get(id) ?? null : null
+    return node && !node.disabled && (!modalOpen || !access.contains(node)) ? node : null
   }
   const setClass = (name, on) => { for (const c of containers) c.classList.toggle(name, on) }
   const parkNode = b => {
@@ -684,6 +688,7 @@ export function semantics(
     const prevSyncing = syncing
     syncing = true
     let clearedParkedFocus = false
+    let holdUsable = false
     let restoredFocusId = 0n
     const active = document.activeElement
     const prevFocus = lastFocus
@@ -854,8 +859,9 @@ export function semantics(
 
       const focusMoved = nextFocus !== prevFocus
       if (focusMoved) syncedFocus = 0n
-      const target = nextFocus !== 0n && !parked.has(nextFocus) ? nodes.get(nextFocus) ?? null : null
-      const targetUsable = !!(target && !target.disabled && (!modalOpen || !access.contains(target)))
+      const target = liveUsable(nextFocus)
+      const targetUsable = !!target
+      holdUsable = !!liveUsable(heldFocusId)
       const effectiveComposing = activeStillComposing && !(modalOpen && activeWasInBase)
       const focusDom = el => {
         if (!el || typeof el.focus !== 'function') return
@@ -888,7 +894,7 @@ export function semantics(
         } else if (modalJustOpened && activeWasInBase) {
           focusOverlayFallback()
         }
-      } else if (!effectiveComposing) {
+      } else if (!effectiveComposing && !holdUsable) {
         if (targetUsable && syncedFocus !== nextFocus && activeWasOwned) {
           if (document.activeElement !== target) focusDom(target)
           syncedFocus = nextFocus
@@ -914,30 +920,46 @@ export function semantics(
     } finally {
       syncing = prevSyncing
     }
-    if (clearedParkedFocus && !destroyed && !syncing) action(focus, 0n)
+    if (clearedParkedFocus && !holdUsable && !destroyed && !syncing) action(focus, 0n)
     else if (restoredFocusId !== 0n && !destroyed && !syncing) action(focus, restoredFocusId)
   }
   sync.noteTab = noteTab
   sync.focusEl = focusEl
-  sync.reconcileFocus = () => {
-    if (destroyed || syncing || typeof document === 'undefined') return
+  const captureFocus = () => {
+    if (destroyed || typeof document === 'undefined') return null
     const rawId = controlIdFor(document.activeElement)
     const docFocused = typeof document.hasFocus === 'function'
       ? document.hasFocus()
-      : !(hadExternalBlur && rawId === lastFocus)
-    const activeId = docFocused && !parked.has(rawId) ? rawId : 0n
-    if (activeId !== 0n) {
-      if (activeId !== lastFocus) {
+      : !hadExternalBlur
+    return { rawId, activeId: docFocused && !parked.has(rawId) ? rawId : 0n }
+  }
+  sync.captureFocus = captureFocus
+  sync.withHeldFocus = (id, fn) => {
+    const prev = heldFocusId
+    heldFocusId = id
+    try { return fn() } finally { heldFocusId = prev }
+  }
+  sync.reconcileFocus = (intended = null, dropped = false) => {
+    if (destroyed || syncing) return
+    const snap = intended ?? captureFocus()
+    if (!snap) return
+    if (snap.activeId !== 0n) {
+      if (liveUsable(snap.activeId)) {
         hadExternalBlur = false
-        action(focus, activeId)
+        if (snap.activeId !== lastFocus) action(focus, snap.activeId)
+        else syncedFocus = snap.activeId
+      } else if (lastFocus !== 0n && syncedFocus !== 0n && !modalOpen
+          && typeof document !== 'undefined' && controlIdFor(document.activeElement) === 0n) {
+        action(focus, 0n)
       }
-    } else if (lastFocus !== 0n && !(rawId === lastFocus && parked.has(lastFocus))
-        && (syncedFocus !== 0n || hadExternalBlur)) {
+    } else if (lastFocus !== 0n && !(snap.rawId === lastFocus && parked.has(lastFocus))
+        && (syncedFocus !== 0n || dropped)) {
       action(focus, 0n)
     }
   }
   sync.destroy = () => {
     destroyed = true
+    heldFocusId = 0n
     unverifiedPointerFocus = null
     noteTab(false)
     restoreModalAttrs()
@@ -1163,7 +1185,7 @@ async function attachHost(surface, cfg, previewNodes) {
   let width = 0, height = fixedHeight || posFinite(surface.clientHeight) || 134
   let scale = 1, serial = 0, sendSeq = 0, raf = 0, rafGen = 0, rafStep = false, timer = 0, pointer = null, pointerCaptured = false
   let detachWindowPointer = null, observer = null, sync = null, touch = null, tornDown = false
-  let paused = false, resizeWhilePaused = false, pendingWake = false, cancelOnResume = false
+  let paused = false, resizeWhilePaused = false, pendingWake = false, cancelOnResume = false, focusDroppedWhilePaused = false
   let mounted = false, hasStartupErr = false, startupErr = null
   let lastInputWasPointer = false, bloodPointerMode = false
   let blurredSinceInput = false, syncKeyModeOnFocus = false
@@ -1330,10 +1352,10 @@ async function attachHost(surface, cfg, previewNodes) {
     const hadPointer = pointer !== null
     if (!ui.dead) touch?.blur()
     else touch?.reset()
-    if (tornDown) return
+    if (tornDown || paused) return
     releasePointer()
     if (hadPointer && !ui.dead) send(ev.cancel)
-    if (tornDown) return
+    if (tornDown || paused) return
     paused = true
     if (raf || timer) pendingWake = true
     clearSchedule()
@@ -1347,20 +1369,28 @@ async function attachHost(surface, cfg, previewNodes) {
     const hadWake = pendingWake
     const hadCancel = cancelOnResume
     const hadFocusKeyMode = syncKeyModeOnFocus
+    const hadDroppedFocus = focusDroppedWhilePaused
     resizeWhilePaused = false
     pendingWake = false
     cancelOnResume = false
+    focusDroppedWhilePaused = false
     syncKeyModeOnFocus = false
     if (ui.dead) return
     const prevSeq = sendSeq
+    const intended = sync?.captureFocus() ?? null
     if (hadCancel) {
-      send(ev.cancel)
+      if (sync && intended?.activeId) sync.withHeldFocus(intended.activeId, () => send(ev.cancel))
+      else send(ev.cancel)
       if (tornDown || ui.dead || paused) return
     }
     syncKeyModeOnFocus = hadFocusKeyMode
-    sync?.reconcileFocus()
+    sync?.reconcileFocus(intended, hadDroppedFocus)
     syncKeyModeOnFocus = false
     if (tornDown || ui.dead || paused) return
+    if (hadFocusKeyMode && intended?.activeId && bloodPointerMode && !lastInputWasPointer) {
+      send(ev.key, 0, 0)
+      if (tornDown || ui.dead || paused) return
+    }
     resize()
     if (tornDown || ui.dead || paused || sendSeq !== prevSeq) return
     if (lastFrame && (hadWake || hadResize || paintDirty(lastFrame) || lastFrame.wakeup.kind !== 'idle')) {
@@ -1392,7 +1422,10 @@ async function attachHost(surface, cfg, previewNodes) {
 
   function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now(), deferCommit = false, paintNow = false) {
     if (tornDown || ui.dead) { syncKeyModeOnFocus = false; return null }
-    if (paused) return null
+    if (paused) {
+      if (type === ev.access && mods === focus) focusDroppedWhilePaused = true
+      return null
+    }
     const syncFocusKeyMode = syncKeyModeOnFocus
     syncKeyModeOnFocus = false
     const mySeq = ++sendSeq
