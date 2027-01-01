@@ -74,3 +74,132 @@ test "blood build refuses non-default --rt-prefix on WebAssembly before touching
         assert !std.sys.Fs.exists(out)? && !std.sys.Fs.exists(hdr)?
     }
 }
+
+priv const RT_PREFIX_SIG_DLCLOSE_HOST_C: str = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
+static int g_ready = 0;
+static int g_closed = 0;
+static int32_t g_wrc = -1;
+static int32_t (*g_enter)(void);
+static int32_t (*g_watch)(void);
+
+static void *worker(void *arg) {
+    (void)arg;
+    int32_t wrc = g_watch();
+    pthread_mutex_lock(&g_mu);
+    g_wrc = wrc;
+    g_ready = 1;
+    pthread_cond_signal(&g_cv);
+    while (!g_closed) pthread_cond_wait(&g_cv, &g_mu);
+    pthread_mutex_unlock(&g_mu);
+    /* Call pfx_thread_enter only after dlclose + RTLD_NOLOAD so it cannot mask plug_watch_usr1. */
+    int32_t erc = g_enter();
+    return (wrc == 0 && erc == 0) ? NULL : (void *)1;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!h) { fprintf(stderr, "dlopen: %s\\n", dlerror()); return 3; }
+    g_enter = (int32_t (*)(void))dlsym(h, "pfx_thread_enter");
+    g_watch = (int32_t (*)(void))dlsym(h, "plug_watch_usr1");
+    if (!g_enter || !g_watch) return 4;
+    if (dlsym(h, "blood_thread_enter") || dlsym(h, "blood_sys_linux_sig_tls_dtor")) return 5;
+    pthread_t th;
+    if (pthread_create(&th, NULL, worker, NULL) != 0) return 6;
+    pthread_mutex_lock(&g_mu);
+    while (!g_ready) pthread_cond_wait(&g_cv, &g_mu);
+    int32_t wrc = g_wrc;
+    pthread_mutex_unlock(&g_mu);
+    if (wrc != 0) return 11;
+    if (dlclose(h) != 0) return 7;
+    void *still = dlopen(argv[1], RTLD_LAZY | RTLD_NOLOAD);
+    if (!still) return 8;
+    if (dlclose(still) != 0) return 9;
+    pthread_mutex_lock(&g_mu);
+    g_closed = 1;
+    pthread_cond_signal(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+    void *ret = NULL;
+    if (pthread_join(th, &ret) != 0 || ret != NULL) return 10;
+    puts("OK");
+    return 0;
+}
+"""
+
+/// A Linux `--rt-prefix` staticlib linked into a shared object without `-Wl,-z,nodelete` pins
+/// itself when a worker thread opens a `std.sys.Signals` watcher before `pfx_thread_enter`, so
+/// `dlclose` leaves the plugin mapped and the worker exits cleanly through both TLS destructors.
+test "linux --rt-prefix staticlib in shared object stays pinned across dlclose before pthread exit" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+        let root = "$dir/plug"
+        let (std_lib, std_id) = drive_stage_std_ws(root)?
+        bp_write("$root/package.blood", """
+Package {
+    name: "plug"
+    src: "src"
+    ffi: Ffi { symbols: ["plug_watch_usr1"] }
+}
+""")?
+        bp_write("$root/src/plug.blood", """
+namespace plug
+
+@export("plug_watch_usr1")
+pub fn watch_usr1() -> i32 {
+    provide { std.sys.SystemProcess, std.sys.Signals.Live } {
+        try {
+            let w = std.sys.Signals.open([std.sys.Signal.Usr1])?
+            std.sys.Signals.close(move w)?
+            0i32
+        } catch {
+            std.sys.IoError { .. } => 1i32,
+        }
+    }
+}
+""")?
+        let archive = "$dir/libplug.a"
+        let cmd = Command.Build { entry: "plug", out: archive.clone(), dev: true, kind: .StaticLib, rt_prefix: "pfx" }
+        k2_build_expect_ok_std(root, "$dir/db", cmd, mut std_lib, std_id)?
+        let cc = blood.drive_core.cc_program()
+        let so = "$dir/plug.so"
+        let link_so = std.sys.Process.run_status(std.sys.argv_command([
+            cc.clone(), "-shared", "-fPIC",
+            "-Wl,--whole-archive", archive, "-Wl,--no-whole-archive",
+            "-o", so.clone(), "-pthread", "-ldl", "-lm",
+        ]))?
+        if blood.drive_core.exit_code(link_so.status) != 0 {
+            std.os.eprint(link_so.stderr)?
+        }
+        assert blood.drive_core.exit_code(link_so.status) == 0
+        bp_write("$dir/host.c", RT_PREFIX_SIG_DLCLOSE_HOST_C)?
+        let host = "$dir/host"
+        let link_host = std.sys.Process.run_status(std.sys.argv_command([
+            cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
+            "$dir/host.c", "-o", host.clone(), "-ldl",
+        ]))?
+        if blood.drive_core.exit_code(link_host.status) != 0 {
+            std.os.eprint(link_host.stderr)?
+        }
+        assert blood.drive_core.exit_code(link_host.status) == 0
+        let run_cmd = std.sys.command(host)
+        std.sys.arg(mut run_cmd, so)
+        let ran = std.sys.Process.run_status(run_cmd)?
+        if blood.drive_core.exit_code(ran.status) != 0 {
+            std.os.eprint(ran.stderr)?
+        }
+        assert blood.drive_core.exit_code(ran.status) == 0
+        assert ran.stdout.contains("OK")
+    }
+}
