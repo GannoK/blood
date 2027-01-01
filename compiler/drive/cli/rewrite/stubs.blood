@@ -84,6 +84,16 @@ priv struct ParsedStub {
     priv source: StubSource
     priv origin: Option<blood.rewrite.Migration.Origin>
     priv sig: blood.rewrite.Migration.OldSig
+    /// For `.Sibling` `origin: .Blood` entries, whether the sibling segment also claims the symbol
+    /// with `origin: .Workspace` (suppressing only local-member fallback, not external `.Blood`).
+    priv ws_claimed: bool = false
+}
+
+@derive(Eq, Ord)
+priv struct SiblingStubKey {
+    priv symbol: str
+    priv origin: Option<blood.rewrite.Migration.Origin>
+    priv ws_claimed: bool
 }
 
 priv struct PlannedStub {
@@ -742,14 +752,15 @@ priv fn collect_replace_rules_and_sigs(
 }
 
 /// Collect validated `old_sig` entries from `.Replace` segments strictly after `active_idx` in
-/// ascending order so the earliest later release's signature wins for a given symbol.
+/// ascending order, keeping the earliest candidate per `(symbol, origin, ws_claimed)` so
+/// `plan_replace_stubs_on_stage` picks the first eligible signature after package-origin checks.
 priv fn collect_later_sibling_stubs(
     segments: [RewriteSegment],
     active_idx: u64,
     fmt: blood.diag.RenderFormat,
 ) -> Result<Vec<ParsedStub>, blood.diag.Rendered> {
     let out: Vec<ParsedStub> = []
-    let seen = Set.new<str>()
+    let seen: std.BTreeSet<SiblingStubKey> = std.BTreeSet.new()
     for si in active_idx + 1..segments.len() {
         let .Some(lm) = segments[si].loaded else { continue }
         if !has_replace_stubs(lm.migration) { continue }
@@ -760,60 +771,74 @@ priv fn collect_later_sibling_stubs(
         let sib_ws = collect_workspace_claimed_symbols(lm.migration)
         for item in move sib_parsed {
             let ck = canon_symbol_key(item.sig.symbol)
-            if item.origin is .Some(.Blood) && sib_ws.contains(ck) { continue }
-            if !seen.insert(ck) { continue }
-            out.push(ParsedStub { source: .Sibling, origin: item.origin, sig: item.sig })
+            let ws_claimed = item.origin is .Some(.Blood) && sib_ws.contains(ck)
+            let key = SiblingStubKey { symbol: ck, origin: item.origin, ws_claimed }
+            if !seen.insert(key) { continue }
+            out.push(ParsedStub {
+                source: .Sibling, origin: item.origin, sig: item.sig, ws_claimed,
+            })
         }
     }
     .Ok(out)
 }
 
-/// Merge non-conflicting `later_stubs` into `active`, keeping active entries authoritative and
-/// placing sibling type stubs before active `.Replace` stubs so companions find stubbed owners.
+/// Order `later_stubs` alongside `active` without discarding candidates before origin validation in
+/// `plan_replace_stubs_on_stage`. Sibling types precede active `.Replace` stubs so companions find
+/// stubbed owners, except a sibling type sharing a key or variant with an origin-eligible active
+/// `.Replace` stub waits until after active `.Replace` entries so active rules stay authoritative.
 priv fn merge_later_sibling_stubs(
     move active: Vec<ParsedStub>,
     later_stubs: [ParsedStub],
+    stage_prog: blood.drive_core.PkgProgram,
+    pkg_origins: Map<blood.PackageId, blood.rewrite.Migration.Origin>,
+    ws_claimed: std.BTreeSet<str>,
     mut want_names: Set<str>,
 ) -> Vec<ParsedStub> {
-    let taken = Set.new<str>()
     let active_notes: Vec<ParsedStub> = []
     let active_replace: Vec<ParsedStub> = []
+    let active_rep_keys = Set.new<str>()
     for item in move active {
-        let _ = taken.insert(canon_symbol_key(item.sig.symbol))
-        for v in item.sig.variants {
-            let _ = taken.insert(canon_symbol_key("${item.sig.symbol}.$v"))
-        }
         if item.source is .Note {
             active_notes.push(move item)
-        } else {
-            active_replace.push(move item)
+            continue
         }
+        let ck = canon_symbol_key(item.sig.symbol)
+        if find_stub_owner_pkg(
+            stage_prog.pkgs.view_of(), stage_prog.names, pkg_origins,
+            item.sig.symbol, item.origin,
+        ) is .Found { idx } {
+            let po = pkg_origins.get_cloned(stage_prog.pkgs[idx].id) ?? .Workspace
+            if match_stub_origin(item.origin, po, ws_claimed.contains(ck)) is .Some {
+                let _ = active_rep_keys.insert(ck)
+            }
+        }
+        active_replace.push(move item)
     }
     let sib_types: Vec<ParsedStub> = []
+    let sib_late_types: Vec<ParsedStub> = []
     let sib_other: Vec<ParsedStub> = []
     for item in later_stubs {
-        let ck = canon_symbol_key(item.sig.symbol)
-        if taken.contains(ck) { continue }
-        let variant_hit = for v in item.sig.variants {
-            if taken.contains(canon_symbol_key("${item.sig.symbol}.$v")) { break true }
-        } else { false }
-        if variant_hit { continue }
-        let _ = taken.insert(ck)
         push_want_name(mut want_names, item.sig.symbol)
         if symbol_owner(item.sig.symbol) is .Some(owner) { push_want_name(mut want_names, owner) }
+        let hits_active_rep = active_rep_keys.contains(canon_symbol_key(item.sig.symbol))
         for v in item.sig.variants {
             let vfull = "${item.sig.symbol}.$v"
-            let _ = taken.insert(canon_symbol_key(vfull))
+            if active_rep_keys.contains(canon_symbol_key(vfull)) { hits_active_rep = true }
             push_want_name(mut want_names, vfull)
         }
         if is_type_old_sig(item.sig.kind) {
-            sib_types.push(item.clone())
+            if hits_active_rep {
+                sib_late_types.push(item.clone())
+            } else {
+                sib_types.push(item.clone())
+            }
         } else {
             sib_other.push(item.clone())
         }
     }
     active_notes.append_move(move sib_types)
     active_notes.append_move(move active_replace)
+    active_notes.append_move(move sib_late_types)
     active_notes.append_move(move sib_other)
     active_notes
 }
@@ -849,7 +874,7 @@ priv fn plan_replace_stubs_on_stage(
     let probe_alloc = new_probe_leaf_allocator(parsed.view_of())
 
     for item in move parsed {
-        let ParsedStub { source, origin: want_origin, sig } = move item
+        let ParsedStub { source, origin: want_origin, sig, ws_claimed: item_ws_claimed } = move item
         let canon_key = canon_symbol_key(sig.symbol)
         // Check live public symbols and public-owner service/trait/enum members before
         // package-prefix lookup so a package whose declared namespace differs from its package
@@ -898,7 +923,12 @@ priv fn plan_replace_stubs_on_stage(
                 }
             }
             let pkg_origin = pkg_origins.get_cloned(stage_prog.pkgs[idx].id) ?? .Workspace
-            let .Some(origin) = match_stub_origin(want_origin, pkg_origin, plan.ws_claimed.contains(canon_key)) else {
+            let ws_claimed = if source is .Sibling {
+                item_ws_claimed
+            } else {
+                plan.ws_claimed.contains(canon_key)
+            }
+            let .Some(origin) = match_stub_origin(want_origin, pkg_origin, ws_claimed) else {
                 // Wrong-origin package (such as a `.Git` dependency for an `origin: .Blood` rule):
                 // skip silently without injecting a stub or holding the `--to` pin.
                 skip_stub_source(mut plan, source, sig.symbol, .None)
@@ -1100,11 +1130,10 @@ priv fn plan_replace_stubs(
         .Ok(triple) => triple
         .Err(err) => return .Err(err)
     }
-    if mode.later_stubs.len() > 0 {
-        parsed = merge_later_sibling_stubs(move parsed, mode.later_stubs.view_of(), mut want_names)
-    }
     let plan = StubPlan { ws_claimed: collect_workspace_claimed_symbols(loaded.migration) }
-    if parsed.len() == 0 { return .Ok((move raw_rules, move plan)) }
+    if parsed.len() == 0 && mode.later_stubs.len() == 0 {
+        return .Ok((move raw_rules, move plan))
+    }
 
     let (stage_prog, _, cand) = match stage_rewrite_projection(
         mut disk, root, env, program.clone(), overrides, fmt, mut rp, mut prof,
@@ -1118,6 +1147,12 @@ priv fn plan_replace_stubs(
 
     let frozen_origin: blood.rewrite.Migration.Origin = if env.lib.paths.len() != 0 { .Std } else { .Workspace }
     let pkg_origins = build_package_origins_from_lock(stage_prog.pkgs.view_of(), stage_prog.names, lock)
+    if mode.later_stubs.len() > 0 {
+        parsed = merge_later_sibling_stubs(
+            move parsed, mode.later_stubs.view_of(), stage_prog, pkg_origins, plan.ws_claimed,
+            mut want_names,
+        )
+    }
     if plan_replace_stubs_on_stage(
         stage_prog, cand, env.lib, pkg_origins, frozen_origin, loaded.path,
         move parsed, want_names, fmt, mut plan,
