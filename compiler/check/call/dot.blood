@@ -700,21 +700,25 @@ priv fn dot_marker_matches_recv(env: Env, mut s: State, marker: blood.MarkerTrai
 priv fn dot_strip_param_recv_views(
     sig_types: blood.Types, param_ty: blood.TyId, param_binder: blood.Binder,
     body_types: blood.Types, recv_wire: Option<blood.TyId>, at: blood.Site,
-) -> Option<(blood.TyId, Option<blood.TyId>)> fails { blood.Unsupported } {
-    let read_mode = param_binder is blood.Binder.View
+) -> Option<(blood.TyId, Option<blood.TyId>, u64)> fails { blood.Unsupported } {
+    let read_mode = param_binder is .View
     let p = param_ty
     let r = recv_wire
+    let stripped: u64 = 0
     loop {
         let pi = blood.Ordinal.index(p)
         if pi >= sig_types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
-        let blood.TyNode.View { elem: pe } = sig_types.nodes[pi] else { break .Some((p, r)) }
+        let .View { elem: pe } = sig_types.nodes[pi] else { break .Some((p, r, stripped)) }
         p = below(p, pe, at)?
         if r is .Some(rv) {
             let ri = blood.Ordinal.index(rv)
             if ri < body_types.nodes.len() {
                 match body_types.nodes[ri] {
-                    blood.TyNode.View { elem: re } => r = .Some(below(rv, re, at)?)
-                    blood.TyNode.Never | blood.TyNode.Infer => r = .None
+                    .View { elem: re } => {
+                        r = .Some(below(rv, re, at)?)
+                        if stripped < compiler.MAX_THIN_VIEW_DEPTH { stripped += 1 }
+                    }
+                    .Never | .Infer => r = .None
                     _ => if !read_mode { break .None }
                 }
             } else {
@@ -732,9 +736,10 @@ priv fn dot_recv_is_view(s: State, recv_wire: Option<blood.TyId>) -> bool {
 /// Whether the receiver satisfies the trait at `trait_path`. Fails closed (`true`) on
 /// ambiguous/bare-param impls, unresolved inference heads with a matching impl, and open marker checks.
 priv fn dot_trait_path_matches_recv(
-    env: Env, mut s: State, trait_path: blood.SlotPath, recv_wire: Option<blood.TyId>, head: HeadKey, at: blood.Site,
+    env: Env, mut s: State, trait_path: blood.SlotPath, recv_wire: Option<blood.TyId>,
+    head: HeadKey, at: blood.Site, op_index: Option<u32> = .None,
 ) -> bool fails { blood.Unsupported } {
-    dot_trait_matches_outside(env, mut s, trait_path, recv_wire, head, [], at)?
+    dot_trait_matches_outside(env, mut s, trait_path, recv_wire, head, [], at, op_index)?
 }
 
 /// Check whether `want_args` on a helper bound match `have_args` (updating `hbinds` only on match).
@@ -825,7 +830,9 @@ priv fn dot_trait_helper_matches_recv(
     let sig = env.sigs.sig_view(row)
     let blood.SigNode.Fn { params, .. } = sig.node else { return false }
     if params.len() == 0 { return false }
-    let .Some((inner, param_recv)) = dot_strip_param_recv_views(sig.types, params[0].ty, params[0].binder, s.b.g.types, recv_wire, at)? else { return false }
+    let .Some((inner, param_recv, _)) = dot_strip_param_recv_views(
+        sig.types, params[0].ty, params[0].binder, s.b.g.types, recv_wire, at,
+    )? else { return false }
     let blood.TyNode.Param { index } = sig.types.nodes[blood.Ordinal.index(inner)] else { return true }
     if index.to_u64() >= sig.generics.len() { return true }
     let gp = sig.generics[index.to_u64()]
@@ -860,11 +867,12 @@ priv fn dot_trait_helper_matches_recv(
     ok
 }
 
-/// Whether `trait_path` matches the receiver via an impl outside `skip_impls` (or via a generic bound,
-/// marker trait, or ambiguous/bare-param impl).
+/// Whether `trait_path` matches the receiver via an impl outside `skip_impls` (or via a generic
+/// bound, marker trait, or ambiguous/bare-param impl), rejecting leading-`view` receivers via
+/// `view_self_rejected` for `op_index` (or the whole trait when `op_index` is `.None`).
 priv fn dot_trait_matches_outside(
     env: Env, mut s: State, trait_path: blood.SlotPath, recv_wire: Option<blood.TyId>, head: HeadKey,
-    skip_impls: [blood.Hash], at: blood.Site,
+    skip_impls: [blood.Hash], at: blood.Site, op_index: Option<u32> = .None,
 ) -> bool fails { blood.Unsupported } {
     if trait_path.slots.len() == 0 { return true }
     let row = row_of(env, trait_path, at)?
@@ -888,6 +896,7 @@ priv fn dot_trait_matches_outside(
     }
     match recv_wire {
         .Some(recv) => {
+            if view_self_rejected(s.b.g.types, recv, tsig, op_index) { return false }
             let cut = ty_cut(s)
             let saved_lookups = s.impl_lookups.len()
             let saved_ev = s.b.g.evidence.len()
@@ -1092,17 +1101,38 @@ priv fn dot_resolve_non_inherent(
                 let .Some(row) = dot_sig_row(env, mut s, d.target) else { fail missing(at, blood.Construct.Malformed) }
                 let slot = dot_target_slot(env, row, at)?
                 let tpath = blood.SlotPath { slots: [slot] }
+                let op_index: Option<u32> = .None
                 let op_recv_opt: Option<Option<blood.TyId>> = if row < env.sigs.sig_count() {
                     let tsig = env.sigs.sig_view(row)
-                    if tsig.node is blood.SigNode.Trait { ops, .. } {
-                        let found_param: Option<(blood.TyId, blood.Binder)> = for op in ops {
-                            if op.name == d.member && op.params.len() != 0 {
-                                break Option.Some((op.params[0].ty, op.params[0].binder))
+                    if tsig.node is .Trait { ops, .. } {
+                        let found_param: Option<(blood.TyId, blood.Binder)> =
+                            match find_trait_op(ops, d.member) {
+                                .Some(oi) => {
+                                    op_index = .Some(oi.to_u32())
+                                    if ops[oi].params.len() != 0 {
+                                        let p0 = ops[oi].params[0]
+                                        .Some((p0.ty, p0.binder))
+                                    } else { .None }
+                                }
+                                .None => .None
                             }
-                        } else { Option.None }
                         match found_param {
-                            .Some((pty, pbinder)) => match dot_strip_param_recv_views(tsig.types, pty, pbinder, s.b.g.types, recv_wire, at)? {
-                                .Some((_, rv)) => .Some(rv)
+                            .Some((pty, pbinder)) => match dot_strip_param_recv_views(
+                                tsig.types, pty, pbinder, s.b.g.types, recv_wire, at,
+                            )? {
+                                .Some((inner_p, rv, stripped)) => {
+                                    let peeled: Option<blood.TyId> = if pbinder is .View
+                                        && blood.ty_is_bare_self(tsig.types, inner_p)
+                                    {
+                                        match rv {
+                                            .Some(rty) => .Some(
+                                                peel_read_self_view(s.b.g.types, rty, stripped),
+                                            )
+                                            .None => .None
+                                        }
+                                    } else { rv }
+                                    .Some(peeled)
+                                }
                                 .None => .None
                             }
                             .None => .Some(recv_wire)
@@ -1112,10 +1142,15 @@ priv fn dot_resolve_non_inherent(
                 match op_recv_opt {
                     .None => false
                     .Some(op_recv) => {
-                        let matched = dot_trait_path_matches_recv(env, mut s, tpath, op_recv, head, at)?
+                        let matched = dot_trait_path_matches_recv(
+                            env, mut s, tpath, op_recv, head, at, op_index,
+                        )?
                         if matched && derived_with_sibs.len() != 0 {
                             for dt in derived_with_sibs {
-                                if !dot_trait_matches_outside(env, mut s, tpath, op_recv, head, dots[dt.to_u64()].sibling_impls.view_of(), at)? {
+                                let sibs = dots[dt.to_u64()].sibling_impls.view_of()
+                                if !dot_trait_matches_outside(
+                                    env, mut s, tpath, op_recv, head, sibs, at, op_index,
+                                )? {
                                     orig = DotOrigin.Distinct { target: dt }
                                     break
                                 }
