@@ -13,7 +13,16 @@ pub struct DecisionRow { tests: Vec<PatTest>, leaf: PatLeaf, guard: Option<RowGu
 /// `split`: an earlier test, guard, consuming switch, or switch with fallback or shared rows
 /// already divided the rows, so a row can be reached from another leaf or must not reuse a
 /// nested switch temp's `PatCase`.
-pub struct DecisionEnv { root: u32, origin: std.meta.Expr, columns: Vec<PatColumn> = [], borrow: bool = false, split: bool = false }
+/// A nested consumed payload moved into its own `PatternRoot` local below `DecisionEnv`'s root.
+priv struct PatStage { path: Vec<VStep>, local: u32 }
+pub struct DecisionEnv {
+    root: u32,
+    origin: std.meta.Expr,
+    columns: Vec<PatColumn> = [],
+    borrow: bool = false,
+    split: bool = false,
+    priv staged: Vec<PatStage> = [],
+}
 /// The switch case a leaf is reached from directly: the place switched on and the switched value's
 /// place, so a bind below it binds there (Op.Bind), as the old lowering's case binds did.
 pub struct PatCase { place: PatPlace, whole: blood.cfg.PlaceId, stacked: bool = false }
@@ -41,23 +50,39 @@ priv fn pat_prefix(prefix: Vec<VStep>, path: Vec<VStep>) -> bool {
     }
 }
 
-pub fn pat_read(mut s: State, d: DecisionEnv, path: Vec<VStep>, t: blood.TyId) -> u32 {
+/// Deepest staged local (or split tuple column, else `d.root`) covering `path`, with its length.
+priv fn pat_resolve_staged(d: DecisionEnv, path: Vec<VStep>) -> (u32, u64) {
     let root = d.root
-    let steps = path.clone()
+    let start: u64 = 0
     if d.columns.len() != 0 && path.len() != 0 {
         if pat_find_col(d.columns, path, false) is .Some(ci) {
-            let col = d.columns[ci]
-            root = col.local
-            steps = []
-            for i in col.path.len()..path.len() { steps.push(path[i]) }
+            root = d.columns[ci].local
+            start = d.columns[ci].path.len()
         }
+    }
+    for st in d.staged {
+        if st.path.len() >= start && pat_prefix(st.path, path) {
+            root = st.local
+            start = st.path.len()
+        }
+    }
+    (root, start)
+}
+
+pub fn pat_read(mut s: State, d: DecisionEnv, path: Vec<VStep>, t: blood.TyId) -> u32 {
+    let (root, start) = pat_resolve_staged(d, path)
+    let steps: Vec<VStep> = if start == 0 {
+        path.clone()
+    } else {
+        [path[i] for i in start..path.len()]
     }
     v_local_read(mut s, root, steps, t, d.origin)
 }
 
 priv fn pat_read_place(mut s: State, d: DecisionEnv, p: PatPlace) -> u32 {
     match p.local {
-        .Some(root) => pat_read(mut s, DecisionEnv { root, columns: [], ..d }, p.path, p.t)
+        .Some(root) =>
+            pat_read(mut s, DecisionEnv { root, columns: [], staged: [], ..d }, p.path, p.t)
         .None => pat_read(mut s, d, p.path, p.t)
     }
 }
@@ -120,6 +145,10 @@ priv fn pat_read_temp(env: Env, mut s: State, d: DecisionEnv, p: PatPlace, cases
 @derive(Copy)
 priv enum PatBindTrack { Record, Skip }
 
+/// Whether nested consumed `linear` shells may be staged into hidden `PatternRoot` locals here.
+@derive(Copy)
+priv enum PatLeafStage { Stage, Keep }
+
 priv fn pat_record_bind_op(mut s: State, local: u32, op: blood.cfg.OpId, track: PatBindTrack) {
     if track is .Record && !s.b.names_place(blood.Ordinal.of(local.to_u64())) {
         s.pat_bind_ops.push(PatBindOp { body: s.cur, op })
@@ -130,7 +159,15 @@ priv fn pat_record_bind_op(mut s: State, local: u32, op: blood.cfg.OpId, track: 
 /// switched value in `cases` (Op.Bind), so nested variant payloads bind into the inner switch
 /// while sibling fields still resolve against the outer switch; anything outside `cases` reads
 /// its place from `d.root`, followed by extracted reads.
-priv fn pat_leaf_binds(env: Env, mut s: State, d: DecisionEnv, leaf: PatLeaf, cases: Vec<PatCase>, track: PatBindTrack) fails { blood.Rejected, blood.Unsupported } {
+priv fn pat_leaf_binds(
+    env: Env,
+    mut s: State,
+    d: DecisionEnv,
+    leaf: PatLeaf,
+    cases: Vec<PatCase>,
+    track: PatBindTrack,
+    stage: PatLeafStage,
+) fails { blood.Rejected, blood.Unsupported } {
     let outside: Vec<PatBindAt> = []
     for b in leaf.binds {
         if s.b.is_dead() { return }
@@ -149,9 +186,19 @@ priv fn pat_leaf_binds(env: Env, mut s: State, d: DecisionEnv, leaf: PatLeaf, ca
             .None => outside.push(b.clone())
         }
     }
+    let staged_d: Option<DecisionEnv> = if stage is .Stage && !d.borrow
+        && leaf.opened_linear.len() != 0
+    {
+        pat_stage_leaf_linear(env, mut s, d, leaf.opened_linear, cases)?
+    } else {
+        .None
+    }
     for b in outside {
         let t = known_local_ty(mut s, b.local, site(d.origin))?
-        let value = pat_read(mut s, d, b.path, t)
+        let value = match staged_d {
+            .Some(cur) => pat_read(mut s, cur, b.path, t)
+            .None => pat_read(mut s, d, b.path, t)
+        }
         let before = s.b.g.ops.rows.len()
         let ok = if (d.borrow || b.borrow) && ref_linear(env, mut s, t, site(d.origin))? { v_bind_view(env, mut s, b.local, value)? } else { v_bind(env, mut s, b.local, value)? }
         if !ok { return }
@@ -249,11 +296,20 @@ priv fn pat_group_rows(rows: Vec<DecisionRow>, g: PatGroups, k: u64) -> Vec<Deci
 
 /// Where a decision goes on once its probe has failed every value: the rows left, the builder in
 /// the block that reaches them, and the switched values they may still read from.
-pub struct PatGoOn { rows: Vec<DecisionRow>, cases: Vec<PatCase> = [] }
+pub struct PatGoOn {
+    rows: Vec<DecisionRow>,
+    cases: Vec<PatCase> = [],
+    priv staged: Vec<PatStage> = [],
+}
 
 /// The rows that test no value of `g`'s probe: what a failed test of every value goes on to.
 /// Takes the rows and keeps the ones `g.rest` names (ascending, so one pass), copying none.
-priv fn pat_group_rest(move rows: Vec<DecisionRow>, g: PatGroups, move cases: Vec<PatCase>) -> PatGoOn {
+priv fn pat_group_rest(
+    move rows: Vec<DecisionRow>,
+    g: PatGroups,
+    move cases: Vec<PatCase>,
+    move staged: Vec<PatStage>,
+) -> PatGoOn {
     let kept: Vec<DecisionRow> = Vec.with_capacity(g.rest.len())
     let i: u64 = 0
     let j: u64 = 0
@@ -264,7 +320,7 @@ priv fn pat_group_rest(move rows: Vec<DecisionRow>, g: PatGroups, move cases: Ve
         }
         i += 1
     }
-    PatGoOn { rows: kept, cases }
+    PatGoOn { rows: kept, cases, staged }
 }
 /// Branches on `cond`: the yes and no blocks, the builder dead until one is entered. None when the
 /// condition never arrives.
@@ -377,11 +433,25 @@ priv fn pat_rows_share_local(rows: Vec<DecisionRow>) -> bool {
 /// repeated `ExtractEnumField` ops, so every non-final extraction clones the field because the
 /// switch temp stays live until the last one. Single-direct-field, pure-`Copy`, and recursive
 /// cell-bearing enum switches stay on `PatCase`.
-priv fn pat_switch_needs_slot_binds(env: Env, mut s: State, rows: Vec<DecisionRow>, probe: PatTest, on_ty: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {
+priv fn pat_switch_needs_slot_binds(
+    env: Env,
+    mut s: State,
+    rows: Vec<DecisionRow>,
+    probe: PatTest,
+    on_ty: blood.TyId,
+    stage: PatLeafStage,
+    at: blood.Site,
+) -> bool fails { blood.Unsupported } {
     if probe.place.local is Option.Some { return false }
     let plen = probe.place.path.len()
     let needed = false
     for row in rows {
+        if stage is .Stage {
+            for p in row.leaf.opened_linear {
+                if p.len() > plen && pat_prefix(probe.place.path, p) { needed = true; break }
+            }
+            if needed { break }
+        }
         let count: u64 = 0
         let deep = false
         let has_owning = false
@@ -412,8 +482,17 @@ priv fn pat_path_crosses_linear_nominal(env: Env, s: State, path: Vec<VStep>, st
 priv fn pat_root_local(d: DecisionEnv, place: PatPlace) -> Option<u32> {
     if place.local is Option.Some { return .None }
     if place.path.len() == 0 {
-        if d.columns.len() == 0 { .Some(d.root) } else { .None }
-    } else if pat_find_col(d.columns, place.path, true) is .Some(ci) {
+        return if d.columns.len() == 0 { .Some(d.root) } else { .None }
+    }
+    let i = d.staged.len()
+    while i > 0 {
+        i -= 1
+        let sp = d.staged[i].path
+        if sp.len() == place.path.len() && pat_prefix(sp, place.path) {
+            return .Some(d.staged[i].local)
+        }
+    }
+    if pat_find_col(d.columns, place.path, true) is .Some(ci) {
         .Some(d.columns[ci].local)
     } else {
         .None
@@ -481,8 +560,9 @@ priv fn pat_try_mark_linear_slot_root(
         if !row_tag { return }
     }
     let .Some(probe) = probe_opt else { return }
-    if !pat_consume_can_slot_bind(env, mut s, d, rows, probe, cases, root_ty, at)? { return }
-    if !pat_switch_needs_slot_binds(env, mut s, rows, probe, root_ty, at)? { return }
+    let .Some(stage) = pat_consume_slot_stage(env, mut s, d, rows, probe, cases, root_ty, at)?
+        else { return }
+    if !pat_switch_needs_slot_binds(env, mut s, rows, probe, root_ty, stage, at)? { return }
     let cur = s.b.g.locals.rows[rli]
     let next = blood.cfg.CfgLocal {
         role: blood.LocalRole.PatternRoot { exit: .ApartSlot },
@@ -512,12 +592,361 @@ priv fn pat_mark_linear_slot_roots(
     }
 }
 
+priv fn pat_ty_is_ref_like(types: blood.Types, id: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(id)
+    i >= types.nodes.len()
+        || types.nodes[i] is blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Slice
+}
+
+priv fn pat_is_linear_struct(env: Env, types: blood.Types, id: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(id)
+    if i >= types.nodes.len() { return false }
+    let blood.TyNode.Named { slot, .. } = types.nodes[i] else { return false }
+    if slot.slots.len() == 0 { return false }
+    let .Some(row) = blood.row_at(env.sigs, slot) else { return false }
+    if row.to_u64() >= env.sigs.sig_count() { return false }
+    match env.sigs.sig_view(row.to_u64()).node {
+        blood.SigNode.Struct { ownership, repr, .. } =>
+            ownership.is_linear() && !(repr is blood.StructRepr.Union)
+        _ => false
+    }
+}
+
+/// Top-level owning `PatternRoot` (and its path length) for a consumed, non-borrowed `path`.
+priv fn pat_owner_root(s: State, d: DecisionEnv, path: Vec<VStep>) -> Option<(u32, u64)> {
+    if d.borrow { return .None }
+    let (owner, base_len) = if d.columns.len() == 0 {
+        (d.root, 0u64)
+    } else {
+        let .Some(ci) = pat_find_col(d.columns, path, false) else { return .None }
+        let col = d.columns[ci]
+        if col.borrow || !(col.input is .Consume) { return .None }
+        (col.local, col.path.len())
+    }
+    let oli = owner.to_u64()
+    if oli < s.b.g.header.param_count.to_u64() || oli >= s.b.g.locals.rows.len() { return .None }
+    if s.b.names_place(blood.Ordinal.of(oli)) { return .None }
+    let row = s.b.g.locals.rows[oli]
+    if !(row.role is blood.LocalRole.PatternRoot) { return .None }
+    if pat_ty_is_ref_like(s.b.g.types, row.ty) { return .None }
+    .Some((owner, base_len))
+}
+
+priv fn pat_owner_has_interior_mut(
+    env: Env,
+    mut s: State,
+    owner: u32,
+    at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    let t = s.b.g.locals.rows[owner.to_u64()].ty
+    !ty_open(mut s, t) && !call_type_ok(env, mut s, t, CallTypeRule.NoInteriorMut, at)?
+}
+
+/// Nested linear staging is enabled only under a consumed root holding an `@interior_mut` type,
+/// keeping plain linear matches off `slot_bind`. Nominal linear enums also require a closed type.
+priv fn pat_stage_mode(
+    env: Env,
+    mut s: State,
+    d: DecisionEnv,
+    path: Vec<VStep>,
+    on_ty: blood.TyId,
+    is_lin: bool,
+    at: blood.Site,
+) -> PatLeafStage fails { blood.Unsupported } {
+    if is_lin && (ty_open(mut s, on_ty) || !sig_ty_is_closed(s.b.g.types, on_ty, true)) {
+        return .Keep
+    }
+    let .Some((owner, _)) = pat_owner_root(s, d, path) else { return .Keep }
+    if pat_owner_has_interior_mut(env, mut s, owner, at)? { .Stage } else { .Keep }
+}
+
+priv fn pat_cases_overlap(cases: Vec<PatCase>, local: Option<u32>, path: Vec<VStep>) -> bool {
+    for c in cases {
+        if pat_same_local(c.place.local, local)
+            && (pat_prefix(c.place.path, path) || pat_prefix(path, c.place.path))
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether every step in `path[start..end]` can be moved through or staged as a `PatternRoot`:
+/// direct struct/variant projections only, no open/ref types, no cell-bearing enums, and closed
+/// types for any nominal `linear` enum (which opens as `ApartSlot`).
+priv fn pat_stage_steps_ok(
+    env: Env,
+    mut s: State,
+    path: Vec<VStep>,
+    start: u64,
+    end: u64,
+) -> bool {
+    for k in start..end {
+        if !(path[k] is VStep.Field | VStep.VariantField) { return false }
+        let st = match_step_ty(path[k])
+        if ty_open(mut s, st) || pat_ty_is_ref_like(s.b.g.types, st) { return false }
+        if blood.own.ty_is_linear_nominal(s.b.g.types, env.sigs, st) {
+            if pat_is_linear_struct(env, s.b.g.types, st) { continue }
+            if !pat_view_is_enum(env, s.b.g.types, st)
+                || !sig_ty_is_closed(s.b.g.types, st, true)
+                || blood.own.enum_ty_has_cells(s.b.g.types, env.sigs, st)
+            {
+                return false
+            }
+        } else if pat_view_is_enum(env, s.b.g.types, st)
+            && blood.own.enum_ty_has_cells(s.b.g.types, env.sigs, st)
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pat_nested_linear_ok(
+    env: Env,
+    mut s: State,
+    rows: Vec<DecisionRow>,
+    probe: PatTest,
+    stage: PatLeafStage,
+    at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    let plen = probe.place.path.len()
+    let allow = stage is .Stage
+    let has_root_bind = false
+    let has_nested_lin_tag = false
+    for row in rows {
+        for t in row.tests {
+            let tp = t.place.path
+            if t.place.local is .None && tp.len() > plen && pat_prefix(probe.place.path, tp) {
+                let is_tag = t.op is PatTestOp.Tag
+                let crosses = pat_path_crosses_linear_nominal(env, s, tp, plen, tp.len())
+                let lin_tag = is_tag && ref_linear(env, mut s, t.place.t, at)?
+                if crosses || lin_tag {
+                    let tend = if is_tag { tp.len() } else { tp.len() - 1 }
+                    if !allow || !pat_stage_steps_ok(env, mut s, tp, plen, tend) { return false }
+                    if is_tag {
+                        let last_ty = match_step_ty(tp[tp.len() - 1])
+                        if !pat_view_is_enum(env, s.b.g.types, t.place.t)
+                            || !v_same_ty(env, s, last_ty, t.place.t)
+                        {
+                            return false
+                        }
+                        has_nested_lin_tag = true
+                    }
+                }
+            }
+        }
+        for b in row.leaf.binds {
+            if allow && b.path.len() <= plen && pat_prefix(b.path, probe.place.path) {
+                has_root_bind = true
+            }
+            if b.path.len() > plen + 1 && pat_prefix(probe.place.path, b.path)
+                && pat_path_crosses_linear_nominal(env, s, b.path, plen, b.path.len() - 1)
+            {
+                if !allow || !pat_stage_steps_ok(env, mut s, b.path, plen, b.path.len() - 1) {
+                    return false
+                }
+            }
+        }
+        for p in row.leaf.opened_linear {
+            if p.len() > plen && pat_prefix(probe.place.path, p) {
+                if !allow || !pat_stage_steps_ok(env, mut s, p, plen, p.len()) { return false }
+            }
+        }
+    }
+    !(has_root_bind && has_nested_lin_tag)
+}
+
+priv fn pat_rows_bind_strict_ancestor(rows: Vec<DecisionRow>, path: Vec<VStep>) -> bool {
+    for row in rows {
+        for b in row.leaf.binds {
+            if b.path.len() < path.len() && pat_prefix(b.path, path) { return true }
+        }
+    }
+    false
+}
+
+priv fn pat_all_rows_open(rows: Vec<DecisionRow>, path: Vec<VStep>) -> bool {
+    if rows.len() == 0 { return false }
+    for row in rows {
+        let hit = for p in row.leaf.opened_linear {
+            if p.len() == path.len() && pat_prefix(p, path) { break true }
+        } else { false }
+        if !hit { return false }
+    }
+    true
+}
+
+/// Moves `path` from its deepest staged `PatternRoot` into a fresh `PatternRoot { exit }` local
+/// paired with `owner` in `scope_peers`, so `blood.own` opens or narrows it at a zero-step root.
+priv fn pat_stage_emit(
+    env: Env,
+    mut s: State,
+    mut d: DecisionEnv,
+    owner: u32,
+    path: Vec<VStep>,
+    st_ty: blood.TyId,
+    exit: blood.PatternExit,
+) -> bool fails { blood.Unsupported } {
+    if s.b.is_dead() { return false }
+    let (src_local, start) = pat_resolve_staged(d, path)
+    if start >= path.len() { return true }
+    let sli = src_local.to_u64()
+    if sli < s.b.g.header.param_count.to_u64() || sli >= s.b.g.locals.rows.len() { return false }
+    if s.b.names_place(blood.Ordinal.of(sli)) { return false }
+    let src_row = s.b.g.locals.rows[sli]
+    let blood.LocalRole.PatternRoot { exit: src_exit } = src_row.role else { return false }
+    let cur_ty = src_row.ty
+    for k in start..path.len() {
+        if ty_open(mut s, cur_ty) || pat_ty_is_ref_like(s.b.g.types, cur_ty) { return false }
+        let step = path[k]
+        if !(step is VStep.Field | VStep.VariantField) { return false }
+        if blood.own.ty_is_linear_nominal(s.b.g.types, env.sigs, cur_ty) {
+            if k != start { return false }
+            let opened = if pat_is_linear_struct(env, s.b.g.types, cur_ty) {
+                src_exit is .Apart | .ApartSlot
+            } else if pat_view_is_enum(env, s.b.g.types, cur_ty) {
+                src_exit is .ApartSlot
+            } else {
+                false
+            }
+            if !opened { return false }
+        }
+        if step is VStep.VariantField && (!pat_view_is_enum(env, s.b.g.types, cur_ty)
+            || blood.own.enum_ty_has_cells(s.b.g.types, env.sigs, cur_ty))
+        {
+            return false
+        }
+        cur_ty = match_step_ty(step)
+    }
+    if !v_same_ty(env, s, cur_ty, st_ty) { return false }
+    let base = v_local_place(mut s, src_local)?
+    let rel: Vec<VStep> = [path[k] for k in start..path.len()]
+    let .Some(place) = v_path(env, mut s, base, rel)? else { return false }
+    let pv = s.b.g.place_view(place)
+    if !v_same_ty(env, s, pv.ty, st_ty) { return false }
+    if pv.steps.any(|st| st is blood.cfg.Step.Deref) { return false }
+    let stage = pat_root(mut s, st_ty, exit)
+    s.b.scope_peers.push((blood.Ordinal.of(owner.to_u64()), blood.Ordinal.of(stage.to_u64())))
+    v_at(mut s, d.origin.id.to_u32())
+    let temp = s.b.read_as(place, blood.cfg.Use.Move, st_ty)?
+    let dst = v_local_place(mut s, stage)?
+    let _ = s.b.emit(blood.cfg.Op.Fill { dst, src: temp })?
+    d.staged.push(PatStage { path: path.clone(), local: stage })
+    true
+}
+
+/// Stages nested nominal `linear struct` shells opened by a leaf (in pre-order, parent before
+/// child) when the owning root holds an `@interior_mut` type and no active `PatCase` covers them.
+priv fn pat_stage_leaf_linear(
+    env: Env,
+    mut s: State,
+    d: DecisionEnv,
+    opened: Vec<Vec<VStep>>,
+    cases: Vec<PatCase>,
+) -> Option<DecisionEnv> fails { blood.Unsupported } {
+    if s.b.is_dead() { return .None }
+    let at = site(d.origin)
+    let cur_opt: Option<DecisionEnv> = .None
+    let cached_owner = std.u32.MAX
+    let cached_ok = false
+    for p in opened {
+        if s.b.is_dead() { break }
+        let .Some((owner, base_len)) = pat_owner_root(s, d, p) else { continue }
+        if p.len() <= base_len { continue }
+        if pat_case_index(cases, Option<u32>.None, p) is .Some { continue }
+        let st_ty = match_step_ty(p[p.len() - 1])
+        if ty_open(mut s, st_ty) || !pat_is_linear_struct(env, s.b.g.types, st_ty) { continue }
+        if owner != cached_owner {
+            cached_owner = owner
+            cached_ok = pat_owner_has_interior_mut(env, mut s, owner, at)?
+        }
+        if !cached_ok { continue }
+        let cur = match move cur_opt { .Some(v) => v, .None => d.clone() }
+        let _ = pat_stage_emit(env, mut s, mut cur, owner, p, st_ty, .Apart)?
+        cur_opt = .Some(move cur)
+    }
+    cur_opt
+}
+
+/// Before an unguarded consuming nested tag switch under an `@interior_mut` root, stages enclosing
+/// nominal `linear struct` prefixes (only when every row opens them) and, when eligible, the
+/// switched enum itself (`.ApartSlot` for closed cell-free nominal `linear` enums with no fallback
+/// row; `.Apart` for cell-free plain enums that need slot binding). Returns true when `probe`
+/// itself was staged for slot binding.
+priv fn pat_stage_switch(
+    env: Env,
+    mut s: State,
+    mut d: DecisionEnv,
+    rows: Vec<DecisionRow>,
+    g: PatGroups,
+    probe: PatTest,
+    cases: Vec<PatCase>,
+    at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    if s.b.is_dead() || probe.place.local is .Some { return false }
+    let path = probe.place.path
+    let .Some((owner, base_len)) = pat_owner_root(s, d, path) else { return false }
+    if path.len() <= base_len { return false }
+    if pat_root_local(d, probe.place) is .Some { return false }
+    if pat_cases_overlap(cases, Option<u32>.None, path) { return false }
+    if !pat_owner_has_interior_mut(env, mut s, owner, at)? { return false }
+    if pat_rows_bind_strict_ancestor(rows, path) { return false }
+    let (_, start) = pat_resolve_staged(d, path)
+    let prefixes: Vec<(Vec<VStep>, blood.TyId)> = []
+    for k in (start + 1)..path.len() {
+        let pt = match_step_ty(path[k - 1])
+        if pat_is_linear_struct(env, s.b.g.types, pt) {
+            if ty_open(mut s, pt) { return false }
+            let pref: Vec<VStep> = [path[j] for j in 0..k]
+            if !pat_all_rows_open(rows, pref) { return false }
+            prefixes.push((move pref, pt))
+        } else if blood.own.ty_is_linear_nominal(s.b.g.types, env.sigs, pt) {
+            return false
+        }
+    }
+    let pty = probe.place.t
+    let probe_exit: Option<blood.PatternExit> = if pat_view_is_enum(env, s.b.g.types, pty)
+        && !ty_open(mut s, pty)
+        && !blood.own.enum_ty_has_cells(s.b.g.types, env.sigs, pty)
+    {
+        if blood.own.ty_is_linear_nominal(s.b.g.types, env.sigs, pty) {
+            let all_consume = g.rest.len() == 0 && (for row in rows {
+                let tp = row.tests[0].place
+                if tp.borrow || !(tp.input is .Consume) || !v_same_ty(env, s, tp.t, pty) {
+                    break false
+                }
+            } else { true })
+            if all_consume && sig_ty_is_closed(s.b.g.types, pty, true)
+                && pat_nested_linear_ok(env, mut s, rows, probe, .Stage, at)?
+            {
+                .Some(blood.PatternExit.ApartSlot)
+            } else {
+                .None
+            }
+        } else if pat_switch_needs_slot_binds(env, mut s, rows, probe, pty, .Stage, at)?
+            && pat_nested_linear_ok(env, mut s, rows, probe, .Stage, at)?
+        {
+            .Some(blood.PatternExit.Apart)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    for (pref, pt) in prefixes {
+        if !pat_stage_emit(env, mut s, mut d, owner, pref, pt, .Apart)? { return false }
+    }
+    let .Some(exit) = probe_exit else { return false }
+    pat_stage_emit(env, mut s, mut d, owner, path, pty, exit)?
+}
+
 /// Whether an unguarded consuming (`PatInput.Consume`) tag switch may bind from its staged
 /// `PatternRoot` local instead of a `PatCase` register: the switched place must be a whole,
-/// non-parameter enum `PatternRoot` (`Apart` if `linear`) disjoint from active `cases`; no arm
-/// may switch on a nested linear enum or test/bind across a nested `linear` nominal below `probe`
-/// (since `BodyDomains.opened_roots` only opens nominal `linear` types at a zero-step local root).
-priv fn pat_consume_can_slot_bind(
+/// non-parameter enum `PatternRoot` (`Apart` if `linear`) disjoint from active `cases`. Nested
+/// linear enums or nominal `linear` shells below `probe` are allowed only when `pat_stage_mode`
+/// enables staging them into their own zero-step `PatternRoot` locals.
+priv fn pat_consume_slot_stage(
     env: Env,
     mut s: State,
     d: DecisionEnv,
@@ -526,41 +955,33 @@ priv fn pat_consume_can_slot_bind(
     cases: Vec<PatCase>,
     on_ty: blood.TyId,
     at: blood.Site,
-) -> bool fails { blood.Unsupported } {
-    let .Some(root_local) = pat_root_local(d, probe.place) else { return false }
-    let plen = probe.place.path.len()
+) -> Option<PatLeafStage> fails { blood.Unsupported } {
+    let .Some(root_local) = pat_root_local(d, probe.place) else { return .None }
     let rli = root_local.to_u64()
-    if rli < s.b.g.header.param_count.to_u64() || rli >= s.b.g.locals.rows.len() { return false }
-    let blood.LocalRole.PatternRoot { exit } = s.b.g.locals.rows[rli].role else { return false }
-    if !pat_view_is_enum(env, s.b.g.types, on_ty) { return false }
+    if rli < s.b.g.header.param_count.to_u64() || rli >= s.b.g.locals.rows.len() { return .None }
+    let blood.LocalRole.PatternRoot { exit } = s.b.g.locals.rows[rli].role else { return .None }
+    if !pat_view_is_enum(env, s.b.g.types, on_ty) { return .None }
     let is_lin = blood.own.ty_is_linear_nominal(s.b.g.types, env.sigs, on_ty)
-    if is_lin && !(exit is blood.PatternExit.Apart) { return false }
+    if is_lin && !(exit is blood.PatternExit.Apart) { return .None }
+    if pat_cases_overlap(cases, probe.place.local, probe.place.path) { return .None }
+    let stage = pat_stage_mode(env, mut s, d, probe.place.path, on_ty, is_lin, at)?
+    if pat_nested_linear_ok(env, mut s, rows, probe, stage, at)? { .Some(stage) } else { .None }
+}
+
+/// Consumed `PatCase`s on paths disjoint from a slot-bound consuming `probe` (either another
+/// split tuple column or a sibling field of the same root).
+priv fn pat_keep_disjoint_cases(cases: Vec<PatCase>, probe: PatPlace) -> Vec<PatCase> {
+    if cases.len() == 0 || probe.local is Option.Some { return [] }
+    let out: Vec<PatCase> = []
     for c in cases {
-        if pat_same_local(c.place.local, probe.place.local)
-            && (pat_prefix(c.place.path, probe.place.path) || pat_prefix(probe.place.path, c.place.path))
+        if c.stacked && c.place.input is PatInput.Consume && c.place.local is Option.None
+            && !pat_prefix(c.place.path, probe.path)
+            && !pat_prefix(probe.path, c.place.path)
         {
-            return false
+            out.push(c.clone())
         }
     }
-    for row in rows {
-        for t in row.tests {
-            if t.place.local is .None && t.place.path.len() > plen && pat_prefix(probe.place.path, t.place.path) {
-                if pat_path_crosses_linear_nominal(env, s, t.place.path, plen, t.place.path.len()) { return false }
-                if t.op is PatTestOp.Tag && ref_linear(env, mut s, t.place.t, at)? { return false }
-            }
-        }
-        for b in row.leaf.binds {
-            if b.path.len() > plen + 1 && pat_prefix(probe.place.path, b.path)
-                && pat_path_crosses_linear_nominal(env, s, b.path, plen, b.path.len() - 1)
-            {
-                return false
-            }
-        }
-        for p in row.leaf.opened_linear {
-            if p.len() > plen && pat_prefix(probe.place.path, p) { return false }
-        }
-    }
-    true
+    out
 }
 
 /// Consumed-column `PatCase`s that lie in a different split tuple column than `probe`:
@@ -617,19 +1038,25 @@ priv fn pat_switch(
     let probe_borrow = d.borrow || probe.place.borrow
     let consumes = !probe_borrow && probe.place.input is .Consume
     let at = site(d.origin)
+    let cur = d.clone()
+    let staged_probe = tagged && consumes && !guarded
+        && pat_stage_switch(env, mut s, mut cur, rows, g, probe, cases, at)?
     let slot_bind = if !tagged || probe_borrow {
         false
     } else if !consumes {
-        pat_switch_needs_slot_binds(env, mut s, rows, probe, probe.place.t, at)?
+        pat_switch_needs_slot_binds(env, mut s, rows, probe, probe.place.t, .Keep, at)?
     } else if guarded {
         false
-    } else if pat_root_is_apart_slot(s, d, probe.place) {
+    } else if staged_probe || pat_root_is_apart_slot(s, cur, probe.place) {
         true
     } else if blood.own.ty_is_linear_nominal(s.b.g.types, env.sigs, probe.place.t) {
         false
+    } else if pat_consume_slot_stage(env, mut s, cur, rows, probe, cases, probe.place.t, at)?
+        is .Some(stage)
+    {
+        pat_switch_needs_slot_binds(env, mut s, rows, probe, probe.place.t, stage, at)?
     } else {
-        pat_consume_can_slot_bind(env, mut s, d, rows, probe, cases, probe.place.t, at)?
-            && pat_switch_needs_slot_binds(env, mut s, rows, probe, probe.place.t, at)?
+        false
     }
     // A tag switch with no guard and no borrow reads through the switched values above it, but only
     // when the match consumes its scrutinee: a consumed root is emptied by the outer switch, so a
@@ -640,10 +1067,10 @@ priv fn pat_switch(
     // the root again instead.
     let stacked = tagged && consumes && !guarded && !slot_bind
     let (temp, on_ty): (blood.cfg.TempId, blood.TyId) = if stacked {
-        let .Some(pair) = pat_read_temp(env, mut s, d, probe.place, cases)? else { return .None }
+        let .Some(pair) = pat_read_temp(env, mut s, cur, probe.place, cases)? else { return .None }
         pair
     } else {
-        let on = pat_read_place(mut s, d, probe.place)
+        let on = pat_read_place(mut s, cur, probe.place)
         let raw_ty = v_ty(s, on)
         // Slot-bound arms keep the staged slot live past the switch, so a by-value tag read
         // cannot take it (failing `not_copyable` on inline-cell payloads, or loading a consumed
@@ -672,7 +1099,11 @@ priv fn pat_switch(
     // A tag switch that cannot stack reads only its own switched value; a borrow reads none.
     // Consumed cases from disjoint split tuple columns stay live across an unguarded switch.
     let lone = tagged && !stacked
-    let disjoint = if probe_borrow || slot_bind || lone { pat_disjoint_consume_cases(cases, probe.place, d.columns, guarded) } else { [] }
+    let disjoint = if slot_bind && consumes && !guarded {
+        pat_keep_disjoint_cases(cases, probe.place)
+    } else if probe_borrow || slot_bind || lone {
+        pat_disjoint_consume_cases(cases, probe.place, d.columns, guarded)
+    } else { [] }
     let arm_cases: Vec<PatCase> = if probe_borrow || slot_bind { disjoint.clone() } else {
         let next = if lone { disjoint.clone() } else { cases.clone() }
         next.push(PatCase { place: probe.place.clone(), whole, stacked })
@@ -682,9 +1113,10 @@ priv fn pat_switch(
     // keeps every row in one arm, so nested non-consuming switches can reuse `PatCase` on an
     // unguarded catch-all without two leaves binding the same local under different modes.
     let shared_rows = pat_rows_share_local(rows)
+    let rest_staged: Vec<PatStage> = if fallback is .Some { cur.staged.clone() } else { [] }
     let inner = DecisionEnv {
         split: d.split || g.rest.len() > 0 || shared_rows || consumes,
-        ..d.clone()
+        ..cur
     }
     for k in 0..arms.len() {
         s.b.enter(arms[k].to)?
@@ -707,7 +1139,7 @@ priv fn pat_switch(
         && (rows[g.rest[0]].tests.len() == 0 || rest_disjoint)
         && !shared_rows && !pat_reread_since(s, rows, temp, tree_op)
     let rest_cases: Vec<PatCase> = if keep { move arm_cases } else if probe_borrow || slot_bind || lone { move disjoint } else { cases.clone() }
-    .Some(pat_group_rest(move rows, g, move rest_cases))
+    .Some(pat_group_rest(move rows, g, move rest_cases, move rest_staged))
 }
 
 /// The compare `op` makes against its place: its bits, or its text.
@@ -752,7 +1184,7 @@ priv fn pat_chain(
         s.b.at = .None
         s.b.enter(n)?
     }
-    .Some(pat_group_rest(move rows, g, move disjoint))
+    .Some(pat_group_rest(move rows, g, move disjoint, d.staged.clone()))
 }
 
 /// The decision tree over `rows`, written from the builder's block: each test once, each leaf's
@@ -813,7 +1245,7 @@ priv fn pat_tree_rows_from(
                 && todo[from + 1].guard is .Some(ng)
                 && ng.id == g.id
             { PatBindTrack.Skip } else { PatBindTrack.Record }
-            if !pat_guard_leaf(env, mut s, d, todo[from], reads, view_track)? { return }
+            if !pat_guard_leaf(env, mut s, here, todo[from], reads, view_track)? { return }
             from += 1
             reads = []
             here.split = true
@@ -837,9 +1269,10 @@ priv fn pat_tree_rows_from(
             pat_chain(env, mut s, here, tree_op, move todo, g, probe, reads, mut fuel)?
         }
         let go = match move next { Option.Some { value } => value, Option.None => return }
-        let PatGoOn { rows: left, cases: carried } = move go
+        let PatGoOn { rows: left, cases: carried, staged: next_staged } = move go
         todo = move left
         reads = move carried
+        here.staged = move next_staged
         here.split = true
     }
 }
@@ -885,14 +1318,14 @@ priv fn pat_record_guard_aliases(mut s: State, views: PatLeaf, leaf: PatLeaf) {
 priv fn pat_guard_leaf(env: Env, mut s: State, d: DecisionEnv, row: DecisionRow, cases: Vec<PatCase>, view_track: PatBindTrack) -> bool fails { blood.Rejected, blood.Unsupported } {
     let leaf = row.leaf
     let .Some(guard) = row.guard else {
-        pat_leaf_binds(env, mut s, d, leaf, cases, .Record)?
+        pat_leaf_binds(env, mut s, d, leaf, cases, .Record, .Stage)?
         if !s.b.is_dead() {
             v_at(mut s, d.origin.id.to_u32())
             s.b.end(blood.cfg.Term.Goto { to: leaf.to })?
         }
         return false
     }
-    pat_leaf_binds(env, mut s, d, guard.views, cases, view_track)?
+    pat_leaf_binds(env, mut s, d, guard.views, cases, view_track, .Keep)?
     if s.b.is_dead() { return false }
     let gi = guard.id.to_u64()
     // The first leaf runs the guard as written; each later one runs a copy made once the guard's
@@ -905,7 +1338,7 @@ priv fn pat_guard_leaf(env: Env, mut s: State, d: DecisionEnv, row: DecisionRow,
     s.b.enter(exit.yes)?
     // From the root, not the switched value: the rows a failed guard goes on to read the root
     // again, so the switched value only lends, and a bind into it could not be moved.
-    pat_leaf_binds(env, mut s, d, leaf, [], .Record)?
+    pat_leaf_binds(env, mut s, d, leaf, [], .Record, .Stage)?
     if !s.b.is_dead() {
         pat_record_guard_aliases(mut s, guard.views, leaf)
         v_at(mut s, d.origin.id.to_u32())
