@@ -78,3 +78,133 @@ test "plan draft keeps generic reflection types until concrete output is selecte
     let written = plan_define_done(w, s, b, sig, std.meta.ImplFn { name: "answer", overflow: std.meta.OverflowMode.Default, body: std.meta.Expr { id: 0 } })?.written
     assert written.def.kind is blood.DefKind.Fn { func } && written.def.types[func.ret.id] is std.meta.TyNode.Bool
 }
+
+test "plan_items_done reuses scratch arenas and output index linearly across large batches" {
+    // 500 structs x 1000 shared types (plus 1 ref-bearing field per struct referencing the target
+    // across > LINEAR_UNIQ_MAX emitted sibling slots) stays well under EVAL_PLAN_VISIT_LIMIT, and
+    // each emitted item's bytes do not retain the reusable encode buffer's capacity.
+    let n: u64 = 500u64
+    let outputs: Vec<blood.DeriveOutSpec> = [
+        blood.DeriveOutSpec.Named { kind: blood.OutKind.Struct, pattern: "S${i}" } for i in 0..n
+    ]
+    let fx = pi_fixture(blood.DeclOwnership.Affine, outputs, false)
+    let types: Vec<std.meta.TyNode> = [std.meta.TyNode.Named { def: std.meta.Def { id: 0 }, args: [] }]
+    for _i in 1..1000u64 { types.push(std.meta.TyNode.Bool) }
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Struct {
+            name: "S${i}",
+            fields: [std.meta.StructField { name: "x", ty: std.meta.Ty { id: 0 } }],
+        } for i in 0..n
+    ]
+    let b = std.meta.Builder { types: types.clone(), pats: [], exprs: [] }
+    let reads: Vec<blood.Hash> = []
+    let got = plan_items_done(fx.w, fx.s, b, types, items, mut reads)?
+    assert got.len() == n
+    assert got[0].done.written.def.types.len() == 1
+    assert got[n - 1].done.written.def.types.len() == 1
+    assert got[0].done.bytes.cap() < 1024
+    assert got[n - 1].done.bytes.cap() < 1024
+}
+
+test "plan_written_reset restores rewritten SelfType rows and truncates slot/ref caches cleanly" {
+    let base_h = blood.Hash { a: 10, b: 0, c: 0, d: 0 }
+    let d = blood.codec.empty_def()
+    let base_ref = plan_ref(mut d, base_h)?
+    assert base_ref.id == 0
+    d.types = [std.meta.TyNode.SelfType, std.meta.TyNode.Bool]
+    let out = plan_written(move d)
+    let base_slots = out.d.slots.len()
+    let base_refs = out.d.refs.len()
+    let base_types = out.d.types.len()
+
+    // Rewrite SelfType, push past LINEAR_UNIQ_MAX slots (including a duplicate of base_h), and sync
+    // both caches before resetting.
+    let self_h = blood.Hash { a: 20, b: 0, c: 0, d: 0 }
+    plan_rewrite_impl_self_saving([.SelfType, .Bool], [], self_h, [], mut out.d, mut out.saved_types, mut out.visits)?
+    assert out.d.types[0] is .Named { .. }
+    for i in 0..(blood.codec.LINEAR_UNIQ_MAX + 3) {
+        let _ = plan_ref(mut out.d, blood.Hash { a: 100 + i, b: 0, c: 0, d: 0 })?
+    }
+    out.d.slots.push(blood.Slot.of_use(base_h, blood.SlotUse { iface: true, body: false, calls: false }))
+    out.d.types.push(.Unit)
+    out.d.exprs.push(.Unit)
+    out.ends.push(1)
+    out.params.push(["p"])
+    out.d.lang = "tmp"
+    plan_type_reader_sync(mut out.ty_reader, out.d, mut out.visits)?
+    plan_ref_cache_charge_sync(out.d, mut out.ref_cache, mut out.visits)?
+    let extra_h = blood.Hash { a: 100, b: 0, c: 0, d: 0 }
+    assert out.ty_reader.reader.slot_of.get_cloned(extra_h) is .Some(_)
+    assert out.ref_cache.first_slot.get_cloned(extra_h) is .Some(_)
+
+    let visits_before = out.visits
+    plan_written_reset(mut out, base_slots, base_refs, base_types)
+    assert out.d.slots.len() == base_slots && out.d.refs.len() == base_refs && out.d.types.len() == base_types
+    assert out.d.types[0] is .SelfType && out.d.types[1] is .Bool
+    assert out.d.exprs.len() == 0 && out.ends.len() == 0 && out.params.len() == 0 && out.d.lang == ""
+    assert out.saved_types.len() == 0
+    // Base entry survives duplicate-target suffix removal; appended entries are evicted.
+    assert out.ty_reader.reader.slot_of.get_cloned(base_h) == .Some(0u64)
+    assert out.ty_reader.reader.slot_of.get_cloned(extra_h) is .None
+    assert out.ty_reader.reader.slot_of.get_cloned(self_h) is .None
+    assert out.ty_reader.slots == base_slots
+    assert out.ref_cache.first_slot.get_cloned(base_h) == .Some(0u16)
+    assert out.ref_cache.first_slot.get_cloned(extra_h) is .None
+    assert out.ref_cache.slot_ref.get_cloned(0u16) == .Some(0u64)
+    assert out.ref_cache.slot_ref.get_cloned(1u16) is .None
+    assert out.ref_cache.seen_slots == base_slots && out.ref_cache.seen_refs == base_refs
+    // Re-syncing at the base prefix charges zero additional visits.
+    plan_type_reader_sync(mut out.ty_reader, out.d, mut out.visits)?
+    plan_ref_cache_charge_sync(out.d, mut out.ref_cache, mut out.visits)?
+    assert out.visits == visits_before
+
+    // Truncating a reader back to base_slots == 0 resets slots to 0 and clears slot_of.
+    plan_written_reset(mut out, 0, 0, 0)
+    assert out.ty_reader.slots == 0 && out.ty_reader.reader.slot_of.len() == 0
+    assert out.ref_cache.seen_slots == 0 && out.ref_cache.first_slot.len() == 0
+}
+
+test "plan_match_out indexed lookup stays linear and preserves diagnostic precedence" {
+    let n: u64 = 1000u64
+    let specs: Vec<PlanOutExpect> = [
+        PlanOutExpect { kind: .Fn, name: "f${i}", trait_hash: .None, self_hash: .None, desc: "fn f${i}" } for i in 0..n
+    ]
+    let visits: u64 = 0
+    let idx = plan_index_out_specs(specs, mut visits)?
+    let matched = Vec.filled(n, false)
+    for i in 0..n {
+        let k = n - 1 - i
+        plan_match_out(specs, idx, mut matched, .Fn, "f${k}", .None, .None, "fn f${k}", mut visits)?
+    }
+    // 1000 (index) + 1000 * (1 lookup + 1 bucket entry) = 3000, vs ~500_000 quadratic.
+    assert visits == 3u64 * n
+
+    let t1 = blood.Hash { a: 1, b: 0, c: 0, d: 0 }
+    let t2 = blood.Hash { a: 2, b: 0, c: 0, d: 0 }
+    let s1 = blood.Hash { a: 3, b: 0, c: 0, d: 0 }
+    let s2 = blood.Hash { a: 4, b: 0, c: 0, d: 0 }
+    let mix: Vec<PlanOutExpect> = [
+        PlanOutExpect { kind: .Impl, name: "Foo", trait_hash: .Some(t2), self_hash: .Some(s1), desc: "impl T2 for Foo" },
+        PlanOutExpect { kind: .Impl, name: "Foo", trait_hash: .Some(t1), self_hash: .Some(s1), desc: "impl T1 for Foo" },
+        PlanOutExpect { kind: .Struct, name: "Bar", trait_hash: .None, self_hash: .None, desc: "struct Bar" },
+    ]
+    let mv: u64 = 0
+    let midx = plan_index_out_specs(mix, mut mv)?
+    let mm = Vec.filled(mix.len(), false)
+    // Self-target mismatch beats earlier different-trait Impl in the same name bucket.
+    let e_self = try { plan_match_out(mix, midx, mut mm, .Impl, "Foo", .Some(t1), .Some(s2), "impl T1 for Foo", mut mv)?; "" } catch { Gap { what } => what }
+    assert e_self.contains("does not match declared self target in `impl T1 for Foo`")
+    // Different trait hits first Impl in declaration order.
+    let t3 = blood.Hash { a: 5, b: 0, c: 0, d: 0 }
+    let e_tr = try { plan_match_out(mix, midx, mut mm, .Impl, "Foo", .Some(t3), .Some(s1), "impl T3 for Foo", mut mv)?; "" } catch { Gap { what } => what }
+    assert e_tr.contains("does not match declared trait in `impl T2 for Foo`")
+    // Non-Impl ignores same-name Impl specs and reports undeclared.
+    let e_und = try { plan_match_out(mix, midx, mut mm, .Fn, "Foo", .None, .None, "fn Foo", mut mv)?; "" } catch { Gap { what } => what }
+    assert e_und.contains("undeclared emitted output")
+    // Non-Impl kind mismatch and duplicate match.
+    let e_kind = try { plan_match_out(mix, midx, mut mm, .Fn, "Bar", .None, .None, "fn Bar", mut mv)?; "" } catch { Gap { what } => what }
+    assert e_kind.contains("does not match declared output kind `struct Bar`")
+    plan_match_out(mix, midx, mut mm, .Impl, "Foo", .Some(t1), .Some(s1), "impl T1 for Foo", mut mv)?
+    let e_dup = try { plan_match_out(mix, midx, mut mm, .Impl, "Foo", .Some(t1), .Some(s1), "impl T1 for Foo", mut mv)?; "" } catch { Gap { what } => what }
+    assert e_dup.contains("duplicate emitted output")
+}
