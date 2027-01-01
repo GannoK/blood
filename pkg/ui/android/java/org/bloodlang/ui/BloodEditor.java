@@ -56,7 +56,9 @@ final class BloodEditor extends EditText {
     private static final int ACTION_HIDE_PAINT = 0x00400000;
     private static final int ACTION_IME_FOLLOW = 0x00200000;
     private static final int ACTION_BG_RGB = 0x00100000;
-    private static final int ACTION_MASK = 0x000fffff;
+    private static final int ACTION_DEFERRED = 0x00080000;
+    private static final int ACTION_MASK = 0x0007ffff;
+    private static final int ACTION_WORD_OFFSET = 76;
     private static final int IME_FOLLOW_NONE = 0;
     private static final int IME_FOLLOW_DRIVE = 1;
     private static final int IME_FOLLOW_FINISH_HIDDEN = 2;
@@ -1249,8 +1251,14 @@ final class BloodEditor extends EditText {
             owner.cancelImeFollow();
             return;
         }
-        density = scale;
         ByteBuffer data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        if ((data.getInt(ACTION_WORD_OFFSET) & ACTION_DEFERRED) != 0) {
+            if (isDeferredRecord(bytes, data)) return;
+            hideImeWhileHeld = false;
+            owner.cancelImeFollow();
+            return;
+        }
+        density = scale;
         long id = data.getLong(), version = data.getLong();
         int anchor = data.getInt(), caret = data.getInt();
         int x = px(data), y = px(data), w = px(data), h = px(data);
@@ -1453,6 +1461,16 @@ final class BloodEditor extends EditText {
         if ((changed && (!hold || wantShowWhileHeld)) || requestHeldIme) post(() -> {
             if (hasFocus() && field == id && !hideImeWhileHeld) ime.showSoftInput(this, 0);
         });
+    }
+
+    private static boolean isDeferredRecord(byte[] bytes, ByteBuffer data) {
+        if (bytes.length != HEADER_BYTES || data.getInt(ACTION_WORD_OFFSET) != ACTION_DEFERRED) {
+            return false;
+        }
+        for (int i = 0; i < HEADER_BYTES; i += 4) {
+            if (i != ACTION_WORD_OFFSET && data.getInt(i) != 0) return false;
+        }
+        return true;
     }
 
     private boolean sameSpanBytes(byte[] bytes, int start, int len) {
