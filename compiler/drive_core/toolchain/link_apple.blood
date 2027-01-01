@@ -462,7 +462,7 @@ priv fn staticlib_is_regular_archive(path: str) -> bool needs { std.os.Libc } {
 
 priv enum StaticlibLibMatch {
     Bundled { dir: str, path: str }
-    Shared { dir: str }
+    Shared
     External
     Invalid { msg: str }
 }
@@ -498,9 +498,9 @@ priv fn staticlib_resolve_lib_in_dirs(lib: str, lib_dirs: [str], is_apple: bool)
             let sh = join_root_rel(dir, "lib$lib$ext")
             match staticlib_entry_state(sh) {
                 .Absent => ()
-                .File => return .Shared { dir: dir.clone() }
+                .File => return .Shared
                 .NonFile => {
-                    if staticlib_is_regular_file_follow(sh) { return .Shared { dir: dir.clone() } }
+                    if staticlib_is_regular_file_follow(sh) { return .Shared }
                     return .Invalid { msg: staticlib_invalid_shared_msg(sh) }
                 }
                 .Error => return .Invalid { msg: staticlib_invalid_shared_msg(sh) }
@@ -541,70 +541,93 @@ priv fn staticlib_validate_inputs(target: Target, inputs: LinkInputs) -> Option<
 /// inside `inputs.lib_dirs` to bundle plus external linker flags rendered by [[link_plan_args]] for
 /// the host linker. Once an external or shared-shadowed library appears, later `lib_dirs` archives
 /// stay external in order (still validated) so `ld -r` cannot drop members an earlier external
-/// library needs. Omits bundled-only `-L` dirs only when `ld_flags` carries no `-l`.
+/// library needs. Preserves all ordered `lib_dirs` (deduped) whenever forwarding any library or any
+/// `ld_flags` entry that may search `lib_dirs` (per [[link_classify_ld_flag]]: `-l`, positional
+/// input, or uninspected flag such as `-Wl,*`/`-Xlinker`/`-T`/`@rsp`) so indirect searches (such as
+/// GNU linker scripts) still resolve; otherwise omits bundled-only `-L` dirs.
 priv fn staticlib_split_inputs(target: Target, inputs: LinkInputs) -> Result<StaticlibLinkPlan, str> needs { std.os.Libc } {
     if staticlib_validate_inputs(target, inputs) is .Some(why) { return .Err(why) }
     let cache = Map.new<str, StaticlibLibMatch>()
-    staticlib_split_with_cache(target, inputs, mut cache)
+    match staticlib_split_with_cache(target, inputs, mut cache) {
+        .Ok((sp, _)) => .Ok(sp)
+        .Err(msg) => .Err(msg)
+    }
 }
 
-/// Split already-validated `inputs` reusing `cache` from [[staticlib_lookup_lib]], keeping the last
-/// occurrence of duplicate bundled archive paths in linear time.
+/// Deduplicate `paths` in linear time, keeping the last occurrence so single-pass linkers still
+/// see each archive after earlier callers.
+priv fn staticlib_dedup_keep_last(paths: [str]) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    let i = paths.len()
+    while i > 0 {
+        i -= 1
+        if seen.insert_str_view(paths[i]) { out.push(paths[i].clone()) }
+    }
+    out.reverse()
+    out
+}
+
+/// Whether `ld_flags` carries a library, positional input (which may be a linker script), or any
+/// flag [[link_classify_ld_flag]] leaves uninspected that could search `lib_dirs` at link time.
+priv fn staticlib_ld_flags_may_search_libs(ld_flags: [str], fmt: compiler.ObjFormat) -> bool {
+    let i = 0u64
+    while i < ld_flags.len() {
+        let next: Option<str> = if i + 1 < ld_flags.len() { .Some(ld_flags[i + 1].clone()) } else { .None }
+        let .Some(tok) = link_classify_ld_flag(ld_flags[i], next, fmt) else { return true }
+        if tok is .Lib(_) || tok is .InputFile { return true }
+        i += link_ld_tok_step(tok)
+    }
+    false
+}
+
+/// Split already-validated `inputs` reusing `cache` from [[staticlib_lookup_lib]]. Returns the
+/// [[StaticlibLinkPlan]] alongside any `lib_dirs` `.a` paths left in the forwarded external tail,
+/// both deduplicated with keep-last order.
 priv fn staticlib_split_with_cache(
     target: Target, inputs: LinkInputs, mut cache: Map<str, StaticlibLibMatch>,
-) -> Result<StaticlibLinkPlan, str> needs { std.os.Libc } {
+) -> Result<(StaticlibLinkPlan, Vec<str>), str> needs { std.os.Libc } {
     if inputs.libs.len() == 0 && inputs.lib_dirs.len() == 0 && inputs.frameworks.len() == 0 && inputs.ld_flags.len() == 0 {
-        return .Ok(StaticlibLinkPlan { bundled: [], link_flags: [] })
+        return .Ok((StaticlibLinkPlan { bundled: [], link_flags: [] }, []))
     }
     let is_apple = target.obj_format() is .MachO
     let dirs = inputs.lib_dirs.view_of()
     let bundled_dirs = Set.new<str>()
-    let ext_needed_dirs = Set.new<str>()
     let raw_bundled: Vec<str> = []
+    let raw_ext_archives: Vec<str> = []
     let ext_libs: Vec<str> = []
     let saw_ext = false
     for lib in inputs.libs {
         if link_optional_lib_name(lib) is .Some(_) { continue }
         match staticlib_lookup_lib(lib, dirs, is_apple, mut cache) {
             .Bundled { dir, path } => if saw_ext {
-                let _ = ext_needed_dirs.insert(dir)
+                raw_ext_archives.push(path)
                 ext_libs.push(lib.clone())
             } else {
                 let _ = bundled_dirs.insert(dir)
                 raw_bundled.push(path)
             }
-            .Shared { dir } => {
-                saw_ext = true
-                let _ = ext_needed_dirs.insert(dir)
-                ext_libs.push(lib.clone())
-            }
-            .External => {
+            .Shared | .External => {
                 saw_ext = true
                 ext_libs.push(lib.clone())
             }
             .Invalid { msg } => return .Err(msg)
         }
     }
-    let seen_b = Set.new<str>()
-    let bundled: Vec<str> = []
-    let i = raw_bundled.len()
-    while i > 0 {
-        i -= 1
-        if seen_b.insert_str_view(raw_bundled[i]) { bundled.push(raw_bundled[i].clone()) }
-    }
-    bundled.reverse()
-    let keep_all_dirs = link_ld_flag_libs(inputs.ld_flags).len() > 0
+    let bundled = staticlib_dedup_keep_last(raw_bundled.view_of())
+    let ext_archives = staticlib_dedup_keep_last(raw_ext_archives.view_of())
+    let keep_all_dirs = ext_libs.len() > 0 || staticlib_ld_flags_may_search_libs(inputs.ld_flags.view_of(), target.obj_format())
     let seen_ext_dirs = Set.new<str>()
     let ext_dirs: Vec<str> = []
     for dir in inputs.lib_dirs {
-        if !keep_all_dirs && bundled_dirs.contains(dir) && !ext_needed_dirs.contains(dir) { continue }
+        if !keep_all_dirs && bundled_dirs.contains(dir) { continue }
         if seen_ext_dirs.insert_str_view(dir) { ext_dirs.push(dir.clone()) }
     }
     let ext_inputs = LinkInputs {
         libs: ext_libs, lib_dirs: ext_dirs,
         frameworks: inputs.frameworks.clone(), ld_flags: inputs.ld_flags.clone(),
     }
-    .Ok(StaticlibLinkPlan { bundled, link_flags: link_plan_args(ext_inputs) })
+    .Ok((StaticlibLinkPlan { bundled, link_flags: link_plan_args(ext_inputs) }, ext_archives))
 }
 
 /// Validate a static archive request and return its [[StaticlibLinkPlan]] (ordered static `.a`
@@ -907,11 +930,13 @@ priv fn staticlib_prelink_argv(spec: StaticlibPrelinkSpec, lto: Option<ApplePrel
 /// those external flags, system libraries, the SDK, and any code signature.
 pub fn link_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str, scratch: LinkScratch, started_ns: u64) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
     if plan.target.is_elf() {
+        let at = "archive ${plan.out_path}"
+        if staticlib_validate_inputs(plan.target, inputs) is .Some(stderr) {
+            fail .Cc { at, exit: 1, stderr }
+        }
         let disk = system_disk()
-        let StaticlibLinkPlan { bundled, link_flags } = link_staticlib_resolve_elf_plan(plan, inputs, mut disk)?
-        let receipt = link_elf_static_archive(plan, inputs, bundled.view_of(), cc_path, scratch, started_ns)?
-        receipt.link_flags = move link_flags
-        return receipt
+        let direct_deplibs = link_scan_elf_direct_deplibs(at, plan, inputs, mut disk)?
+        return link_elf_static_archive(plan, inputs, direct_deplibs.view_of(), cc_path, scratch, started_ns)?
     }
     let split = match link_static_archive_prepare(plan, inputs) {
         .Ok(sp) => sp

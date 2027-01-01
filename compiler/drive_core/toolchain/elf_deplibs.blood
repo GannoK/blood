@@ -806,24 +806,9 @@ priv fn link_resolve_optional_libs(inputs: LinkInputs, deplibs: Vec<str>) -> Lin
     link_materialize_optional_libs(inputs, opt_pos, dep_set)
 }
 
-/// Scan `objs` for ELF `.deplibs` into `(deplibs, seen)` with reused scratch buffers and refuse
-/// any newly added non-empty entry absent from `declared`.
-priv fn link_scan_elf_deplibs_paths(
-    at: str, declared: Set<str>, objs: [str], mut disk: Disk,
-    mut scratch: std.bytes.Bytes, mut sec_buf: std.bytes.Bytes, mut strtab_buf: std.bytes.Bytes,
-    mut deplibs: Vec<str>, mut seen: Set<str>,
-) fails { LinkFault } {
-    let prev = deplibs.len()
-    for o in objs {
-        let res = elf64_deplibs_from_disk_with_buf(
-            mut disk, o, mut scratch, mut sec_buf, mut strtab_buf, mut deplibs, mut seen,
-        )
-        if res is .Err(err) {
-            fail .Cc { at: at.clone(), exit: 1, stderr: err }
-        }
-    }
-    for k in prev..deplibs.len() {
-        let bad = deplibs[k]
+/// Refuse the first non-empty ELF `.deplibs` entry in `deplibs` absent from `declared`.
+priv fn link_check_declared_deplibs(at: str, declared: Set<str>, deplibs: [str]) fails { LinkFault } {
+    for bad in deplibs {
         if bad != "" && !declared.contains(bad) {
             fail .Cc {
                 at: at.clone(), exit: 1,
@@ -833,121 +818,62 @@ priv fn link_scan_elf_deplibs_paths(
     }
 }
 
+/// Read deduplicated ELF `.deplibs` entries from one object or archive without checking `declared`.
+priv fn link_read_elf_deplibs(
+    at: str, path: str, mut disk: Disk,
+    mut scratch: std.bytes.Bytes, mut sec_buf: std.bytes.Bytes, mut strtab_buf: std.bytes.Bytes,
+) -> Vec<str> fails { LinkFault } {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let res = elf64_deplibs_from_disk_with_buf(
+        mut disk, path, mut scratch, mut sec_buf, mut strtab_buf, mut out, mut seen,
+    )
+    if res is .Err(err) { fail .Cc { at: at.clone(), exit: 1, stderr: err } }
+    out
+}
+
+/// Record declared entries from `deps` in `seen`, incrementing `active_opts` for each newly seen
+/// eligible `optional=` slot in `opt_pos`. Returns `true` when at least one new optional activated.
+priv fn link_activate_optional_deplibs(
+    deps: [str], declared: Set<str>, opt_pos: Map<str, u64>,
+    mut seen: Set<str>, mut active_opts: u64,
+) -> bool {
+    let grew = false
+    for d in deps {
+        if d != "" && declared.contains(d) && seen.insert_str_view(d)
+            && opt_pos.lookup_str(d) is .Some(_)
+        {
+            active_opts += 1
+            grew = true
+        }
+    }
+    grew
+}
+
+/// Scan the link's deduplicated direct ELF64 objects once for `SHT_LLVM_DEPENDENT_LIBRARIES` and
+/// `.blood.deplibs` and refuse any entry absent from [[link_declared_libs]].
+priv fn link_scan_elf_direct_deplibs(
+    at: str, plan: LinkPlan, inputs: LinkInputs, mut disk: Disk,
+) -> Vec<str> fails { LinkFault } {
+    let deplibs: Vec<str> = []
+    let seen = Set.new<str>()
+    let scratch = std.bytes.Bytes.with_capacity(0)
+    let sec_buf = std.bytes.Bytes.with_capacity(0)
+    let strtab_buf = std.bytes.Bytes.with_capacity(0)
+    for o in link_dedup_objects(plan, inputs) {
+        let res = elf64_deplibs_from_disk_with_buf(
+            mut disk, o, mut scratch, mut sec_buf, mut strtab_buf, mut deplibs, mut seen,
+        )
+        if res is .Err(err) { fail .Cc { at: at.clone(), exit: 1, stderr: err } }
+    }
+    link_check_declared_deplibs(at, link_declared_libs(inputs), deplibs.view_of())?
+    deplibs
+}
+
 /// Scan the link's deduplicated ELF64 objects once for `SHT_LLVM_DEPENDENT_LIBRARIES` and
 /// `.blood.deplibs`, refuse any entry not declared in `inputs.libs`, and materialize referenced
 /// `optional=<lib>` entries in manifest order.
 priv fn link_inputs_scan_elf_deplibs(plan: LinkPlan, inputs: LinkInputs, mut disk: Disk) -> LinkInputs fails { LinkFault } {
-    let deplibs: Vec<str> = []
-    let seen = Set.new<str>()
-    let scratch = std.bytes.Bytes.with_capacity(0)
-    let sec_buf = std.bytes.Bytes.with_capacity(0)
-    let strtab_buf = std.bytes.Bytes.with_capacity(0)
-    let objs = link_dedup_objects(plan, inputs)
-    link_scan_elf_deplibs_paths(
-        "link ${plan.out_path}", link_declared_libs(inputs), objs.view_of(), mut disk,
-        mut scratch, mut sec_buf, mut strtab_buf, mut deplibs, mut seen,
-    )?
+    let deplibs = link_scan_elf_direct_deplibs("link ${plan.out_path}", plan, inputs, mut disk)?
     link_resolve_optional_libs(inputs, deplibs)
-}
-
-/// Validate and split an ELF `--emit staticlib` in manifest order, scanning direct objects and each
-/// reachable `lib_dirs` `.a` archive at most once. Pops active `inputs.libs` indices from a
-/// min-heap using [[link_optional_lib_slots]] so activated `optional=` entries take their manifest
-/// slot. Tracks the earliest active shared or external slot as `ext_cut`, and keeps scanning later
-/// reachable `lib_dirs` archives while unactivated eligible `optional=` entries remain. Undeclared
-/// archive `.deplibs` are recorded per archive and checked against the final bundled prefix so
-/// external or demoted archives neither fail nor poison `seen`.
-priv fn link_staticlib_resolve_elf_plan(
-    plan: LinkPlan, inputs: LinkInputs, mut disk: Disk,
-) -> StaticlibLinkPlan needs { std.os.Libc } fails { LinkFault } {
-    let at = "archive ${plan.out_path}"
-    if staticlib_validate_inputs(plan.target, inputs) is .Some(stderr) {
-        fail .Cc { at, exit: 1, stderr }
-    }
-    let declared = link_declared_libs(inputs)
-    let (has_opt, opt_pos) = match link_optional_lib_slots(inputs) {
-        .Some(slots) => (true, slots)
-        .None => (false, Map.new<str, u64>())
-    }
-    let ready = std.BinaryHeap.new<std.Reverse<u64>>()
-    let n = inputs.libs.len()
-    for i in 0..n {
-        if link_optional_lib_name(inputs.libs[i]) is .None {
-            ready.push(std.Reverse.new(i))
-        }
-    }
-    let queued_opts = Set.new<u64>()
-    let cache = Map.new<str, StaticlibLibMatch>()
-    let scanned = Set.new<str>()
-    let deplibs: Vec<str> = []
-    let seen = Set.new<str>()
-    let ext_cut = n
-    let first_undecl: Option<(u64, str)> = .None
-    let scratch = std.bytes.Bytes.with_capacity(0)
-    let sec_buf = std.bytes.Bytes.with_capacity(0)
-    let strtab_buf = std.bytes.Bytes.with_capacity(0)
-    let objs = link_dedup_objects(plan, inputs)
-    link_scan_elf_deplibs_paths(
-        at, declared, objs.view_of(), mut disk,
-        mut scratch, mut sec_buf, mut strtab_buf, mut deplibs, mut seen,
-    )?
-    for d in deplibs {
-        if opt_pos.lookup_str(d) is .Some(p) && queued_opts.insert(p) {
-            ready.push(std.Reverse.new(p))
-        }
-    }
-    let dirs = inputs.lib_dirs.view_of()
-    while ready.pop() is .Some(std.Reverse { value: i }) {
-        if i >= ext_cut && queued_opts.len() == opt_pos.len() { break }
-        let raw = inputs.libs[i]
-        let name = link_optional_lib_name(raw) ?? raw.clone()
-        match staticlib_lookup_lib(name, dirs, false, mut cache) {
-            .Invalid { msg } => fail .Cc { at, exit: 1, stderr: msg }
-            .Shared { .. } | .External => if i < ext_cut { ext_cut = i }
-            .Bundled { path, .. } => {
-                if !scanned.insert_str_view(path) { continue }
-                let local_deps: Vec<str> = []
-                let local_seen = Set.new<str>()
-                let res = elf64_deplibs_from_disk_with_buf(
-                    mut disk, path, mut scratch, mut sec_buf, mut strtab_buf,
-                    mut local_deps, mut local_seen,
-                )
-                if res is .Err(err) { fail .Cc { at, exit: 1, stderr: err } }
-                for d in local_deps {
-                    if d == "" { continue }
-                    if !declared.contains(d) {
-                        if i < ext_cut {
-                            let earlier = match first_undecl {
-                                .None => true
-                                .Some((prev_i, _)) => i < prev_i
-                            }
-                            if earlier { first_undecl = .Some((i, d.clone())) }
-                        }
-                        continue
-                    }
-                    if seen.insert_str_view(d)
-                        && opt_pos.lookup_str(d) is .Some(p)
-                        && queued_opts.insert(p)
-                    {
-                        ready.push(std.Reverse.new(p))
-                    }
-                }
-            }
-        }
-    }
-    if first_undecl is .Some((ui, bad)) && ui < ext_cut {
-        fail .Cc {
-            at, exit: 1,
-            stderr: "undeclared ELF .deplibs library `$bad`: declare it in manifest `ffi` `libs`",
-        }
-    }
-    let split = if has_opt {
-        staticlib_split_with_cache(plan.target, link_materialize_optional_libs(inputs, opt_pos, seen), mut cache)
-    } else {
-        staticlib_split_with_cache(plan.target, inputs, mut cache)
-    }
-    match split {
-        .Ok(sp) => sp
-        .Err(stderr) => fail .Cc { at, exit: 1, stderr }
-    }
 }
