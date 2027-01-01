@@ -1,28 +1,39 @@
 /// Tests for sequential in-memory multi-hop `.Replace` execution in `blood rewrite --to`.
 namespace blood.drive
 
-priv fn run_multihop_to(
-    mut disk: blood.drive_core.Disk,
-    ws: str,
-    db: str,
-    mig_dir: str,
-    to: str,
-    apply: Apply,
-    fmt: blood.diag.RenderFormat = .Compact,
-    from: Option<str> = .None,
-) -> blood.diag.Rendered needs { std.os.Libc } {
-    run_rewrite_with(mut disk, fmt, RewriteOptions {
-        target: .To { version: to.clone(), from: from.clone() },
-        apply,
-        dirty: .AllowDirty,
-        in_dirs: [],
-        root_override: .Some(ws.clone()),
-        migrations_dir_override: .Some(mig_dir.clone()),
-        current_version: "9999.9.9",
-        db: db.clone(),
-        db_explicit: true,
-        db_from_flag: true,
-    })
+/// Test-only standalone `.Rename`/`.Note` planner adapters forwarding to
+/// `build_rewrite_plan_for_segment`.
+priv fn build_rewrite_plan_with_std(
+    mut disk: blood.drive_core.Disk, root: str, move discovered: blood.drive_core.ToolDiscovery,
+    lib: QueryStd, migration_path: str, migration: blood.rewrite.Migration,
+    exclude_id: Option<std.sys.FileId>, filters: [(str, str)], fmt: blood.diag.RenderFormat,
+    retired_policy: RetiredPolicy = .Ignore,
+    hints_dir: Option<str> = .None,
+    current_version: str = blood.BLOOD_VERSION,
+) -> Result<RewritePlan, blood.diag.Rendered> needs { std.os.Libc } {
+    let empty_digests: std.BTreeMap<str, blood_core.ContentDigest> = std.BTreeMap.new()
+    build_rewrite_plan_for_segment(
+        mut disk, root, move discovered, lib, migration, filters,
+        RenamePlanOptions {
+            migration_path: migration_path.clone(), fmt, retired_policy,
+            hints_dir: hints_dir.clone(), current_version: current_version.clone(), exclude_id,
+        },
+        [], empty_digests, [],
+    )
+}
+
+priv fn build_rewrite_plan(
+    mut disk: blood.drive_core.Disk, root: str, move discovered: blood.drive_core.ToolDiscovery,
+    migration_path: str, migration: blood.rewrite.Migration, exclude_id: Option<std.sys.FileId>,
+    filters: [(str, str)], fmt: blood.diag.RenderFormat,
+) -> Result<RewritePlan, blood.diag.Rendered> needs { std.os.Libc } {
+    let lib = match load_rewrite_std(mut disk, root, .ReadOnly) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(rewrite_error("resolve_failed", msg, fmt, 1))
+    }
+    build_rewrite_plan_with_std(
+        mut disk, root, move discovered, lib, migration_path, migration, exclude_id, filters, fmt,
+    )
 }
 
 priv fn line_of_substr(text: str, needle: str) -> u64 {
@@ -210,7 +221,7 @@ test "rewrite --to chains live .Replace, .Rename, passes, note unshifting, and b
             rules: [.Rename { from: "app.after_bridge", to: "app.stay", origin: .Workspace }]
         }"##)
 
-        let prev = run_multihop_to(mut disk, ws, db, migs, "9999.9.5", .DryRun, .Json)
+        let prev = run_stub_to(mut disk, ws, db, migs, "9999.9.5", .DryRun, .Json)
         std.test.assert_msg(prev.code == 0, "prev:\n${prev.text}")
         assert prev.text.contains("\"to\":\"9999.9.4\"")
         assert prev.text.contains("\"requested_to\":\"9999.9.5\"")
@@ -224,7 +235,7 @@ test "rewrite --to chains live .Replace, .Rename, passes, note unshifting, and b
         // `refine_open_dot_notes` stages post-`prior_passes` text and drops `demo.Other.ping`.
         std.test.assert_msg(!prev.text.contains("box only"), "dot FP:\n${prev.text}")
 
-        let applied = run_multihop_to(mut disk, ws, db, migs, "9999.9.5", .Commit)
+        let applied = run_stub_to(mut disk, ws, db, migs, "9999.9.5", .Commit)
         std.test.assert_msg(applied.code == 0, "applied:\n${applied.text}")
         assert applied.text.contains("Stopped at bridge release 9999.9.4 (requested 9999.9.5)")
         let after = b2b_read(ws, "app/lib.blood")
@@ -236,7 +247,7 @@ test "rewrite --to chains live .Replace, .Rename, passes, note unshifting, and b
         assert after.contains("priv fn helper() -> u64 needs { demo.Tick }")
         assert b2b_read(ws, "workspace.blood").contains("toolchain: \"9999.9.4\"")
 
-        let again = run_multihop_to(
+        let again = run_stub_to(
             mut disk, ws, db, migs, "9999.9.4", .DryRun, .Compact, .Some("9999.9.1"),
         )
         std.test.assert_msg(
@@ -316,48 +327,123 @@ test "rewrite --to overlays sibling retired symbols, chains old_sig, and skips a
             b2b_read(ws, "workspace.blood").contains("toolchain: \"9999.9.3\""), r1.text,
         )
 
-        // Chained deleted-symbol .Replace (v1 -> v2 -> v3) rewrites to v3 and fails closed on
-        // the pin because segment 0's stub-free final stage saw unresolved `demo.v2`.
-        b2b_put(ws, "app/chain.blood", "namespace app\npub fn ch() -> u64 { demo.v1(7u64) }\n")
-        let m2 = "${tmp.path}/m2"
-        b2b_put(m2, "to-9999.9.4.blood", r##"Migration {
+        // Two independent .Replace-only deletions (no .Rename/.Note in either segment) plus
+        // chained deleted v1 -> v2 -> v3 share later-segment old_sig stubs during staging and bump
+        // the pin once the final segment stages with zero stubs.
+        b2b_put(ws, "app/chain.blood", """
+            namespace app
+            pub fn ch() -> u64 { demo.ind_a() + demo.ind_b(4u64) + demo.v1(7u64) }
+            """)
+        let m2_unmatched = "${tmp.path}/m2_unmatched"
+        let s4_txt = r##"Migration {
             to: "9999.9.4"
-            rules: [.Replace {
-                pattern: r#"demo.v1($x)"#, to: r#"demo.v2($x)"#, origin: .Blood,
-                old_sig: "pub fn demo.v1(x: u64) -> u64",
-            }]
+            rules: [
+                .Replace {
+                    pattern: r#"demo.ind_a()"#, to: r#"demo.new_a()"#, origin: .Blood,
+                    old_sig: "pub fn demo.ind_a() -> u64",
+                }
+                .Replace {
+                    pattern: r#"demo.v1($x)"#, to: r#"demo.v2($x)"#, origin: .Blood,
+                    old_sig: "pub fn demo.v1(x: u64) -> u64",
+                }
+            ]
+        }"##
+        b2b_put(m2_unmatched, "to-9999.9.4.blood", s4_txt)
+        b2b_put(m2_unmatched, "to-9999.9.5.blood", r##"Migration {
+            to: "9999.9.5"
+            rules: [
+                .Replace {
+                    pattern: r#"demo.ind_b($x)"#, to: r#"demo.new_b($x)"#, origin: .Blood,
+                    old_sig: "pub fn demo.ind_b(x: u64) -> u64",
+                }
+                .Replace {
+                    pattern: r#"demo.v2(0u64)"#, to: r#"demo.v3(0u64)"#, origin: .Blood,
+                    old_sig: "pub fn demo.v2(x: u64) -> u64",
+                }
+            ]
         }"##)
+        let r2u = run_stub_to(mut disk, ws, db, m2_unmatched, "9999.9.5", .DryRun)
+        std.test.assert_msg(r2u.code == 0, "r2u:\n${r2u.text}")
+        assert r2u.text.contains("toolchain pin left at 9999.9.3")
+
+        let m2 = "${tmp.path}/m2"
+        b2b_put(m2, "to-9999.9.4.blood", s4_txt)
         b2b_put(m2, "to-9999.9.5.blood", r##"Migration {
             to: "9999.9.5"
-            rules: [.Replace {
-                pattern: r#"demo.v2($x)"#, to: r#"demo.v3($x)"#, origin: .Blood,
-                old_sig: "pub fn demo.v2(x: u64) -> u64",
-            }]
+            rules: [
+                .Replace {
+                    pattern: r#"demo.ind_b($x)"#, to: r#"demo.new_b($x)"#, origin: .Blood,
+                    old_sig: "pub fn demo.ind_b(x: u64) -> u64",
+                }
+                .Replace {
+                    pattern: r#"demo.v2($x)"#, to: r#"demo.v3($x)"#, origin: .Blood,
+                    old_sig: "pub fn demo.v2(x: u64) -> u64",
+                }
+            ]
         }"##)
         let r2 = run_stub_to(mut disk, ws, db, m2, "9999.9.5")
         std.test.assert_msg(r2.code == 0, "r2:\n${r2.text}")
-        assert b2b_read(ws, "app/chain.blood").contains("demo.v3(7u64)")
-        assert r2.text.contains("toolchain pin left at 9999.9.3")
-        assert b2b_read(ws, "workspace.blood").contains("toolchain: \"9999.9.3\"")
+        let ch_after = b2b_read(ws, "app/chain.blood")
+        std.test.assert_msg(
+            ch_after.contains("demo.new_a() + demo.new_b(4u64) + demo.v3(7u64)"), ch_after,
+        )
+        std.test.assert_msg(
+            b2b_read(ws, "workspace.blood").contains("toolchain: \"9999.9.5\""), r2.text,
+        )
+
+        // Mixed deleted-symbol chain: .Blood .Rename into a deleted intermediate function replaced
+        // by a later .Replace { old_sig } succeeds, while a .Workspace stub does not unlock it.
+        b2b_put(ws, "app/mix.blood", "namespace app\npub fn mx() -> u64 { demo.ren_a(5u64) }\n")
+        let m_mix_bad = "${tmp.path}/m_mix_bad"
+        let ren_step = r##"Migration {
+            to: "9999.9.6"
+            rules: [.Rename { from: "demo.ren_a", to: "demo.ren_b", origin: .Blood }]
+        }"##
+        b2b_put(m_mix_bad, "to-9999.9.6.blood", ren_step)
+        b2b_put(m_mix_bad, "to-9999.9.7.blood", r##"Migration {
+            to: "9999.9.7"
+            rules: [.Replace {
+                pattern: r#"demo.ren_b($x)"#, to: r#"demo.new_b($x)"#, origin: .Workspace,
+                old_sig: "pub fn demo.ren_b(x: u64) -> u64",
+            }]
+        }"##)
+        let r_bad = run_stub_to(mut disk, ws, db, m_mix_bad, "9999.9.7", .DryRun)
+        std.test.assert_msg(r_bad.code == 1, "r_bad:\n${r_bad.text}")
+
+        let m_mix = "${tmp.path}/m_mix"
+        b2b_put(m_mix, "to-9999.9.6.blood", ren_step)
+        b2b_put(m_mix, "to-9999.9.7.blood", r##"Migration {
+            to: "9999.9.7"
+            rules: [.Replace {
+                pattern: r#"demo.ren_b($x)"#, to: r#"demo.new_b($x)"#, origin: .Blood,
+                old_sig: "pub fn demo.ren_b(x: u64) -> u64",
+            }]
+        }"##)
+        let r_mix = run_stub_to(mut disk, ws, db, m_mix, "9999.9.7")
+        std.test.assert_msg(r_mix.code == 0, "r_mix:\n${r_mix.text}")
+        assert b2b_read(ws, "app/mix.blood").contains("demo.new_b(5u64)")
+        std.test.assert_msg(
+            b2b_read(ws, "workspace.blood").contains("toolchain: \"9999.9.7\""), r_mix.text,
+        )
 
         // A stubless .Replace after an unresolved .Replace output defers instead of exiting 1.
         let m3 = "${tmp.path}/m3"
-        b2b_put(m3, "to-9999.9.4.blood", r##"Migration {
-            to: "9999.9.4"
+        b2b_put(m3, "to-9999.9.8.blood", r##"Migration {
+            to: "9999.9.8"
             rules: [.Replace {
                 pattern: r#"demo.v3($x)"#, to: r#"demo.missing($x)"#, origin: .Workspace,
             }]
         }"##)
-        b2b_put(m3, "to-9999.9.5.blood", r##"Migration {
-            to: "9999.9.5"
+        b2b_put(m3, "to-9999.9.9.blood", r##"Migration {
+            to: "9999.9.9"
             rules: [.Replace {
                 pattern: r#"demo.new_b($x)"#, to: r#"demo.v3($x)"#, origin: .Workspace,
             }]
         }"##)
-        let r3 = run_stub_to(mut disk, ws, db, m3, "9999.9.5", .DryRun)
+        let r3 = run_stub_to(mut disk, ws, db, m3, "9999.9.9", .DryRun)
         std.test.assert_msg(r3.code == 0, "r3:\n${r3.text}")
         assert r3.text.contains("deferred `.Replace` rules")
-        assert r3.text.contains("toolchain pin left at 9999.9.3")
+        assert r3.text.contains("toolchain pin left at 9999.9.7")
     }
 }
 
@@ -425,6 +511,7 @@ test "rewrite --to defers past deferred .Replace, combines holds, blocks atomica
             pub fn Bag.cap(b: Bag) -> u64 { b.n }
             pub fn f(x: u64, y: u64) -> u64 { x + y }
             pub fn f0(x: u64) -> u64 { x }
+            pub fn g(x: u64, y: u64) -> u64 { x + y }
             pub fn go() -> u64 {
                 let a = f(1u64, 0u64)
                 let b = f(
@@ -440,19 +527,25 @@ test "rewrite --to defers past deferred .Replace, combines holds, blocks atomica
         b2b_put(m_hold, "to-9999.9.2.blood", r##"Migration {
             to: "9999.9.2"
             rules: [.Replace {
-                pattern: r#"app.f($x, 0u64)"#, to: r#"app.f0($x)"#, origin: .Workspace,
+                pattern: r#"app.missing_fn($x)"#, to: r#"app.f0($x)"#, origin: .Workspace,
             }]
         }"##)
         b2b_put(m_hold, "to-9999.9.3.blood", r##"Migration {
             to: "9999.9.3"
             rules: [.Replace {
-                pattern: r#"app.missing_fn($x)"#, to: r#"app.f0($x)"#, origin: .Workspace,
+                pattern: r#"app.f($x, 0u64)"#, to: r#"app.f0($x)"#, origin: .Workspace,
             }]
         }"##)
-        let r_hold = run_stub_to(mut disk, ws, db, m_hold, "9999.9.3", .DryRun)
+        b2b_put(m_hold, "to-9999.9.4.blood", r##"Migration {
+            to: "9999.9.4"
+            rules: [.Rename { from: "app.f", to: "app.g", origin: .Workspace }]
+        }"##)
+        let r_hold = run_stub_to(mut disk, ws, db, m_hold, "9999.9.4", .DryRun)
         std.test.assert_msg(r_hold.code == 0, "r_hold:\n${r_hold.text}")
         assert r_hold.text.contains("unbound symbol(s) (app.missing_fn)")
         assert r_hold.text.contains("1 comment-bearing match(es)")
+        assert r_hold.text.contains("deferred migration segment")
+        assert !r_hold.text.contains("+    let b = g(")
         assert r_hold.text.contains("toolchain pin left at 9999.9.1")
 
         let m_blk = "${tmp.path}/m_blk"
@@ -461,7 +554,7 @@ test "rewrite --to defers past deferred .Replace, combines holds, blocks atomica
             rules: [
                 .Note { symbol: "app.f0", message: "earlier note", origin: .Workspace }
                 .Replace {
-                    pattern: r#"app.f($x, 0u64)"#, to: r#"app.f0($x)"#, origin: .Workspace,
+                    pattern: r#"app.f0($x)"#, to: r#"app.f($x, 0u64)"#, origin: .Workspace,
                 }
             ]
         }"##)
