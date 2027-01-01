@@ -4229,6 +4229,84 @@ priv fn run_inline_probe(live: u64, job: || -> ()) {
     pool_run_inline(live, c, e, p)
 }
 
+test "empty ring trim preserves claims and indices and never touches a queued packet" {
+    if std.os.target_os() != 0u8 || !std.os.linux() || std.perf.steps() != 0 { return }
+    let pg = rt_page_bytes()
+    if pg == 0 || pg > (RING_SLOTS << 6) { return }
+    let d = unwind_zero_buf(DQ_BYTES)
+    defer rt_free(d)
+    let ring = pool_ring_alloc(RING_BLOCK_BYTES)
+    assert ring != 0
+    defer pool_ring_free(ring, RING_BLOCK_BYTES)
+    let stamps = ring + (RING_SLOTS << 6)
+    rt_store_u64(d, DQ_RING, ring)
+    rt_store_u64(d, DQ_STAMPS, stamps)
+    let top = RING_SLOTS * 2
+    pool_st(d + DQ_BOTTOM, top + 1)
+    pool_st(d + DQ_TOP, top)
+    pool_st(d + DQ_PUSH_SEQ, top + 1)
+    pool_st(ring + JOB_CODE, 123)
+    pool_st(stamps, top + 1)
+    pool_trim_empty_ring(d)
+    assert pool_ld(d + DQ_TRIM_TOP) == 0
+    assert pool_ld(ring + JOB_CODE) == 123
+    let (copied, st, _) = dq_read_stamped(ring, stamps)
+    assert dq_claim_stamp(stamps, st)
+    pool_st(d + DQ_TOP, top + 1)
+    pool_trim_empty_ring(d)
+    assert pool_ld(d + DQ_TRIM_TOP) == top + 1
+    assert pool_ld(d + DQ_TOP) == top + 1
+    assert pool_ld(d + DQ_BOTTOM) == top + 1
+    assert pool_ld(d + DQ_PUSH_SEQ) == top + 1
+    assert pool_ld(stamps) == (st | STAMP_CLAIMED)
+    assert copied.code == 123
+    assert !dq_claim_stamp(stamps, st)
+    let next = dq_next_push_seq(d)
+    pool_st(ring + JOB_CODE, 456)
+    std.rt.atomic_store_at<u64>(stamps, next, .Release)
+    dq_stamp_retire(stamps, st | STAMP_CLAIMED)
+    assert pool_ld(stamps) == next
+    assert pool_ld(ring + JOB_CODE) == 456
+    pool_trim_empty_ring(d)
+    assert pool_ld(ring + JOB_CODE) == 456
+}
+
+test "idle spill trim skips contention and live packets, rewinds or releases an empty segment" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0 { return }
+    let page = unwind_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    let seg = pool_ring_alloc(SPILL_SEG_BYTES)
+    assert seg != 0
+    pool_st(page + POOL_SPILL_CUR, seg)
+    rt_store_u64(seg, SPILL_SEG_CURSOR, SPILL_SEG_BYTES)
+    std.rt.atomic_store_at<u64>(seg + SPILL_SEG_STATE, 1, .Relaxed)
+    pool_trim_idle_spill(page)
+    assert pool_ld(page + POOL_SPILL_CUR) == seg
+    assert rt_load_u64(seg, SPILL_SEG_CURSOR) == SPILL_SEG_BYTES
+    std.rt.atomic_store_at<u64>(seg + SPILL_SEG_STATE, 0, .Release)
+    fs_lock(page + POOL_SPILL_LOCK)
+    pool_trim_idle_spill(page)
+    fs_unlock(page + POOL_SPILL_LOCK)
+    assert pool_ld(page + POOL_SPILL_CUR) == seg
+    assert rt_load_u64(seg, SPILL_SEG_CURSOR) == SPILL_SEG_BYTES
+    rt_store_u64(seg, SPILL_SEG_CURSOR, SPILL_SEG_HDR + 64)
+    pool_trim_idle_spill(page)
+    assert pool_ld(page + POOL_SPILL_CUR) == seg
+    assert rt_load_u64(seg, SPILL_SEG_CURSOR) == SPILL_SEG_HDR
+    rt_store_u64(seg, SPILL_SEG_CURSOR, SPILL_SEG_BYTES)
+    pool_trim_idle_spill(page)
+    let left = pool_ld(page + POOL_SPILL_CUR)
+    let bytes = rt_page_bytes()
+    if bytes != 0 && bytes < SPILL_SEG_BYTES {
+        assert left == 0
+    } else {
+        assert left == seg
+        pool_st(page + POOL_SPILL_CUR, 0)
+        pool_ring_free(left, SPILL_SEG_BYTES)
+    }
+    pool_trim_idle_spill(page)
+}
+
 priv fn host_zero_buf(bytes: u64) -> u64 needs { std.test.Asserts } {
     let p: u64 = rt_alloc_host(bytes)
     assert p != 0u64
@@ -4244,6 +4322,48 @@ priv fn sbox_count(meta: u64) -> u64 {
         cur = rt_load_u64(cur, BNODE_NEXT)
     }
     n
+}
+
+test "a published join keeps its result across a sibling trap and releases slot zero" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, _) = std.test.child_report({ =>
+            let page = unwind_zero_buf(POOL_PAGE_BYTES)
+            let live = unwind_zero_buf(16)
+            let cell = live + 8
+            let prior = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+            let saved_page = tls_get(TLS_POOL_SLOT_PAGE)
+            let saved_hint = tls_get(TLS_POOL_SLOT_HINT)
+            defer {
+                tls_set(TLS_POOL_SLOT_HINT, saved_hint)
+                tls_set(TLS_POOL_SLOT_PAGE, saved_page)
+                std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), prior, .Release)
+                rt_free(live)
+                rt_free(page)
+            }
+            pool_st(page + POOL_WIDTH_OFF, 1)
+            pool_st(page + POOL_SPAWNED_OFF, 1)
+            pool_st(page + POOL_P_MASK_OFF, 1)
+            pool_st(page + POOL_TIDS_OFF, pool_tid())
+            std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_RUNNING, .Release)
+            std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page, .Release)
+            tls_set(TLS_POOL_SLOT_PAGE, page)
+            tls_set(TLS_POOL_SLOT_HINT, 1)
+            pool_st(live, 1)
+            std.rt.atomic_store_at<u64>(cell, TASK_BOX_DONE_MARK, .Release)
+            assert live_mark_trap(live, TRAP_BOUNDS_CHECK)
+            let (_, stamped) = std.rt.atomic_cas_at<u64>(
+                cell, 0, TASK_BOX_TRAPPED_MARK, .AcqRel, .Relaxed,
+            )
+            assert !stamped
+            pool_wait(live, cell, 1)
+            assert pool_ld(cell) == TASK_BOX_DONE_MARK
+            assert pool_ld(page + POOL_P_MASK_OFF) == 0
+            assert live_trap_code(live) == TRAP_BOUNDS_CHECK
+            assert pool_waited(live, 0, 1)
+        })?
+        assert status == 0
+    }
 }
 
 test "live_done_trap packs first trap without clobbering waiter tag and unblocks pool_waited" {
@@ -4773,16 +4893,25 @@ test "R4: ancestor ScopeMeta chain, pin/release, TLS-owned box unwind, worker re
     let raw_win: u64 = rt_alloc_host(8u64)
     assert raw_win != 0u64
     defer { rt_free(cn_pop); rt_free(cn_in2); rt_free(cn_in1); rt_free(cn_out) }
-    tls_set(TLS_JOB_TRAP_CODE, 0u64)
+    let calls = host_zero_buf(8)
+    defer rt_free_host(calls)
+    let cleanup = rt_job_parts_fn({ =>
+        let _ = atomic_fetch_add_at<u64>(calls, 1, .Relaxed)
+        tls_set(TLS_JOB_TRAP_CODE, TRAP_ASSERTION_FAILED.to_u64())
+    })
+    tls_set(TLS_JOB_TRAP_CODE, TRAP_BOUNDS_CHECK.to_u64())
     tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64)
-    unwind_cleanup_push(cn_out, dcode, 0u64)
+    unwind_cleanup_push(cn_out, cleanup.0, cleanup.1)
     tls_set(std.sync.TLS_EXPORT_DEPTH, 2u64)
     unwind_cleanup_push(cn_in1, 0u64, raw_win)
-    unwind_cleanup_push(cn_in2, dcode, 0u64)
-    unwind_cleanup_push(cn_pop, dcode, 0u64)
+    unwind_cleanup_push(cn_in2, cleanup.0, cleanup.1)
+    unwind_cleanup_push(cn_pop, cleanup.0, cleanup.1)
     unwind_cleanup_pop(cn_pop)
     unwind_cleanups(1u64)
-    assert tls_get(TLS_JOB_TRAP_CODE) == 1u64
+    let _ = std.u64.black_box(cleanup.1)
+    assert atomic_load_at<u64>(calls, .Relaxed) == 1
+    assert tls_get(TLS_JOB_TRAP_CODE) == TRAP_BOUNDS_CHECK.to_u64()
+    tls_set(TLS_JOB_TRAP_CODE, 0)
     assert tls_get(TLS_UNWIND_CLEANUP_HEAD) == cn_out
     unwind_cleanup_pop(cn_out)
     assert tls_get(TLS_UNWIND_CLEANUP_HEAD) == 0u64
@@ -4805,6 +4934,71 @@ test "R4: ancestor ScopeMeta chain, pin/release, TLS-owned box unwind, worker re
     assert rt_try_free(0u64) == 0u8
     let tmp_f: u64 = rt_alloc(16u64)
     assert tmp_f != 0u64 && rt_try_free(tmp_f) == 0u8
+}
+
+test "saved task unwind hides the cleanup chain from box drops and nested export leaves" {
+    let saved_depth = tls_get(std.sync.TLS_EXPORT_DEPTH)
+    let saved_head = tls_get(TLS_UNWIND_CLEANUP_HEAD)
+    let saved_trap = tls_get(TLS_JOB_TRAP_CODE)
+    let trace = host_zero_buf(8)
+    defer {
+        tls_set(std.sync.TLS_EXPORT_DEPTH, saved_depth)
+        tls_set(TLS_UNWIND_CLEANUP_HEAD, saved_head)
+        tls_set(TLS_JOB_TRAP_CODE, saved_trap)
+        rt_free_host(trace)
+    }
+
+    // Each callback models a library job returning to depth zero.
+    // The drop receives the cell as its only capture via JobEnv.
+    let cell = host_zero_buf(32)
+    let bx = host_zero_buf(BNODE_BYTES)
+    let drop_job = rt_job_parts_fn({ =>
+        rt_store_u64(rt_load_u64(cell, std.tasks.TASK_BOX_PAYLOAD), 0, 1)
+        unwind_cleanup_reparent(0)
+        tls_set(TLS_JOB_TRAP_CODE, TRAP_ASSERTION_FAILED.to_u64())
+    })
+    rt_store_u64(cell, 0, TASK_BOX_DONE_MARK)
+    rt_store_u64(cell, TASK_BOX_NODE_OFF, bx | TASK_BOX_NODE_TAG)
+    rt_store_u64(cell, std.tasks.TASK_BOX_PAYLOAD, trace)
+    rt_store_u64(bx, BNODE_CELL, cell)
+    rt_store_u64(bx, BNODE_DEPTH, 1)
+    rt_store_u64(bx, BNODE_DROP, drop_job.0)
+
+    let outer = cleanup_node_new()
+    let inner = cleanup_node_new()
+    let tail = cleanup_node_addr(outer)
+    let head = cleanup_node_addr(inner)
+    let last = rt_job_parts_fn({ =>
+        rt_store_u64(trace, 0, rt_load_u64(trace, 0) * 10 + 3)
+        unwind_cleanup_reparent(0)
+    })
+    let first = rt_job_parts_fn({ =>
+        rt_store_u64(trace, 0, rt_load_u64(trace, 0) * 10 + 2)
+        unwind_cleanup_reparent(0)
+        tls_set(TLS_JOB_TRAP_CODE, TRAP_ASSERTION_FAILED.to_u64())
+    })
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 1)
+    tls_set(TLS_UNWIND_CLEANUP_HEAD, 0)
+    unwind_cleanup_push(tail, last.0, last.1)
+    unwind_cleanup_push(head, first.0, first.1)
+
+    let carrier = cleanup_node_new()
+    let carrier_a = cleanup_node_addr(carrier)
+    tls_set(TLS_UNWIND_CLEANUP_HEAD, 0)
+    unwind_cleanup_push(carrier_a, 0, 0)
+    tls_set(TLS_JOB_TRAP_CODE, TRAP_BOUNDS_CHECK.to_u64())
+    pool_unwind_task_tls_words(0, 0, 0, 0, bx, head)
+    // Box drop, inner cleanup, outer cleanup. Neither chain may be clamped.
+    assert rt_load_u64(trace, 0) == 123
+    assert tls_get(TLS_UNWIND_CLEANUP_HEAD) == carrier_a
+    assert rt_load_u64(carrier_a, CNODE_DEPTH) == 1
+    assert tls_get(TLS_JOB_TRAP_CODE) == TRAP_BOUNDS_CHECK.to_u64()
+    assert tls_get(std.sync.TLS_EXPORT_DEPTH) == 1
+    unwind_cleanup_pop(carrier_a)
+    let _ = std.u64.black_box(first.1)
+    let _ = std.u64.black_box(last.1)
+    let _ = std.u64.black_box(head)
+    let _ = std.u64.black_box(tail)
 }
 
 test "pool_wait_published blocks until POOL_SPAWNED_OFF publishes slot without marking POOL_PARKED_OFF" {
@@ -5099,6 +5293,45 @@ test "IoSlot ready gates steals and injected jobs before any claim, never the ow
     std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 1u64, std.sync.Ordering.Release)
     let seed: u64 = rt_load_u64(d0, DQ_SEED)
     assert !pool_steal_run_on(page, 0u64, d0, 0u64, 0u32, false) && rt_load_u64(d0, DQ_SEED) == seed
+}
+
+test "one search turn reaches every other slot, including a dead carrier's deque" {
+    let page = unwind_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    let ring = unwind_zero_buf(RING_BLOCK_BYTES)
+    defer rt_free(ring)
+    let stamps = ring + (RING_SLOTS << 6)
+    let me: u64 = 1
+    let d = page_deque_at(page, me)
+    pool_st(page + POOL_WIDTH_OFF, 6)
+    pool_st(page + POOL_SPAWNED_OFF, 6)
+    pool_st(page + POOL_P_MASK_OFF, 1u64 << me)
+    pool_st(page + POOL_DEAD_OFF, 1u64 << 5)
+    for slot in 0u64..6 {
+        // Seed 1 starts at slot 3 with candidate stride 2 (not coprime to 6).
+        // A claimed stamp gives the thief an index to retire without running code.
+        rt_store_u64(d, DQ_SEED, 1)
+        let v = page_deque_at(page, slot)
+        rt_store_u64(v, DQ_RING, ring)
+        rt_store_u64(v, DQ_STAMPS, stamps)
+        pool_st(stamps, STAMP_CLAIMED | 7)
+        pool_st(v + DQ_BOTTOM, 1)
+        let ran = pool_steal_run_on(page, me, d, 0, 0, true)
+        if slot == me {
+            assert !ran
+            assert pool_ld(v + DQ_TOP) == 0
+            assert pool_ld(stamps) == (STAMP_CLAIMED | 7)
+        } else {
+            assert ran
+            assert pool_ld(v + DQ_TOP) == 1
+            assert pool_ld(stamps) == 0
+        }
+        assert pool_ld(d + DQ_BUSY) == DQ_IDLE
+        pool_st(v + DQ_BOTTOM, 0)
+        pool_st(v + DQ_TOP, 0)
+        rt_store_u64(v, DQ_RING, 0)
+        rt_store_u64(v, DQ_STAMPS, 0)
+    }
 }
 
 test "single-victim steal: every victim is reachable and the thief is never its own victim" {
@@ -10304,6 +10537,81 @@ test "pool_done_may_skip_wake filters unrelated cells and high counts while waki
     assert !pool_done_may_skip_wake(page, 0, prev_3, live, cell_b)
 }
 
+test "exact owner help skips a claimed resume and runs only the matching fresh job" {
+    if std.os.target_os() == 3 || std.perf.steps() != 0 { return }
+    let page = unwind_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    let ring = unwind_zero_buf(RING_BLOCK_BYTES)
+    defer rt_free(ring)
+    let live = unwind_zero_buf(16)
+    defer rt_free(live)
+    let hits = live + 8
+    let d = page_deque_at(page, 1)
+    pool_st(page + POOL_WIDTH_OFF, 2)
+    pool_st(page + POOL_P_MASK_OFF, 3)
+    rt_store_u64(d, DQ_RING, ring)
+    rt_store_u64(d, DQ_STAMPS, ring + (RING_SLOTS << 6))
+    pool_st(d + DQ_BUSY, DQ_WAITING)
+    pool_st(d + DQ_HELP, 2)
+    pool_st(live, 1)
+    let cell = pr2937_push_stamped(d, live, hits)
+    assert cell != 0
+    let stamp = dq_stamp_addr(d, 1)
+    pool_st(ring + 64 + JOB_PAY, job_pack_pay(.ResumeTask, 16, 0))
+    pool_st(stamp, STAMP_CLAIMED | dq_next_push_seq(d))
+    pool_st(d + DQ_BOTTOM, 2)
+    assert pool_help_on(page, 1, false, live, cell, .OwnOnly)
+    assert pool_ld(stamp) == 0
+    assert pool_ld(d + DQ_BOTTOM) == 1
+    assert pool_ld(hits) == 0
+    assert !pool_help_on(page, 1, false, live, cell + 8, .OwnOnly)
+    assert pool_ld(hits) == 0
+    assert pool_help_on(page, 1, false, live, cell, .OwnOnly)
+    assert pool_ld(hits) == 1
+    assert pool_ld(live) == 0
+    assert pool_ld(d + DQ_BUSY) == DQ_WAITING
+    assert pool_ld(d + DQ_HELP) == 2
+    assert pool_ld(d + DQ_TOP) == 1
+    assert pool_ld(dq_stamp_addr(d, 0)) == 0
+}
+
+test "a running owner keeps its outer dispatch through a nested bottom pop" {
+    if std.os.target_os() == 3 || std.perf.steps() != 0 { return }
+    let page = unwind_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    let ring = unwind_zero_buf(RING_BLOCK_BYTES)
+    defer rt_free(ring)
+    let live = unwind_zero_buf(16)
+    defer rt_free(live)
+    let d = page_deque_at(page, 1)
+    pool_st(page + POOL_WIDTH_OFF, 2)
+    rt_store_u64(d, DQ_RING, ring)
+    rt_store_u64(d, DQ_STAMPS, ring + (RING_SLOTS << 6))
+    pool_st(d + DQ_BUSY, DQ_RUNNING)
+    pool_st(d + DQ_HELP, 1)
+    pool_st(live, 2)
+    let first = pr2937_push_stamped(d, live, live + 8)
+    let second = pr2937_push_stamped(d, live, live + 8)
+    assert first != 0
+    assert second != 0
+    assert !pool_pop_run_on(page, 1, d, false)
+    assert pool_ld(d + DQ_BOTTOM) == 2
+    assert pool_ld(d + DQ_BUSY) == DQ_RUNNING
+    pool_st(page + POOL_P_MASK_OFF, 2)
+    assert pool_pop_run_on(page, 1, d, false)
+    assert pool_ld(d + DQ_TOP) == 0
+    assert pool_ld(d + DQ_BOTTOM) == 1
+    assert pool_ld(dq_stamp_addr(d, 1)) == 0
+    assert pool_ld(live + 8) == 1
+    assert pool_ld(live) == 1
+    assert pool_pop_run_on(page, 1, d, false)
+    assert pool_ld(d + DQ_TOP) == 1
+    assert pool_ld(d + DQ_BUSY) == DQ_RUNNING
+    assert pool_ld(d + DQ_HELP) == 1
+    assert pool_ld(live + 8) == 2
+    assert pool_ld(live) == 0
+}
+
 test "inline join rechecks ownership after matching the bottom" {
     let page = unwind_zero_buf(POOL_PAGE_BYTES)
     defer rt_free(page)
@@ -10640,6 +10948,57 @@ test "pool_inj_take_batch_on enforces scope/meta/tombstone/slot0/claim guards an
     if claimed_b { sp_b_owned = false }
     assert claimed_b
     assert std.rt.atomic_load_at<u64>(ran_cnt, std.sync.Ordering.Acquire) == 2
+}
+
+test "spawn room: external tokens, detached turns and genuine blocking at narrow targets" {
+    let page = unwind_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    pool_st(page + POOL_WIDTH_OFF, 8)
+    pool_st(page + POOL_SPAWNED_OFF, 3)
+    pool_st(page + POOL_TARGET_OFF, 1)
+    let d = page_deque_at(page, 1)
+    pool_st(d + DQ_BUSY, DQ_RUNNING)
+    pool_st(page_deque_at(page, 2) + DQ_BUSY, DQ_RUNNING)
+    pool_st(page + SEG_INJ_COUNT, 3)
+    assert pool_need_spawn_on(page, 3) == 3
+
+    // A helper can claim between the optimistic free check and the locked pass.
+    pool_st(page + POOL_P_HELD_CNT, 1)
+    assert pool_spawn_room_on(page, 1, 2, 8) == 0
+    assert pool_spawn_room_on(page, 2, 3, 8) == 1
+    pool_st(page + POOL_P_MASK_OFF, 4)
+    assert pool_spawn_room_on(page, 2, 3, 8) == 0
+    pool_st(page + POOL_P_HELD_CNT, 0)
+    assert pool_spawn_room_on(page, 2, 3, 8) == 1
+
+    // A missed mask bit is covered during claim and after a complete turn.
+    pool_st(page + POOL_P_MASK_OFF, 2)
+    pool_st(d + DQ_BUSY, DQ_CLAIMING)
+    assert pool_spawn_slot_covered(page, 1)
+    pool_st(d + DQ_BUSY, DQ_IDLE)
+    pool_st(page + POOL_P_MASK_OFF, 0)
+    assert pool_spawn_slot_covered(page, 1)
+    assert pool_spawn_room_on(page, 1, 2, 8) == 0
+
+    // Entering a real blocking interval leaves a slot busy without its P.
+    pool_st(d + DQ_BUSY, DQ_RUNNING)
+    pool_st(d + DQ_BLK_GEN, 1)
+    // The busy slot can advance its turn counter without acquiring a token.
+    pool_st(page + POOL_P_MASK_OFF, 1)
+    let taken = pool_slot_stats_addr(page, 1) + ST_TAKEN
+    let before = pool_ld(taken)
+    assert !pool_p_take(page, 1)
+    assert pool_ld(taken) == before + 1
+    assert pool_p_give(page, 0)
+    assert !pool_spawn_slot_covered(page, 1)
+    assert pool_spawn_room_on(page, 1, 2, 8) == 1
+    assert pool_spawn_room_on(page, 2, 3, 8) == 2
+    pool_st(page + POOL_P_MASK_OFF, 2)
+    assert pool_spawn_room_on(page, pool_p_limit_on(page), 2, 8) == 0
+    pool_st(page + POOL_LENT_OFF, 1)
+    assert pool_spawn_room_on(page, pool_p_limit_on(page), 2, 8) == 1
+    pool_st(page + POOL_BOOTING_OFF, 4)
+    assert pool_spawn_room_on(page, pool_p_limit_on(page), 3, 8) == 0
 }
 
 /// `pool_spawn_room_on` deducts the union of token holders, live booting slots, and live idle
@@ -11845,6 +12204,46 @@ test "wasm32 emit prunes pthread_self for Mutex and Stdio entries and reads Cloc
     }
 }
 
+test "rescue coalesces only completed detached turns inside the quota and deadlines" {
+    assert !pool_quota_bound(0, 100_000, 1)
+    assert !pool_quota_bound(100_000, 0, 1)
+    assert !pool_quota_bound(100_001, 100_000, 1)
+    assert pool_quota_bound(100_000, 100_000, 1)
+    assert pool_quota_bound(150_000, 100_000, 2)
+    assert pool_quota_bound(200_000, 100_000, 2)
+    assert !pool_quota_bound(200_001, 100_000, 2)
+    assert !pool_quota_bound(std.u64.MAX, 1, 4)
+    assert pool_worker_poll_budget(1, 1, 0, 90_000_000, 60_000_000) == 50_000_000
+    assert pool_worker_poll_budget(1, 1, 5_000_000, 25_000_000, 60_000_000) == 20_000_000
+    assert pool_worker_poll_budget(1, 1, 5_000_000, 90_000_000, 20_000_000) == 15_000_000
+    assert pool_worker_poll_budget(2, 2, 5_000_000, 15_000_000, 60_000_000) == 0
+    assert pool_worker_poll_budget(2, 2, 5_000_000, 60_000_000, 4_000_000) == 0
+    assert pool_worker_poll_budget(2, 1, 5_000_000, 60_000_000, 90_000_000) == 0
+    assert pool_worker_poll_budget(2, 2, 5_000_000, 60_000_000, 90_000_000) == NETPOLL_RESCUE_MAX_NS
+
+    let page = r5_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    pool_st(page + POOL_SPAWNED_OFF, 3)
+    pool_st(page + POOL_P_MASK_OFF, 7)
+    let st0 = pool_slot_stats_addr(page, 0)
+    let st1 = pool_slot_stats_addr(page, 1)
+    let st2 = pool_slot_stats_addr(page, 2)
+    let _ = pool_preempt_scan_hogs(page, 1, .FlagAndTrack)
+    pool_st(st0 + ST_COMPLETED, 1)
+    pool_st(st1 + ST_COMPLETED, 1)
+    let (stalled, moving) = pool_preempt_scan_hogs(page, 3_000_000, .FlagAndTrack)
+    assert moving == 1
+    assert stalled == 1
+    assert pool_ld(st2 + ST_PREEMPT) == 1
+    pool_st(page + POOL_P_MASK_OFF, 6)
+    pool_st(st1 + ST_COMPLETED, 2)
+    pool_st(st2 + ST_COMPLETED, 1)
+    assert pool_preempt_scan_hogs(page, 5_000_000, .FlagAndTrack).1 == 2
+    assert pool_ld(st2 + ST_PREEMPT) == 0
+    assert pool_preempt_scan_hogs(page, 8_000_000, .FlagAndTrack).0 == 2
+    assert pool_preempt_scan_hogs(page, 9_000_000, .Clear).1 == 0
+}
+
 test "pool_preempt_scan, bind, wake guard, and flag bits satisfy Track C4 invariants" {
     assert TLS_FLAG_PREEMPT_ACTIVE == (1u64 << 39u64)
     assert (TLS_FLAG_PREEMPT_ACTIVE & CACHE_PROF_LIVE_ON) == 0u64
@@ -12510,6 +12909,59 @@ priv layer CgroupRead.Spy(state: std.sync.Shared<std.sync.Mutex<CgroupReadLog>>)
 
 priv fn cgroup_ok_entry(path: str, body: str) -> CgroupFixtureEntry {
     CgroupFixtureEntry { path: path.clone(), action: .Ok(body.clone()) }
+}
+
+priv fn rescue_quota_fixture(member: str, leaf: str, parent: str, pressure: str) -> bool {
+    let entries: Vec<CgroupFixtureEntry> = [
+        cgroup_ok_entry("/proc/self/cgroup", member),
+        cgroup_ok_entry("/sys/fs/cgroup/a/b/memory.pressure", pressure),
+        cgroup_ok_entry("/sys/fs/cgroup/a/b/cpu.max", leaf),
+        cgroup_ok_entry("/sys/fs/cgroup/a/cpu.max", parent),
+    ]
+    let state = cgroup_log_new(move entries)
+    let same = provide { CgroupRead.Memory(state) } {
+        pool_single_quota_unchanged(100_000, 100_000)
+    }
+    std.sync.Shared.with_mutex(state) { mut log =>
+        assert log.opens == log.closes
+        assert log.pids_max_reads == 0
+    }
+    std.sync.Shared.release_mutex(move state)
+    same
+}
+
+test "rescue verifies membership, pressure and the binding quota at each narrow epoch" {
+    let path = "0::/a/b\n"
+    let idle = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+    let one = "100000 100000\n"
+    let two = "200000 100000\n"
+    assert rescue_quota_fixture(path, one, two, idle)
+    assert rescue_quota_fixture(path, two, one, idle)
+    assert !rescue_quota_fixture(path, two, two, idle)
+    assert !rescue_quota_fixture(path, one, "50000 100000\n", idle)
+    assert !rescue_quota_fixture(path, one, two, "some avg10=10.00 avg60=0.00\n")
+    assert !rescue_quota_fixture(path, one, two, "")
+    assert !rescue_quota_fixture("0::/a/../b\n", one, two, idle)
+    assert !rescue_quota_fixture("0::/a/b\n1:pids:/\n", one, two, idle)
+
+    let cm = ClotmonState.new(ClotmonConfig.default(), 1)
+    let obs = ClotmonObs { runnable_ps: 1, queued_tasks: 1 }
+    let snap = std.sys.TelemetrySnapshot { now_ns: 1, logical_cpus: 4, quota_us: 100_000 }
+    let t = cm.tick_with_snapshot(1, obs, snap)
+    let due = t.next_ctl_ns
+    let next = pool_verified_tick(mut cm, due, ClotmonObs {
+        runnable_ps: 1, queued_tasks: 1, tasks_completed: 1,
+    })
+    assert !next.controller_stepped
+    assert cm.ctl_steps == 1
+    assert next.next_ctl_ns >= due + 207_000_000
+    assert next.next_ctl_ns <= due + 253_000_000
+    assert !cm.controller_due(next.next_ctl_ns - 1)
+    assert cm.controller_due(next.next_ctl_ns)
+    let up = cm.tick_with_snapshot(next.next_ctl_ns, obs, std.sys.TelemetrySnapshot {
+        now_ns: next.next_ctl_ns, logical_cpus: 4, quota_us: 200_000,
+    })
+    assert up.ctl_applied == 2
 }
 
 priv fn cgroup_v2_only_entries() -> Vec<CgroupFixtureEntry> {
@@ -15041,7 +15493,7 @@ test "POOL_EXT_ACTIVE_OFF tracks off-pool helpers and worker local pops record e
     }
 }
 
-test "detached local dispatch restores a fresh carrier between jobs" {
+test "detached local dispatch restores the carrier across fresh and resumed jobs" {
     if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
     if rt_prof_active() || (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0u64 { return }
     provide { std.os.Libc, std.test.TrapChild } {
@@ -15079,6 +15531,25 @@ test "detached local dispatch restores a fresh carrier between jobs" {
             let _ = std.u64.black_box(env)
             assert pool_ld(live) == 0
             assert pool_ld(observed) == 2
+
+            // A migrated resume mounts a nonempty extension even on an idle
+            // worker. A later nonzero mask must force a real snapshot.
+            for mask in 0u64..2 {
+                pool_st(live, 1)
+                let t = wire_test_new_task(TASK_STATE_RUNNABLE, live, 0, page)
+                rt_store_u64(t, TASK_OFF_LEAF, wire_test_make_inc_frame(observed))
+                let ext = task_ensure_ext(t)
+                rt_store_u64(ext, TASK_EXT_OFF_SAVED_MASK_DEPTH, 3)
+                rt_store_u64(ext, TASK_EXT_OFF_SAVED_JOB_ID, 11)
+                let resume = job_from_resume_task(t, task_resume_thunk_addr())
+                tls_set(TLS_MASK_DEPTH, mask)
+                pool_run_on_exec(page, resume, 1, 0, 0, false, false, 0, true, false, mode)
+                assert pool_ld(live) == 0
+                assert pool_ld(observed) == 3 + mask
+                assert tls_get(TLS_MASK_DEPTH) == mask
+                tls_set(TLS_MASK_DEPTH, 0)
+                assert pool_worker_local_mode() is .IdleWorker
+            }
             tls_set(TLS_CALL_DEPTH, 1)
             assert pool_worker_local_mode() is .Normal
         })?

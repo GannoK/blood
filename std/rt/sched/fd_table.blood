@@ -16,7 +16,7 @@
 ///   packs `(wait_gen:56 << 8) | (seq_tag:6 << 2) | dir:2`, where `seq_tag = slot.{r,w}_seq & 0x3F`
 ///   at link time. Under `K=1` delivery, bumping `seq` once gives an exact O(1) FIFO boundary with
 ///   zero pre-walk and exact handling of concurrent unlinks and tail re-links: each critical
-///   section pops at most 64 waiters and unlocks before waking/enqueueing/dropping refs.
+///   section resolves at most 64 waits and unlocks before enqueueing Runnable tasks.
 /// - Once `ROOT_STACKLESS_CAP != 0`, `ROOT_NETPOLL != 0`, or `stackless_compiler_cap() != 0`,
 ///   `netpoll_close_begin`, `netpoll_set_user_nb`, and `netpoll_detach_raw` ALWAYS materialize the
 ///   slot (never skipping on `L1 == 0`) so first-use closes cannot race `netpoll_lease_begin`.
@@ -72,9 +72,7 @@ priv const FD_W_TAG_MASK: u64 = 0x3F
 priv const FD_W_TAG_NONE: u64 = 0xFF
 
 priv const FD_BATCH_CAP: u64 = 64
-priv const FD_BATCH_GENS_OFF: u64 = FD_BATCH_CAP * 8
-priv const FD_BATCH_EVS_OFF: u64 = FD_BATCH_CAP * 16
-priv const FD_BATCH_BYTES: u64 = FD_BATCH_CAP * 17
+priv const FD_BATCH_BYTES: u64 = FD_BATCH_CAP * 8
 priv const FD_WAIT_SPINS: u32 = 64
 
 /// Exact 64-byte, 64-byte-aligned layout mirror of one descriptor slot (accessed by address).
@@ -136,11 +134,9 @@ priv const FD_WAIT_SPINS: u32 = 64
     pub ok: bool,
 }
 
-/// Bounded 64-entry snapshot of `(task, wait_gen, ev)` popped under `slot.lock` (1,088 bytes).
+/// Runnable tokens collected under `slot.lock` for publication after unlock.
 @repr(C) @interior_mut priv struct FdBatch {
     priv tasks: [u64; 64],
-    priv gens: [u64; 64],
-    priv evs: [u8; 64],
 }
 
 priv fn fd_batch_addr(b: FdBatch) -> u64 = @intrinsic("atomic_addr")
@@ -317,10 +313,10 @@ priv fn fd_unpack_udata(udata: u64) -> (i32, u64) {
 // ---- Intrusive waiter lists and bounded O(1) 64-entry snapshot delivery ----
 
 @inline @overflow(wrap) priv fn fd_link_waiter_locked(slot: u64, dir: u32, t: u64, gen: u64) {
+    task_check_ptr(t)
     let (h_off, t_off) = fd_list_offs(dir)
     let tail = rt_load_u64(slot, t_off)
     let tag = atomic_load_at<u64>(slot + fd_seq_off(dir), .Relaxed) & FD_W_TAG_MASK
-    task_retain_ref(t)
     rt_store_u64(t, TASK_OFF_W_KEY, slot)
     let extra = (gen << 8) | (tag << FD_W_TAG_SHIFT) | (dir.to_u64() & FD_W_DIR_MASK)
     atomic_store_at<u64>(t + TASK_OFF_W_EXTRA, extra, .Relaxed)
@@ -328,7 +324,7 @@ priv fn fd_unpack_udata(udata: u64) -> (i32, u64) {
     rt_store_u64(t, TASK_OFF_W_NEXT, 0)
     let mask = TASK_FLAG_W_LINKED | TASK_W_KIND_MASK
     let val = TASK_FLAG_W_LINKED | (W_IO << TASK_W_KIND_SHIFT)
-    let _ = task_flags_replace(t, mask, val)
+    if (task_flags_replace(t, mask, val) & TASK_FLAG_W_LINKED) != 0 { netpoll_fatal() }
     if tail == 0 {
         rt_store_u64(slot, h_off, t)
     } else {
@@ -337,30 +333,27 @@ priv fn fd_unpack_udata(udata: u64) -> (i32, u64) {
     rt_store_u64(slot, t_off, t)
 }
 
-@inline(always) @overflow(wrap)
-priv fn fd_list_has_pending_locked(slot: u64, h_off: u64, stop_tag: u64) -> bool {
-    let head = rt_load_u64(slot, h_off)
-    if head == 0 { return false }
-    if stop_tag == FD_W_TAG_NONE { return true }
-    let extra = atomic_load_at<u64>(head + TASK_OFF_W_EXTRA, .Relaxed)
-    ((extra >> FD_W_TAG_SHIFT) & FD_W_TAG_MASK) != stop_tag
+/// Limit visits even when every wake loses. Only unqueued Runnable tokens enter the batch.
+priv struct FdDrain {
+    priv visited: u64,
+    priv queued: u64,
+    priv won: u64,
 }
 
-/// Pops up to `FD_BATCH_CAP - cnt` waiters from one FIFO list into `ba`, stopping in O(1) when
-/// `head` carries `stop_tag` (pass `FD_W_TAG_NONE` to drain unconditionally on close/detach).
-/// Reads `w_extra` and clears `w_prev`/`w_next` strictly BEFORE atomically clearing both
-/// `TASK_FLAG_W_LINKED` and `TASK_W_KIND_MASK` (`AcqRel`). Transfers `Task.refs` into `ba`.
+/// Stop at a re-link even when the batch is full. A linked waiter borrows the scheduler
+/// ref just like a futex bucket: finish and abort must take slot.lock or acquire the final
+/// flags clear. Resolve the wait before that clear. No callback runs under the lock.
 @overflow(wrap) priv fn fd_pop_list_locked(
-    slot: u64, h_off: u64, t_off: u64, ev: u8, ba: u64, cnt: u64, stop_tag: u64,
-) -> u64 {
-    let out = cnt
+    slot: u64, h_off: u64, t_off: u64, reason: u8, ba: u64, mut drain: FdDrain, stop_tag: u64,
+) -> bool {
     let head = rt_load_u64(slot, h_off)
     let clr_mask = TASK_FLAG_W_LINKED | TASK_W_KIND_MASK
-    while head != 0 && out < FD_BATCH_CAP {
+    while head != 0 {
         let extra = atomic_load_at<u64>(head + TASK_OFF_W_EXTRA, .Relaxed)
         if stop_tag != FD_W_TAG_NONE && ((extra >> FD_W_TAG_SHIFT) & FD_W_TAG_MASK) == stop_tag {
             break
         }
+        if drain.visited >= FD_BATCH_CAP { return true }
         let t = head
         let nxt = rt_load_u64(t, TASK_OFF_W_NEXT)
         rt_store_u64(t, TASK_OFF_W_PREV, 0)
@@ -372,19 +365,24 @@ priv fn fd_list_has_pending_locked(slot: u64, h_off: u64, stop_tag: u64) -> bool
         }
         head = nxt
         rt_store_u64(slot, h_off, head)
-        // Clear W_LINKED | W_KIND last so a concurrently resumed task never races w_* clears.
+        drain.visited += 1
+        match task_wake(t, extra >> 8, reason) {
+            .WonEnqueue => {
+                rt_store_u64(ba, drain.queued << 3, t)
+                drain.queued += 1
+                drain.won += 1
+            }
+            .WonPending => { drain.won += 1 }
+            .LostStale | .LostAlreadyWon | .Done => {}
+        }
+        // Pending and losing wakes may race retirement immediately after this CAS.
         let prev = task_flags_replace(t, clr_mask, 0)
         if (prev & TASK_FLAG_W_LINKED) == 0 { netpoll_fatal() }
-        rt_store_u64(ba, out << 3, t)
-        rt_store_u64(ba, FD_BATCH_GENS_OFF + (out << 3), extra >> 8)
-        rt_store_u8(ba, FD_BATCH_EVS_OFF + out, ev)
-        out += 1
     }
-    out
+    false
 }
 
-// A blocking leader owns this scratch until it returns to Idle. Keep the detached FD ref
-// through publication, just as for a single wake. No slot lock crosses an enqueue.
+// The leader owns each Runnable until publication. Never read it after the hook.
 priv const NETPOLL_READY_CAP: u64 = 16
 priv const NETPOLL_READY_LEN: u64 = NETPOLL_READY_CAP * 8
 
@@ -392,61 +390,39 @@ priv const NETPOLL_READY_LEN: u64 = NETPOLL_READY_CAP * 8
     let cnt = rt_load_u64(ready, NETPOLL_READY_LEN)
     if cnt == 0 { return }
     task_enqueue_resume_batch_hook(ready, cnt)
-    for i in 0..cnt {
-        task_drop_ref(rt_load_u64(ready, i << 3))
-    }
     rt_store_u64(ready, NETPOLL_READY_LEN, 0)
 }
 
 @overflow(wrap)
-priv fn fd_fire_batch_raw(ba: u64, cnt: u64, closed: bool, ready: u64) -> u64 {
-    let won: u64 = 0
+priv fn fd_enqueue_batch_raw(ba: u64, cnt: u64, ready: u64) {
     for i in 0..cnt {
         let t = rt_load_u64(ba, i << 3)
-        let wgen = rt_load_u64(ba, FD_BATCH_GENS_OFF + (i << 3))
-        let reason = if closed {
-            WAIT_WON_CLOSED
+        if ready != 0 {
+            let n = rt_load_u64(ready, NETPOLL_READY_LEN)
+            rt_store_u64(ready, n << 3, t)
+            rt_store_u64(ready, NETPOLL_READY_LEN, n + 1)
+            if n + 1 == NETPOLL_READY_CAP { flush_ready_tasks(ready) }
         } else {
-            wait_won_io(rt_load_u8(ba, FD_BATCH_EVS_OFF + i))
+            task_enqueue_resume_hook(t)
         }
-        match task_wake(t, wgen, reason) {
-            .WonPending => { won += 1 },
-            .WonEnqueue => {
-                won += 1
-                if ready != 0 {
-                    let n = rt_load_u64(ready, NETPOLL_READY_LEN)
-                    rt_store_u64(ready, n << 3, t)
-                    rt_store_u64(ready, NETPOLL_READY_LEN, n + 1)
-                    if n + 1 == NETPOLL_READY_CAP { flush_ready_tasks(ready) }
-                    continue
-                }
-                task_enqueue_resume_hook(t)
-            },
-            .LostStale | .LostAlreadyWon | .Done => {},
-        }
-        task_drop_ref(t)
     }
-    won
 }
 
-@cold priv fn fd_fire_batch_guarded(ba: u64, cnt: u64, closed: bool) -> u64 {
-    let out = TaskHookCall { a0: 0, a1: 0, r0: 0, r1: 0 }
-    let oa = task_hook_call_addr(out)
+@cold priv fn fd_enqueue_batch_guarded(ba: u64, cnt: u64) {
     let trap = netpoll_try_guarded(rt_job_parts_fn(|| -> () {
-        rt_store_u64(oa, 0, fd_fire_batch_raw(ba, cnt, closed, 0))
+        fd_enqueue_batch_raw(ba, cnt, 0)
     }))
     if trap != 0 { rt_trap(trap | TRAP_FLAG_FATAL, 0) }
-    rt_load_u64(oa, 0)
 }
 
-/// Fires a popped snapshot batch strictly outside `slot.lock`. Under native
-/// `TLS_EXPORT_DEPTH != 0`, escalates any recoverable trap to `TRAP_FLAG_FATAL` so leadership,
-/// `FD_CLOSING`, and detached `Task.refs` are never stranded. Returns number of winning wakes.
-@inline priv fn fd_fire_batch(ba: u64, cnt: u64, closed: bool) -> u64 {
-    if netpoll_in_export() {
-        fd_fire_batch_guarded(ba, cnt, closed)
+/// Only the hook can throw a recoverable trap. Escalate it before an export can
+/// abandon leadership, FD_CLOSING or any unpublished Runnable.
+@inline priv fn fd_enqueue_batch(ba: u64, cnt: u64, ready: u64) {
+    if cnt == 0 { return }
+    if ready == 0 && netpoll_in_export() {
+        fd_enqueue_batch_guarded(ba, cnt)
     } else {
-        fd_fire_batch_raw(ba, cnt, closed, 0)
+        fd_enqueue_batch_raw(ba, cnt, ready)
     }
 }
 
@@ -484,31 +460,26 @@ priv fn fd_deliver_event_with(np: u64, udata: u64, ev: u8, ba: u64, ready: u64) 
         atomic_store_at<u64>(slot + FD_OFF_W_SEQ, nw, .Release)
         stop_w = nw & FD_W_TAG_MASK
     }
-    let do_r = wake_r && fd_list_has_pending_locked(slot, FD_OFF_R_HEAD, stop_r)
-    let do_w = wake_w && fd_list_has_pending_locked(slot, FD_OFF_W_HEAD, stop_w)
-    if !do_r && !do_w {
-        fs_unlock(slot + FD_OFF_LOCK)
-        return 0
-    }
+    let do_r = wake_r
+    let do_w = wake_w
     let total: u64 = 0
+    let reason = wait_won_io(ev)
     loop () {
-        let cnt: u64 = 0
+        let drain = FdDrain { visited: 0, queued: 0, won: 0 }
         if do_r {
-            cnt = fd_pop_list_locked(slot, FD_OFF_R_HEAD, FD_OFF_R_TAIL, ev, ba, cnt, stop_r)
-            do_r = fd_list_has_pending_locked(slot, FD_OFF_R_HEAD, stop_r)
+            do_r = fd_pop_list_locked(
+                slot, FD_OFF_R_HEAD, FD_OFF_R_TAIL, reason, ba, mut drain, stop_r,
+            )
         }
-        if do_w && cnt < FD_BATCH_CAP {
-            cnt = fd_pop_list_locked(slot, FD_OFF_W_HEAD, FD_OFF_W_TAIL, ev, ba, cnt, stop_w)
-            do_w = fd_list_has_pending_locked(slot, FD_OFF_W_HEAD, stop_w)
+        if do_w {
+            do_w = fd_pop_list_locked(
+                slot, FD_OFF_W_HEAD, FD_OFF_W_TAIL, reason, ba, mut drain, stop_w,
+            )
         }
-        let more = do_r || do_w
         fs_unlock(slot + FD_OFF_LOCK)
-        if ready != 0 {
-            total += fd_fire_batch_raw(ba, cnt, false, ready)
-        } else if cnt > 0 {
-            total += fd_fire_batch(ba, cnt, false)
-        }
-        if !more { break }
+        total += drain.won
+        fd_enqueue_batch(ba, drain.queued, ready)
+        if !do_r && !do_w { break }
         fs_lock(slot + FD_OFF_LOCK)
         let g2 = fd_load_gen(slot)
         let s2 = atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire)
@@ -523,27 +494,27 @@ priv fn fd_deliver_event_with(np: u64, udata: u64, ev: u8, ba: u64, ready: u64) 
 
 /// Drains all `r` and `w` waiters in bounded 64-entry locked snapshots (`WAIT_WON_CLOSED` when
 /// `closed`, else spurious `NETPOLL_IO_R`/`NETPOLL_IO_W` readiness). Enters with `slot.lock` HELD
-/// and returns with `slot.lock` RELEASED; skips the 1,088 B stack batch when both lists are empty.
+/// and returns with `slot.lock` RELEASED; skips the 512 B stack batch when both lists are empty.
 @overflow(wrap) priv fn fd_drain_waiters_locked(slot: u64, closed: bool) {
     if rt_load_u64(slot, FD_OFF_R_HEAD) == 0 && rt_load_u64(slot, FD_OFF_W_HEAD) == 0 {
         fs_unlock(slot + FD_OFF_LOCK)
         return
     }
-    let batch = FdBatch { tasks: [0; 64], gens: [0; 64], evs: [0; 64] }
+    let batch = FdBatch { tasks: [0; 64] }
     let ba = fd_batch_addr(batch)
-    let r_ev = (if closed { NETPOLL_IO_CLOSED } else { NETPOLL_IO_R }).to_u8()
-    let w_ev = (if closed { NETPOLL_IO_CLOSED } else { NETPOLL_IO_W }).to_u8()
+    let r_reason = if closed { WAIT_WON_CLOSED } else { wait_won_io(NETPOLL_IO_R.to_u8()) }
+    let w_reason = if closed { WAIT_WON_CLOSED } else { wait_won_io(NETPOLL_IO_W.to_u8()) }
     loop () {
-        let c1 = fd_pop_list_locked(slot, FD_OFF_R_HEAD, FD_OFF_R_TAIL, r_ev, ba, 0, FD_W_TAG_NONE)
-        let cnt = if c1 < FD_BATCH_CAP {
-            fd_pop_list_locked(slot, FD_OFF_W_HEAD, FD_OFF_W_TAIL, w_ev, ba, c1, FD_W_TAG_NONE)
-        } else {
-            c1
-        }
-        let more = rt_load_u64(slot, FD_OFF_R_HEAD) != 0 || rt_load_u64(slot, FD_OFF_W_HEAD) != 0
+        let drain = FdDrain { visited: 0, queued: 0, won: 0 }
+        let more_r = fd_pop_list_locked(
+            slot, FD_OFF_R_HEAD, FD_OFF_R_TAIL, r_reason, ba, mut drain, FD_W_TAG_NONE,
+        )
+        let more_w = fd_pop_list_locked(
+            slot, FD_OFF_W_HEAD, FD_OFF_W_TAIL, w_reason, ba, mut drain, FD_W_TAG_NONE,
+        )
         fs_unlock(slot + FD_OFF_LOCK)
-        if cnt > 0 { let _ = fd_fire_batch(ba, cnt, closed) }
-        if !more { return }
+        fd_enqueue_batch(ba, drain.queued, 0)
+        if !more_r && !more_w { return }
         fs_lock(slot + FD_OFF_LOCK)
         if !closed && (atomic_load_at<u32>(slot + FD_OFF_STATE, .Acquire) & FD_CLOSING) != 0 {
             fs_unlock(slot + FD_OFF_LOCK)
@@ -554,8 +525,8 @@ priv fn fd_deliver_event_with(np: u64, udata: u64, ev: u8, ba: u64, ready: u64) 
 }
 
 /// Unlinks `t` from `slot` if still `TASK_FLAG_W_LINKED`, reading its direction from `w_extra`
-/// strictly under `slot.lock`, clearing `W_LINKED | W_KIND` in one CAS, and dropping its
-/// `Task.refs` strictly outside `slot.lock`. Idempotent and lock-free when already popped.
+/// strictly under `slot.lock`. The final flags clear ends the borrow of the scheduler
+/// ref. Idempotent and lock-free when already popped.
 @overflow(wrap) priv fn fd_unlink_task(t: u64, slot: u64) {
     if (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_W_LINKED) == 0 { return }
     if slot == 0 { netpoll_fatal() }
@@ -586,7 +557,6 @@ priv fn fd_deliver_event_with(np: u64, udata: u64, ev: u8, ba: u64, ready: u64) 
     rt_store_u64(t, TASK_OFF_W_NEXT, 0)
     let _ = task_flags_replace(t, TASK_FLAG_W_LINKED | TASK_W_KIND_MASK, 0)
     fs_unlock(slot + FD_OFF_LOCK)
-    task_drop_ref(t)
 }
 
 /// Clears owner-only `w_key` after `W_LINKED | W_KIND` were already cleared by pop or unlink.

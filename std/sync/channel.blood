@@ -149,6 +149,7 @@ priv enum RingRecvRes<T> {
     Contended,
     Slow,
 }
+@derive(Copy) priv enum RingParkRes<T> { Ok { value: T }, Empty, Slow, Closed }
 
 @inline priv fn ring_align_up(n: u64, a: u64) -> u64 { (n + (a - 1)) & ~(a - 1) }
 
@@ -545,13 +546,16 @@ priv fn chan_ring_spin_record(rp: u64, off: u64, packed: u32, hit: bool) {
 
 /// Clears the low `CHAN_WAKE_SPIN` bit without disturbing the parked-waiter count in bits 1..31,
 /// returning the observed word prior to clearing (read-only when no spinner bit is set).
+/// The first load doubles as the SC waiter probe after a direct-slot wake.
 @inline
 priv fn chan_wait_clear_spin(word: u64) -> u32 {
-    loop {
-        let cur: u32 = std.rt.atomic_load_at<u32>(word, Ordering.Acquire);
-        if (cur & CHAN_WAKE_SPIN) == 0u32 { return cur }
-        let (_, ok): (u32, bool) = std.rt.atomic_cas_at<u32>(word, cur, cur & CHAN_WAKE_PARK_MASK, Ordering.AcqRel, Ordering.Acquire);
+    loop (cur: u32 = std.rt.atomic_load_at<u32>(word, Ordering.SeqCst)) {
+        if (cur & CHAN_WAKE_SPIN) == 0 { return cur }
+        let (seen, ok) = std.rt.atomic_cas_at<u32>(
+            word, cur, cur & CHAN_WAKE_PARK_MASK, Ordering.AcqRel, Ordering.Acquire,
+        )
         if ok { return cur }
+        continue(seen)
     }
 }
 
@@ -577,7 +581,6 @@ priv fn chan_signal_not_empty_slow(wp: u64, rw: u64, ne: u64) {
     }
     // Also wake one `futex_tab` waiter when `wp != 0` so a concurrent cancel or abort of the
     // 1-slot receiver cannot strand a second receiver; in the 1-receiver case `wp == 0` returns.
-    if std.rt.atomic_load_at<u32>(wp, Ordering.SeqCst) == CHAN_WAKE_IDLE { return }
     let prev: u32 = chan_wait_clear_spin(wp)
     if prev != CHAN_WAKE_IDLE {
         let _ = std.rt.atomic_fetch_add_at<u32>(ne, 1, Ordering.SeqCst)
@@ -2228,6 +2231,60 @@ priv fn chan_recv_spin_ring<T: ?Discard + std.Portable>(
     }
 }
 
+/// One wait after the direct slot was unavailable. Keep the counted waiter and
+/// the export cleanup node out of the direct receive continuation. Empty means
+/// retry the ring, including the spin and direct-slot eligibility checks.
+@cold
+@overflow(wrap)
+priv fn chan_recv_park_ring<T: ?Discard + std.Portable>(
+    ptr: u64, rp: u64, depth: u64,
+) -> RingParkRes<T> {
+    if depth != 0u64 {
+        let step = chan_recv_park_export<T>(ptr, rp)
+        match move step {
+            std.Result.Ok { value } => return RingParkRes<T>.Ok { value },
+            std.Result.Err { error } => match error {
+                TryRecvError.Closed => return RingParkRes<T>.Closed,
+                TryRecvError.Empty => return RingParkRes<T>.Empty,
+            },
+        }
+    }
+    let a = chan_addrs<T>(ptr)
+    let wp = a.wp
+    let ne = a.ne
+    let seq: u32 = std.rt.atomic_load_at<u32>(ne, Ordering.Acquire)
+    let _ = std.rt.atomic_fetch_add_at<u32>(wp, CHAN_WAKE_PARK_INC, Ordering.SeqCst)
+    match ring_try_recv_fast<T>(a.sa, rp, .Wait) {
+        RingRecvRes.Ok { value } => {
+            let _ = std.rt.atomic_fetch_sub_at<u32>(wp, CHAN_WAKE_PARK_INC, Ordering.Release)
+            if std.rt.atomic_load_at<u32>(a.fwp, Ordering.SeqCst) != CHAN_WAKE_IDLE {
+                chan_signal_room_slow_ptr<T>(ptr)
+            }
+            return RingParkRes<T>.Ok { value }
+        }
+        RingRecvRes.Slow => {
+            let _ = std.rt.atomic_fetch_sub_at<u32>(wp, CHAN_WAKE_PARK_INC, Ordering.Release)
+            return RingParkRes<T>.Slow
+        }
+        .Empty | .InFlight | .Contended => (),
+    }
+    let ok = if std.perf.steps() == 0u64 && std.rt.task_can_park() {
+        let st = std.rt.futex_park_cancel_arm_u32(ne, seq)
+        if st == std.rt.FUTEX_PARK_SUSPEND {
+            std.rt.task_suspend_now()
+            std.rt.futex_park_cancel_finish_u32()
+        } else {
+            st == std.rt.FUTEX_PARK_OK
+        }
+    } else {
+        std.rt.park_cancel_u32(ne, seq)
+    }
+    let (wp_after, _) = chan_recv_wait_ptrs<T>(ptr)
+    let _ = std.rt.atomic_fetch_sub_at<u32>(wp_after, CHAN_WAKE_PARK_INC, Ordering.Release)
+    if !ok { return RingParkRes<T>.Closed }
+    RingParkRes<T>.Empty
+}
+
 /// Iterative spin-and-park continuation when [[ring_try_recv_fast]] already observed `Empty` or
 /// `InFlight` on an unsealed ring, avoiding a duplicate initial probe. (When an item is already
 /// queued, [[chan_recv_ptr]] takes it without writing `wake_pending` so an otherwise idle word
@@ -2252,20 +2309,21 @@ priv fn chan_recv_empty<T: ?Discard + std.Portable>(
                     return value
                 }
                 .Empty | .InFlight | .Contended => (),
-                RingRecvRes.Slow => return chan_recv_slow<T>(ptr, rp)?,
+                RingRecvRes.Slow => break,
             }
         }
         if chan_can_spin() {
             match chan_recv_spin_ring<T>(ptr, rp, sa, fwp) {
                 RingRecvRes.Ok { value } => return value,
-                RingRecvRes.Slow => return chan_recv_slow<T>(ptr, rp)?,
+                RingRecvRes.Slow => break,
                 .Empty | .InFlight | .Contended => (),
             }
         }
-        if mutex_unwind_depth() == 0u64 {
-            let (wp, ne) = chan_recv_wait_ptrs<T>(ptr)
-            let rw = chan_addrs<T>(ptr).rw
-            if chan_can_use_recv_slot(wp, rw) {
+        let depth = mutex_unwind_depth()
+        if depth == 0u64 {
+            let a = chan_addrs<T>(ptr)
+            let rw = a.rw
+            if chan_can_use_recv_slot(a.wp, rw) {
                 let sst = std.rt.task_slot_park_arm(rw)
                 if sst == std.rt.TASK_SLOT_CANCELLED { fail ChannelClosed {} }
                 if sst == std.rt.TASK_SLOT_ARMED {
@@ -2279,7 +2337,7 @@ priv fn chan_recv_empty<T: ?Discard + std.Portable>(
                         }
                         RingRecvRes.Slow => {
                             let _ = std.rt.task_slot_park_finish(rw)
-                            return chan_recv_slow<T>(ptr, rp)?
+                            break
                         }
                         .InFlight | .Contended => {
                             let _ = std.rt.task_slot_park_finish(rw)
@@ -2295,54 +2353,16 @@ priv fn chan_recv_empty<T: ?Discard + std.Portable>(
                     }
                 }
             }
-            let seq: u32 = std.rt.atomic_load_at<u32>(ne, Ordering.Acquire)
-            let _ = std.rt.atomic_fetch_add_at<u32>(wp, CHAN_WAKE_PARK_INC, Ordering.SeqCst)
-            match ring_try_recv_fast<T>(sa, rp, .Wait) {
-                RingRecvRes.Ok { value } => {
-                    let _ = std.rt.atomic_fetch_sub_at<u32>(
-                        wp, CHAN_WAKE_PARK_INC, Ordering.Release,
-                    )
-                    if std.rt.atomic_load_at<u32>(fwp, Ordering.SeqCst) != CHAN_WAKE_IDLE {
-                        chan_signal_room_slow_ptr<T>(ptr)
-                    }
-                    return value
-                }
-                RingRecvRes.Slow => {
-                    let _ = std.rt.atomic_fetch_sub_at<u32>(
-                        wp, CHAN_WAKE_PARK_INC, Ordering.Release,
-                    )
-                    return chan_recv_slow<T>(ptr, rp)?
-                }
-                .Empty | .InFlight | .Contended => {
-                    let ok = if std.perf.steps() == 0u64 && std.rt.task_can_park() {
-                        let st = std.rt.futex_park_cancel_arm_u32(ne, seq)
-                        if st == std.rt.FUTEX_PARK_SUSPEND {
-                            std.rt.task_suspend_now()
-                            std.rt.futex_park_cancel_finish_u32()
-                        } else {
-                            st == std.rt.FUTEX_PARK_OK
-                        }
-                    } else {
-                        std.rt.park_cancel_u32(ne, seq)
-                    }
-                    let (wp_after, _) = chan_recv_wait_ptrs<T>(ptr)
-                    let _ = std.rt.atomic_fetch_sub_at<u32>(
-                        wp_after, CHAN_WAKE_PARK_INC, Ordering.Release,
-                    )
-                    if !ok { fail ChannelClosed {} }
-                }
-            }
-            continue(true)
         }
-        let step = chan_recv_park_export<T>(ptr, rp)
+        let step = chan_recv_park_ring<T>(ptr, rp, depth)
         match move step {
-            std.Result.Ok { value } => return value,
-            std.Result.Err { error } => match error {
-                TryRecvError.Closed => fail ChannelClosed {},
-                TryRecvError.Empty => continue(true),
-            },
+            RingParkRes.Ok { value } => return value,
+            RingParkRes.Slow => break,
+            RingParkRes.Empty => continue(true),
+            RingParkRes.Closed => fail ChannelClosed {},
         }
     }
+    chan_recv_slow<T>(ptr, rp)?
 }
 
 @cold
@@ -2759,9 +2779,9 @@ pub fn Channel.close<T: ?Discard + std.Portable>(ch: Channel<T>) { let _ = chan_
 @overflow(wrap)
 pub fn Channel.recv<T: ?Discard + std.Portable>(ch: Channel<T>) -> T fails { ChannelClosed } {
     let ptr: u64 = ch.ptr
-    loop {
+    let slow_ring = loop {
         let (rp, sa, fwp) = chan_fast_ptrs<T>(ptr, false)
-        if rp == 0 { return chan_recv_slow<T>(ptr, 0)? }
+        if rp == 0 { break 0u64 }
         match ring_try_recv_fast<T>(sa, rp, .Wait) {
             RingRecvRes.Ok { value } => {
                 if std.rt.atomic_load_at<u32>(fwp, Ordering.SeqCst) != CHAN_WAKE_IDLE {
@@ -2770,19 +2790,20 @@ pub fn Channel.recv<T: ?Discard + std.Portable>(ch: Channel<T>) -> T fails { Cha
                 return value
             }
             .Empty | .InFlight | .Contended => (),
-            RingRecvRes.Slow => return chan_recv_slow<T>(ptr, rp)?,
+            RingRecvRes.Slow => break rp,
         }
         if chan_can_spin() {
             match chan_recv_spin_ring<T>(ptr, rp, sa, fwp) {
                 RingRecvRes.Ok { value } => return value,
-                RingRecvRes.Slow => return chan_recv_slow<T>(ptr, rp)?,
+                RingRecvRes.Slow => break rp,
                 .Empty | .InFlight | .Contended => (),
             }
         }
-        if mutex_unwind_depth() == 0u64 {
-            let (wp, ne) = chan_recv_wait_ptrs<T>(ptr)
-            let rw = chan_addrs<T>(ptr).rw
-            if chan_can_use_recv_slot(wp, rw) {
+        let depth = mutex_unwind_depth()
+        if depth == 0u64 {
+            let a = chan_addrs<T>(ptr)
+            let rw = a.rw
+            if chan_can_use_recv_slot(a.wp, rw) {
                 let sst = std.rt.task_slot_park_arm(rw)
                 if sst == std.rt.TASK_SLOT_CANCELLED { fail ChannelClosed {} }
                 if sst == std.rt.TASK_SLOT_ARMED {
@@ -2796,7 +2817,7 @@ pub fn Channel.recv<T: ?Discard + std.Portable>(ch: Channel<T>) -> T fails { Cha
                         }
                         RingRecvRes.Slow => {
                             let _ = std.rt.task_slot_park_finish(rw)
-                            return chan_recv_slow<T>(ptr, rp)?
+                            break rp
                         }
                         .InFlight | .Contended => {
                             let _ = std.rt.task_slot_park_finish(rw)
@@ -2812,54 +2833,16 @@ pub fn Channel.recv<T: ?Discard + std.Portable>(ch: Channel<T>) -> T fails { Cha
                     }
                 }
             }
-            let seq: u32 = std.rt.atomic_load_at<u32>(ne, Ordering.Acquire)
-            let _ = std.rt.atomic_fetch_add_at<u32>(wp, CHAN_WAKE_PARK_INC, Ordering.SeqCst)
-            match ring_try_recv_fast<T>(sa, rp, .Wait) {
-                RingRecvRes.Ok { value } => {
-                    let _ = std.rt.atomic_fetch_sub_at<u32>(
-                        wp, CHAN_WAKE_PARK_INC, Ordering.Release,
-                    )
-                    if std.rt.atomic_load_at<u32>(fwp, Ordering.SeqCst) != CHAN_WAKE_IDLE {
-                        chan_signal_room_slow_ptr<T>(ptr)
-                    }
-                    return value
-                }
-                RingRecvRes.Slow => {
-                    let _ = std.rt.atomic_fetch_sub_at<u32>(
-                        wp, CHAN_WAKE_PARK_INC, Ordering.Release,
-                    )
-                    return chan_recv_slow<T>(ptr, rp)?
-                }
-                .Empty | .InFlight | .Contended => {
-                    let ok = if std.perf.steps() == 0u64 && std.rt.task_can_park() {
-                        let st = std.rt.futex_park_cancel_arm_u32(ne, seq)
-                        if st == std.rt.FUTEX_PARK_SUSPEND {
-                            std.rt.task_suspend_now()
-                            std.rt.futex_park_cancel_finish_u32()
-                        } else {
-                            st == std.rt.FUTEX_PARK_OK
-                        }
-                    } else {
-                        std.rt.park_cancel_u32(ne, seq)
-                    }
-                    let (wp_after, _) = chan_recv_wait_ptrs<T>(ptr)
-                    let _ = std.rt.atomic_fetch_sub_at<u32>(
-                        wp_after, CHAN_WAKE_PARK_INC, Ordering.Release,
-                    )
-                    if !ok { fail ChannelClosed {} }
-                }
-            }
-            continue
         }
-        let step = chan_recv_park_export<T>(ptr, rp)
+        let step = chan_recv_park_ring<T>(ptr, rp, depth)
         match move step {
-            std.Result.Ok { value } => return value,
-            std.Result.Err { error } => match error {
-                TryRecvError.Closed => fail ChannelClosed {},
-                TryRecvError.Empty => continue,
-            },
+            RingParkRes.Ok { value } => return value,
+            RingParkRes.Slow => break chan_ring_ptr<T>(ptr),
+            RingParkRes.Empty => continue,
+            RingParkRes.Closed => fail ChannelClosed {},
         }
     }
+    chan_recv_slow<T>(ptr, slow_ring)?
 }
 /// Waits up to `timeout_ns` nanoseconds for the next item, returning `RecvTimeoutError.Closed`
 /// where [[Channel.recv]] fails or `RecvTimeoutError.Timeout` when the deadline passes. With

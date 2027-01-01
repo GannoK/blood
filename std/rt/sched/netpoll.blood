@@ -10,8 +10,8 @@
 ///   by the 8 B drain generation). Never migrates to `page + POLL_LEADER_STATE` and never
 ///   mirrors `POLL_NEXT_DUE_NS` onto `page`; `page` is bound once for hook args (conflicts trap).
 /// - `+512..4608` (native): leader-exclusive 4,096 B kernel event buffer (`NETPOLL_OFF_KBUF`).
-/// - `+4608..5696` (native): leader-exclusive 1,088 B `FdBatch` (`NETPOLL_OFF_BATCH`).
-/// - `+5696..5832` (native): up to 16 ready tasks and their count for FIFO wakes.
+/// - `+4608..5632` (native): leader scratch for a timer batch or a smaller `FdBatch`.
+/// - `+5632..5768` (native): up to 16 ready tasks and their count for FIFO wakes.
 ///
 /// `POLL_LEADER_STATE = (leader_gen:62 << 2) | st:2` (`0=Idle, 1=Polling, 2=Waking, 3=Draining`):
 /// - Zero-wait polls (`max_wait_ns == 0`) claim `Idle -> Draining` directly, skipping sleep-only
@@ -77,7 +77,7 @@ priv const NETPOLL_OFF_CTL: u64 = 384
 priv const NETPOLL_HDR_BYTES: u64 = 512
 priv const NETPOLL_OFF_KBUF: u64 = 512
 priv const NETPOLL_OFF_BATCH: u64 = 4608
-priv const NETPOLL_OFF_READY: u64 = NETPOLL_OFF_BATCH + FD_BATCH_BYTES
+priv const NETPOLL_OFF_READY: u64 = NETPOLL_OFF_BATCH + TIMER_BATCH_GENS_OFF + TIMER_DRAIN_CHUNK * 8
 priv const NETPOLL_NATIVE_MAP_BYTES: u64 = 8192
 
 // Relative offsets inside the 64 B POLL_* coordination line (+32 reserved; matches 47744..47808).
@@ -307,8 +307,8 @@ priv fn netpoll_get_hooks() -> NetpollHooks {
 
 /// Registers the calling carrier as a parked 0-FD follower on the canonical `POLL_*` line via a
 /// Dekker `SeqCst` increment of `NETPOLL_CTL_FOLLOWERS` followed by a `SeqCst` load of
-/// `POLL_LEADER_STATE`. Returns `true` iff leadership is `Idle` (caller should leave and call
-/// [[netpoll_try_lead]] instead of sleeping). Always increments; every call (whether `true` or
+/// `POLL_LEADER_STATE`. Returns `true` iff leadership is `Idle` (retry leadership when
+/// capacity permits). Always increments; every call (whether `true` or
 /// `false`) MUST be paired with [[netpoll_follower_leave]].
 @inline @overflow(wrap) priv fn netpoll_follower_enter() -> bool {
     let ctl = netpoll_ensure() + NETPOLL_OFF_CTL
@@ -515,7 +515,7 @@ priv fn netpoll_wake_pending_sc(ctl: u64, entry_seq: u64) -> bool {
 // A worker checkpoint already forces FIFO publication. Let it use the same
 // bounded wake groups as a blocking leader without changing local poll callers.
 @derive(Copy)
-priv enum PollCaller { Direct, Fifo, Rescue }
+priv enum PollCaller { Direct, Detached, Fifo, Rescue }
 
 @derive(Copy)
 priv enum PollStep { Waiting, Retiring, Immediate }
@@ -549,6 +549,14 @@ priv fn netpoll_ready_scratch(np: u64, max_wait_ns: u64, nev: u64, caller: PollC
     let (_, won) = atomic_cas_at<u64>(leader_a, cur0, (g << 2) | init_st, .SeqCst, .SeqCst)
     if !won { return (NETPOLL_LEAD_BUSY, 0) }
 
+    // The leader completes each timer drain before touching the FD batch again.
+    // Reentrant polls lose the claim above. Wasm has only the header.
+    let timer_scratch = if std.os.target_os() == 3 || std.perf.steps() != 0 {
+        0u64
+    } else {
+        np + NETPOLL_OFF_BATCH
+    }
+
     // Step 2: an immediate or unlimited poll needs no start time on an empty heap.
     // Clock hooks can themselves wake the leader. Keep their calls, and always check
     // newly published deadlines before blocking (step 3) and after polling (step 6).
@@ -563,7 +571,7 @@ priv fn netpoll_ready_scratch(np: u64, max_wait_ns: u64, nev: u64, caller: PollC
         } else {
             NETPOLL_TIMER_DRAIN_MAX
         }
-        timer_drain_due(np, now0, limit)
+        timer_drain_due_with(np, now0, limit, timer_scratch)
     }
 
     let kbuf_a = np + NETPOLL_OFF_KBUF
@@ -595,7 +603,10 @@ priv fn netpoll_ready_scratch(np: u64, max_wait_ns: u64, nev: u64, caller: PollC
         has_work = netpoll_hook_has_work(np, eff_page)
         let due = atomic_load_at<u64>(ctl + NETPOLL_CTL_NEXT_DUE, .SeqCst)
         let abs_due = if due < cap_end { due } else { cap_end }
-        let init_zero = woken > 0 || has_work || netpoll_wake_pending_sc(ctl, entry_seq)
+        // The last token can be taken between reserving the slot and
+        // publishing Polling. A zero-worker root still polls independently.
+        let at_cap = caller is .Detached && !pool_poll_available(page)
+        let init_zero = woken > 0 || has_work || at_cap || netpoll_wake_pending_sc(ctl, entry_seq)
 
         // Step 4: single event-returning poll, then enter Draining before dispatch.
         nev = netpoll_poll_step_inner(
@@ -627,7 +638,7 @@ priv fn netpoll_ready_scratch(np: u64, max_wait_ns: u64, nev: u64, caller: PollC
     let more_due = false
     if atomic_load_at<u64>(ctl + NETPOLL_CTL_NEXT_DUE, .SeqCst) != std.u64.MAX {
         let now = netpoll_now_ns()
-        let fired = timer_drain_due(np, now, NETPOLL_TIMER_DRAIN_MAX)
+        let fired = timer_drain_due_with(np, now, NETPOLL_TIMER_DRAIN_MAX, timer_scratch)
         woken += fired
         more_due = fired == NETPOLL_TIMER_DRAIN_MAX && timer_next_due(np) <= now
     }
@@ -682,7 +693,7 @@ pub fn netpoll_try_lead(page: u64, max_wait_ns: u64) -> u32 {
 }
 
 priv fn netpoll_try_lead_retiring(page: u64, max_wait_ns: u64) -> u32 {
-    netpoll_lead_once(page, max_wait_ns, .Retiring).0
+    netpoll_lead_once(page, max_wait_ns, .Retiring, .Detached).0
 }
 
 @overflow(wrap) priv fn netpoll_poll_now_inner(page: u64, check_work: bool) -> (u64, u32) {
@@ -738,7 +749,10 @@ pub fn netpoll_poll_now(page: u64) -> u64 { netpoll_poll_now_inner(page, false).
     atomic_load_at<u64>(np + NETPOLL_OFF_CTL + NETPOLL_CTL_DRAIN_SEQ, .Acquire)
 }
 
-@inline priv fn netpoll_should_poll(page: u64, now_ns: u64) -> bool {
+/// Hooks may wake a leader, so keep their sample ahead of the state checks.
+@inline priv fn netpoll_should_poll(page: u64) -> bool {
+    let hook = task_root_word_load(TASK_ROOT_CLOCK_HOOK)
+    let sample = if hook == 0 { 0u64 } else { task_call_hook_io(hook, 0, 0).0 }
     let np = netpoll_get()
     if np == 0 { return false }
     let _ = netpoll_resolve_page(np, page, false)
@@ -746,8 +760,10 @@ pub fn netpoll_poll_now(page: u64) -> u64 { netpoll_poll_now_inner(page, false).
     if (atomic_load_at<u64>(ctl + NETPOLL_CTL_LEADER, .Acquire) & POLL_ST_MASK) != POLL_ST_IDLE {
         return false
     }
-    atomic_load_at<u64>(np + NETPOLL_OFF_ACTIVE_FDS, .Acquire) > 0
-        || atomic_load_at<u64>(ctl + NETPOLL_CTL_NEXT_DUE, .Acquire) <= now_ns
+    if atomic_load_at<u64>(np + NETPOLL_OFF_ACTIVE_FDS, .Acquire) > 0 { return true }
+    let due = atomic_load_at<u64>(ctl + NETPOLL_CTL_NEXT_DUE, .Acquire)
+    if hook != 0 { return due <= sample }
+    due != std.u64.MAX && due <= monotonic_ns()
 }
 
 // Only the root rescue thread registers. Pair with the earliest timer's publication
@@ -778,14 +794,17 @@ priv fn netpoll_end_fd_watch(np: u64) {
     if rem < NETPOLL_RESCUE_MAX_NS { rem } else { NETPOLL_RESCUE_MAX_NS }
 }
 
-/// An earlier deadline can appear after the last P was taken. Pair the timer's
-/// publication fence with the rescue thread's final deadline check before a long park.
+/// A first descriptor or earlier deadline can appear after the last P was taken.
+/// Pair publication with rescue's final check and the leader's post-drain handoff.
 @overflow(wrap)
-priv fn netpoll_wake_for_timer() {
+priv fn netpoll_wake_for_waiter() {
     netpoll_wake_leader(0)
     let page = task_root_pool_page()
-    if page != 0u64 && atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .SeqCst)
-        >= CLOTMON_STATE_DISARMED && pool_p_free(page) == 0u64
+    if page == 0 { return }
+    let np = netpoll_get()
+    let watching = np != 0 && atomic_load_at<u32>(np + NETPOLL_OFF_FD_WATCH, .SeqCst) != 0
+    if watching || (atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .SeqCst)
+        >= CLOTMON_STATE_DISARMED && pool_p_at_capacity_seqcst(page))
     {
         pool_rescue_wake_from_peer(page)
     }
@@ -872,17 +891,14 @@ priv fn netpoll_wake_for_timer() {
     }
     let changed = atomic_load_at<u64>(slot + fd_seq_off(lease.dir), .Acquire) != lease.seq
     let nw = release_inflight(slot, dir_bit & (cur_kern ^ FD_IN_KERN_MASK))
-    if cur_kern == 0 {
-        let _ = atomic_fetch_add_at<u64>(np + NETPOLL_OFF_ACTIVE_FDS, 1, .AcqRel)
-    }
-    if changed {
-        fs_unlock(slot + FD_OFF_LOCK)
-        if nw { wake_all_u32_raw(st_a) }
-        return netpoll_disarm_or(t, gen, ready_ev)
-    }
-    fd_link_waiter_locked(slot, lease.dir, t, gen)
+    let first = cur_kern == 0
+        && atomic_fetch_add_at<u64>(np + NETPOLL_OFF_ACTIVE_FDS, 1, .SeqCst) == 0
+    if !changed { fd_link_waiter_locked(slot, lease.dir, t, gen) }
     fs_unlock(slot + FD_OFF_LOCK)
     if nw { wake_all_u32_raw(st_a) }
+    // An immediate poll can finish without handing off an empty poller.
+    if first { netpoll_wake_for_waiter() }
+    if changed { return netpoll_disarm_or(t, gen, ready_ev) }
 
     let (c_st, c_hub) = task_cancel_arm_hook(t, gen)
     if c_st == TASK_CANCEL_CANCELLED {
@@ -892,7 +908,7 @@ priv fn netpoll_wake_for_timer() {
     }
     let has_timer = false
     if deadline_ns != std.u64.MAX {
-        if timer_arm(np, t, gen, deadline_ns) { netpoll_wake_for_timer() }
+        if timer_arm(np, t, gen, deadline_ns) { netpoll_wake_for_waiter() }
         has_timer = true
     }
     NetpollWaitArmed { armed: true, ev: 0, c_st, c_hub, has_timer }
@@ -972,7 +988,7 @@ priv fn netpoll_timer_arm(t: u64, gen: u64, due_ns: u64) -> bool {
     let np = netpoll_ensure()
     let _ = netpoll_os_ensure(np, true)
     let earliest = timer_arm(np, t, gen, due_ns)
-    if earliest { netpoll_wake_for_timer() }
+    if earliest { netpoll_wake_for_waiter() }
     earliest
 }
 
@@ -1018,7 +1034,7 @@ priv fn netpoll_dup_abort_target(fd: i32, want_gen: u64, saved_kern: u32) {
     let wake_poller = false
     if saved_kern != 0 && (st & FD_CLOSING) == 0 && g == want_gen {
         if poller_os_register(np, fd, 0, saved_kern, fd_pack_udata(g, fd)) == 0 {
-            let prev = atomic_fetch_add_at<u64>(np + NETPOLL_OFF_ACTIVE_FDS, 1, .AcqRel)
+            let prev = atomic_fetch_add_at<u64>(np + NETPOLL_OFF_ACTIVE_FDS, 1, .SeqCst)
             add = saved_kern
             wake_poller = prev == 0
         } else {
@@ -1029,7 +1045,7 @@ priv fn netpoll_dup_abort_target(fd: i32, want_gen: u64, saved_kern: u32) {
     let need_wake = fd_dup_release_locked(at, 0, add)
     fs_unlock(slot + FD_OFF_LOCK)
     if need_wake { wake_all_u32_raw(at) }
-    if wake_poller { netpoll_wake_leader(0) }
+    if wake_poller { netpoll_wake_for_waiter() }
 }
 
 /// Uncancellable cooperative sleep for `ns` nanoseconds using the global `Netpoll` timer heap and

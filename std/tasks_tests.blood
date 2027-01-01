@@ -446,6 +446,28 @@ test "par_map on PoolTasks maps every item once, in order, into one heap block" 
 
 priv fn pool_word(x: u64) -> str { "item-$x" }
 
+// Four workers take uneven dynamic runs. A duplicate fork must not repeat a callback,
+// and neither the input offset nor the final short tile may shift the output.
+test "parallel maps keep uneven chunks in order on an offset slice" {
+    let n = 16_387u64
+    let src: Vec<u64> = Vec.with_capacity(n + 2u64)
+    for i in 0..(n + 2u64) { src.push(i) }
+    let items = src.view_of()[1u64..n + 1u64]
+    let calls = std.sync.Atomic.new<u64>(0u64)
+    provide { Tasks = DupAllTasks } {
+        let out = par_map(items, |x: u64| -> u64 {
+            let _ = calls.fetch_add(1u64, .Relaxed)
+            x * 3u64
+        })
+        assert out.len() == n
+        for i in 0..n { assert out[i] == (i + 1u64) * 3u64 }
+        let words = par_map_dynamic(items[0..29], 6u64, pool_long_word)
+        assert words.len() == 29u64
+        for i in 0..29u64 { assert words[i] == pool_long_word(i + 1u64) }
+    }
+    assert calls.into_inner() == n
+}
+
 test "par_map returns heap-owning results built on any thread, in order" {
     let items: Vec<u64> = Vec.with_capacity(300u64)
     for i in 0..300u64 { items.push(i) }
@@ -1146,6 +1168,26 @@ test "par_for_chunks_mut writes disjoint chunks across PoolTasks and Tasks.Deter
         for i: u64 in 0u64..75u64 {
             assert sv[i] == "par-chunk-${i / 7u64}-item-${i % 7u64}-heap-owned-string"
         }
+    }
+}
+
+test "par_map_dynamic steals through the short tail and wraps to the first range" {
+    // The first inline fork (run 1) drains all 66 tiles before any other run starts.
+    // The four ranges contain 17, 17, 16 and 16 tiles, with two items in the last tile.
+    let n = 197u64
+    let first = 17u64 * 3u64
+    let src: Vec<u64> = [i for i in 0u64..n]
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let order = provide { Tasks = DupAllTasks } {
+        par_map_dynamic(src.view_of(), 3u64, |_x: u64| -> u64 {
+            next.fetch_add(1u64, .Relaxed)
+        })
+    }
+    assert next.into_inner() == n
+    assert order.len() == n
+    for i in 0..n {
+        let expected = if i < first { n - first + i } else { i - first }
+        assert order[i] == expected
     }
 }
 
@@ -3182,7 +3224,9 @@ test "trap unwind unlocks ancestor hub held in cancel_hub_ensure_linked and roll
         let c2_a = ScopeFrame.token(c2).parent_addr
         std.rt.mutex_lock_at(g2a.lock_a, g2a.owner_a)
         std.rt.atomic_store_at<u64>(g2a.children_a, p2_a, std.sync.Ordering.Release)
+        let mask_before = std.rt.tls_get(std.rt.TLS_MASK_DEPTH)
         std.rt.recover_cancel_hub(c2_a)
+        assert std.rt.tls_get(std.rt.TLS_MASK_DEPTH) == mask_before
         assert hub_lock_is_free(g2_a)
         assert hub_children_are(g2_a, [])
         assert cell32_load(p2.hub.inner.linked, std.sync.Ordering.Acquire) == 1u32
@@ -4015,6 +4059,35 @@ test "parallel_for traps instead of returning when a custom Tasks layer drops a 
     }
 }
 
+// The dispatch token must reach each run, including the caller and the longer runs
+// past the mask width. A cancelled parent still receives every result in index order.
+priv fn cancelled_worker_runs(n: u64) needs { Tasks, std.test.Asserts } {
+    let hits = std.sync.Atomic.new<u64>(0u64)
+    let out = scope {
+        let tok = std.tasks.scope_token()
+        tok.cancel()
+        let values = run_workers<u64>(n, |i: u64| -> u64 {
+            let _ = hits.fetch_add(1u64, .Relaxed)
+            if std.rt.exchange_scope(.None).is_cancelled() { i + 1u64 } else { 0u64 }
+        })
+        assert std.rt.exchange_scope(.None) == tok
+        values
+    }
+    assert hits.into_inner() == n
+    assert out.len() == n
+    for i in 0..n { assert out[i] == i + 1u64 }
+}
+
+test "run_workers shares cancellation and restores context across uneven runs" {
+    provide { Tasks = Tasks.Deterministic } {
+        cancelled_worker_runs(0u64)
+        cancelled_worker_runs(1u64)
+        cancelled_worker_runs(4u64)
+        cancelled_worker_runs(67u64)
+    }
+    provide { Tasks = DupAllTasks } { cancelled_worker_runs(67u64) }
+}
+
 /// `par_map` over `n` non-`Discard` `Atomic<u64>` items it only lends to `f`: answers whether
 /// each result names its item, in order, and `f` bumped every item exactly once (a duplicated
 /// run must not), then consumes every item itself.
@@ -4432,6 +4505,12 @@ test "scope entry stores parent cancel cell for hub-backed tokens natively under
     }
 }
 
+test "only a consumed pinned cell gets a join tag" {
+    assert consumed_join_key(make_task_cell(0)) == 0
+    assert consumed_join_key(make_task_cell(32)) == 32
+    assert consumed_join_key(make_task_cell(24)) == 25
+}
+
 test "deferred outcome stays disjoint from recovery across promotion and nested exports" {
     if std.perf.steps() != 0 || std.os.target_os() >= 3u8 { return }
     assert std.mem.size_of<ScopeNode>() == 24
@@ -4440,11 +4519,22 @@ test "deferred outcome stays disjoint from recovery across promotion and nested 
     defer std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, dep)
     std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 0)
     let f = det_scope_enter(make_cancel_token(0, 0), .None, 9)
+    let base = node_addr(f.hub.inner.recovery.node)
+    assert std.rt.atomic_load_at<u64>(base + 8, .Relaxed) == f.owner
+    assert std.rt.atomic_load_at<u64>(base + 40, .Relaxed) == f.owner
     let hub = scope_hub_deferred(f)
     let ca = cell_addr(f.cancel_cell)
-    let base = node_addr(f.hub.inner.recovery.node)
+    let (_, claim) = deferred_outcome_slots(base)
+    assert std.rt.atomic_load_at<u64>(claim, .Relaxed) == f.owner
+    let other = f.owner ^ 2u64
+    std.rt.atomic_store_at<u64>(claim, other, .Relaxed)
+    assert claim_deferred_outcome(f.hub, ca) == 0
+    assert std.rt.atomic_load_at<u64>(claim, .Relaxed) == other
+    std.rt.atomic_store_at<u64>(claim, f.owner, .Relaxed)
     assert claim_deferred_outcome(f.hub, 0) == 0
     let cell = claim_deferred_outcome(f.hub, ca)
+    assert scope_hub_deferred(f) == hub
+    assert std.rt.atomic_load_at<u64>(claim, .Relaxed) == 0
     assert cell >= base + 8
     assert cell + 32 <= base + 48
     assert (cell & 15) == 8
@@ -4453,12 +4543,18 @@ test "deferred outcome stays disjoint from recovery across promotion and nested 
     }
     assert claim_deferred_outcome(f.hub, ca) == 0
     std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 1)
+    assert scope_hub_deferred(f) == hub
+    assert cell32_load(f.hub.inner.linked, .Acquire) == HUB_DEFERRED
     assert scope_hub_ready(f) == hub
     cancel_hub_ensure_linked(hub)
+    assert scope_hub_deferred(f) == hub
     assert scope_hub_ready(f) == hub
     assert cell_load(f.hub.inner.recovery.node.prev, .Acquire) == SCOPE_UNLINKED
     let inner = det_scope_enter(make_cancel_token(ca, hub), .None, 10)
-    let _ = scope_hub_ready(inner)
+    let inner_hub = scope_hub_deferred(inner)
+    assert scope_hub_ready(inner) == inner_hub
+    assert cell_load(inner.hub.inner.meta.depth, .Acquire) == 1u64
+    assert cell_load(inner.hub.inner.recovery.node.prev, .Acquire) != SCOPE_UNLINKED
     assert claim_deferred_outcome(inner.hub, cell_addr(inner.cancel_cell)) == 0
     pool_scope_exit(inner)
     std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 0)
@@ -4466,6 +4562,38 @@ test "deferred outcome stays disjoint from recovery across promotion and nested 
         assert std.rt.atomic_load_at<u64>(cell + i * 8, .Relaxed) == 100 + i
     }
     pool_scope_exit(f)
+}
+
+test "recover_cancel_hub leaves TLS_MASK_DEPTH intact on an unlinked hub" {
+    if std.perf.steps() != 0 || std.os.target_os() >= 3u8 { return }
+    let (mask0, cont0) = std.rt.interrupt_save_clear()
+    let dep0 = std.rt.tls_get(std.sync.TLS_EXPORT_DEPTH)
+    let sc0 = std.rt.tls_get(std.rt.TLS_CANCEL_CELL)
+    let sh0 = std.rt.tls_get(std.rt.TLS_CANCEL_HUB)
+    defer {
+        std.rt.tls_set(std.sync.TLS_EXPORT_DEPTH, dep0)
+        std.rt.tls_set(std.rt.TLS_CANCEL_CELL, sc0)
+        std.rt.tls_set(std.rt.TLS_CANCEL_HUB, sh0)
+    }
+    std.rt.tls_set(std.sync.TLS_EXPORT_DEPTH, 0u64)
+    let f = det_scope_enter(make_cancel_token(0u64, 0u64), .None, 11u64)
+    let hub_a = ScopeFrame.token(f).parent_addr
+    assert cell_load(f.hub.inner.recovery.node.prev, .Relaxed) == SCOPE_UNLINKED
+    assert cell_load(f.hub.inner.recovery.saved_mask, .Relaxed) == f.owner
+    // Ensure nonzero shield bits even if f.owner fits in 32 bits.
+    cell_store(f.hub.inner.recovery.saved_cell, 0x1110u64, .Relaxed)
+    cell_store(f.hub.inner.recovery.saved_hub, 0x2220u64, .Relaxed)
+    cell_store(f.hub.inner.recovery.saved_mask, f.owner | (3u64 << 32u64), .Relaxed)
+    let prev = std.rt.interrupt_mask_enter()
+    let want_mask = std.rt.tls_get(std.rt.TLS_MASK_DEPTH)
+    std.rt.recover_cancel_hub(hub_a)
+    assert std.rt.tls_get(std.rt.TLS_MASK_DEPTH) == want_mask
+    assert std.rt.interrupt_masked()
+    assert std.rt.tls_get(std.rt.TLS_CANCEL_CELL) == sc0
+    assert std.rt.tls_get(std.rt.TLS_CANCEL_HUB) == sh0
+    std.rt.interrupt_mask_leave(prev)
+    det_scope_exit(f)
+    std.rt.interrupt_restore(mask0, cont0)
 }
 
 test "pool fork keeps the first small result live across siblings and consumes the slot once" {

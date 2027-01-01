@@ -983,64 +983,85 @@ priv fn sq_slot0_busy(page: u64) -> bool {
         || (pool_ld(page + POOL_DEEP_PARKED_OFF) & 1u64) != 0u64
 }
 
+// A sole worker consumes this bounded prefix as part of the injector, from the top.
+priv const INJ_FIFO_MAX: u64 = 16
+
+@derive(Copy)
+priv enum InjBatchKind { FreshOnly, Mixed, Fifo }
+
 priv fn sq_batch_drain_locked(
     page: u64, first_live: u64, d: u64, me_ring: u64, me_b: u64,
-    extra: u64, allow_resume: bool, bypass: bool,
+    extra: u64, kind: InjBatchKind, bypass: bool,
 ) -> (u64, bool, u64) {
     let dirty: u64 = lock_dirty_enter(page, INJ_DIRTY_OFF)
     let pushed: u64 = 0u64
     let saw_slot0: bool = false
     let to_free: u64 = 0u64
-    for _i in 0u64..extra {
-        let hseg: u64 = pool_ld(page + SEG_INJ_HEAD)
-        if hseg == 0u64 { break }
-        let hi: u64 = pool_ld(hseg + SQ_OFF_HEAD)
-        let ht: u64 = pool_ld(hseg + SQ_OFF_TAIL)
-        if hi >= ht { break }
-        let s: u64 = sq_slot(hseg, hi)
-        let raw_pay: u64 = pool_ld(s + JOB_PAY)
-        let s_tag: u32 = job_pay_tag(raw_pay)
-        if pool_ld(s + JOB_CODE) == 0u64
-            || pool_ld(s + JOB_LIVE) != first_live
-            || (!allow_resume && job_raw_is_resume(raw_pay))
-            || (s_tag != 0u32 && s_tag != JOB_ROOT_SLOT0_TAG)
-            || (s_tag == JOB_ROOT_SLOT0_TAG && sq_slot0_busy(page))
-        {
-            break
+    while pushed < extra {
+        let hseg = pool_ld(page + SEG_INJ_HEAD)
+        if hseg == 0 { break }
+        let hi = pool_ld(hseg + SQ_OFF_HEAD)
+        let ht = pool_ld(hseg + SQ_OFF_TAIL)
+        // Only the lock holder can remove live jobs. Check each slot, but
+        // publish counts and find the successor once per contiguous run.
+        // Until then lock-free readers see the larger count.
+        let next = hi
+        let fresh: u64 = 0
+        while next < ht && pushed < extra {
+            let s = sq_slot(hseg, next)
+            if pool_ld(s + JOB_CODE) == 0 || pool_ld(s + JOB_LIVE) != first_live { break }
+            let raw_pay = pool_ld(s + JOB_PAY)
+            let tag = job_pay_tag(raw_pay)
+            if ((kind is .FreshOnly) && job_raw_is_resume(raw_pay))
+                || ((kind is .Fifo) && !job_raw_is_resume(raw_pay))
+                || (tag != 0 && tag != JOB_ROOT_SLOT0_TAG)
+                || (tag == JOB_ROOT_SLOT0_TAG && sq_slot0_busy(page))
+            {
+                break
+            }
+            let j = job_slot_read(s)
+            let mirror = if job_is_heap_spill(j) {
+                pool_freeze_word_at(s + JOB_ENV + 8)
+            } else { 0 }
+            pool_st(s + JOB_CODE, 0)
+            pool_st(sq_stamp(hseg, next), 0)
+            if tag == JOB_ROOT_SLOT0_TAG { saw_slot0 = true }
+            if j.kind is .Fresh { fresh += 1 }
+            sq_append_local_migrated(d, me_ring, u64_add_wrap(me_b, pushed), j, mirror)
+            pushed += 1
+            next += 1
         }
-        let j: PoolJob = job_slot_read(s)
-        let mirror: u64 = if job_is_heap_spill(j) {
-            pool_freeze_word_at(s + JOB_ENV + 8u64)
-        } else { 0u64 }
-        pool_st(s + JOB_CODE, 0u64)
-        pool_st(sq_stamp(hseg, hi), 0u64)
-        if s_tag == JOB_ROOT_SLOT0_TAG { saw_slot0 = true }
-        sq_append_local_migrated(d, me_ring, u64_add_wrap(me_b, pushed), j, mirror)
-        pushed += 1u64
-        let lc: u64 = sub_sat_u64(pool_ld(hseg + SQ_OFF_LIVE_CNT), 1u64)
-        let new_cnt: u64 = sub_sat_u64(pool_ld(page + SEG_INJ_COUNT), 1u64)
-        std.rt.atomic_store_at<u64>(page + SEG_INJ_COUNT, new_cnt, .Release)
-        if j.kind is .Fresh {
-            let nf: u64 = sub_sat_u64(pool_ld(page + POOL_INJ_FRESH_COUNT), 1u64)
+        if next == hi { break }
+        let count = next - hi
+        let lc = sub_sat_u64(pool_ld(hseg + SQ_OFF_LIVE_CNT), count)
+        let remaining = sub_sat_u64(pool_ld(page + SEG_INJ_COUNT), count)
+        std.rt.atomic_store_at<u64>(page + SEG_INJ_COUNT, remaining, .Release)
+        if fresh != 0 {
+            let nf = sub_sat_u64(pool_ld(page + POOL_INJ_FRESH_COUNT), fresh)
             std.rt.atomic_store_at<u64>(page + POOL_INJ_FRESH_COUNT, nf, .Release)
         }
-        if lc == 0u64 && pool_ld(hseg + SQ_OFF_RSV_CNT) == 0u64 {
-            let drop_tomb: u64 = sub_sat_u64(sub_sat_u64(ht, hi), 1u64)
-            let freed: u64 = sq_unlink_empty_locked(page, 0u64, hseg, drop_tomb, bypass)
+        if lc == 0 && pool_ld(hseg + SQ_OFF_RSV_CNT) == 0 {
+            let freed = sq_unlink_empty_locked(page, 0, hseg, sub_sat_u64(ht, next), bypass)
             to_free = sq_prepend_free(to_free, freed)
-        } else {
-            pool_st(hseg + SQ_OFF_LIVE_CNT, lc)
-            pool_st(hseg + SQ_OFF_HEAD, hi + 1u64)
-            if lc == 0u64 {
-                sq_advance_first_live_locked(page, pool_ld(hseg + SQ_OFF_NEXT), 0u64)
-                sq_refresh_oldest_locked(page)
-            } else {
-                sq_advance_first_live_locked(page, hseg, hi + 1u64)
-            }
+            continue
         }
+        pool_st(hseg + SQ_OFF_LIVE_CNT, lc)
+        pool_st(hseg + SQ_OFF_HEAD, next)
+        if lc == 0 {
+            sq_advance_first_live_locked(page, pool_ld(hseg + SQ_OFF_NEXT), 0)
+            sq_refresh_oldest_locked(page)
+        } else {
+            sq_advance_first_live_locked(page, hseg, next)
+        }
+        // At the budget, or blocked by a hole, a reservation or an ineligible job.
+        break
     }
     if pushed > 0u64 {
         sq_settle_head_locked(page)
+        if kind is .Fifo {
+            rt_store_u64(d, DQ_FIFO_NEXT, me_b)
+            rt_store_u64(d, DQ_FIFO_END, me_b + pushed)
+        }
         std.rt.atomic_store_at<u64>(d + DQ_BOTTOM, u64_add_wrap(me_b, pushed), .Release)
     }
     lock_dirty_leave(page, INJ_DIRTY_OFF, dirty)
@@ -1050,7 +1071,8 @@ priv fn sq_batch_drain_locked(
 /// Pops one matching job using caller-owned per-filter `cursor` (preventing alternating-filter
 /// starvation across `tag` / `allow_resume` predicates) plus up to `INJ_BATCH_MAX` contiguous head
 /// jobs from the exact same non-meta scope (`first.live`) into idle worker `me`'s empty stamped
-/// deque. Caller must already hold claim permission (`P`).
+/// deque. At width one a resume prefix stays in FIFO order via `DQ_FIFO_END`.
+/// Caller must already hold claim permission (`P`).
 ///
 /// Bounded-scan contract: filtered calls spend at most `256` slots on predicate search per lock
 /// hold (starting at `first_live` when `cursor == (0, 0)`). This budget excludes amortized
@@ -1093,11 +1115,29 @@ pub fn seg_inj_take_batch(
             let me_space: u64 = sub_sat_u64(RING_SLOTS, me_used)
             let avail: u64 = pool_ld(page + SEG_INJ_COUNT)
             if me_used == 0u64 && me_space >= 4u64 && avail >= 2u64 {
-                let extra: u64 =
+                let sole = pool_target_on(page) == 1u64
+                let kind: InjBatchKind = if !allow_resume {
+                    .FreshOnly
+                } else if !sole {
+                    .Mixed
+                } else if (first.kind is .ResumeTask) && me_b == me_t
+                    && me_b <= std.u64.MAX - INJ_FIFO_MAX
+                    && pool_ld(page + POOL_LENT_OFF) == 0
+                    && pool_ld(page + POOL_FORCE_MIGRATE) == 0
+                    && pool_ld(page + POOL_UNWINDING_OFF) == 0
+                    && !stackless_has_cap(STACKLESS_CAP_CDYLIB)
+                {
+                    .Fifo
+                } else {
+                    .FreshOnly
+                }
+                let extra = if kind is .Fifo {
+                    min_u64(avail, INJ_FIFO_MAX - 1)
+                } else {
                     min_u64((avail + 1u64) >> 1u64, min_u64(me_space - 1u64, INJ_BATCH_MAX))
-                let migrate_resume = allow_resume && pool_target_on(page) != 1u64
+                }
                 let (p, s0, freed) = sq_batch_drain_locked(
-                    page, first.live, d, me_ring, me_b, extra, migrate_resume, bypass,
+                    page, first.live, d, me_ring, me_b, extra, kind, bypass,
                 )
                 pushed = p
                 saw_slot0 = s0

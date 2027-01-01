@@ -1431,6 +1431,18 @@ test "futex_tab: futex_park_cancel_arm_u32 honors WAIT_WON_SIGNAL and re-offers 
     task_finish(tb)
 }
 
+priv fn futex_test_install_pool_cancel() {
+    futex_test_set_scratch(0)
+    let node = task_alloc_reg_hook_node(TaskRegHooks {
+        enqueue_resume: task_hook_code(futex_test_hook_enqueue),
+        cancel_arm: task_hook_code(pool_hook_cancel_arm),
+        cancel_unreg: task_hook_code(pool_hook_cancel_unreg),
+        cancel_hub_cell_off: cancel_hub_cell_offset(),
+    })
+    rt_store_u64(node, TASK_REG_OFF_FLAGS, TASK_REG_POOL_CANCEL)
+    task_test_replace_hook_node(TASK_ROOT_REG_HOOKS_PTR, node)
+}
+
 test "direct slots reuse only a live unmasked owning cancellation link" {
     if std.perf.steps() != 0 || std.os.target_os() == 3u8 || stackless_active() { return }
     let saved = task_carrier_save()
@@ -1440,10 +1452,7 @@ test "direct slots reuse only a live unmasked owning cancellation link" {
     tls_set(std.sync.TLS_EXPORT_DEPTH, 0)
     tls_set(TLS_MASK_DEPTH, 0)
     defer futex_test_reset()
-    task_test_replace_reg_hooks(TaskRegHooks {
-        cancel_arm: pool_cancel_arm_code(),
-        cancel_unreg: task_hook_code(pool_hook_cancel_unreg),
-    })
+    futex_test_install_pool_cancel()
     let slot = futex_test_zero(8)
     defer rt_free_host(slot)
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
@@ -1458,25 +1467,142 @@ test "direct slots reuse only a live unmasked owning cancellation link" {
             tls_set(TLS_CUR_TASK, t)
             assert task_slot_park_arm(slot) == TASK_SLOT_ARMED
             assert task_slot_park_finish(0)
-            assert task_slot_sticky_hub(t) == hub
+            assert task_slot_sticky_hub(t, tok) == hub
             assert futex_test_refs(t) == 2
+            // The public snapshot carries all the hook addresses, but no pool authority.
+            task_test_replace_reg_hooks(task_get_reg_hooks())
+            assert task_slot_sticky_hub(t, tok) == 0
+            // A custom hook still gets the arm even with a real sticky link and
+            // the pool's cell offset. Mode 2 signals before rejecting the arm.
+            let s = futex_test_zero(FUTEX_STATE_BYTES)
+            defer rt_free_host(s)
+            futex_test_set_scratch(s)
+            rt_store_u64(s, FUTEX_STATE_CANCEL_MODE, 2)
+            task_test_replace_reg_hooks(TaskRegHooks {
+                cancel_arm: task_hook_code(futex_test_hook_cancel_arm),
+                cancel_unreg: task_hook_code(pool_hook_cancel_unreg),
+                cancel_hub_cell_off: cancel_hub_cell_offset(),
+            })
+            assert task_slot_sticky_hub(t, tok) == 0
+            assert task_slot_park_arm(slot) == TASK_SLOT_CANCELLED
+            assert atomic_load_at<u64>(slot, .Acquire) == 0
+            assert task_w_kind(t) == W_NONE
+            assert !futex_test_w_linked(t)
+            assert rt_load_u64(t, TASK_OFF_W_KEY) == 0
+            assert atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire) == TASK_STATE_RUNNING
+            let rolled_back = atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire)
+            assert wait_state_tag(rolled_back) == WAIT_IDLE
+            assert futex_test_refs(t) == 2
+            futex_test_install_pool_cancel()
             scope {
-                assert task_slot_sticky_hub(t) == 0
+                let inner = std.tasks.scope_token()
+                assert task_slot_sticky_hub(t, inner) == 0
+                rt_store_u64(t, TASK_OFF_SAVED_CANCEL_HUB, inner.parent_addr)
             }
+            assert task_slot_sticky_hub(t, tok) == hub
+            rt_store_u64(t, TASK_OFF_SAVED_CANCEL_HUB, hub)
             tls_set(TLS_MASK_DEPTH, 1)
+            assert task_slot_sticky_hub(t, tok) == 0
             assert task_slot_park_arm(slot) == TASK_SLOT_ARMED
             assert task_wake_cancel_sticky(t) is .LostStale
             assert task_slot_park_finish(0)
             tls_set(TLS_MASK_DEPTH, 0)
+            // Keep the slot kind until finish when the taker wins before park.
+            assert task_slot_park_arm(slot) == TASK_SLOT_ARMED
+            let armed = atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Acquire)
+            assert (armed & 0xFF) == TASK_SLOT_PIN
+            assert task_w_kind(t) == W_SLOT
+            assert task_slot_wake(slot)
+            let taken = atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Acquire)
+            assert (taken & 0xFF) == TASK_SLOT_TAKEN
+            assert (taken >> 8) == (armed >> 8)
+            assert task_w_kind(t) == W_SLOT
+            assert task_slot_park_finish(0)
+            assert task_w_kind(t) == W_NONE
             assert task_slot_park_arm(slot) == TASK_SLOT_ARMED
             assert futex_test_refs(t) == 2
             std.tasks.CancelToken.cancel(tok)
             let ws = atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire)
             assert wait_state_tag(ws) == WAIT_WON_CANCEL
+            assert !task_slot_wake(slot)
+            assert task_w_kind(t) == W_SLOT
             assert task_slot_park_finish(0)
+            assert task_w_kind(t) == W_NONE
             assert atomic_load_at<u64>(slot, .Acquire) == 0
             assert futex_test_refs(t) == 1
             assert task_slot_park_arm(slot) == TASK_SLOT_CANCELLED
+            tls_set(TLS_CUR_TASK, cur)
+            task_finish(t)
+        }
+    }
+}
+
+test "direct slot rollback preserves a competing waiter and drains a detached hub" {
+    if std.perf.steps() != 0 || std.os.target_os() == 3u8 || stackless_active() { return }
+    let saved = task_carrier_save()
+    defer task_carrier_restore(saved)
+    let depth = tls_get(std.sync.TLS_EXPORT_DEPTH)
+    defer tls_set(std.sync.TLS_EXPORT_DEPTH, depth)
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 0)
+    tls_set(TLS_MASK_DEPTH, 0)
+    defer futex_test_reset()
+    futex_test_install_pool_cancel()
+    let slot = futex_test_zero(8)
+    defer rt_free_host(slot)
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        scope {
+            let tok = std.tasks.scope_token()
+            let (hub, live) = cancel_scope_hub_live()
+            let t = futex_test_new_running()
+            rt_store_u64(t, TASK_OFF_SAVED_CANCEL_HUB, hub)
+            rt_store_u64(t, TASK_OFF_LIVE, live)
+            let cur = tls_get(TLS_CUR_TASK)
+            tls_set(TLS_CUR_TASK, t)
+            assert task_slot_park_arm(slot) == TASK_SLOT_ARMED
+            assert task_slot_park_finish(0)
+            assert task_slot_sticky_hub(t, tok) == hub
+            assert hub != 0
+
+            // A parked winner retires the kind and key before the enqueue hook.
+            assert task_slot_park_arm(slot) == TASK_SLOT_ARMED
+            assert task_commit_park_with(t, PARK_PARK) is .Parked
+            assert task_slot_wake(slot)
+            assert task_w_kind(t) == W_NONE
+            assert rt_load_u64(t, TASK_OFF_W_KEY) == 0
+            task_mount_state(t)
+            assert task_slot_park_finish(0)
+            assert futex_test_refs(t) == 2
+
+            // A peer takes the word after the relaxed empty probe.
+            let other = futex_test_new_running()
+            atomic_store_at<u64>(slot, other, .Release)
+            assert task_slot_arm_inner(t, slot, CANCEL_SCOPE_LIVE, hub, tok) == TASK_SLOT_BUSY
+            assert atomic_swap_at<u64>(slot, 0, .AcqRel) == other
+            task_finish(other)
+            assert !futex_test_w_linked(t)
+            assert task_w_kind(t) == W_NONE
+            assert rt_load_u64(t, TASK_OFF_W_KEY) == 0
+            assert futex_test_refs(t) == 2
+
+            assert task_slot_park_arm(slot) == TASK_SLOT_ARMED
+            task_abort_registrations(t)
+            assert atomic_load_at<u64>(slot, .Acquire) == 0
+            assert futex_test_refs(t) == 1
+            assert task_slot_park_arm(slot) == TASK_SLOT_ARMED
+            assert task_slot_park_finish(0)
+            assert task_slot_sticky_hub(t, tok) == hub
+
+            // Fire between the eligibility probe and publishing this generation.
+            tok.cancel()
+            let result = task_slot_arm_inner(t, slot, CANCEL_SCOPE_LIVE, hub, tok)
+            assert result == TASK_SLOT_CANCELLED
+            assert atomic_load_at<u64>(slot, .Acquire) == 0
+            assert !futex_test_w_linked(t)
+            assert task_w_kind(t) == W_NONE
+            assert rt_load_u64(t, TASK_OFF_W_KEY) == 0
+            let ws = atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire)
+            assert wait_state_tag(ws) == WAIT_IDLE
+            assert futex_test_refs(t) == 1
             tls_set(TLS_CUR_TASK, cur)
             task_finish(t)
         }
@@ -1543,9 +1669,22 @@ test "futex_tab: task_slot arm, busy, wake, finish, and U32Mask predicate" {
     atomic_store_at<u32>(word, 12u32, .Release)
     assert !futex_park_arm_u32(word, 3u32, 1u32)
     atomic_store_at<u32>(word, 13u32, .Release)
+    // A mutex arm delayed across a wake and fresh acquisition rejects WOKEN.
+    assert !futex_park_arm_u32(word, 7u32, 1u32)
+    assert futex_test_bucket_count(futex_bucket_at(tab, word)) == 0
     assert futex_park_arm_u32(word, 3u32, 1u32)
     assert futex_test_bucket_count(futex_bucket_at(tab, word)) == 1
     futex_park_finish_u32()
+    assert futex_test_bucket_count(futex_bucket_at(tab, word)) == 0
+    // An intervening count change with W clear still admits the delayed arm.
+    // The wake can arrive before the carrier commits the suspension.
+    atomic_store_at<u32>(word, 17, .Release)
+    assert futex_park_arm_u32(word, 7, 1)
+    atomic_store_at<u32>(word, 20, .SeqCst)
+    let _ = task_futex_wake_one_after_sc(word)
+    assert !futex_test_w_linked(ta)
+    futex_park_finish_u32()
+    assert rt_load_u64(ta, TASK_OFF_W_KEY) == 0
     assert futex_test_bucket_count(futex_bucket_at(tab, word)) == 0
     tls_set(TLS_CUR_TASK, saved_cur)
     task_finish(ta)

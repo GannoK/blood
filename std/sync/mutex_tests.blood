@@ -1987,3 +1987,237 @@ test "Mutex and Shared allow at most one try overtake of a queued waiter" {
         assert overtakes <= 1
     }
 }
+
+test "abandoning a mutex wait retains handoff until the last departure" {
+    let st = Atomic.new<u32>(23)
+    let sa = atomic_addr_of(st)
+    // Two waiters under L|H|W. The holder now owes a wake.
+    mutex_abandon_wait(sa)
+    assert st.load(.Acquire) == 11
+    mutex_abandon_wait(sa)
+    assert st.load(.Acquire) == MUTEX_LOCKED
+    // No holder: a survivor needs a new wake even if the old winner is gone.
+    st.store(22, .Release)
+    mutex_abandon_wait(sa)
+    assert st.load(.Acquire) == 14
+    mutex_abandon_wait(sa)
+    assert st.load(.Acquire) == MUTEX_UNLOCKED
+    st.store(MUTEX_POISONED, .Release)
+    mutex_abandon_wait(sa)
+    assert Atomic.into_inner(move st) == MUTEX_POISONED
+}
+
+@target(os: "linux", os: "macos")
+test "export unwind retires a mutex wait before its backing storage" {
+    if std.perf.steps() != 0 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg) = std.test.child_report(|| {
+            std.rt.tls_set(TLS_EXPORT_DEPTH, 1)
+            let outer = mutex_unwind_alloc_cold()
+            let head = std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD)
+            std.rt.tls_set(TLS_EXPORT_DEPTH, 2)
+            let seen = Atomic.new<u32>(0)
+            let seen_a = atomic_addr_of(seen)
+            let sa = std.rt.cell_alloc(8)
+            assert sa != 0
+            std.rt.atomic_store_at<u32>(sa, MUTEX_LOCKED | MUTEX_WAITER_ONE, .Release)
+            let storage = std.rt.cleanup_node_new()
+            let storage_a = std.rt.cleanup_node_addr(storage)
+            let cleanup = std.rt.rt_job_parts_fn({ =>
+                let word = std.rt.atomic_load_at<u32>(sa, .Acquire)
+                std.rt.atomic_store_at<u32>(seen_a, word, .Release)
+                std.rt.cell_free(sa)
+            })
+            std.rt.unwind_cleanup_push(storage_a, cleanup.0, cleanup.1)
+            let node = mutex_unwind_alloc_cold()
+            let link = mutex_waiter_prepare(node)
+            assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == link
+            std.rt.atomic_store_at<u64>(node + MUTEX_NODE_WAKE_A, sa, .Release)
+            // Another contender trapped before adding its first count.
+            let pending = mutex_unwind_alloc_cold()
+            let _ = mutex_waiter_prepare(pending)
+            std.rt.tls_set(TLS_EXPORT_DEPTH, 1)
+            std.rt.scope_unwind(0)
+            let _ = std.u64.black_box(cleanup.1)
+            let _ = std.u64.black_box(storage_a)
+            assert Atomic.into_inner(move seen) == MUTEX_LOCKED
+            assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == head
+            mutex_unwind_free_cold(outer)
+            std.rt.tls_set(TLS_EXPORT_DEPTH, 0)
+        })?
+        std.test.assert_msg(status == 0, "child status=$status msg=$msg")
+    }
+}
+
+@timeout(ms: 10000)
+test "mutex delayed arms reject carried wakes and rearm a losing waiter" {
+    let m = Mutex.new<u64>(0)
+    let (sa, oa, _) = mutex_addrs<u64>(m)
+    let expect = mutex_park_word(MUTEX_LOCKED, .Fresh)
+    assert expect == 9
+    let mask = mutex_park_mask(expect)
+    assert mask == 7
+    std.rt.atomic_store_at<u32>(sa, expect, .Release)
+    // Unlock while the waiter is still between publishing the count and arming.
+    mutex_unlock_slow(sa, oa, 0, expect, false)
+    assert mutex_state_load<u64>(m) == 12
+    let held = m.with { mut v =>
+        v += 1
+        std.rt.atomic_load_at<u32>(sa, .Acquire)
+    }
+    assert held == 13
+    assert (held & mask) != (expect & mask)
+    assert mutex_state_load<u64>(m) == 12
+    // A loser clears W without adding a second count. An ABA back to a locked
+    // word with more waiters and W clear is safe: this holder owes a wake.
+    m.with { mut v =>
+        let cur = std.rt.atomic_load_at<u32>(sa, .Acquire)
+        let rearm = mutex_park_word(cur, .Counted)
+        assert rearm == expect
+        assert std.rt.atomic_cas_at<u32>(sa, cur, rearm, .Relaxed, .Relaxed).1
+        let second = mutex_park_word(rearm, .Fresh)
+        assert second == 17
+        assert (second & mask) == (expect & mask)
+        assert std.rt.atomic_cas_at<u32>(sa, rearm, second, .Relaxed, .Relaxed).1
+        v += 1
+    }
+    assert mutex_state_load<u64>(m) == 20
+    let won = mutex_acquire_word(20, .Counted)
+    assert won == 9
+    assert std.rt.atomic_cas_at<u32>(sa, 20, won, .Acquire, .Relaxed).1
+    mutex_unlock_slow(sa, oa, 0, won, false)
+    assert mutex_state_load<u64>(m) == 12
+    mutex_abandon_wait(sa)
+    assert Mutex.into_inner(move m) == 2
+}
+
+test "mutex spinner claims and try handoffs cannot be carried by their winner" {
+    assert mutex_acquire_word(20, .Fresh) == 21
+    assert mutex_acquire_word(20, .Spinner) == 17
+    assert mutex_acquire_word(12, .Spinner) == 9
+    assert mutex_acquire_word(0, .Spinner) == MUTEX_LOCKED
+    assert mutex_park_word(13, .Spinner) == 17
+    assert mutex_park_word(13, .Fresh) == 17
+    assert mutex_park_word(21, .Counted) == 17
+    assert mutex_acquire_word(22, .Fresh) == 19
+    assert mutex_acquire_word(22, .Counted) == 9
+    assert mutex_acquire_word(14, .Counted) == MUTEX_LOCKED
+    assert mutex_park_word(15, .Counted) == 11
+    assert mutex_park_mask(11) == std.u32.MAX
+    assert (MUTEX_POISONED & mutex_park_mask(9)) != MUTEX_LOCKED
+    assert mutex_park_word(std.u32.MAX, .Counted) == MUTEX_CLEAR_WOKEN
+}
+
+priv fn mutex_full_waiter_trap() {
+    let _ = mutex_park_word(MUTEX_LOCKED | MUTEX_WAITER_MAX, .Fresh)
+}
+
+test "a new mutex waiter traps at the count limit" {
+    provide { std.os.Libc, std.test.TrapChild } {
+        expect_requires_trap(mutex_full_waiter_trap)
+    }
+}
+
+@timeout(ms: 10000)
+test "Shared blocking acquisitions carry wakes across failure and respect try handoff" {
+    let sm = Shared.new_mutex<u64>(3)
+    let (sa, oa, _) = sm.with(|m: Mutex<u64>| { mutex_addrs<u64>(m) })
+    std.rt.atomic_store_at<u32>(sa, 20, .Release)
+    let code = try {
+        sm.with_mutex<u64, u64> { mut v =>
+            assert std.rt.atomic_load_at<u32>(sa, .Acquire) == 21
+            assert std.rt.atomic_load_at<u64>(oa, .Acquire) == mutex_self_tid()
+            v += 1
+            fail MutexBoom { code: 9 }
+        }
+    } catch { MutexBoom { code } => code }
+    assert code == 9
+    assert std.rt.atomic_load_at<u64>(oa, .Acquire) == 0
+    assert std.rt.atomic_load_at<u32>(sa, .Acquire) == 20
+    assert sm.try_with_mutex { mut v => v } == .Some(4u64)
+    assert std.rt.atomic_load_at<u32>(sa, .Acquire) == 22
+    let held = sm.with_mutex { mut _v => std.rt.atomic_load_at<u32>(sa, .Acquire) }
+    assert held == 19
+    assert sm.try_with_mutex { mut v => v } is .None
+    mutex_abandon_wait(sa)
+    mutex_abandon_wait(sa)
+    Shared.release_mutex(move sm)
+}
+
+test "exact mutex release observes a new waiter before unlocking" {
+    let m = Mutex.new<u64>(0)
+    let (sa, oa, _, ia) = mutex_addrs_id<u64>(m)
+    let (cur, won) = mutex_lock_inline(sa, oa)
+    assert won
+    assert cur == MUTEX_UNLOCKED
+    assert m.is_held_by_current_task()
+    // Force a failed release CAS without relying on a racing thread's timing.
+    let published = mutex_park_word(MUTEX_LOCKED, .Fresh)
+    assert std.rt.atomic_cas_at<u32>(sa, MUTEX_LOCKED, published, .Relaxed, .Relaxed).1
+    mutex_unlock_inline(sa, oa, ia, MUTEX_EXACT)
+    assert !m.is_held_by_current_task()
+    assert mutex_state_load<u64>(m) == 12
+    let (carried, acquired) = mutex_lock_inline(sa, oa)
+    assert acquired
+    assert carried == 12
+    assert mutex_state_load<u64>(m) == 13
+    assert m.is_held_by_current_task()
+    mutex_unlock_inline(sa, oa, ia, 0)
+    assert mutex_state_load<u64>(m) == 12
+    assert !m.is_held_by_current_task()
+    assert !mutex_carries_wake(MUTEX_WOKEN)
+    assert !mutex_carries_wake(14)
+    assert !mutex_carries_wake(MUTEX_POISONED)
+    mutex_abandon_wait(sa)
+    assert Mutex.into_inner(move m) == 0
+}
+
+@timeout(ms: 10000)
+test "a counted Shared winner converts its export guard before a failing callback" {
+    if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
+    let sm = Shared.new_mutex<u64>(0)
+    defer Shared.release_mutex(move sm)
+    let (sa, oa, _, ia) = sm.with(|m: Mutex<u64>| { mutex_addrs_id<u64>(m) })
+    provide { std.sys.Threads.Live } {
+        let .Ok(th) = std.sys.Thread.spawn((sa, oa, ia), { move addrs =>
+            let (word, owner, id) = addrs
+            mutex_lock_task(word, owner, id)
+            let until = std.rt.monotonic_ns() + 3_000_000_000
+            while std.rt.atomic_load_at<u32>(word, .Acquire) == MUTEX_LOCKED
+                && std.rt.monotonic_ns() < until
+            {
+                std.rt.park_u32_timeout(word, MUTEX_LOCKED, 100_000)
+            }
+            let queued = std.rt.atomic_load_at<u32>(word, .Acquire) & MUTEX_WAITER_MAX
+            mutex_unlock_impl(word, owner, id)
+            queued
+        }) else {
+            assert false
+            return
+        }
+        let until = std.rt.monotonic_ns() + 2_000_000_000
+        while std.rt.atomic_load_at<u32>(sa, .Acquire) == 0 && std.rt.monotonic_ns() < until {
+            std.rt.park_u32_timeout(sa, MUTEX_UNLOCKED, 100_000)
+        }
+        let depth = std.rt.tls_get(TLS_EXPORT_DEPTH)
+        let prior = std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD)
+        std.rt.tls_set(TLS_EXPORT_DEPTH, depth + 1)
+        let code = try {
+            sm.with_mutex<u64, u64> { mut v =>
+                let held = unwind_head()
+                assert held != 0
+                assert unwind_word(held, MUTEX_NODE_STATE) == sa
+                assert unwind_word(held, MUTEX_NODE_WAKE_A) == 0
+                assert unwind_word(held + MUTEX_NODE_BYTES, std.rt.CNODE_CODE) == 0
+                v += 1
+                fail MutexBoom { code: 17 }
+            }
+        } catch { MutexBoom { code } => code }
+        std.rt.tls_set(TLS_EXPORT_DEPTH, depth)
+        assert std.rt.tls_get(std.rt.TLS_UNWIND_CLEANUP_HEAD) == prior
+        assert std.sys.Thread.join(move th) == MUTEX_WAITER_ONE
+        assert code == 17
+        assert std.rt.atomic_load_at<u32>(sa, .Acquire) == MUTEX_UNLOCKED
+        assert sm.with_mutex { mut v => v } == 1
+    }
+}

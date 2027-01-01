@@ -448,10 +448,22 @@ priv fn fs_bin_install_chunk(
     rt_store_u64(ba, FS_BIN_BUMP_END, first + slots * cls_bytes)
 }
 
+/// Only this carrier can see the detached bump range. Link it in address order,
+/// leaving the first allocation to its caller. Recycled slots already have links.
+@overflow(wrap)
+priv fn fs_link_bump_rest(head: u64, count: u64, stride: u64) {
+    let at = head
+    for i in 0..count {
+        rt_store_u64(at, 0, if i + 1 < count { at + stride } else { 0 })
+        at += stride
+    }
+}
+
 /// Pops up to `want` slots from `bin`'s freelist or active bump cursor. Returns
 /// `(first, rest_head, rest_cnt, from_free, corrupt, need_map_ch)`. Checks alignment, count, and
 /// within-batch cycles (plus chunk geometry and `0 -> 1` `TlsCached` claim under `scrub`) without
 /// mutating on corruption or missing bitmap; caller unlocks before allocating a bitmap or trapping.
+/// On an ordinary bump (`!from_free && !scrub`), link the rest after releasing the bin lock.
 @overflow(wrap)
 priv fn fs_bin_take_locked(
     ba: u64, cls: u64, kind: u32, cls_bytes: u64, chunk_bytes: u64, want: u64, scrub: bool,
@@ -479,21 +491,18 @@ priv fn fs_bin_take_locked(
     if scrub {
         let (bcorrupt, need_ch) = fs_scrub_claim_bump_locked(ba, cur, cls_bytes, n)
         if bcorrupt || need_ch != 0 { return (0, 0, 0, false, bcorrupt, need_ch) }
+    } else if n > 1 && cell_load_at<u32>(ba + FS_BIN_CHUNK_COUNT) == 1 {
+        // In a cold bin, never dirty the next page just to link unused slots.
+        // Starts are 16-byte aligned, so even the last 8-byte link fits. A
+        // straddling payload can fault its second page on actual use.
+        let mask = FRAME_TLS_REFILL_PAGE - 1
+        let room = mask - (cur & mask)
+        if (n - 1) * cls_bytes > room { n = 1 + room / cls_bytes }
     }
-    let first = cur
-    cur += cls_bytes
-    // Hand out fresh slots in address order. The last link can fit on this page
-    // even when filling the rest of that slot would touch the next one.
-    let rest_head = if n > 1 { cur } else { 0 }
-    let rest_cnt: u64 = 0
-    while rest_cnt + 1 < n {
-        rest_cnt += 1
-        let next = if rest_cnt + 1 < n { cur + cls_bytes } else { 0 }
-        rt_store_u64(cur, 0, next)
-        cur += cls_bytes
-    }
-    rt_store_u64(ba, FS_BIN_BUMP_CUR, cur)
-    (first, rest_head, rest_cnt, false, false, 0)
+    let rest = if n > 1 { cur + cls_bytes } else { 0 }
+    if scrub { fs_link_bump_rest(rest, n - 1, cls_bytes) }
+    rt_store_u64(ba, FS_BIN_BUMP_CUR, cur + n * cls_bytes)
+    (cur, rest, n - 1, false, false, 0)
 }
 
 @overflow(wrap)
@@ -590,6 +599,8 @@ priv fn fs_slab_alloc_slow(
             root, bin, cls, kind, first, rest_head, rest_cnt, from_free, fail_map,
         )
         if tc != 0 { return (0, tc) }
+    } else if !from_free && rest_cnt != 0 {
+        fs_link_bump_rest(rest_head, rest_cnt, cls_bytes)
     }
     if rest_cnt > 0 && cache != 0 {
         let off = bin << 4

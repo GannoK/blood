@@ -156,7 +156,7 @@ pub const WAIT_IDLE: u8 = 0
 pub const WAIT_ARMED: u8 = 1
 /// Internal `wait_state` tag for a cancellable armed wait under a sticky `CancelHub` link.
 /// [[wait_state_tag]] maps this back to [[WAIT_ARMED]] so external `== WAIT_ARMED` checks stay
-/// unchanged; only [[task_wake_cancel_sticky]] distinguishes it from non-cancellable `WAIT_ARMED`.
+/// unchanged. The sticky firer and the direct slot commit inspect the raw tag.
 priv const WAIT_ARMED_CANCEL: u8 = 0x21
 pub const WAIT_WON_SIGNAL: u8 = 2
 pub const WAIT_WON_TIMEOUT: u8 = 3
@@ -346,10 +346,29 @@ pub fn task_fsm_step(s: TaskState, ev: TaskEvent) -> (TaskState, TaskEffect) {
     }
 }
 
+// Private intermediate value of Running during a sticky slot's final link
+// check. Only the winning notifier can race that check. The carrier executes
+// one SC load and a Release store, with no call, wait or fallible operation.
+priv const TASK_SLOT_COMMITTING: u32 = 5
+
+@cold @overflow(wrap) priv fn task_await_slot_commit(t: u64) -> u32 {
+    // Only a direct slot may expose this value. A losing signal may already
+    // have replaced Pin with Taken, but neither can retire before our wake.
+    if !task_slot_active(atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Acquire)) { task_fatal() }
+    let at = t + TASK_OFF_STATE
+    let spins: u32 = 0
+    loop {
+        let state = atomic_load_at<u32>(at, .Acquire)
+        if state != TASK_SLOT_COMMITTING { return state }
+        task_backoff(mut spins)
+    }
+}
+
 @overflow(wrap) priv fn task_step_state(t: u64, ev: TaskEvent) -> TaskEffect {
     let at = t + TASK_OFF_STATE
     let cur = atomic_load_at<u32>(at, .Acquire)
     loop () {
+        if cur == TASK_SLOT_COMMITTING && (ev is .Wake) { cur = task_await_slot_commit(t) }
         let (next_st, eff) = task_fsm_step(task_decode_state(cur), ev)
         if eff is .Illegal { return .Illegal }
         let want = task_encode_state(next_st)
@@ -375,7 +394,20 @@ priv fn task_mount_state(t: u64) {
     if !(task_step_state(t, .Mount) is .Run) { task_fatal() }
 }
 
-/// Verifies `t` is already mounted (`Running` or `RunningNotified`) for inline bounce handoff.
+/// The successful runnext exchange already excluded the owner, thieves and drains
+/// from taking the same entry again. Only the winner of a wait (or the committing
+/// carrier for a pending wake or yield) can publish a Runnable task. Late notifiers
+/// can finish writing wait_state but cannot change Runnable or enqueue a second time.
+/// Keep the strict CAS for generic resume and abort entries without this queue claim.
+@inline(always) @overflow(wrap) priv fn task_mount_runnext(t: u64) {
+    task_check_ptr(t)
+    let at = t + TASK_OFF_STATE
+    if atomic_load_at<u32>(at, .Acquire) != TASK_STATE_RUNNABLE { task_fatal() }
+    atomic_store_at<u32>(at, TASK_STATE_RUNNING, .Release)
+}
+
+/// Verifies `t` is already mounted (`Running` or `RunningNotified`) for inline bounce handoff or
+/// direct runnext entry via `task_mount_runnext`.
 @inline @overflow(wrap) priv fn task_require_running(t: u64) {
     let st = atomic_load_at<u32>(t + TASK_OFF_STATE, .Acquire)
     if st != TASK_STATE_RUNNING && st != TASK_STATE_RUNNING_NOTIFIED { task_fatal() }
@@ -641,9 +673,29 @@ priv fn task_parked_dec_at(tok: u64) {
 
 // ---- Wait-kind helpers ----
 
+// A sticky link spans generations. Its firer reads wait_state, never w_extra.
+// Only these direct slots can retire a pin in w_extra without racing that
+// firer or a W_LINKED reader. The generation stays fixed. IO subcodes have
+// direction 1 or 2 in bits 0..1; bucket, WaitLine and ordinary slots use zero.
+priv const TASK_SLOT_PIN: u64 = 4
+priv const TASK_SLOT_TAKEN: u64 = 8
+
+@inline(always) priv fn task_slot_active(extra: u64) -> bool {
+    let sub = extra & 0xFF
+    sub == TASK_SLOT_PIN || sub == TASK_SLOT_TAKEN
+}
+
+@inline(always) @overflow(wrap) priv fn task_kind_with_flags(t: u64, flags: u32) -> u32 {
+    let kind = (flags & TASK_W_KIND_MASK) >> TASK_W_KIND_SHIFT
+    if kind == W_NONE && task_slot_active(atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Acquire)) {
+        return W_SLOT
+    }
+    kind
+}
+
 @inline(always) @overflow(wrap) pub fn task_w_kind(t: u64) -> u32 {
     task_check_ptr(t)
-    (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_W_KIND_MASK) >> TASK_W_KIND_SHIFT
+    task_kind_with_flags(t, atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire))
 }
 
 @inline(always) @overflow(wrap) pub fn task_set_w_kind(t: u64, kind: u32) {
@@ -862,7 +914,8 @@ priv fn task_await_not_notifying_inner(t: u64, stall_flag: u64) -> u64 {
 }
 
 // Only a direct slot with a verified owning hub may arm cancellable in one step.
-// Its flags RMW must order this publication against hub detach before the fired check.
+// A direct slot pairs with detach at commit, when the task can actually sleep.
+// An unsuccessful arm only needs to drain any concurrent winner before reuse.
 @inline @overflow(wrap) priv fn task_arm_wait_inner(t: u64, sticky_hub: u64) -> u64 {
     task_check_ptr(t)
     let flags = atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire)
@@ -874,13 +927,20 @@ priv fn task_await_not_notifying_inner(t: u64, stall_flag: u64) -> u64 {
     }
     let ws = task_await_not_notifying(t)
     if wait_state_tag(ws) != WAIT_IDLE { task_fatal() }
+    if task_slot_active(atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Acquire)) { task_fatal() }
     task_clear_notif(t)
     let prev_gen = wait_state_gen(ws)
     if prev_gen >= TASK_WAIT_GEN_MAX { rt_trap(TRAP_INTEGER_OVERFLOW | TRAP_FLAG_FATAL, 0) }
     let gen = prev_gen + 1
-    atomic_store_at<u64>(t + TASK_OFF_W_EXTRA, gen << 8, .Relaxed)
-    let tag = if sticky_hub != 0 { WAIT_ARMED_CANCEL } else { WAIT_ARMED }
-    atomic_store_at<u64>(t + TASK_OFF_WAIT_STATE, wait_state_pack(gen, tag), .Release)
+    if sticky_hub != 0 {
+        if (flags & TASK_W_KIND_MASK) != 0 { task_fatal() }
+        atomic_store_at<u64>(t + TASK_OFF_W_EXTRA, (gen << 8) | TASK_SLOT_PIN, .Relaxed)
+        let armed = wait_state_pack(gen, WAIT_ARMED_CANCEL)
+        atomic_store_at<u64>(t + TASK_OFF_WAIT_STATE, armed, .Release)
+    } else {
+        atomic_store_at<u64>(t + TASK_OFF_W_EXTRA, gen << 8, .Relaxed)
+        atomic_store_at<u64>(t + TASK_OFF_WAIT_STATE, wait_state_pack(gen, WAIT_ARMED), .Release)
+    }
     gen
 }
 
@@ -955,11 +1015,16 @@ priv fn task_wake_claim(t: u64, gen: u64, reason: u8) -> (bool, WakeResult) {
     atomic_cas_at<u64>(at, armed, armed_c, .SeqCst, .Acquire).1
 }
 
-/// Sticky-cancel counterpart of [[task_wake]]: reads `t.wait_state` directly (never `t.w_extra`)
-/// with `SeqCst` and wins strictly when the raw tag is `WAIT_ARMED_CANCEL`, never waking
-/// `WAIT_IDLE` or a non-cancellable `WAIT_ARMED` wait. Caller holds `t`'s sticky `Task.refs` ref.
+/// Sticky-cancel counterpart of [[task_wake]]: selects `gen` from `t.wait_state` with `SeqCst`
+/// (not `t.w_extra`, which a winner reads with `Acquire` only to check a committing direct slot)
+/// and wins strictly when the raw tag is `WAIT_ARMED_CANCEL`, never waking `WAIT_IDLE` or a
+/// non-cancellable `WAIT_ARMED` wait. Caller holds `t`'s sticky `Task.refs` ref and must clear
+/// `TASK_FLAG_C_LINKED` before a `SeqCst` fence prior to calling.
 @overflow(wrap) pub fn task_wake_cancel_sticky(t: u64) -> WakeResult {
     task_check_ptr(t)
+    // After detach and its SC fence, acquire a concurrent slot commit before
+    // testing the armed generation. See task_commit_wait for the other half.
+    if atomic_load_at<u32>(t + TASK_OFF_STATE, .SeqCst) > TASK_SLOT_COMMITTING { task_fatal() }
     let at = t + TASK_OFF_WAIT_STATE
     let cur = atomic_load_at<u64>(at, .SeqCst)
     loop () {
@@ -995,6 +1060,7 @@ priv fn task_wake_complete(t: u64, gen: u64, reason: u8) -> WakeResult {
 
 /// 3-phase single-winner wake: `Armed -> Notifying`, step `Task.state`, `Notifying -> Won`
 /// (`Release`). Stale or losing callers never mutate `Task.state`. Caller holds a `Task.refs` ref.
+/// A direct slot winner can briefly await the carrier's final link check.
 pub fn task_wake(t: u64, gen: u64, reason: u8) -> WakeResult {
     let (claimed, loss) = task_wake_claim(t, gen, reason)
     if !claimed { return loss }
@@ -1022,6 +1088,40 @@ pub fn task_wake_enqueue(t: u64, gen: u64, reason: u8) -> bool {
     .Reenqueue
 }
 
+// Use the park CAS itself to order a sticky slot against cancellation. If our
+// SC flags load sees C_LINKED, it precedes the firer's SC fence in the SC order
+// (the detach RMW clears C_LINKED before that fence). Its subsequent SC state
+// load must then acquire our CAS or a later publication. Otherwise we supply
+// the cancellation locally. The unrelated SC channel CAS cannot do this.
+//
+// A winner that already set RunningNotified takes the ordinary requeue path.
+// Keep ownership until the Release store: once Parked, even t can be gone.
+@inline @overflow(wrap) priv fn task_commit_wait(t: u64, ws: u64) -> TaskEffect {
+    if (ws & 0xFF) == WAIT_ARMED_CANCEL.to_u64()
+        && (atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Acquire) & 0xFF) == TASK_SLOT_PIN
+    {
+        let at = t + TASK_OFF_STATE
+        let (_, held) = atomic_cas_at<u32>(
+            at, TASK_STATE_RUNNING, TASK_SLOT_COMMITTING, .SeqCst, .Acquire,
+        )
+        if held {
+            let flags = atomic_load_at<u32>(t + TASK_OFF_FLAGS, .SeqCst)
+            if (flags & TASK_FLAG_C_LINKED) != 0 {
+                atomic_store_at<u32>(at, TASK_STATE_PARKED, .Release)
+                return .Parked
+            }
+            atomic_store_at<u32>(at, TASK_STATE_RUNNING, .Release)
+            // A racing taker or firer may already own Notifying. Either its
+            // wake or ours will meet the normal CommitPark transition below.
+            match task_wake(t, wait_state_gen(ws), WAIT_WON_CANCEL) {
+                .WonEnqueue | .LostStale => task_fatal()
+                .WonPending | .LostAlreadyWon | .Done => {}
+            }
+        }
+    }
+    task_step_state(t, .CommitPark)
+}
+
 /// Commits an unmounted suspended task `t` using an explicitly captured `reason` (for callers that
 /// already restored the enclosing carrier's `TLS_CALL_DEPTH` from `TaskSliceOut.park_reason`).
 /// Returns `.Complete` iff `SCOPE_ABORTING` ran [[task_abort_stranded]] (already retired `t` and
@@ -1040,9 +1140,10 @@ pub fn task_wake_enqueue(t: u64, gen: u64, reason: u8) -> bool {
         if !(task_step_state(t, .CommitYield) is .Reenqueue) { task_fatal() }
         return task_reenqueue_or_abort(t)
     }
+    let ws: u64 = 0
     if reason == PARK_PARK || reason == PARK_WAITLINE {
-        let tag = wait_state_tag(atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire))
-        if tag == WAIT_IDLE { task_fatal() }
+        ws = atomic_load_at<u64>(t + TASK_OFF_WAIT_STATE, .Acquire)
+        if wait_state_tag(ws) == WAIT_IDLE { task_fatal() }
     }
     if reason == PARK_WAITLINE {
         // Commit-before-park: invoke commit_waitline FIRST while this carrier still
@@ -1063,7 +1164,7 @@ pub fn task_wake_enqueue(t: u64, gen: u64, reason: u8) -> bool {
     }
     // Pre-increment before publishing `Parked`; after `.Parked`, never touch `t`, page, or round_a.
     let stripe_at = task_parked_inc()
-    match task_step_state(t, .CommitPark) {
+    match task_commit_wait(t, ws) {
         .Parked => .Parked
         .Reenqueue => {
             task_parked_dec_at(stripe_at)
@@ -1103,6 +1204,7 @@ pub fn task_commit_park(t: u64) -> TaskEffect {
         flags = atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire)
     }
     if (flags & TASK_REG_ACTIVE_MASK) != 0 { task_fatal() }
+    if task_slot_active(atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Acquire)) { task_fatal() }
     let _ = task_await_not_notifying(t)
     if (flags & TASK_FLAG_BATCH_SUSPECT) != 0 {
         let _ = task_flags_replace_inner(t, TASK_FLAG_BATCH_SUSPECT, 0)

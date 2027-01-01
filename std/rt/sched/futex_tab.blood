@@ -737,10 +737,24 @@ pub const TASK_SLOT_ARMED: u8 = 0
 pub const TASK_SLOT_BUSY: u8 = 1
 pub const TASK_SLOT_CANCELLED: u8 = 2
 
-/// Reclaims `t` from a 1-slot direct waiter word `slot_a`, or waits for the winning
-/// [[task_slot_wake]] to finish reading `t.w_extra` and calling [[task_wake]] before clearing
-/// `TASK_FLAG_W_LINKED`. Pins `t` without touching `Task.refs` (same invariant as `FutexBucket`).
-@overflow(wrap) priv fn task_slot_unlink(t: u64, slot_a: u64) {
+/// Reclaim the word or await the taker's final Release before reusing the task.
+/// Only the slot CAS winner or the taker can retire the pin. Sticky slots keep
+/// their pin in w_extra; ordinary registrations retain the shared W_LINKED bit.
+@overflow(wrap) priv fn task_slot_unlink(t: u64, slot_a: u64, extra: u64) {
+    let spins: u32 = 0
+    if task_slot_active(extra) {
+        if (extra & 0xFF) == TASK_SLOT_PIN {
+            if slot_a == 0 { futex_fatal() }
+            let (_, reclaimed) = atomic_cas_at<u64>(slot_a, t, 0, .AcqRel, .Acquire)
+            if !reclaimed {
+                while atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Acquire) == extra {
+                    task_backoff(mut spins)
+                }
+            }
+        }
+        atomic_store_at<u64>(t + TASK_OFF_W_EXTRA, extra & (0xFF ^ std.u64.MAX), .Release)
+        return
+    }
     if (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_W_LINKED) == 0 { return }
     if slot_a == 0 { futex_fatal() }
     let (_, reclaimed) = atomic_cas_at<u64>(slot_a, t, 0, .AcqRel, .Acquire)
@@ -748,23 +762,29 @@ pub const TASK_SLOT_CANCELLED: u8 = 2
         let _ = task_flags_replace(t, TASK_FLAG_W_LINKED | TASK_W_KIND_MASK, 0)
         return
     }
-    let spins: u32 = 0
     while (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & TASK_FLAG_W_LINKED) != 0 {
         task_backoff(mut spins)
     }
 }
 
-/// Called only in an unmasked live scope. A sticky link belongs to the task's frozen
-/// live word, even when a nested scope has replaced its saved TLS hub. Other hooks
-/// retain full control over registration.
-@inline @overflow(wrap) priv fn task_slot_sticky_hub(t: u64) -> u64 {
+/// Accept only the owning scope's ordinary (cell, hub) pair. Reconstruct the owning
+/// hub as in cancel_task_unregister: a nested wait can overwrite saved_cancel_hub.
+/// Tagged tokens, custom hooks and first registrations take the full arm path.
+@inline @overflow(wrap) priv fn task_slot_sticky_hub(t: u64, tok: std.tasks.CancelToken) -> u64 {
+    if t == 0 || tok.parent_addr == 0 || tok.cancel_addr == 0 || interrupt_masked() { return 0 }
+    task_check_ptr(t)
     let sticky = TASK_FLAG_C_STICKY | TASK_FLAG_C_LINKED
     if (atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire) & sticky) != sticky { return 0 }
-    if task_reg_hook_load(TASK_REG_OFF_CANCEL_ARM) != pool_cancel_arm_code() {
+    let tab = task_reg_hooks_ptr()
+    if (task_reg_hook_from(tab, TASK_REG_OFF_FLAGS) & TASK_REG_POOL_CANCEL) == 0 { return 0 }
+    let live = atomic_load_at<u64>(t + TASK_OFF_LIVE, .Relaxed)
+    let delta = task_sticky_hub_delta()
+    if live == 0 || delta == 0 || live + delta != tok.parent_addr { return 0 }
+    let off = rt_load_u64(tab, TASK_REG_OFF_CANCEL_HUB_CELL_OFF)
+    if off == 0 || atomic_load_at<u64>(tok.parent_addr + off, .Acquire) != tok.cancel_addr {
         return 0
     }
-    let (hub, live) = cancel_scope_hub_live()
-    if live != 0 && atomic_load_at<u64>(t + TASK_OFF_LIVE, .Relaxed) == live { hub } else { 0 }
+    tok.parent_addr
 }
 
 /// Arms the current stackless task into a caller-owned 8-byte-aligned 1-slot waiter word `slot_a`
@@ -777,47 +797,69 @@ pub const TASK_SLOT_CANCELLED: u8 = 2
     futex_check_u64_addr(slot_a)
     if std.perf.steps() != 0u64 || std.os.target_os() == 3u8 { return TASK_SLOT_BUSY }
     if atomic_load_at<u64>(slot_a, .Relaxed) != 0 { return TASK_SLOT_BUSY }
-    let cs = cancel_scope_state()
+    // Snapshot only the token. The initial and post-publication cancellation
+    // tests must each sample the hub and walk the live ancestor chain afresh.
+    let cur = task_current_ptr()
+    let tok = exchange_scope(.None)
+    let hub = task_slot_sticky_hub(cur, tok)
+    let cs = if hub == 0 {
+        cancel_scope_state()
+    } else if cancel_sticky_fired(hub, tok) {
+        CANCEL_SCOPE_CANCELLED
+    } else {
+        CANCEL_SCOPE_LIVE
+    }
     if cs == CANCEL_SCOPE_CANCELLED { return TASK_SLOT_CANCELLED }
-    let t = task_ensure_current()
-    let hub = if cs == CANCEL_SCOPE_LIVE { task_slot_sticky_hub(t) } else { 0 }
+    let t = if cur == 0 { task_ensure_current() } else { cur }
+    task_slot_arm_inner(t, slot_a, cs, hub, tok)
+}
+
+@inline @overflow(wrap) priv fn task_slot_arm_inner(
+    t: u64, slot_a: u64, cs: u8, hub: u64, tok: std.tasks.CancelToken,
+) -> u8 {
     let gen = task_arm_wait_inner(t, hub)
     rt_store_u64(t, TASK_OFF_W_KEY, slot_a)
     let mask = TASK_FLAG_W_LINKED | TASK_W_KIND_MASK
     let want = TASK_FLAG_W_LINKED | (W_SLOT << TASK_W_KIND_SHIFT)
-    // Detach flips C_LINKED to C_FIRING on this same word. If we go first, its
-    // AcqRel RMW acquires our ArmedCancel publication. If it goes first, we see
-    // C_LINKED clear and roll back. Keep the SC fired check and ancestor walk.
+    // Reject a detached link before exposing the slot. A sticky slot still
+    // armed at park commit checks the link again against the detached firer.
     let prev = if hub != 0 {
-        atomic_fetch_or_at<u32>(t + TASK_OFF_FLAGS, want, .SeqCst)
+        atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire)
     } else {
         task_flags_replace(t, mask, want)
     }
     if (prev & mask) != 0 { futex_fatal() }
     if cs != CANCEL_SCOPE_NONE {
         let cancelled = if hub != 0 {
-            (prev & TASK_FLAG_C_LINKED) == 0 || cancel_sticky_fired(hub, exchange_scope(.None))
+            (prev & TASK_FLAG_C_LINKED) == 0 || cancel_sticky_fired(hub, tok)
         } else {
             task_cancel_arm_hook(t, gen).0 == TASK_CANCEL_CANCELLED
         }
         if cancelled {
             futex_clear_cancel_override(t)
-            let _ = task_flags_replace(t, mask, 0)
-            rt_store_u64(t, TASK_OFF_W_KEY, 0)
-            let _ = task_disarm_wait(t, gen)
+            task_slot_rollback(t, gen, hub)
             return TASK_SLOT_CANCELLED
         }
     }
     let (_, won) = atomic_cas_at<u64>(slot_a, 0, t, .SeqCst, .Relaxed)
     if !won {
         futex_unreg_cancel_from_task(t)
-        let _ = task_flags_replace(t, mask, 0)
-        rt_store_u64(t, TASK_OFF_W_KEY, 0)
-        let _ = task_disarm_wait(t, gen)
+        task_slot_rollback(t, gen, hub)
         return TASK_SLOT_BUSY
     }
     task_set_park_reason(t, PARK_PARK)
     TASK_SLOT_ARMED
+}
+
+// Publication failed or never ran. No slot taker can own this pin.
+@inline @overflow(wrap) priv fn task_slot_rollback(t: u64, gen: u64, hub: u64) {
+    if hub != 0 {
+        atomic_store_at<u64>(t + TASK_OFF_W_EXTRA, gen << 8, .Release)
+    } else {
+        let _ = task_flags_replace(t, TASK_FLAG_W_LINKED | TASK_W_KIND_MASK, 0)
+    }
+    rt_store_u64(t, TASK_OFF_W_KEY, 0)
+    let _ = task_disarm_wait(t, gen)
 }
 
 /// Finishes a [[TASK_SLOT_ARMED]] wait (whether or not [[task_suspend_now]] ran). Pass `0` for
@@ -827,25 +869,36 @@ pub const TASK_SLOT_CANCELLED: u8 = 2
     let t = task_current_ptr()
     task_check_ptr(t)
     let key = if slot_a != 0 { slot_a } else { rt_load_u64(t, TASK_OFF_W_KEY) }
-    let gen = atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Relaxed) >> 8
-    task_slot_unlink(t, key)
-    let _ = task_flags_replace(t, TASK_W_KIND_MASK, 0)
-    rt_store_u64(t, TASK_OFF_W_KEY, 0)
-    futex_unreg_cancel_from_task(t)
+    let extra = atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Acquire)
+    let gen = extra >> 8
+    // The parked signal winner already retired both key and pin before enqueue.
+    if key == 0 {
+        let flags = atomic_load_at<u32>(t + TASK_OFF_FLAGS, .Acquire)
+        if task_slot_active(extra) || (flags & (TASK_FLAG_W_LINKED | TASK_W_KIND_MASK)) != 0 {
+            futex_fatal()
+        }
+        if (flags & TASK_FLAG_C_STICKY) == 0 { futex_unreg_cancel_from_task(t) }
+    } else {
+        task_slot_unlink(t, key, extra)
+        let _ = task_flags_replace(t, TASK_W_KIND_MASK, 0)
+        rt_store_u64(t, TASK_OFF_W_KEY, 0)
+        futex_unreg_cancel_from_task(t)
+    }
     let _ = task_disarm_wait(t, gen)
     task_set_park_reason(t, PARK_NONE)
     true
 }
 
 /// Wakes the single stackless task parked in `slot_a` via [[task_slot_park_arm]], returning `true`
-/// iff this call claimed the slot and won `wait_state`. Clears `TASK_FLAG_W_LINKED` strictly after
+/// iff this call claimed the slot and won `wait_state`. Releases the task pin strictly after
 /// reading `t.w_extra` and finishing [[task_wake]]. An enqueue winner retires the slot kind
 /// at the same time; otherwise the owner retires it on finish or abort.
 @overflow(wrap) pub fn task_slot_wake(slot_a: u64) -> bool {
     if slot_a == 0 || std.perf.steps() != 0u64 || std.os.target_os() == 3u8 { return false }
     let t = atomic_swap_at<u64>(slot_a, 0, .AcqRel)
     if t == 0 { return false }
-    let gen = atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Relaxed) >> 8
+    let extra = atomic_load_at<u64>(t + TASK_OFF_W_EXTRA, .Relaxed)
+    let gen = extra >> 8
     let res = task_wake(t, gen, WAIT_WON_SIGNAL)
     // Only WonEnqueue owns the unqueued Runnable token. Clear the key before the kind
     // so an abort cannot reoffer a channel signal as a futex wake. Pending and losing
@@ -855,8 +908,13 @@ pub const TASK_SLOT_CANCELLED: u8 = 2
         rt_store_u64(t, TASK_OFF_W_KEY, 0)
         mask = mask | TASK_W_KIND_MASK
     }
-    let prev = task_flags_replace(t, mask, 0)
-    if (prev & TASK_FLAG_W_LINKED) == 0 { futex_fatal() }
+    if (extra & 0xFF) == TASK_SLOT_PIN {
+        let sub: u64 = if res is .WonEnqueue { 0 } else { TASK_SLOT_TAKEN }
+        atomic_store_at<u64>(t + TASK_OFF_W_EXTRA, (gen << 8) | sub, .Release)
+    } else {
+        let prev = task_flags_replace(t, mask, 0)
+        if (prev & TASK_FLAG_W_LINKED) == 0 { futex_fatal() }
+    }
     match res {
         .WonEnqueue => {
             task_enqueue_resume_hook(t)
