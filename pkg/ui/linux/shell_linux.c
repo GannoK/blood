@@ -196,38 +196,25 @@ static void latch_scroll_end_locked(LinuxShell *s, uint32_t mods, uint64_t ts) {
     s->scroll_end_ns = ts;
 }
 
-// Keep queued terminal EV_SCROLL (ENDED/CANCELLED) ahead of later gestures when a never-drop event
-// evicts from a full inbox. If only protected slots and terminal EV_SCROLLs remain, evict the
-// oldest terminal EV_SCROLL and re-latch it when it was the last one queued.
+// Rank terminal EV_SCROLL (ENDED/CANCELLED) above ranks 1..3 so it stays in order ahead of later
+// gestures, yet remains evictable (and re-latchable) when only rank-0 slots and terminal scrolls
+// remain (so UI_EV_COMMIT never loses a slot).
+static uint32_t linux_inbox_evict_rank(HostEvent ev) {
+    return is_scroll_end(ev) ? 4u : ui_inbox_evict_rank(ev);
+}
+
 static bool evict_inbox_preserving_scroll_end_locked(LinuxShell *s) {
-    uint32_t victim = INBOX_CAP;
-    uint32_t best = 0u;
-    uint32_t end_count = 0u;
-    HostEvent first_end = { 0 };
-    for (uint32_t i = s->head; i != s->tail; i = (i + 1u) % INBOX_CAP) {
-        HostEvent cur = s->inbox[i];
-        if (is_scroll_end(cur)) {
-            if (end_count++ == 0u) first_end = cur;
-            continue;
+    HostEvent evicted = { 0 };
+    if (!ui_inbox_evict_one_by(s->inbox, INBOX_CAP, s->head, &s->tail,
+                               linux_inbox_evict_rank, &evicted)) {
+        return false;
+    }
+    if (is_scroll_end(evicted)) {
+        for (uint32_t i = s->head; i != s->tail; i = (i + 1u) % INBOX_CAP) {
+            if (is_scroll_end(s->inbox[i])) return true;
         }
-        uint32_t rank = ui_inbox_evict_rank(cur);
-        if (rank != 0u && (best == 0u || rank < best)) {
-            best = rank;
-            victim = i;
-            if (rank == 1u) break;
-        }
+        latch_scroll_end_locked(s, evicted.mods, evicted.t_ns);
     }
-    if (end_count == 0u) return ui_inbox_evict_one(s->inbox, INBOX_CAP, s->head, &s->tail);
-    if (victim == INBOX_CAP) {
-        if (!ui_inbox_evict_one(s->inbox, INBOX_CAP, s->head, &s->tail)) return false;
-        if (end_count == 1u) latch_scroll_end_locked(s, first_end.mods, first_end.t_ns);
-        return true;
-    }
-    for (uint32_t dst = victim, src = (victim + 1u) % INBOX_CAP;
-         src != s->tail; dst = src, src = (src + 1u) % INBOX_CAP) {
-        s->inbox[dst] = s->inbox[src];
-    }
-    s->tail = s->tail == 0u ? INBOX_CAP - 1u : s->tail - 1u;
     return true;
 }
 
@@ -286,7 +273,10 @@ static bool push_core_locked(LinuxShell *s, HostEvent ev) {
 }
 
 static bool push_locked(LinuxShell *s, HostEvent ev) {
+#if UI_LINUX_HAS_SHELL
+    // Guarded like push_core_locked so standalone slice tests compile without scroll-latch fields.
     if (s->scroll_end_pending) (void)flush_scroll_end_locked(s);
+#endif
     if (ev.kind == EV_QUIT) {
         if (!s->quit_pending && push_core_locked(s, ev)) return true;
         ui_inbox_latch_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, ev.mods, ev.t_ns);
@@ -298,6 +288,7 @@ static bool push_locked(LinuxShell *s, HostEvent ev) {
         if (ev.t_ns > s->ev_hidden_pending_ns) s->ev_hidden_pending_ns = ev.t_ns;
         return true;
     }
+#if UI_LINUX_HAS_SHELL
     if (s->scroll_end_pending) {
         // Never let a newer scroll or coalescing move overtake a latched terminal scroll.
         if (ev.kind == EV_SCROLL) return is_scroll_end(ev);
@@ -307,17 +298,8 @@ static bool push_locked(LinuxShell *s, HostEvent ev) {
         if (!push_core_locked(s, ev)) latch_scroll_end_locked(s, ev.mods, ev.t_ns);
         return true;
     }
+#endif
     return push_core_locked(s, ev);
-}
-
-static bool flush_scroll_end_locked(LinuxShell *s) {
-    if (!s->scroll_end_pending) return true;
-    HostEvent ev = { .kind = EV_SCROLL, .mods = s->scroll_end_mods, .t_ns = s->scroll_end_ns };
-    if (!push_core_locked(s, ev)) return false;
-    s->scroll_end_pending = false;
-    s->scroll_end_mods = 0u;
-    s->scroll_end_ns = 0uLL;
-    return true;
 }
 
 static bool flush_quit_locked(LinuxShell *s) {
@@ -329,6 +311,16 @@ static bool flush_quit_locked(LinuxShell *s) {
         return true;
     }
     return false;
+}
+
+static bool flush_scroll_end_locked(LinuxShell *s) {
+    if (!s->scroll_end_pending) return true;
+    HostEvent ev = { .kind = EV_SCROLL, .mods = s->scroll_end_mods, .t_ns = s->scroll_end_ns };
+    if (!push_core_locked(s, ev)) return false;
+    s->scroll_end_pending = false;
+    s->scroll_end_mods = 0u;
+    s->scroll_end_ns = 0uLL;
+    return true;
 }
 
 static void flush_hidden_locked(LinuxShell *s) {
