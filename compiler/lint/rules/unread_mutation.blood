@@ -1,0 +1,1662 @@
+/// `unread_mutation`: warns when a post-initialization mutation of a silent-copy or detached
+/// local binding is never read before the local is overwritten or leaves scope.
+///
+/// Runs a bounded, field-sensitive backward CFG liveness pass over checked `fn`, `test`, `prop`,
+/// non-derived `impl`, `layer`, and `service`/`trait` default bodies. Scoped to bindings where
+/// callers commonly expect an in-place alias (skipping standalone `let` dead stores, early-drop
+/// resets, explicit `move`, and explicit `.clone()`):
+/// - Indexing and field-of-index chains (`xs[i]`, `xs[i].f`), `Copy` and non-`Copy`.
+/// - Copies of `for item in mut v` and `for item in v` loop binders (not `for item in move v`).
+/// - Cloning `std.Map` and `std.Vec` lookups (including via `?`, `??`, `try`, and `let-else`).
+/// - In-place mutations (sub-place writes and pure `mut` calls/intrinsics) on `Some`/`Ok`
+///   `let-else` payloads and tuple destructuring or `.N` projections of a place without `move`.
+/// - In-place mutations on non-`Copy` copies of a borrowed (`view`/`mut`) parameter or its field
+///   (`Copy` parameter copies stay quiet as ordinary mutable working locals).
+///
+/// Replaces any `unused_local` warning on the same `let` in O(N) so both rules never fire together.
+/// Fails quiet on budget exhaustion, unreachable blocks, malformed CFGs, parameters, direct
+/// `for item in mut v` binders, indirect slice/view writes, `_`-prefixed names, closure captures,
+/// `defer`/`errdefer`-referenced locals, `linear` and `@interior_mut` types, and closures passed to
+/// `std.test.TrapChild` runners. Because `SigNode.Fn` carries no body-effect summary, `mut` calls
+/// are restricted to the 5 pure mutating intrinsics and a curated `std.*` allowlist matched on raw
+/// `env.names` (excluding `~priv:`, `zeroize`/`wipe`/`scrub`/`volatile_zero`, and `push_from_raw`).
+/// All raw CFG op reads stay inside `compiler/lint/cfg_facts.blood`.
+namespace blood.lint
+
+priv const LIVENESS_MAX_BLOCKS: u64 = 8192
+priv const LIVENESS_MAX_OPS: u64 = 65536
+priv const LIVENESS_MAX_SLOTS: u64 = 256
+priv const LIVENESS_MAX_LOCAL_SLOTS: u64 = 32
+priv const LIVENESS_MAX_PLACE_STEPS: u64 = 32
+priv const LIVENESS_MAX_WORK: u64 = 262144
+
+@derive(Copy, Eq)
+priv enum InitExprKind {
+    Other,
+    Indexed,
+    LocalCopy { root_slot: u32, tuple_field: bool },
+    ParamCopy { index: u32, tuple_field: bool },
+    CallInit { call_id: u32 },
+}
+
+@derive(Copy, Eq)
+priv enum BindingOrigin {
+    Indexed,
+    MutLoopElem { src_slot: u32 },
+    ReadLoopElem,
+    ParamCopy { index: u32 },
+    BorrowedClosureParam,
+    Detached,
+    CallInit { call_id: u32 },
+}
+
+@derive(Copy, Eq)
+priv enum CopyHint {
+    Indexed,
+    MutLoopElem { src_slot: u32 },
+    ReadLoopElem,
+    MapGet,
+    VecGet,
+    BorrowedParam,
+    Detached,
+}
+
+@derive(Copy, Eq)
+priv enum LocalEligibility { Unchecked, Excluded, Eligible }
+
+@derive(Copy, Eq)
+priv enum PresAlignment { Aligned, Shifted }
+
+@derive(Copy, Eq)
+priv enum TransferOp { Kill, Gen }
+
+@derive(Copy, Eq)
+priv enum BorrowPolicy { Allow, Reject }
+
+@derive(Copy, Eq)
+priv enum MutationShape { Whole, InPlace }
+
+@derive(Copy, Eq)
+priv enum TargetScope { RequireOrigin, AnyTracked }
+
+@derive(Copy, Eq)
+priv enum TypeCheck { Linear, HasClosure, MayBorrow, NonCopy }
+
+@derive(Copy, Eq)
+priv struct TargetSpec {
+    priv shape: MutationShape
+    priv borrow: BorrowPolicy
+    priv scope: TargetScope
+}
+
+@derive(Copy, Eq)
+priv enum ReachSeed { Entry, Nonlocal }
+
+@derive(Copy, Eq)
+priv struct BindingInfo { priv site_id: u32, priv origin: BindingOrigin }
+
+@derive(Copy, Eq)
+priv struct MutationSite { priv block: u64, priv op: u32, priv span: u32 }
+
+@derive(Copy, Eq)
+priv struct CandidateTarget {
+    priv slot: u32
+    priv local: u32
+    priv ast_slot: u32
+    priv hint: Option<CopyHint>
+}
+
+@derive(Copy, Eq)
+priv struct MutationCandidate { priv span: u32, priv start: u32, priv count: u32 }
+
+/// Per-definition AST origin map and dedup state shared across all checked CFGs of one subject.
+priv struct MutationScan {
+    priv pres_table: blood.PresLocalTable
+    priv align: PresAlignment
+    priv origins: Map<u32, BindingInfo>
+    priv mut_for_slots: Set<u32>
+    priv has_lookup: bool
+    priv lookup_ready: bool
+    priv lookup_calls: Map<u32, CopyHint>
+    priv defer_exprs: Set<u32>
+    priv defer_ast_slots: Set<u32>
+    priv has_trap_child: bool
+    priv discarded_ready: bool
+    priv discarded: Set<u32>
+    priv unused_let_sites: Set<u32>
+    priv drop_unused_lets: Set<u32>
+    priv seen_sites: Set<u32>
+    priv walk: UprWalk
+}
+
+/// Per-root-CFG exclusions and parameter-borrow flags shared with nested closures.
+priv struct RootExclusions {
+    priv locals: Set<u32>
+    priv pres: Set<u32>
+    priv param_borrowed: Vec<bool>
+    priv root_hash: blood.Hash
+    priv linear_params: Vec<u32>
+}
+
+/// Tracked candidate target paths and candidate mutation ops for one CFG.
+priv struct SlotTracker {
+    priv slot_place: Vec<u32>
+    priv slot_next: Vec<u32>
+    priv local_head: Vec<u32>
+    priv local_count: Vec<u32>
+    priv local_state: Vec<LocalEligibility>
+    priv path_to_slot: Map<u32, u32>
+    priv cands: Vec<MutationCandidate>
+    priv targets: Vec<CandidateTarget>
+    priv op_cand: Map<u32, u32>
+    priv block_has_cand: Vec<bool>
+}
+
+/// Lazy ownership type-query state scoped strictly to one CFG's `types` and `evidence` tables.
+priv struct LocalTypeCache {
+    priv grants: Option<blood.own.TypeGrants>
+    priv query: Option<blood.own.TypeQuery>
+}
+
+/// Reachability, post-order, and CSR adjacency for one CFG.
+priv struct ControlFlow {
+    priv entry_reach: Vec<bool>
+    priv live_reach: Vec<bool>
+    priv post_order: Vec<u32>
+    priv succ_off: Vec<u32>
+    priv succ_to: Vec<u32>
+    priv pred_off: Vec<u32>
+    priv pred_from: Vec<u32>
+    priv is_nl_target: Vec<bool>
+    priv has_nl: bool
+}
+
+/// Flat-word bitset liveness arrays (`words` `u64`s per block).
+priv struct LivenessTable {
+    priv words: u64
+    priv gen: Vec<u64>
+    priv kill: Vec<u64>
+    priv nl: Vec<u64>
+    priv live_in: Vec<u64>
+    priv live_out: Vec<u64>
+    priv nl_live: Vec<u64>
+    priv nl_call_blocks: Vec<u32>
+}
+
+@inline
+priv fn bitset_get(buf: Vec<u64>, base: u64, bit: u32) -> bool {
+    let b = bit.to_u64()
+    ((buf[base + (b >> 6)] >> (b & 63)) & 1u64) != 0u64
+}
+
+@inline
+priv fn bitset_set(mut buf: Vec<u64>, base: u64, bit: u32) {
+    let b = bit.to_u64()
+    let wi = base + (b >> 6)
+    buf[wi] = buf[wi] | (1u64 << (b & 63))
+}
+
+@inline
+priv fn bitset_clear(mut buf: Vec<u64>, base: u64, bit: u32) {
+    let b = bit.to_u64()
+    let wi = base + (b >> 6)
+    buf[wi] = buf[wi] & ~(1u64 << (b & 63))
+}
+
+priv fn def_in_mutation_scope(kind: blood.DefKind) -> bool {
+    match kind {
+        .Fn { func } => func.intrinsic is .None
+        .Test | .Layer => true
+        .Impl { derive_site, .. } => derive_site is .None
+        .Service { defaults, .. } | .Trait { defaults, .. } => defaults is .Some
+        .Const | .Refined | .Struct | .Enum | .Bundle | .Unsupported => false
+    }
+}
+
+priv fn lookup_name_kind(name: str) -> Option<CopyHint> {
+    if name == "std.Map.get" || name == "std.Map.get_str"
+        || name == "std.Map.lookup" || name == "std.Map.lookup_str"
+        || name == "std.Map.lookup_bytes" || name == "std.Map.get_cloned"
+        || name == "std.Map.get_cloned_str"
+    { return .Some(.MapGet) }
+    if name == "std.Vec.get" || name == "std.Vec.get_cloned" { return .Some(.VecGet) }
+    .None
+}
+
+priv fn env_has_lookup(env: blood.Sigs) -> bool {
+    for name in env.names {
+        if lookup_name_kind(name) is .Some { break true }
+    } else { false }
+}
+
+priv fn init_node_may_copy(node: std.meta.ExprNode, has_lookup: bool) -> bool {
+    node is .Index | .Field | .Local | .Param
+        || (has_lookup && node is .Call | .Propagate | .FailValue | .Try | .Block)
+}
+
+priv fn is_detached_pat(pat: std.meta.PatNode, has_else: bool) -> bool {
+    match pat {
+        .Tuple => true
+        .Variant { variant, .. } => has_else && (variant == "Some" || variant == "Ok")
+        .Struct | .Or | .Slice | .Bind | .Typed | .Const | .Range | .Wildcard | .Lit
+        | .Bool | .U64 | .I64 | .Str | .Bare => false
+    }
+}
+
+/// Zero-allocation AST prefilter: returns `true` only when `def` contains a `Let` or `Destructure`
+/// whose initializer could match one of the silent-copy binding forms.
+priv fn def_has_copy_binding(def: blood.Def, has_lookup: bool) -> bool {
+    let en = def.exprs.len()
+    let pn = def.pats.len()
+    for i in 0..en {
+        if def.exprs[i] is .Let { value, .. } {
+            if value.id < en && init_node_may_copy(def.exprs[value.id], has_lookup) { return true }
+        } else if def.exprs[i] is .Destructure { value, else_body, pattern, .. }
+            && value.id < en && pattern.id < pn
+            && is_detached_pat(def.pats[pattern.id], else_body is .Some)
+            && init_node_may_copy(def.exprs[value.id], has_lookup)
+        { return true }
+    }
+    false
+}
+
+priv fn cfg_tree_has_mutation(def: blood.Def, g: blood.cfg.Cfg, depth: u64) -> bool {
+    if depth >= MAX_LINT_DEPTH { return false }
+    if lint_cfg_has_mutation(def, g) { return true }
+    for ci in 0..g.closures.rows.len() {
+        if cfg_tree_has_mutation(def, g.closures.rows[ci].body, depth + 1) { return true }
+    }
+    false
+}
+
+/// Classifies a binding initializer without crossing explicit `move`.
+priv fn classify_init_expr(
+    exprs: Vec<std.meta.ExprNode>, tbl: blood.PresLocalTable, start: std.meta.Expr,
+) -> InitExprKind {
+    let cur = start
+    let n = exprs.len()
+    let fields_only = true
+    let tuple_field = false
+    loop (steps: u64 = 0) {
+        if steps >= LIVENESS_MAX_PLACE_STEPS || cur.id >= n { break .Other }
+        if fields_only && exprs[cur.id] is .Index { break .Indexed }
+        if fields_only && exprs[cur.id] is .Local {
+            break .LocalCopy { root_slot: tbl.expr_at(cur.id) ?? ABSENT_ID, tuple_field }
+        }
+        if fields_only && exprs[cur.id] is .Param { index } {
+            break .ParamCopy { index, tuple_field }
+        }
+        if exprs[cur.id] is .Call {
+            break if cur.id < ABSENT_ID.to_u64() {
+                .CallInit { call_id: cur.id.to_u32() }
+            } else { .Other }
+        }
+        if exprs[cur.id] is .Field { field, base } {
+            if fields_only && id_is_ascii_digits(field, 0) { tuple_field = true }
+            cur = base
+            continue(steps + 1)
+        }
+        if exprs[cur.id] is .Propagate { value } | .FailValue { value, .. } {
+            fields_only = false
+            cur = value
+            continue(steps + 1)
+        }
+        if exprs[cur.id] is .Try { body, arms, .. } && arms.is_empty() {
+            fields_only = false
+            cur = body
+            continue(steps + 1)
+        }
+        if exprs[cur.id] is .Block { stmts, has_tail, tail } && stmts.is_empty() && has_tail {
+            fields_only = false
+            cur = tail
+            continue(steps + 1)
+        }
+        break .Other
+    }
+}
+
+/// Visits every `pres_local` bound by `root` using an explicit stack and shared `budget`.
+priv fn visit_pattern_slots(
+    pats: Vec<std.meta.PatNode>, tbl: blood.PresLocalTable, root: std.meta.Pat,
+    mut budget: u64, visit: u32 -> (),
+) -> bool {
+    let pn = pats.len()
+    let stack: Vec<std.meta.Pat> = [root]
+    loop {
+        let p = stack.pop() ?? break true
+        if budget == 0 || p.id >= pn { break false }
+        budget -= 1
+        if tbl.pat_at(p.id) is .Some(ps) && ps != ABSENT_ID { visit(ps) }
+        match pats[p.id] {
+            .Variant { fields, .. } | .Struct { fields, .. } => {
+                for f in fields { stack.push(f.pat) }
+            }
+            .Tuple { items } => for it in items { stack.push(it) }
+            .Or { alts } => for alt in alts { stack.push(alt) }
+            .Slice { prefix, suffix, .. } => {
+                for it in prefix { stack.push(it) }
+                for it in suffix { stack.push(it) }
+            }
+            .Bind | .Typed | .Const | .Range | .Wildcard | .Lit
+            | .Bool | .U64 | .I64 | .Str | .Bare => ()
+        }
+    }
+}
+
+/// Peels `Move`, `Field`, and `Index` wrappers from `start` to find a root `ExprNode.Local`'s
+/// scoped presentation-local slot in `tbl`.
+priv fn place_root_ast_slot(
+    exprs: Vec<std.meta.ExprNode>, tbl: blood.PresLocalTable, start: std.meta.Expr,
+) -> Option<u32> {
+    let cur = start
+    let n = exprs.len()
+    loop (steps: u64 = 0) {
+        if steps >= LIVENESS_MAX_PLACE_STEPS || cur.id >= n { break .None }
+        if exprs[cur.id] is .Local {
+            let .Some(ps) = tbl.expr_at(cur.id) else { break .None }
+            break if ps == ABSENT_ID { .None } else { .Some(ps) }
+        }
+        if exprs[cur.id] is .Field { base, .. } | .Index { base, .. } {
+            cur = base
+            continue(steps + 1)
+        }
+        if exprs[cur.id] is .Move { value } {
+            cur = value
+            continue(steps + 1)
+        }
+        break .None
+    }
+}
+
+@inline
+priv fn bump_max_pres(mut max_next: u64, slot: Option<u32>) {
+    if slot is .Some(ps) && ps != ABSENT_ID && ps.to_u64() + 1 > max_next {
+        max_next = ps.to_u64() + 1
+    }
+}
+
+priv fn destructure_origin(kind: InitExprKind, has_lookup: bool) -> Option<BindingOrigin> {
+    match kind {
+        .Indexed => .Some(.Indexed)
+        .LocalCopy | .ParamCopy => .Some(.Detached)
+        .CallInit { call_id } => if has_lookup { .Some(.CallInit { call_id }) } else { .None }
+        .Other => .None
+    }
+}
+
+priv fn MutationScan.build(
+    subject: LintSubject, out: LintReport, has_lookup: bool,
+) -> Option<MutationScan> {
+    let .Some(tbl) = lint_scoped_pres_locals(subject.def) else { return .None }
+    let origins = Map.new<u32, BindingInfo>()
+    let pending_locals: Vec<(u32, u32, u32, bool)> = []
+    let mut_for_slots = Set.new<u32>()
+    let read_for_slots = Set.new<u32>()
+    let closure_borrow_slots = Set.new<u32>()
+    let defer_stack: Vec<u32> = []
+    let max_next: u64 = 0
+    let en = subject.def.exprs.len()
+    let pn = subject.def.pats.len()
+    let pat_budget = lint_walk_budget(en, pn)
+    for i in 0..en {
+        let slot = tbl.expr_at(i)
+        bump_max_pres(mut max_next, slot)
+        if subject.def.exprs[i] is .Let { value, .. } {
+            if i < ABSENT_ID.to_u64() && slot is .Some(ps) && ps != ABSENT_ID {
+                let sid = i.to_u32()
+                match classify_init_expr(subject.def.exprs, tbl, value) {
+                    .Indexed => origins.insert(ps, BindingInfo { site_id: sid, origin: .Indexed })
+                    .LocalCopy { root_slot, tuple_field } => {
+                        pending_locals.push((ps, sid, root_slot, tuple_field))
+                    }
+                    .ParamCopy { index, tuple_field } => {
+                        let origin: BindingOrigin = if tuple_field { .Detached }
+                            else { .ParamCopy { index } }
+                        origins.insert(ps, BindingInfo { site_id: sid, origin })
+                    }
+                    .CallInit { call_id } => if has_lookup {
+                        origins.insert(ps, BindingInfo {
+                            site_id: sid, origin: .CallInit { call_id },
+                        })
+                    }
+                    .Other => ()
+                }
+            }
+        } else if subject.def.exprs[i] is .For { each }
+            && each.source is .Seq { access, .. }
+            && access is .Inout | .Read
+        {
+            let ok = if access is .Inout {
+                visit_pattern_slots(subject.def.pats, tbl, each.binder, mut pat_budget, { ps =>
+                    let _ = mut_for_slots.insert(ps)
+                })
+            } else {
+                visit_pattern_slots(subject.def.pats, tbl, each.binder, mut pat_budget, { ps =>
+                    let _ = read_for_slots.insert(ps)
+                })
+            }
+            if !ok { return .None }
+        } else if subject.def.exprs[i] is .Destructure { value, else_body, pattern, .. }
+            && i < ABSENT_ID.to_u64() && pattern.id < pn
+            && is_detached_pat(subject.def.pats[pattern.id], else_body is .Some)
+        {
+            let kind = classify_init_expr(subject.def.exprs, tbl, value)
+            if destructure_origin(kind, has_lookup) is .Some(origin) {
+                let info = BindingInfo { site_id: i.to_u32(), origin }
+                if !visit_pattern_slots(subject.def.pats, tbl, pattern, mut pat_budget, { ps =>
+                    origins.insert(ps, info)
+                }) { return .None }
+            }
+        } else if subject.def.exprs[i] is .Defer { action, .. } | .Errdefer { action, .. } {
+            if action.id >= en || action.id >= ABSENT_ID.to_u64() { return .None }
+            defer_stack.push(action.id.to_u32())
+        } else if subject.def.exprs[i] is .Closure { closure } {
+            for pi in 0..closure.params.len() {
+                let bs = tbl.binder_at(i, pi)
+                bump_max_pres(mut max_next, bs)
+                if closure.params[pi].binder is .View | .Mut
+                    && bs is .Some(ps) && ps != ABSENT_ID
+                { let _ = closure_borrow_slots.insert(ps) }
+            }
+        } else if subject.def.exprs[i] is .TailLoop { inits, .. } {
+            for li in 0..inits.len() { bump_max_pres(mut max_next, tbl.binder_at(i, li)) }
+        }
+    }
+    for (ps, sid, root_slot, tuple_field) in pending_locals {
+        let origin: Option<BindingOrigin> = if root_slot != ABSENT_ID
+            && mut_for_slots.contains(root_slot)
+        { .Some(.MutLoopElem { src_slot: root_slot }) }
+        else if root_slot != ABSENT_ID && read_for_slots.contains(root_slot) {
+            .Some(.ReadLoopElem)
+        } else if tuple_field { .Some(.Detached) }
+        else if root_slot != ABSENT_ID && closure_borrow_slots.contains(root_slot) {
+            .Some(.BorrowedClosureParam)
+        } else { .None }
+        if origin is .Some(o) { origins.insert(ps, BindingInfo { site_id: sid, origin: o }) }
+    }
+    if origins.is_empty() { return .None }
+    for pi in 0..pn { bump_max_pres(mut max_next, tbl.pat_at(pi)) }
+    if subject.def.kind is .Layer { steps, .. } {
+        let lk: u64 = 0
+        for step in steps {
+            match step {
+                .Let => { bump_max_pres(mut max_next, tbl.layer_let_at(lk)); lk += 1 }
+                .Cleanup { action, .. } => {
+                    if action.id >= en || action.id >= ABSENT_ID.to_u64() { return .None }
+                    defer_stack.push(action.id.to_u32())
+                }
+            }
+        }
+    }
+    let defer_exprs = Set.new<u32>()
+    let defer_ast_slots = Set.new<u32>()
+    if !defer_stack.is_empty() {
+        let budget = lint_walk_budget(en, pn)
+        loop {
+            let eid = defer_stack.pop() ?? break
+            if !defer_exprs.insert(eid) { continue }
+            let idx = eid.to_u64()
+            if idx >= en || subject.def.exprs[idx] is .Quote { return .None }
+            if subject.def.exprs[idx] is .Local
+                && tbl.expr_at(idx) is .Some(ps) && ps != ABSENT_ID
+            { let _ = defer_ast_slots.insert(ps) }
+            if !blood.push_expr_children_budgeted(
+                mut defer_stack, subject.def.exprs[idx], mut budget,
+            ) { return .None }
+        }
+    }
+    let align: PresAlignment = match subject.presentation {
+        .Some(pres) => if max_next <= pres.locals.len() { .Aligned } else { .Shifted }
+        .None => .Aligned
+    }
+    let has_trap_child = is_trap_child_name(subject.def_name) || (
+        for name in subject.env.names {
+            if name == "std.test.TrapChild" || is_trap_child_name(name) { break true }
+        } else { false }
+    )
+    let unused_let_sites = Set.new<u32>()
+    for f in out.findings {
+        if f.rule is .UnusedLocal && f.site is .Expr { id } { let _ = unused_let_sites.insert(id) }
+    }
+    .Some(MutationScan {
+        pres_table: tbl, align, origins, mut_for_slots, has_lookup,
+        lookup_ready: false, lookup_calls: Map.new<u32, CopyHint>(),
+        defer_exprs, defer_ast_slots, has_trap_child,
+        discarded_ready: false, discarded: Set.new<u32>(), unused_let_sites,
+        drop_unused_lets: Set.new<u32>(), seen_sites: Set.new<u32>(),
+        walk: upr_walk_new(UPR_TYPE_BUDGET),
+    })
+}
+
+priv fn MutationScan.ensure_discarded(mut ctx: MutationScan, def: blood.Def) {
+    if ctx.discarded_ready { return }
+    ctx.discarded_ready = true
+    each_discarded_in_def(def, .SilentTry, { eid, node =>
+        if node is .Call { let _ = ctx.discarded.insert(eid) }
+    })
+}
+
+priv fn MutationScan.lookup_kind(
+    mut ctx: MutationScan, subject: LintSubject, g: blood.cfg.Cfg, call_id: u32,
+) -> Option<CopyHint> {
+    if !ctx.has_lookup { return .None }
+    if !ctx.lookup_ready {
+        ctx.lookup_ready = true
+        lint_cfg_visit_slot_calls(g, { sp, slot =>
+            if blood.row_at(subject.env, blood.SlotPath { slots: [slot] }) is .Some(row) {
+                let ru = row.to_u64()
+                if ru < subject.env.names.len()
+                    && lookup_name_kind(subject.env.names[ru]) is .Some(kind)
+                { ctx.lookup_calls.insert(sp, kind) }
+            }
+        })
+    }
+    ctx.lookup_calls.get_cloned(call_id)
+}
+
+priv fn RootExclusions.new(g: blood.cfg.Cfg) -> RootExclusions {
+    let pn = std.num.min(g.header.param_count.to_u64(), g.locals.rows.len())
+    let param_borrowed: Vec<bool> = Vec.with_capacity(pn)
+    for pi in 0..pn { param_borrowed.push(g.locals.rows[pi].binder is .View | .Mut) }
+    RootExclusions {
+        locals: Set.new<u32>(), pres: Set.new<u32>(), param_borrowed,
+        root_hash: g.header.hash, linear_params: g.header.linear_params.clone(),
+    }
+}
+
+priv fn RootExclusions.param_is_borrowed(excl: RootExclusions, index: u32) -> bool {
+    let iu = index.to_u64()
+    iu < excl.param_borrowed.len() && excl.param_borrowed[iu]
+}
+
+priv fn RootExclusions.add_closure(
+    mut excl: RootExclusions, g: blood.cfg.Cfg, cl: blood.cfg.CfgClosure,
+) {
+    for p in cl.params {
+        let pi = blood.Ordinal.index(p)
+        exclude_cfg_local(g, pi, mut excl.locals, mut excl.pres)
+        exclude_cfg_local(cl.body, pi, mut excl.locals, mut excl.pres)
+    }
+    for c in cl.captures {
+        let ci = blood.Ordinal.index(c)
+        exclude_cfg_local(g, ci, mut excl.locals, mut excl.pres)
+        exclude_cfg_local(cl.body, ci, mut excl.locals, mut excl.pres)
+    }
+}
+
+priv fn RootExclusions.collect(
+    mut excl: RootExclusions, g: blood.cfg.Cfg, defer_exprs: Set<u32>,
+    depth: u64, mut roles: CfgOpRoles,
+) -> bool {
+    if depth >= MAX_LINT_DEPTH { return false }
+    for pi in 0..g.header.param_count.to_u64() {
+        exclude_cfg_local(g, pi, mut excl.locals, mut excl.pres)
+    }
+    for sc in g.spliced_calls {
+        for cap in sc.captures {
+            let pi = blood.Ordinal.index(cap.place)
+            if !exclude_cfg_place(g, pi, mut excl.locals, mut excl.pres) { return false }
+        }
+    }
+    for cf in g.capture_facts { RootExclusions.add_closure(mut excl, g, cf) }
+    if !lint_cfg_collect_op_exclusions(g, defer_exprs, mut roles, mut excl.locals, mut excl.pres) {
+        return false
+    }
+    for ci in 0..g.closures.rows.len() {
+        RootExclusions.add_closure(mut excl, g, g.closures.rows[ci])
+        if !RootExclusions.collect(
+            mut excl, g.closures.rows[ci].body, defer_exprs, depth + 1, mut roles,
+        ) { return false }
+    }
+    true
+}
+
+priv fn type_is_unit(types: blood.Types, ty: blood.TyId) -> bool {
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { return false }
+    match types.nodes[idx] {
+        .Unit => true
+        .Tuple { items } => items.is_empty()
+        .Never | .Bool | .Int | .Float | .Str | .Fn | .Closure | .Infer | .Param
+        | .View | .Mut | .Slice | .Buf | .Array | .Simd | .Named | .Variant => false
+    }
+}
+
+priv fn type_is_view_or_mut(types: blood.Types, ty: blood.TyId) -> bool {
+    let idx = blood.Ordinal.index(ty)
+    idx >= types.nodes.len() || types.nodes[idx] is .View | .Mut
+}
+
+/// Runs one cached ownership type query, failing quiet (`true` for exclusion checks, `false` for
+/// `.NonCopy`) when `TypeQuery` refuses or lacks facts.
+priv fn LocalTypeCache.check(
+    mut ts: LocalTypeCache, g: blood.cfg.Cfg, env: blood.Sigs, excl: RootExclusions,
+    kind: TypeCheck, ty: blood.TyId,
+) -> bool {
+    if ts.grants is .None {
+        ts.grants = .Some(blood.own.type_grants(
+            excl.root_hash, g.types, env, g.evidence, excl.linear_params,
+        ))
+    }
+    let tq = Option.take(mut ts.query) ?? blood.own.TypeQuery.new()
+    let hit = match ts.grants {
+        .Some(grants) => match kind {
+            .Linear | .HasClosure => {
+                let q: blood.own.TypeQ = if kind is .Linear { .Linear } else { .HasClosure }
+                try {
+                    blood.own.TypeQuery.basic(mut tq, grants, g.types, env, q, ty)? != 0u8
+                } catch { blood.Unsupported { .. } => true }
+            }
+            .MayBorrow => blood.own.TypeQuery.may_borrow(mut tq, grants, g.types, env, ty)
+            .NonCopy => match blood.own.TypeQuery.copy_facts(mut tq, grants, g.types, env, ty) {
+                .Some(cf) => !cf.implicit_copy
+                .None => false
+            }
+        }
+        .None => !(kind is .NonCopy)
+    }
+    ts.query = .Some(move tq)
+    hit
+}
+
+/// Whether `place` writes through a slice element, `Deref`, or `view`/`mut` projection, failing
+/// closed (`true`) on out-of-range indices or chains of `LIVENESS_MAX_PLACE_STEPS` or more.
+priv fn place_is_indirect(g: blood.cfg.Cfg, place: blood.cfg.PlaceId) -> bool {
+    let n = g.places.rows.len()
+    let start_i = blood.Ordinal.index(place)
+    if start_i >= n || g.places.rows[start_i].steps.len() >= LIVENESS_MAX_PLACE_STEPS {
+        return true
+    }
+    if place_indexes_slice(g, place) { return true }
+    let cur = place
+    loop (steps: u64 = 0) {
+        let pi = blood.Ordinal.index(cur)
+        if steps >= LIVENESS_MAX_PLACE_STEPS || pi >= n { break true }
+        let sn = g.places.rows[pi].steps.len()
+        let .Some(parent) = g.places.rows[pi].up else { break sn != 0 }
+        let parent_i = blood.Ordinal.index(parent)
+        if sn == 0 || parent_i >= n { break true }
+        if g.places.rows[pi].steps[sn - 1] is .Deref
+            || type_is_view_or_mut(g.types, g.places.rows[parent_i].ty)
+        { break true }
+        cur = parent
+        continue(steps + 1)
+    }
+}
+
+/// Whether writing `w` definitely overwrites all of `t` (same root assumed).
+priv fn steps_must_cover(w: [blood.cfg.Step], t: [blood.cfg.Step]) -> bool {
+    if w.len() > t.len() || w.len() >= LIVENESS_MAX_PLACE_STEPS { return false }
+    for k in 0..w.len() {
+        let .Field { index: wi } = w[k] else { return false }
+        let .Field { index: ti } = t[k] else { return false }
+        if wi != ti { return false }
+    }
+    true
+}
+
+priv fn local_binding_name(
+    subject: LintSubject, ctx: MutationScan, loc_pres: u32, ast_slot: u32,
+) -> Option<str> {
+    if subject.presentation is .Some(pres) {
+        let idx = loc_pres.to_u64()
+        if idx >= pres.locals.len() || is_ignored_name(pres.locals[idx]) { return .None }
+        return .Some(pres.locals[idx].clone())
+    }
+    let .Some(info) = ctx.origins.get_view(ast_slot) else { return .None }
+    let li = info.site_id.to_u64()
+    if li < subject.def.exprs.len()
+        && subject.def.exprs[li] is .Let { name, .. }
+        && !is_ignored_name(name)
+    { .Some(name.clone()) } else { .None }
+}
+
+priv fn local_is_ignored(
+    subject: LintSubject, ctx: MutationScan, loc_pres: u32, ast_slot: u32,
+) -> bool {
+    if subject.presentation is .Some(pres) {
+        let idx = loc_pres.to_u64()
+        return idx >= pres.locals.len() || is_ignored_name(pres.locals[idx])
+    }
+    let .Some(info) = ctx.origins.get_view(ast_slot) else { return true }
+    let li = info.site_id.to_u64()
+    !(li < subject.def.exprs.len()
+        && subject.def.exprs[li] is .Let { name, .. }
+        && !is_ignored_name(name))
+}
+
+priv fn direct_user_local(
+    g: blood.cfg.Cfg, excl: RootExclusions, place: blood.cfg.PlaceId,
+) -> Option<u32> {
+    let pi = blood.Ordinal.index(place)
+    if pi >= g.places.rows.len() { return .None }
+    let .Local { local } = g.places.rows[pi].root else { return .None }
+    let lu = blood.Ordinal.index(local)
+    if lu < g.header.param_count.to_u64() || lu >= g.locals.rows.len() || lu >= ABSENT_ID.to_u64() {
+        return .None
+    }
+    let loc = g.locals.rows[lu]
+    let li = lu.to_u32()
+    if !(loc.role is .User) || loc.binder is .Mut || excl.locals.contains(li) { return .None }
+    let .Some(ps) = loc.pres_local else { return .None }
+    if ps == ABSENT_ID || excl.pres.contains(ps) || place_is_indirect(g, place) { return .None }
+    .Some(li)
+}
+
+/// Canonical `std` prefixes whose single-segment `mut` methods have no hidden body-level effects
+/// once `is_excluded_std_mut_leaf` and `pure_std_sig_ok` have run.
+priv const PURE_STD_MUT_PREFIXES: [str; 23] = [
+    "std.Vec.", "std.VecDeque.", "std.NonEmptyVec.", "std.Map.", "std.OrderedMap.", "std.Set.",
+    "std.BTreeMap.", "std.BTreeSet.", "std.BinaryHeap.", "std.BitSet.", "std.BitSet64.",
+    "std.BitSet128.", "std.BitMatrix.", "std.Flags.", "std.Flags8.", "std.Flags16.",
+    "std.Flags32.", "std.bytes.Bytes.", "std.bytes.Reader.", "std.bytes.Hits.",
+    "std.text.Builder.", "std.text.", "std.buf.",
+]
+
+/// Exact canonical `std` `mut` functions outside `PURE_STD_MUT_PREFIXES` (so private raw-pointer
+/// helpers in `std.slice` and `std.mem.volatile_zero*` never match).
+priv const PURE_STD_MUT_EXACT: [str; 26] = [
+    "std.Option.take", "std.mem.swap", "std.mem.replace", "std.mem.take",
+    "std.bytes.put_byte", "std.bytes.set_byte", "std.slice.copy_bytes", "std.slice.copy_from",
+    "std.slice.copy_within", "std.slice.fill", "std.slice.rotate", "std.slice.swap",
+    "std.slice.sort", "std.slice.sort_unstable", "std.slice.sort_u32", "std.slice.sort_u32_stable",
+    "std.slice.sort_u64", "std.slice.sort_u64_stable", "std.slice.sort_i32",
+    "std.slice.sort_i32_stable", "std.slice.sort_i64", "std.slice.sort_i64_stable",
+    "std.slice.sort_f32", "std.slice.sort_f32_stable", "std.slice.sort_f64",
+    "std.slice.sort_f64_stable",
+]
+
+priv fn is_excluded_std_mut_leaf(leaf: view str) -> bool {
+    leaf == "zeroize" || leaf.starts_with("zeroize_") || leaf.ends_with("_zeroize")
+        || leaf.contains("volatile_zero") || leaf == "wipe" || leaf.starts_with("wipe_")
+        || leaf.ends_with("_wipe") || leaf == "scrub" || leaf.starts_with("scrub_")
+        || leaf == "push_from_raw"
+}
+
+/// Whether raw canonical `env.names` entry `name` is a known-pure `std` mutator (rejecting
+/// `~priv:`-scoped keys and arbitrary user/package callees).
+priv fn is_known_pure_std_mut(name: str) -> bool {
+    if !name.starts_with("std.") || upr_is_impure_std_fn(name) { return false }
+    for exact in PURE_STD_MUT_EXACT { if name == exact { return true } }
+    let n = name.len()
+    for p in PURE_STD_MUT_PREFIXES {
+        let pn = p.len()
+        if n > pn && name.starts_with(p) && !perf_has_dot_from(name, pn) {
+            return !is_excluded_std_mut_leaf(name[pn..n])
+        }
+    }
+    false
+}
+
+priv fn pure_std_callee_row(subject: LintSubject, slot: u16) -> Option<u32> {
+    let .Some(row) = blood.row_at(subject.env, blood.SlotPath { slots: [slot] }) else {
+        return .None
+    }
+    let ru = row.to_u64()
+    if ru >= subject.env.sig_count() || ru >= subject.env.names.len() { return .None }
+    if is_known_pure_std_mut(subject.env.names[ru]) { .Some(row) } else { .None }
+}
+
+priv fn pure_std_sig_ok(
+    subject: LintSubject, caller_types: blood.Types, home: u32,
+    sig: blood.Sig, type_args: Vec<blood.TyId>, mut walk: UprWalk,
+) -> bool {
+    let blood.SigNode.Fn {
+        params, ret, needs, fails: errors, intrinsic, export_name, inline_uses, forwards_fails, ..
+    } = sig.node else { return false }
+    if intrinsic is .Some || export_name is .Some || forwards_fails { return false }
+    if !needs.is_empty() || !errors.is_empty() { return false }
+    for u in inline_uses { if !(u is .None) { return false } }
+    if !type_is_unit(sig.types, ret) && upr_ty_is_unit_or_never(sig.types, ret) { return false }
+    if type_args.len() != sig.generics.len() || type_args.len() > 64 { return false }
+    let arg_mask: u64 = 0
+    for ai in 0..type_args.len() {
+        if upr_ty_has_interior_mut(
+            caller_types, subject.env, ABSENT_ID, false, 0, type_args[ai], mut walk,
+        ) { arg_mask = arg_mask | (1u64 << ai) }
+    }
+    for p in params {
+        if upr_ty_is_callable(sig.types, p.ty, 0) { return false }
+        if upr_ty_has_interior_mut(sig.types, subject.env, home, true, arg_mask, p.ty, mut walk) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_trap_child_name(name: str) -> bool {
+    name == "std.test.expect_trap" || name == "std.test.expect_trap_msg"
+        || name == "std.test.expect_trap_kind" || name == "std.test.expect_exit"
+        || name == "std.test.expect_clean" || name == "std.test.run_child"
+        || name == "std.test.child_report"
+}
+
+priv fn needs_trap_child(env: blood.Sigs, home: u32, needs: Vec<blood.SlotPath>) -> bool {
+    for np in needs {
+        if blood.row_from(env, home, np) is .Some(nr) {
+            let nu = nr.to_u64()
+            if nu < env.names.len() && env.names[nu] == "std.test.TrapChild" { return true }
+        }
+    }
+    false
+}
+
+priv fn callee_runs_trap_child(subject: LintSubject, callee: blood.Callee) -> bool {
+    match callee {
+        .Slot { slot } => {
+            let .Some(row) = blood.row_at(subject.env, blood.SlotPath { slots: [slot] }) else {
+                return false
+            }
+            let ru = row.to_u64()
+            if ru < subject.env.names.len() && is_trap_child_name(subject.env.names[ru]) {
+                return true
+            }
+            ru < subject.env.sig_count()
+                && subject.env.sig_view(ru).node is .Fn { needs, .. }
+                && needs_trap_child(subject.env, row, needs)
+        }
+        .SelfRef => {
+            is_trap_child_name(subject.def_name)
+                || (subject.sig is .Some(own) && own.node is .Fn { needs, .. }
+                    && needs_trap_child(subject.env, ABSENT_ID, needs))
+        }
+        .Local | .Member | .Op => false
+    }
+}
+
+priv fn SlotTracker.new(nl: u64, nb: u64) -> SlotTracker {
+    SlotTracker {
+        slot_place: [], slot_next: [],
+        local_head: Vec.filled<u32>(nl, ABSENT_ID),
+        local_count: Vec.filled<u32>(nl, 0),
+        local_state: Vec.filled<LocalEligibility>(nl, .Unchecked),
+        path_to_slot: Map.new<u32, u32>(),
+        cands: [], targets: [], op_cand: Map.new<u32, u32>(),
+        block_has_cand: Vec.filled<bool>(nb, false),
+    }
+}
+
+priv fn SlotTracker.intern(
+    mut track: SlotTracker, g: blood.cfg.Cfg, place: blood.cfg.PlaceId, li: u32,
+) -> Option<u32> {
+    let pi = blood.Ordinal.index(place)
+    if pi >= g.places.rows.len() || pi >= ABSENT_ID.to_u64() { return .None }
+    let path_i = blood.Ordinal.index(g.places.rows[pi].path)
+    if path_i >= ABSENT_ID.to_u64() { return .None }
+    let path_key = path_i.to_u32()
+    if track.path_to_slot.get_cloned(path_key) is .Some(existing) { return .Some(existing) }
+    let lu = li.to_u64()
+    if track.slot_place.len() >= LIVENESS_MAX_SLOTS
+        || track.local_count[lu].to_u64() >= LIVENESS_MAX_LOCAL_SLOTS
+    { return .None }
+    let slot = track.slot_place.len().to_u32()
+    track.slot_place.push(pi.to_u32())
+    track.slot_next.push(track.local_head[lu])
+    track.local_head[lu] = slot
+    track.local_count[lu] += 1
+    track.path_to_slot.insert(path_key, slot)
+    .Some(slot)
+}
+
+priv fn SlotTracker.push_candidate(
+    mut track: SlotTracker, at: MutationSite, start: u64, count: u64,
+) {
+    let ci = track.cands.len().to_u32()
+    track.cands.push(MutationCandidate {
+        span: at.span, start: start.to_u32(), count: count.to_u32(),
+    })
+    track.op_cand.insert(at.op, ci)
+    track.block_has_cand[at.block] = true
+}
+
+priv fn SlotTracker.local_eligible(
+    mut track: SlotTracker, subject: LintSubject, g: blood.cfg.Cfg, excl: RootExclusions,
+    li: u32, mut ctx: MutationScan, mut ts: LocalTypeCache,
+) -> bool {
+    let idx = li.to_u64()
+    match track.local_state[idx] {
+        .Eligible => return true
+        .Excluded => return false
+        .Unchecked => ()
+    }
+    let loc = g.locals.rows[idx]
+    let ok = if loc.pres_local is .Some(ps) && ps != ABSENT_ID {
+        let ignored = ctx.align is .Aligned && local_is_ignored(subject, ctx, ps, ps)
+        let deferred = ctx.align is .Aligned && ctx.defer_ast_slots.contains(ps)
+        !ignored && !deferred
+            && !upr_ty_is_unit_or_never(g.types, loc.ty)
+            && !type_is_view_or_mut(g.types, loc.ty)
+            && !upr_ty_has_interior_mut(
+                g.types, subject.env, ABSENT_ID, false, 0, loc.ty, mut ctx.walk,
+            )
+            && !LocalTypeCache.check(mut ts, g, subject.env, excl, .Linear, loc.ty)
+    } else { false }
+    track.local_state[idx] = if ok { .Eligible } else { .Excluded }
+    ok
+}
+
+priv fn MutationScan.resolve_ast_slot(
+    ctx: MutationScan, subject: LintSubject, loc_pres: u32, ast_place: Option<std.meta.Expr>,
+) -> Option<u32> {
+    match ctx.align {
+        .Aligned => {
+            if ctx.mut_for_slots.contains(loc_pres) { return .None }
+            if ast_place is .Some(ap) {
+                let .Some(got) = place_root_ast_slot(subject.def.exprs, ctx.pres_table, ap)
+                    else { return .None }
+                if got != loc_pres || ctx.mut_for_slots.contains(got) { return .None }
+            }
+            .Some(loc_pres)
+        }
+        .Shifted => {
+            let .Some(ap) = ast_place else { return .None }
+            let .Some(got) = place_root_ast_slot(subject.def.exprs, ctx.pres_table, ap)
+                else { return .None }
+            if ctx.mut_for_slots.contains(got) || ctx.defer_ast_slots.contains(got) {
+                return .None
+            }
+            if local_is_ignored(subject, ctx, loc_pres, got) { return .None }
+            .Some(got)
+        }
+    }
+}
+
+priv fn MutationScan.resolve_hint(
+    mut ctx: MutationScan, subject: LintSubject, g: blood.cfg.Cfg, excl: RootExclusions,
+    ast_slot: u32, local_ty: blood.TyId, shape: MutationShape, mut ts: LocalTypeCache,
+) -> Option<CopyHint> {
+    let .Some(info) = ctx.origins.get_cloned(ast_slot) else { return .None }
+    match info.origin {
+        .Indexed => .Some(.Indexed)
+        .MutLoopElem { src_slot } => .Some(.MutLoopElem { src_slot })
+        .ReadLoopElem => .Some(.ReadLoopElem)
+        .CallInit { call_id } => MutationScan.lookup_kind(mut ctx, subject, g, call_id)
+        .Detached => if shape is .InPlace { .Some(.Detached) } else { .None }
+        .BorrowedClosureParam => {
+            if shape is .InPlace
+                && LocalTypeCache.check(mut ts, g, subject.env, excl, .NonCopy, local_ty)
+            { .Some(.BorrowedParam) } else { .None }
+        }
+        .ParamCopy { index } => {
+            if shape is .InPlace && RootExclusions.param_is_borrowed(excl, index)
+                && LocalTypeCache.check(mut ts, g, subject.env, excl, .NonCopy, local_ty)
+            { .Some(.BorrowedParam) } else { .None }
+        }
+    }
+}
+
+priv fn make_candidate_target(
+    subject: LintSubject, g: blood.cfg.Cfg, excl: RootExclusions, place: blood.cfg.PlaceId,
+    ast_place: Option<std.meta.Expr>, spec: TargetSpec,
+    mut ctx: MutationScan, mut ts: LocalTypeCache, mut track: SlotTracker,
+) -> Option<CandidateTarget> {
+    let .Some(li) = direct_user_local(g, excl, place) else { return .None }
+    let loc = g.locals.rows[li.to_u64()]
+    let .Some(loc_pres) = loc.pres_local else { return .None }
+    let .Some(ast_slot) = MutationScan.resolve_ast_slot(ctx, subject, loc_pres, ast_place) else {
+        return .None
+    }
+    let hint = MutationScan.resolve_hint(
+        mut ctx, subject, g, excl, ast_slot, loc.ty, spec.shape, mut ts,
+    )
+    if spec.scope is .RequireOrigin && hint is .None { return .None }
+    if !SlotTracker.local_eligible(mut track, subject, g, excl, li, mut ctx, mut ts) {
+        return .None
+    }
+    let pi = blood.Ordinal.index(place)
+    if spec.borrow is .Reject
+        && LocalTypeCache.check(mut ts, g, subject.env, excl, .MayBorrow, g.places.rows[pi].ty)
+    { return .None }
+    let .Some(slot) = SlotTracker.intern(mut track, g, place, li) else { return .None }
+    .Some(CandidateTarget { slot, local: li, ast_slot, hint })
+}
+
+priv fn arg_is_mut(g: blood.cfg.Cfg, arg: blood.cfg.Arg, conv: blood.Binder) -> Option<bool> {
+    if conv is .Mut { return .Some(true) }
+    if arg is .Site { site } {
+        let ui = blood.Ordinal.index(site)
+        if ui >= g.uses.rows.len() { return .None }
+        return .Some(g.uses.rows[ui].how is .Mut)
+    }
+    .Some(false)
+}
+
+priv fn try_add_call_candidate(
+    subject: LintSubject, g: blood.cfg.Cfg, excl: RootExclusions, at: MutationSite,
+    dst: blood.cfg.TempId, slot: u16, mut ctx: MutationScan, mut ts: LocalTypeCache,
+    mut tu: CfgTempUse, mut track: SlotTracker,
+) {
+    let std.meta.ExprNode.Call { args: ast_args, .. } = subject.def.exprs[at.span.to_u64()] else {
+        return
+    }
+    let .Some(callee_row) = pure_std_callee_row(subject, slot) else { return }
+    let .Some(dst_ty) = perf_temp_ty(g, dst) else { return }
+    if !type_is_unit(g.types, dst_ty) {
+        if upr_ty_is_unit_or_never(g.types, dst_ty) { return }
+        MutationScan.ensure_discarded(mut ctx, subject.def)
+        if !ctx.discarded.contains(at.span) { return }
+        lint_cfg_temp_uses(g, mut tu)
+        let di = blood.Ordinal.index(dst)
+        if di >= tu.used.len() || tu.used[di] { return }
+        if !(tu.last_call.get_cloned(at.span) is .Some(last) && last == at.op) { return }
+    }
+    for a in ast_args { if upr_expr_is_closure(subject.def, a.value, 0) { return } }
+    lint_cfg_with_call_parts(g, at.op.to_u64(), { args, type_args, evidence, conventions =>
+        let ok = args.len() == conventions.len()
+        let maybe_origin = ctx.align is .Shifted
+        for i in 0..args.len() {
+            if !ok { break }
+            let .Some(is_mut) = arg_is_mut(g, args[i], conventions[i]) else { ok = false; break }
+            if !is_mut { continue }
+            let .Site { site } = args[i] else { ok = false; break }
+            let ui = blood.Ordinal.index(site)
+            if ui >= g.uses.rows.len() { ok = false; break }
+            let .Some(li) = direct_user_local(g, excl, g.uses.rows[ui].place) else {
+                ok = false
+                break
+            }
+            if !maybe_origin && g.locals.rows[li.to_u64()].pres_local is .Some(ps)
+                && ctx.origins.contains(ps)
+            { maybe_origin = true }
+        }
+        if ok && maybe_origin {
+            for eid in evidence {
+                if !upr_evidence_is_pure(subject, g.evidence, eid, 0) { ok = false; break }
+            }
+        }
+        if ok && maybe_origin && !pure_std_sig_ok(
+            subject, g.types, callee_row, subject.env.sig_view(callee_row.to_u64()),
+            type_args, mut ctx.walk,
+        ) { ok = false }
+        if ok && maybe_origin {
+            for i in 0..args.len() {
+                let .Some(aty) = g.arg_ty(args[i]) else { ok = false; break }
+                if upr_ty_is_callable(g.types, aty, 0)
+                    || upr_ty_has_interior_mut(
+                        g.types, subject.env, ABSENT_ID, false, 0, aty, mut ctx.walk,
+                    )
+                    || LocalTypeCache.check(mut ts, g, subject.env, excl, .Linear, aty)
+                    || LocalTypeCache.check(mut ts, g, subject.env, excl, .HasClosure, aty)
+                { ok = false; break }
+                let is_mut = arg_is_mut(g, args[i], conventions[i]) is .Some(true)
+                if (is_mut || conventions[i] is .Move)
+                    && LocalTypeCache.check(mut ts, g, subject.env, excl, .MayBorrow, aty)
+                { ok = false; break }
+            }
+        }
+        if ok && maybe_origin {
+            let saved = track.targets.len()
+            let any_in_scope = false
+            let need_ast = ctx.align is .Shifted || !ctx.mut_for_slots.is_empty()
+            for i in 0..args.len() {
+                if !(arg_is_mut(g, args[i], conventions[i]) is .Some(true)) { continue }
+                let .Site { site } = args[i] else { ok = false; break }
+                let place = g.uses.rows[blood.Ordinal.index(site)].place
+                let ast_place: Option<std.meta.Expr> = if need_ast && i < ast_args.len() {
+                    .Some(ast_args[i].value)
+                } else { .None }
+                let .Some(tgt) = make_candidate_target(
+                    subject, g, excl, place, ast_place,
+                    TargetSpec { shape: .InPlace, borrow: .Reject, scope: .AnyTracked },
+                    mut ctx, mut ts, mut track,
+                ) else { ok = false; break }
+                if tgt.hint is .Some { any_in_scope = true }
+                track.targets.push(tgt)
+            }
+            let count = track.targets.len() - saved
+            if ok && any_in_scope && count != 0 {
+                SlotTracker.push_candidate(mut track, at, saved, count)
+            } else {
+                track.targets.truncate(saved)
+            }
+        }
+    })
+}
+
+priv fn try_add_intrinsic_candidate(
+    subject: LintSubject, g: blood.cfg.Cfg, excl: RootExclusions, at: MutationSite,
+    dst: blood.cfg.TempId, row: blood.intrinsics.IntrinsicId, arg0: blood.cfg.Arg,
+    mut ctx: MutationScan, mut ts: LocalTypeCache, mut track: SlotTracker,
+) {
+    let .Some(dst_ty) = perf_temp_ty(g, dst) else { return }
+    if !type_is_unit(g.types, dst_ty) { return }
+    let si = at.span.to_u64()
+    let ast_place: Option<std.meta.Expr> = if row is .BufSet
+        && subject.def.exprs[si] is .Assign { place, .. }
+    { .Some(place) }
+    else if subject.def.exprs[si] is .Call { args: ast_args, .. } {
+        let need_ast = ctx.align is .Shifted || !ctx.mut_for_slots.is_empty()
+        if need_ast && !ast_args.is_empty() { .Some(ast_args[0].value) } else { .None }
+    } else { return }
+    let .Site { site } = arg0 else { return }
+    let ui = blood.Ordinal.index(site)
+    if ui >= g.uses.rows.len() { return }
+    let .Some(tgt) = make_candidate_target(
+        subject, g, excl, g.uses.rows[ui].place, ast_place,
+        TargetSpec { shape: .InPlace, borrow: .Reject, scope: .RequireOrigin },
+        mut ctx, mut ts, mut track,
+    ) else { return }
+    let start = track.targets.len()
+    track.targets.push(tgt)
+    SlotTracker.push_candidate(mut track, at, start, 1)
+}
+
+priv fn collect_candidates(
+    subject: LintSubject, g: blood.cfg.Cfg, excl: RootExclusions, flow: ControlFlow,
+    mut ctx: MutationScan,
+) -> Option<SlotTracker> {
+    let nb = g.blocks.rows.len()
+    let track = SlotTracker.new(g.locals.rows.len(), nb)
+    let ts = LocalTypeCache { grants: .None, query: .None }
+    let tu = CfgTempUse { ready: false, used: [], last_call: Map.new<u32, u32>() }
+    let en = subject.def.exprs.len()
+    let on = lint_cfg_op_count(g)
+    for bi in 0..nb {
+        if !flow.entry_reach[bi] { continue }
+        for op_id in g.blocks.rows[bi].ops {
+            let oiu = blood.Ordinal.index(op_id)
+            if oiu >= on || oiu >= ABSENT_ID.to_u64() { return .None }
+            let .Some(sp) = perf_op_span(g, oiu) else { continue }
+            let si = sp.to_u64()
+            if si >= en { continue }
+            let .Some(kind) = lint_cfg_mutation_at(g, oiu) else { continue }
+            let at = MutationSite { block: bi, op: oiu.to_u32(), span: sp }
+            match kind {
+                .Fill { dst } => if subject.def.exprs[si] is .Assign { place, .. } {
+                    let pi = blood.Ordinal.index(dst)
+                    let shape: MutationShape = if pi < g.places.rows.len()
+                        && !g.places.rows[pi].steps.is_empty()
+                    { .InPlace } else { .Whole }
+                    if make_candidate_target(
+                        subject, g, excl, dst, .Some(place),
+                        TargetSpec { shape, borrow: .Allow, scope: .RequireOrigin },
+                        mut ctx, mut ts, mut track,
+                    ) is .Some(tgt) {
+                        let start = track.targets.len()
+                        track.targets.push(tgt)
+                        SlotTracker.push_candidate(mut track, at, start, 1)
+                    }
+                }
+                .Intrinsic { dst, row, arg0 } => try_add_intrinsic_candidate(
+                    subject, g, excl, at, dst, row, arg0, mut ctx, mut ts, mut track,
+                )
+                .SlotCall { dst, slot } => try_add_call_candidate(
+                    subject, g, excl, at, dst, slot, mut ctx, mut ts, mut tu, mut track,
+                )
+            }
+        }
+    }
+    .Some(track)
+}
+
+priv fn push_nonlocal_target(
+    to: blood.cfg.BlockId, nb: u64, mut is_nl: Vec<bool>, mut roots: Vec<u32>,
+) -> bool {
+    let ti = blood.Ordinal.index(to)
+    if ti >= nb { return false }
+    if !is_nl[ti] { is_nl[ti] = true; roots.push(ti.to_u32()) }
+    true
+}
+
+priv fn push_inline_stubs(
+    closures: blood.Column<blood.ClosureId, blood.cfg.CfgClosure>,
+    ci: u64, nb: u64, mut is_nl: Vec<bool>, mut roots: Vec<u32>,
+) -> bool {
+    if ci >= closures.rows.len() { return false }
+    if closures.rows[ci].inline is .Some(meta) {
+        for stub in meta.stubs {
+            if !push_nonlocal_target(stub.to, nb, mut is_nl, mut roots) { return false }
+        }
+    }
+    true
+}
+
+priv fn ControlFlow.dfs_post_order(
+    start: u32, succ_off: Vec<u32>, succ_to: Vec<u32>, seed: ReachSeed,
+    mut entry_reach: Vec<bool>, mut live_reach: Vec<bool>, mut post_order: Vec<u32>,
+) {
+    let su = start.to_u64()
+    if live_reach[su] { return }
+    live_reach[su] = true
+    if seed is .Entry { entry_reach[su] = true }
+    let stack: Vec<(u32, u32)> = [(start, succ_off[su])]
+    loop {
+        let n = stack.len()
+        if n == 0 { break }
+        let (b, cur) = stack[n - 1]
+        if cur < succ_off[b.to_u64() + 1] {
+            stack[n - 1] = (b, cur + 1)
+            let nxt = succ_to[cur.to_u64()]
+            let nu = nxt.to_u64()
+            if !live_reach[nu] {
+                live_reach[nu] = true
+                if seed is .Entry { entry_reach[nu] = true }
+                stack.push((nxt, succ_off[nu]))
+            }
+        } else {
+            stack.truncate(n - 1)
+            post_order.push(b)
+        }
+    }
+}
+
+priv fn ControlFlow.build(
+    g: blood.cfg.Cfg, root_closures: blood.Column<blood.ClosureId, blood.cfg.CfgClosure>,
+) -> Option<ControlFlow> {
+    let nb = g.blocks.rows.len()
+    let entry_i = blood.Ordinal.index(g.entry)
+    if nb == 0 || nb > LIVENESS_MAX_BLOCKS || entry_i >= nb { return .None }
+    let succ_off: Vec<u32> = Vec.with_capacity(nb + 1)
+    let succ_to: Vec<u32> = []
+    for bi in 0..nb {
+        succ_off.push(succ_to.len().to_u32())
+        for t in blood.cfg.term_targets(g.blocks.rows[bi].term) {
+            let ti = blood.Ordinal.index(t)
+            if ti >= nb || succ_to.len() >= LIVENESS_MAX_OPS { return .None }
+            succ_to.push(ti.to_u32())
+        }
+    }
+    succ_off.push(succ_to.len().to_u32())
+    let is_nl_target = Vec.filled<bool>(nb, false)
+    let nl_roots: Vec<u32> = []
+    let use_own = !g.closures.rows.is_empty()
+    let stubs_ok = lint_cfg_each_closure_ref(g, { closure =>
+        let ci = blood.Ordinal.index(closure)
+        if use_own { push_inline_stubs(g.closures, ci, nb, mut is_nl_target, mut nl_roots) }
+        else { push_inline_stubs(root_closures, ci, nb, mut is_nl_target, mut nl_roots) }
+    })
+    if !stubs_ok { return .None }
+    for bc in g.block_calls {
+        if bc.leave is .Some(u)
+            && !push_nonlocal_target(u.entry, nb, mut is_nl_target, mut nl_roots)
+        { return .None }
+        if bc.fail_leave is .Some(u)
+            && !push_nonlocal_target(u.entry, nb, mut is_nl_target, mut nl_roots)
+        { return .None }
+        if bc.step is .Some(st) {
+            if st.brk is .Some(b) && !push_nonlocal_target(b, nb, mut is_nl_target, mut nl_roots) {
+                return .None
+            }
+            if st.cont is .Some(b) && !push_nonlocal_target(b, nb, mut is_nl_target, mut nl_roots) {
+                return .None
+            }
+        }
+    }
+    let entry_reach = Vec.filled<bool>(nb, false)
+    let live_reach = Vec.filled<bool>(nb, false)
+    let post_order: Vec<u32> = Vec.with_capacity(nb)
+    ControlFlow.dfs_post_order(
+        entry_i.to_u32(), succ_off, succ_to, .Entry,
+        mut entry_reach, mut live_reach, mut post_order,
+    )
+    for r in nl_roots {
+        ControlFlow.dfs_post_order(
+            r, succ_off, succ_to, .Nonlocal, mut entry_reach, mut live_reach, mut post_order,
+        )
+    }
+    let pred_count = Vec.filled<u32>(nb, 0)
+    let total_edges: u64 = 0
+    for bi in 0..nb {
+        if !live_reach[bi] { continue }
+        if g.blocks.rows[bi].term is .Open { return .None }
+        for ei in succ_off[bi].to_u64()..succ_off[bi + 1].to_u64() {
+            pred_count[succ_to[ei].to_u64()] += 1
+            total_edges += 1
+        }
+    }
+    let pred_off: Vec<u32> = Vec.with_capacity(nb + 1)
+    let acc: u32 = 0
+    for bi in 0..nb { pred_off.push(acc); acc += pred_count[bi] }
+    pred_off.push(acc)
+    let cursor = pred_off.clone()
+    let pred_from = Vec.filled<u32>(total_edges, 0)
+    for bi in 0..nb {
+        if !live_reach[bi] { continue }
+        for ei in succ_off[bi].to_u64()..succ_off[bi + 1].to_u64() {
+            let su = succ_to[ei].to_u64()
+            pred_from[cursor[su].to_u64()] = bi.to_u32()
+            cursor[su] += 1
+        }
+    }
+    .Some(ControlFlow {
+        entry_reach, live_reach, post_order, succ_off, succ_to,
+        pred_off, pred_from, is_nl_target, has_nl: !nl_roots.is_empty(),
+    })
+}
+
+priv fn SlotTracker.visit_local(
+    track: SlotTracker, li: u64, op: TransferOp, visit: (TransferOp, u32) -> (),
+) {
+    if li >= track.local_head.len() { return }
+    let cur = track.local_head[li]
+    while cur != ABSENT_ID {
+        visit(op, cur)
+        cur = track.slot_next[cur.to_u64()]
+    }
+}
+
+priv fn SlotTracker.visit_place(
+    track: SlotTracker, g: blood.cfg.Cfg, pi: u32, op: TransferOp, visit: (TransferOp, u32) -> (),
+) {
+    let pu = pi.to_u64()
+    let .Local { local } = g.places.rows[pu].root else { return }
+    let li = blood.Ordinal.index(local)
+    if li >= track.local_head.len() { return }
+    let cur = track.local_head[li]
+    if cur == ABSENT_ID { return }
+    let deep = g.places.rows[pu].steps.len() >= LIVENESS_MAX_PLACE_STEPS
+    while cur != ABSENT_ID {
+        let sp = track.slot_place[cur.to_u64()].to_u64()
+        let hit = match op {
+            .Gen => deep || blood.cfg.places_alias(g.places.rows[sp], g.places.rows[pu])
+            .Kill => !deep && steps_must_cover(
+                g.places.rows[pu].steps.view_of(), g.places.rows[sp].steps.view_of(),
+            )
+        }
+        if hit { visit(op, cur) }
+        cur = track.slot_next[cur.to_u64()]
+    }
+}
+
+/// Applies one decoded op's backward transfer: definite kills first, then reads.
+priv fn SlotTracker.step_roles(
+    track: SlotTracker, g: blood.cfg.Cfg, roles: CfgOpRoles, visit: (TransferOp, u32) -> (),
+) {
+    if roles.kill_local != ABSENT_ID {
+        SlotTracker.visit_local(track, roles.kill_local.to_u64(), .Kill, visit)
+    }
+    if roles.kill_place != ABSENT_ID {
+        let pu = roles.kill_place.to_u64()
+        let pid: blood.cfg.PlaceId = blood.Ordinal.of(pu)
+        // Indirect slice/ref writes read the handle; indexed writes are partial and may
+        // bounds-check length, so both count as reads and never must-kill.
+        let kind: TransferOp = if place_is_indirect(g, pid) || g.places.rows[pu].indexes() {
+            .Gen
+        } else { .Kill }
+        SlotTracker.visit_place(track, g, roles.kill_place, kind, visit)
+    }
+    for rpi in roles.read_places { SlotTracker.visit_place(track, g, rpi, .Gen, visit) }
+    if roles.callee_local != ABSENT_ID {
+        SlotTracker.visit_local(track, roles.callee_local.to_u64(), .Gen, visit)
+    }
+}
+
+priv fn enqueue_block(b: u32, mut in_q: Vec<bool>, mut queue: Vec<u32>) {
+    let bi = b.to_u64()
+    if !in_q[bi] { in_q[bi] = true; queue.push(b) }
+}
+
+priv fn LivenessTable.solve(
+    g: blood.cfg.Cfg, flow: ControlFlow, track: SlotTracker, mut roles: CfgOpRoles,
+) -> Option<LivenessTable> {
+    let nb = g.blocks.rows.len()
+    let words = (track.slot_place.len() + 63) >> 6
+    let total = nb * words
+    let lv = LivenessTable {
+        words,
+        gen: Vec.filled<u64>(total, 0),
+        kill: Vec.filled<u64>(total, 0),
+        nl: if flow.has_nl { Vec.filled<u64>(total, 0) } else { [] },
+        live_in: Vec.filled<u64>(total, 0),
+        live_out: Vec.filled<u64>(total, 0),
+        nl_live: if flow.has_nl { Vec.filled<u64>(words, 0) } else { [] },
+        nl_call_blocks: [],
+    }
+    for bi in 0..nb {
+        if !flow.live_reach[bi] { continue }
+        let base = bi * words
+        let saw_nl_call = false
+        let k = g.blocks.rows[bi].ops.len()
+        while k > 0 {
+            k -= 1
+            let oiu = blood.Ordinal.index(g.blocks.rows[bi].ops[k])
+            if !lint_cfg_decode_op(g, oiu, mut roles) { return .None }
+            if flow.has_nl && roles.may_exit_nonlocal && !track.op_cand.contains(oiu.to_u32()) {
+                saw_nl_call = true
+                for w in 0..words { lv.nl[base + w] = std.u64.MAX }
+            }
+            SlotTracker.step_roles(track, g, roles, { op, bit =>
+                match op {
+                    .Kill => {
+                        bitset_clear(mut lv.gen, base, bit)
+                        bitset_set(mut lv.kill, base, bit)
+                        if flow.has_nl { bitset_clear(mut lv.nl, base, bit) }
+                    }
+                    .Gen => {
+                        bitset_set(mut lv.gen, base, bit)
+                        bitset_clear(mut lv.kill, base, bit)
+                    }
+                }
+            })
+        }
+        if saw_nl_call { lv.nl_call_blocks.push(bi.to_u32()) }
+    }
+    let in_q = Vec.filled<bool>(nb, false)
+    let queue: Vec<u32> = Vec.with_capacity(flow.post_order.len())
+    for b in flow.post_order { enqueue_block(b, mut in_q, mut queue) }
+    let head: u64 = 0
+    let budget = LIVENESS_MAX_WORK
+    while head < queue.len() {
+        let bi = queue[head].to_u64()
+        head += 1
+        in_q[bi] = false
+        let base = bi * words
+        let s_lo = flow.succ_off[bi].to_u64()
+        let s_hi = flow.succ_off[bi + 1].to_u64()
+        let cost = (s_hi - s_lo + 1) * words
+        if budget < cost { return .None }
+        budget -= cost
+        let changed = false
+        for w in 0..words {
+            let out_w: u64 = 0
+            for ei in s_lo..s_hi {
+                out_w = out_w | lv.live_in[flow.succ_to[ei].to_u64() * words + w]
+            }
+            lv.live_out[base + w] = out_w
+            let nl_w = if flow.has_nl { lv.nl_live[w] & lv.nl[base + w] } else { 0u64 }
+            let new_in = lv.gen[base + w] | (out_w & ~lv.kill[base + w]) | nl_w
+            if new_in != lv.live_in[base + w] { lv.live_in[base + w] = new_in; changed = true }
+        }
+        if !changed { continue }
+        let p_lo = flow.pred_off[bi].to_u64()
+        let p_hi = flow.pred_off[bi + 1].to_u64()
+        if budget < p_hi - p_lo { return .None }
+        budget -= p_hi - p_lo
+        for ei in p_lo..p_hi { enqueue_block(flow.pred_from[ei], mut in_q, mut queue) }
+        if flow.has_nl && flow.is_nl_target[bi] {
+            let nl_grew = false
+            for w in 0..words {
+                let merged = lv.nl_live[w] | lv.live_in[base + w]
+                if merged != lv.nl_live[w] { lv.nl_live[w] = merged; nl_grew = true }
+            }
+            if nl_grew {
+                if budget < lv.nl_call_blocks.len() { return .None }
+                budget -= lv.nl_call_blocks.len()
+                for cb in lv.nl_call_blocks { enqueue_block(cb, mut in_q, mut queue) }
+            }
+        }
+    }
+    .Some(lv)
+}
+
+priv fn format_copy_hint(
+    subject: LintSubject, ctx: MutationScan, kind: CopyHint, name: str,
+) -> str {
+    match kind {
+        .Indexed => {
+            "`$name` holds a copy from indexing; mutate the element in place or write `$name` back"
+        }
+        .MutLoopElem { src_slot } => {
+            if ctx.align is .Aligned && subject.presentation is .Some(pres)
+                && src_slot.to_u64() < pres.locals.len()
+                && !is_ignored_name(pres.locals[src_slot.to_u64()])
+            {
+                let src = pres.locals[src_slot.to_u64()]
+                std.text.concat(
+                    "`$name` holds a copy of loop element `$src`; ",
+                    "mutate `$src` directly or write `$name` back",
+                )
+            } else {
+                "`$name` holds a copy of the loop element; mutate it directly or write `$name` back"
+            }
+        }
+        .ReadLoopElem => std.text.concat(
+            "`$name` holds a copy of a loop element; ",
+            "iterate with `for ... in mut` or read `$name` afterward",
+        )
+        .MapGet => std.text.concat(
+            "`$name` holds a cloned map value; ",
+            "use `Map.modify` to mutate in place or write `$name` back with `Map.insert`",
+        )
+        .VecGet => {
+            "`$name` holds a cloned element; mutate the element in place or write `$name` back"
+        }
+        .BorrowedParam => std.text.concat(
+            "`$name` holds a copy of a borrowed parameter; ",
+            "mutate a `mut` parameter directly, write it back, or read `$name` afterward",
+        )
+        .Detached => {
+            "read `$name` afterward, write it back, or remove this mutation if it is not needed"
+        }
+    }
+}
+
+priv fn MutationScan.emit(
+    mut ctx: MutationScan, subject: LintSubject, g: blood.cfg.Cfg, track: SlotTracker,
+    cand: MutationCandidate, live: Vec<u64>, mut out: LintReport,
+) {
+    if ctx.seen_sites.contains(cand.span) { return }
+    let lo = cand.start.to_u64()
+    let hi = lo + cand.count.to_u64()
+    for i in lo..hi { if bitset_get(live, 0, track.targets[i].slot) { return } }
+    let picked: Option<(CandidateTarget, CopyHint)> = .None
+    for i in lo..hi {
+        let tgt = track.targets[i]
+        if tgt.hint is .Some(hk) {
+            if !(hk is .Detached) { picked = .Some((tgt, hk)); break }
+            if picked is .None { picked = .Some((tgt, hk)) }
+        }
+    }
+    let .Some((tgt, hk)) = picked else { return }
+    let .Some(loc_pres) = g.locals.rows[tgt.local.to_u64()].pres_local else { return }
+    let .Some(name) = local_binding_name(subject, ctx, loc_pres, tgt.ast_slot) else { return }
+    let _ = ctx.seen_sites.insert(cand.span)
+    if ctx.origins.get_view(tgt.ast_slot) is .Some(info)
+        && ctx.unused_let_sites.contains(info.site_id)
+    { let _ = ctx.drop_unused_lets.insert(info.site_id) }
+    let hint = format_copy_hint(subject, ctx, hk, name)
+    flag_finding(
+        mut out, .UnreadMutation, subject.def_name, .Expr { id: cand.span },
+        "mutation of `$name` is never read", move hint,
+    )
+}
+
+priv fn MutationScan.has_origin_local(ctx: MutationScan, g: blood.cfg.Cfg) -> bool {
+    if ctx.align is .Shifted { return true }
+    for lu in g.header.param_count.to_u64()..g.locals.rows.len() {
+        let loc = g.locals.rows[lu]
+        if loc.role is .User && !(loc.binder is .Mut)
+            && loc.pres_local is .Some(ps) && ctx.origins.contains(ps)
+        { return true }
+    }
+    false
+}
+
+priv fn MutationScan.scan_cfg(
+    mut ctx: MutationScan, subject: LintSubject, g: blood.cfg.Cfg,
+    root_closures: blood.Column<blood.ClosureId, blood.cfg.CfgClosure>,
+    excl: RootExclusions, mut roles: CfgOpRoles, mut out: LintReport,
+) {
+    if !g.spliced_calls.is_empty() || !MutationScan.has_origin_local(ctx, g) { return }
+    if !lint_cfg_has_mutation(subject.def, g) { return }
+    if g.blocks.rows.len() > LIVENESS_MAX_BLOCKS || lint_cfg_op_count(g) > LIVENESS_MAX_OPS {
+        return
+    }
+    ctx.lookup_ready = false
+    if !ctx.lookup_calls.is_empty() { ctx.lookup_calls.clear() }
+    let .Some(flow) = ControlFlow.build(g, root_closures) else { return }
+    let .Some(track) = collect_candidates(subject, g, excl, flow, mut ctx) else { return }
+    if track.cands.is_empty() || track.slot_place.is_empty() { return }
+    let .Some(lv) = LivenessTable.solve(g, flow, track, mut roles) else { return }
+    let live = Vec.filled<u64>(lv.words, 0)
+    for bi in 0..g.blocks.rows.len() {
+        if !flow.entry_reach[bi] || !track.block_has_cand[bi] { continue }
+        let base = bi * lv.words
+        for w in 0..lv.words { live[w] = lv.live_out[base + w] }
+        let k = g.blocks.rows[bi].ops.len()
+        while k > 0 {
+            k -= 1
+            let oiu = blood.Ordinal.index(g.blocks.rows[bi].ops[k])
+            if !lint_cfg_decode_op(g, oiu, mut roles) { return }
+            if flow.has_nl && roles.may_exit_nonlocal && !track.op_cand.contains(oiu.to_u32()) {
+                for w in 0..lv.words { live[w] = live[w] | lv.nl_live[w] }
+            }
+            if track.op_cand.get_cloned(oiu.to_u32()) is .Some(ci) {
+                MutationScan.emit(
+                    mut ctx, subject, g, track, track.cands[ci.to_u64()], live, mut out,
+                )
+            }
+            SlotTracker.step_roles(track, g, roles, { op, bit =>
+                match op {
+                    .Kill => bitset_clear(mut live, 0, bit)
+                    .Gen => bitset_set(mut live, 0, bit)
+                }
+            })
+        }
+    }
+}
+
+priv fn MutationScan.scan_tree(
+    mut ctx: MutationScan, subject: LintSubject, g: blood.cfg.Cfg,
+    root_closures: blood.Column<blood.ClosureId, blood.cfg.CfgClosure>,
+    excl: RootExclusions, depth: u64, mut roles: CfgOpRoles, mut out: LintReport,
+) {
+    if depth >= MAX_LINT_DEPTH { return }
+    MutationScan.scan_cfg(mut ctx, subject, g, root_closures, excl, mut roles, mut out)
+    let cn = g.closures.rows.len()
+    if cn == 0 { return }
+    let trap = if ctx.has_trap_child {
+        lint_cfg_closures_passed_to(subject.def, g, { callee =>
+            callee_runs_trap_child(subject, callee)
+        })
+    } else { Set.new<u32>() }
+    for ci in 0..cn {
+        if !trap.is_empty() && ci < ABSENT_ID.to_u64() && trap.contains(ci.to_u32()) { continue }
+        MutationScan.scan_tree(
+            mut ctx, subject, g.closures.rows[ci].body, root_closures, excl, depth + 1,
+            mut roles, mut out,
+        )
+    }
+}
+
+/// Rule: `UnreadMutation` - warn when a post-initialization mutation of a silent-copy or detached
+/// local binding is never read, deduplicating against `UnusedLocal` in O(N).
+priv fn check_unread_mutation(
+    subject: LintSubject, checked: blood.Checked, mut out: LintReport,
+) {
+    if subject.def.exprs.is_empty() || !def_in_mutation_scope(subject.def.kind) { return }
+    let has_lookup = env_has_lookup(subject.env)
+    if !def_has_copy_binding(subject.def, has_lookup) { return }
+    if !any_checked_cfg(checked, { g => cfg_tree_has_mutation(subject.def, g, 0) }) { return }
+    let .Some(ctx) = MutationScan.build(subject, out, has_lookup) else { return }
+    let roles = CfgOpRoles {
+        kill_local: ABSENT_ID, kill_place: ABSENT_ID, callee_local: ABSENT_ID,
+        read_places: [], may_exit_nonlocal: false, bad: false,
+    }
+    each_checked_cfg(checked, { g =>
+        if !g.blocks.rows.is_empty() || !g.closures.rows.is_empty() {
+            let excl = RootExclusions.new(g)
+            if RootExclusions.collect(mut excl, g, ctx.defer_exprs, 0, mut roles) {
+                MutationScan.scan_tree(
+                    mut ctx, subject, g, g.closures, excl, 0, mut roles, mut out,
+                )
+            }
+        }
+    })
+    if !ctx.drop_unused_lets.is_empty() {
+        out.findings.retain({ f =>
+            !(f.rule is .UnusedLocal && f.site is .Expr { id }
+                && ctx.drop_unused_lets.contains(id))
+        })
+    }
+}
