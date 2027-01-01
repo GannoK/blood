@@ -129,11 +129,15 @@ pub fn check_literal_atom(g: linker.core.Graph, aid: linker.core.AtomId) -> () f
 }
 
 /// True iff `a` is eligible for a padded, in-place-patchable incremental slot.
-/// Requires canonicalized atom section names for standard literal sections
-/// (`__TEXT,__cstring` and `__TEXT,__literal{4,8,16}`, which must be
-/// relocation-free). Excludes zero-sized, synthetic, archive-extracted,
-/// nobits/discarded/merged-out, over-aligned, other custom-section, and
-/// 64-bit-fixup-bearing atoms.
+/// Requires canonicalized atom section names (after
+/// `finalize_resolution_with_roots` or `canonicalize_object_atoms`) for
+/// standard literal sections (`__TEXT,__cstring` and
+/// `__TEXT,__literal{4,8,16}`, which must be relocation-free): a bare
+/// `__literal16` `.CustomRo` atom is ineligible until canonicalized, and an
+/// uncanonicalized `.ReadOnly` `ATOM_MERGE` literal atom with `rel_len > 0`
+/// skips the relocation-free literal check until canonicalized. Excludes
+/// zero-sized, synthetic, archive-extracted, nobits/discarded/merged-out,
+/// over-aligned, other custom-section, and 64-bit-fixup-bearing atoms.
 pub fn is_incr_patchable_atom(g: linker.core.Graph, a: linker.core.Atom) -> bool {
     if a.size == 0 || a.file.is_nil() || a.file.idx() >= g.files.len() {
         return false
@@ -282,21 +286,19 @@ pub fn unwind_eh_digest_by_cu(g: linker.core.Graph, ctx: MachContext) -> Vec<(u6
     out
 }
 
-priv fn mi_mark_bounded(mut b: MachBoundedFlags, seg: [u8], sect: [u8]) {
-    if std.bytes.eq(seg, b"__TEXT") {
-        if std.bytes.eq(sect, b"__text") {
-            b.text = true
-        } else if text_literal_sect_kind(sect) is .Some(kind) {
-            match kind {
-                .CString => { b.cstr = true }
-                .Byte4 => { b.lit4 = true }
-                .Byte8 => { b.lit8 = true }
-                .Byte16 => { b.lit16 = true }
-            }
-        } else if std.bytes.eq(sect, b"__const") {
-            b.text_const = true
+priv fn mi_mark_bounded(mut b: MachBoundedFlags, canon: [u8]) {
+    if std.bytes.eq(canon, b"__TEXT,__text") {
+        b.text = true
+    } else if literal_section_kind(canon) is .Some(kind) {
+        match kind {
+            .CString => { b.cstr = true }
+            .Byte4 => { b.lit4 = true }
+            .Byte8 => { b.lit8 = true }
+            .Byte16 => { b.lit16 = true }
         }
-    } else if std.bytes.eq(seg, b"__DATA") && std.bytes.eq(sect, b"__data") {
+    } else if std.bytes.eq(canon, b"__TEXT,__const") {
+        b.text_const = true
+    } else if std.bytes.eq(canon, b"__DATA,__data") {
         b.data = true
     }
 }
@@ -313,54 +315,24 @@ priv fn mi_empty_bounded_flags() -> MachBoundedFlags {
 priv fn incr_bounded_flags(g: linker.core.Graph) -> MachBoundedFlags {
     let b = mi_empty_bounded_flags()
     for gl in g.globals.view_of() {
-        if gl.state != .Synth || (gl.synth != .SectionStart && gl.synth != .SectionStop) {
-            continue
-        }
-        if !gl.synth_sec.is_nil() && !gl.synth_sec.is_empty() {
-            let sb = g.names.bytes_of(gl.synth_sec)
-            if split_seg_sect(sb) is .Some((c, s)) {
-                let sect = sb[s..sb.len()]
-                mi_mark_bounded(mut b, canon_macho_seg(sb[0..c], sect), sect)
-                continue
-            }
-        }
-        let nm = g.names.bytes_of(gl.name)
-        if mr_match_bound_prefix(nm, b"section") is .Some((_, pos)) {
-            let rest = nm[pos..nm.len()]
-            let d = std.bytes.find_byte(rest, 0, rest.len(), '$')
-            if d > 0 && d + 1 < rest.len() {
-                let sect = rest[d + 1..rest.len()]
-                let cseg = canon_macho_seg(rest[0..d], sect)
-                mi_mark_bounded(mut b, cseg, sect)
-            }
+        if res_synth_bound_key(g, gl) is .Some(canon) {
+            mi_mark_bounded(mut b, canon.view_of())
         }
     }
     b
 }
 
-/// True iff `a` maps to a standard incremental-writable output section marked
-/// bounded by `bnd`.
-priv fn is_incr_bounded_atom(
-    g: linker.core.Graph,
-    a: linker.core.Atom,
-    bnd: MachBoundedFlags,
-) -> bool fails { linker.core.Error } {
-    match classify_macho_atom(g, a)? {
-        .Text => bnd.text,
-        .CString => bnd.cstr,
-        .Lit4 => bnd.lit4,
-        .Lit8 => bnd.lit8,
-        .Lit16 => bnd.lit16,
-        .TextConst => bnd.text_const,
-        .Data => bnd.data,
-        .ObjcStubs | .CustomText | .ModInit | .ModTerm | .DataConst | .CustomDataConst => false,
-        .CustomData | .TlvVars | .TlvData | .TlvBss | .Common | .Bss | .CustomDataZf => false,
-    }
-}
-
-/// Return a per-atom mask marking patchable atoms in `g` outside bounded sections.
-pub fn incr_patchable_atoms(g: linker.core.Graph) -> Vec<bool> fails { linker.core.Error } {
-    let bounded = incr_bounded_flags(g)
+/// Return a per-atom mask marking patchable atoms in `g` outside bounded
+/// sections, using canonical `"<SEG>,<SECT>"` section-bound identity. Requires
+/// canonicalized atom section names (after `finalize_resolution_with_roots` or
+/// `canonicalize_object_atoms`): a bare `__literal16` `.CustomRo` atom fails
+/// closed (ineligible until canonicalized, eligible afterward if unbounded),
+/// whereas uncanonicalized `.Text`, `.ReadOnly`, and `.Data` names fail open
+/// against the bounded mask (missing canonical `"<SEG>,<SECT>"` entries and
+/// reporting patchable even when bounded), and reserved names such as
+/// `__TEXT,__objc_stubs` are not rejected here.
+pub fn incr_patchable_atoms(g: linker.core.Graph) -> Vec<bool> {
+    let bounded = res_bounded_name_mask(g)
     let out: Vec<bool> = Vec.filled(g.atoms.len(), false)
     for fi in g.files.view_of() {
         if fi.from_archive { continue }
@@ -369,7 +341,8 @@ pub fn incr_patchable_atoms(g: linker.core.Graph) -> Vec<bool> fails { linker.co
         for ai in as_..ae {
             let a = g.atoms[ai]
             if (a.flags & linker.core.ATOM_DISCARDED) != 0 { continue }
-            if is_incr_patchable_atom(g, a) && !is_incr_bounded_atom(g, a, bounded)? {
+            let bnd = a.name.idx() < bounded.len() && bounded[a.name.idx()]
+            if !bnd && is_incr_patchable_atom(g, a) {
                 out[ai] = true
             }
         }
@@ -1369,36 +1342,14 @@ pub fn dedup_literal_pointers(mut g: linker.core.Graph, ctx: MachContext, mt: li
     let k0 = std.bytes.load_u64_le(g.hash_seed[0..16], 0)
     let k1 = std.bytes.load_u64_le(g.hash_seed[0..16], 8)
     let bounded: Vec<u32> = []
-    for gl in g.globals.view_of() {
-        if gl.state != .Synth || (gl.synth != .SectionStart && gl.synth != .SectionStop) {
-            continue
-        }
-        if !gl.synth_sec.is_nil() && !gl.synth_sec.is_empty() {
-            if mi_is_litptr_sec(ctx, gl.synth_sec, k0) && !mi_u32_contains(bounded.view_of(), gl.synth_sec.raw) {
-                bounded.push(gl.synth_sec.raw)
-            }
-            continue
-        }
-        let nm = g.names.bytes_of(gl.name)
-        if mr_match_bound_prefix(nm, b"section") is .Some((_, pos)) {
-            let rest = nm[pos..nm.len()]
-            let d = std.bytes.find_byte(rest, 0, rest.len(), '$')
-            if d > 0 && d + 1 < rest.len() {
-                let sect = rest[d + 1..rest.len()]
-                let cseg = canon_macho_seg(rest[0..d], sect)
-                for m in ctx.custom_secs.view_of() {
-                    if m.stype.to_u32() != S_LITERAL_POINTERS {
-                        continue
-                    }
-                    let mb = g.names.bytes_of(m.name)
-                    if split_seg_sect(mb) is .Some((mc, ms)) {
-                        if std.bytes.eq(mb[0..mc], cseg) && std.bytes.eq(mb[ms..mb.len()], sect) {
-                            if !mi_u32_contains(bounded.view_of(), m.name.raw) {
-                                bounded.push(m.name.raw)
-                            }
-                        }
-                    }
-                }
+    for gi in 0..g.globals.len() {
+        let gl = g.globals[gi]
+        if res_synth_bound_key(g, gl) is .Some(canon) {
+            let nid = g.names.find(canon.view_of())
+            if !nid.is_nil()
+                && mi_is_litptr_sec(ctx, nid, k0)
+                && !mi_u32_contains(bounded.view_of(), nid.raw) {
+                bounded.push(nid.raw)
             }
         }
     }
