@@ -52,6 +52,7 @@ priv const PGO_HASH_LEN: u64 = 32
 priv const PGO_DESC_STRIDE: u64 = 32
 priv const PGO_MAX_U32: u64 = 0xFFFF_FFFF
 priv const PGO_MAX_I32: u64 = 0x7FFF_FFFF
+priv const PGO_MAX_RECORDS: u64 = 1_048_576
 priv const PGO_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
 priv const PGO_HOT_ENTRY_MIN: u64 = 100
 priv const PGO_HOT_LOOP_MIN: u64 = 1000
@@ -91,16 +92,49 @@ pub struct PgoRecord {
     pub counts: Vec<u64>,
 }
 
+@derive(Copy, Eq, Ord)
+priv struct PgoDigestKey {
+    priv w0: u64,
+    priv w1: u64,
+    priv w2: u64,
+    priv w3: u64,
+}
+
+// Scalar fields precede `name` so B-tree comparisons avoid string checks when
+// hashes or block counts already differ.
+@derive(Eq, Ord)
+priv struct PgoV1Key {
+    priv cfg_hash: u64,
+    priv nblocks: u32,
+    priv name: str,
+}
+
+@derive(Copy, Eq, Ord)
+priv struct PgoV2BodyKey {
+    priv digest: PgoDigestKey,
+    priv cfg_hash: u64,
+    priv nblocks: u32,
+    priv nedges: u32,
+    priv mode: u8,
+}
+
+@derive(Eq, Ord)
+priv struct PgoV2Key {
+    priv body: PgoV2BodyKey,
+    priv has_name: bool,
+    priv name: str,
+}
+
 /// Parsed PGO profile containing merged records from one or more appended runs.
 pub struct PgoProfile {
     pub records: Vec<PgoRecord>,
     pub hot_cutoff: u64,
-    priv by_name: Map<str, u32>,
-    priv next_same_name: Vec<u32>,
-    priv by_hash: Map<u64, u32>,
-    priv next_same_hash: Vec<u32>,
-    priv by_exact: Map<u64, u32>,
-    priv next_same_exact: Vec<u32>,
+    priv by_name: std.BTreeMap<str, u32>,
+    priv by_v1: std.BTreeMap<PgoV1Key, u32>,
+    priv by_v2: std.BTreeMap<PgoV2Key, u32>,
+    // Maps each v2 body key (including mode) to its unique record index, or
+    // `backend.ir.NONE` once two or more distinct records share that body key.
+    priv by_hash: std.BTreeMap<PgoV2BodyKey, u32>,
     priv total_count: u64,
     priv wc_total_count: u64,
     priv has_v1: bool,
@@ -231,15 +265,31 @@ priv fn pgo_digest_eq(a: [u8; 32], b: [u8; 32]) -> bool {
     true
 }
 
-priv fn pgo_hash_prefix(d: [u8; 32]) -> u64 {
-    d[0].to_u64() |
-        (d[1].to_u64() << 8) |
-        (d[2].to_u64() << 16) |
-        (d[3].to_u64() << 24) |
-        (d[4].to_u64() << 32) |
-        (d[5].to_u64() << 40) |
-        (d[6].to_u64() << 48) |
-        (d[7].to_u64() << 56)
+priv fn pgo_digest_word(d: [u8; 32], off: u64) -> u64 {
+    d[off].to_u64() |
+        (d[off + 1].to_u64() << 8) |
+        (d[off + 2].to_u64() << 16) |
+        (d[off + 3].to_u64() << 24) |
+        (d[off + 4].to_u64() << 32) |
+        (d[off + 5].to_u64() << 40) |
+        (d[off + 6].to_u64() << 48) |
+        (d[off + 7].to_u64() << 56)
+}
+
+priv fn pgo_digest_key(d: [u8; 32]) -> PgoDigestKey {
+    PgoDigestKey {
+        w0: pgo_digest_word(d, 0),
+        w1: pgo_digest_word(d, 8),
+        w2: pgo_digest_word(d, 16),
+        w3: pgo_digest_word(d, 24),
+    }
+}
+
+priv fn pgo_mode_tag(mode: PgoMode) -> u8 {
+    match mode {
+        .Full => 0,
+        .WarmColdOnly => 1,
+    }
 }
 
 @overflow(wrap)
@@ -1443,29 +1493,28 @@ priv fn pgo_merge_record_v1(
     rec_off: u64,
 ) fails { backend.ir.DecodeError } {
     let nblocks = counts.len()
-    let head: u32 = match prof.by_name.lookup(name) {
-        .Some(h) => h,
-        .None => backend.ir.NONE,
+    let nblocks_u32 = nblocks.to_u32()
+    let v1_key = PgoV1Key {
+        cfg_hash,
+        nblocks: nblocks_u32,
+        name: name.clone(),
     }
-    let cur = head
-    while cur != backend.ir.NONE {
-        let ci = cur.to_u64()
-        if prof.records[ci].version == PGO_VERSION_V1 &&
-            prof.records[ci].cfg_hash == cfg_hash &&
-            prof.records[ci].nblocks.to_u64() == nblocks {
-            for k in 0..nblocks {
-                let prev = prof.records[ci].counts[k]
-                prof.records[ci].counts[k] = opt_sat_add_u64(prev, counts[k])
-            }
-            return
+    if prof.by_v1.get_cloned(v1_key) is .Some(existing) {
+        let ci = existing.to_u64()
+        for k in 0..nblocks {
+            let prev = prof.records[ci].counts[k]
+            prof.records[ci].counts[k] = opt_sat_add_u64(prev, counts[k])
         }
-        cur = prof.next_same_name[ci]
+        return
     }
-    if prof.records.len() >= PGO_MAX_U32 {
+    if prof.records.len() >= PGO_MAX_RECORDS {
         fail backend.ir.DecodeError { offset: rec_off, msg: "too many distinct BBPG records" }
     }
     let idx = prof.records.len().to_u32()
-    let key = name.clone()
+    if !prof.by_name.contains(name) {
+        let nkey = name.clone()
+        prof.by_name.insert(move nkey, idx)
+    }
     prof.records.push(PgoRecord {
         name: move name,
         has_name: true,
@@ -1473,38 +1522,12 @@ priv fn pgo_merge_record_v1(
         mode: .Full,
         content_hash: pgo_zero_hash(),
         cfg_hash,
-        nblocks: nblocks.to_u32(),
+        nblocks: nblocks_u32,
         nedges: 0,
         counts: move counts,
     })
-    prof.next_same_name.push(head)
-    prof.next_same_hash.push(backend.ir.NONE)
-    prof.next_same_exact.push(backend.ir.NONE)
-    prof.by_name.insert(move key, idx)
+    prof.by_v1.insert(move v1_key, idx)
     prof.has_v1 = true
-}
-
-@overflow(wrap)
-priv fn pgo_v2_exact_hash(rec: PgoRecord) -> u64 {
-    let h: u64 = backend.ir.FNV1A_OFFSET
-    for i in 0..32 {
-        h = lto_mix(h, rec.content_hash[i].to_u64())
-    }
-    let mode_tag: u64 = match rec.mode { .Full => 0, .WarmColdOnly => 1 }
-    let name_tag: u64 = if rec.has_name { 1 } else { 0 }
-    h = lto_mix(h, mode_tag)
-    h = lto_mix(h, name_tag)
-    h = lto_mix(h, rec.cfg_hash)
-    h = lto_mix(h, rec.nblocks.to_u64())
-    h = lto_mix(h, rec.nedges.to_u64())
-    if rec.has_name {
-        let n = rec.name.len()
-        h = lto_mix(h, n)
-        for i in 0..n {
-            h = lto_mix(h, rec.name.byte(i).to_u64())
-        }
-    }
-    h
 }
 
 priv fn pgo_merge_record_v2(
@@ -1512,59 +1535,47 @@ priv fn pgo_merge_record_v2(
     move rec: PgoRecord,
     rec_off: u64,
 ) fails { backend.ir.DecodeError } {
-    let ekey = pgo_v2_exact_hash(rec)
-    let exact_head: u32 = match prof.by_exact.lookup(ekey) {
-        .Some(h) => h,
-        .None => backend.ir.NONE,
+    let body = PgoV2BodyKey {
+        digest: pgo_digest_key(rec.content_hash),
+        cfg_hash: rec.cfg_hash,
+        nblocks: rec.nblocks,
+        nedges: rec.nedges,
+        mode: pgo_mode_tag(rec.mode),
     }
-    let cur = exact_head
-    while cur != backend.ir.NONE {
-        let ci = cur.to_u64()
-        if prof.records[ci].version == PGO_VERSION_V2 &&
-            prof.records[ci].mode == rec.mode &&
-            prof.records[ci].has_name == rec.has_name &&
-            prof.records[ci].cfg_hash == rec.cfg_hash &&
-            prof.records[ci].nblocks == rec.nblocks &&
-            prof.records[ci].nedges == rec.nedges &&
-            (!rec.has_name || prof.records[ci].name == rec.name) &&
-            pgo_digest_eq(prof.records[ci].content_hash, rec.content_hash) {
-            let ncnts = rec.counts.len()
-            for k in 0..ncnts {
-                let prev = prof.records[ci].counts[k]
-                prof.records[ci].counts[k] = opt_sat_add_u64(prev, rec.counts[k])
-            }
-            return
+    let has_name = rec.has_name
+    let key_name: str = if has_name { rec.name.clone() } else { "" }
+    let ekey = PgoV2Key {
+        body,
+        has_name,
+        name: move key_name,
+    }
+    if prof.by_v2.get_cloned(ekey) is .Some(existing) {
+        let ci = existing.to_u64()
+        let ncnts = rec.counts.len()
+        for k in 0..ncnts {
+            let prev = prof.records[ci].counts[k]
+            prof.records[ci].counts[k] = opt_sat_add_u64(prev, rec.counts[k])
         }
-        cur = prof.next_same_exact[ci]
+        return
     }
-    if prof.records.len() >= PGO_MAX_U32 {
+    if prof.records.len() >= PGO_MAX_RECORDS {
         fail backend.ir.DecodeError { offset: rec_off, msg: "too many distinct BBPG records" }
     }
     let idx = prof.records.len().to_u32()
-    let hkey = pgo_hash_prefix(rec.content_hash)
-    let hash_head: u32 = match prof.by_hash.lookup(hkey) {
-        .Some(h) => h,
-        .None => backend.ir.NONE,
+    if has_name && !prof.by_name.contains(rec.name) {
+        let nkey = rec.name.clone()
+        prof.by_name.insert(move nkey, idx)
     }
-    let has_name = rec.has_name
-    let name_head: u32 = if has_name {
-        match prof.by_name.lookup(rec.name) {
-            .Some(h) => h,
-            .None => backend.ir.NONE,
+    match prof.by_hash.get_cloned(body) {
+        .None => prof.by_hash.insert(body, idx),
+        .Some(prev) => {
+            if prev != backend.ir.NONE {
+                prof.by_hash.insert(body, backend.ir.NONE)
+            }
         }
-    } else {
-        backend.ir.NONE
-    }
-    if has_name {
-        let key = rec.name.clone()
-        prof.by_name.insert(move key, idx)
     }
     prof.records.push(move rec)
-    prof.next_same_name.push(name_head)
-    prof.next_same_hash.push(hash_head)
-    prof.next_same_exact.push(exact_head)
-    prof.by_hash.insert(hkey, idx)
-    prof.by_exact.insert(ekey, idx)
+    prof.by_v2.insert(move ekey, idx)
     prof.has_v2 = true
 }
 
@@ -1692,18 +1703,16 @@ priv fn pgo_parse_v2_chunk(mut r: std.bytes.Reader, mut prof: PgoProfile, hdr_of
 
 /// Fail-closed parser for one or more concatenated `BBPG` v1 or v2 profile
 /// chunks. Sums execution counts (saturating `u64`) across matching records
-/// without iterating any `Map`.
+/// using deterministic `std.BTreeMap` indexes for `O(log N)` lookup and merge.
 pub fn pgo_parse(bytes: [u8]) -> PgoProfile fails { backend.ir.DecodeError } {
     let r = std.bytes.Reader.new(bytes)
     let prof = PgoProfile {
         records: [],
         hot_cutoff: PGO_HOT_LOOP_MIN,
-        by_name: Map.new(),
-        next_same_name: [],
-        by_hash: Map.new(),
-        next_same_hash: [],
-        by_exact: Map.new(),
-        next_same_exact: [],
+        by_name: std.BTreeMap.new(),
+        by_v1: std.BTreeMap.new(),
+        by_v2: std.BTreeMap.new(),
+        by_hash: std.BTreeMap.new(),
         total_count: 0,
         wc_total_count: 0,
         has_v1: false,
@@ -1797,14 +1806,6 @@ priv fn pgo_compute_hot_cutoff(records: [PgoRecord]) -> u64 {
     PGO_HOT_LOOP_MIN
 }
 
-priv fn pgo_v2_key_matches(prof: PgoProfile, ci: u64, key: PgoKey) -> bool {
-    prof.records[ci].version == PGO_VERSION_V2 &&
-        prof.records[ci].cfg_hash == key.cfg_hash_v2 &&
-        prof.records[ci].nblocks.to_u64() == key.nblocks &&
-        prof.records[ci].nedges.to_u64() == key.nedges &&
-        pgo_digest_eq(prof.records[ci].content_hash, key.content_hash)
-}
-
 /// Look up a matching record for `name` and `key`.
 /// For v2, prefers an exact `(name, content_hash, cfg_hash, nblocks, nedges)`
 /// match (so identical-body wrappers keep separate counts when `has_names` is
@@ -1812,65 +1813,50 @@ priv fn pgo_v2_key_matches(prof: PgoProfile, ci: u64, key: PgoKey) -> bool {
 /// match (for rename-resilient and nameless profiles), preferring `.Full` over
 /// `.WarmColdOnly`. Falls back to v1 `(name, cfg_hash, nblocks)` when present.
 priv fn pgo_lookup_record(prof: PgoProfile, name: str, key: PgoKey) -> PgoLookup {
-    let name_head: u32 = match prof.by_name.lookup(name) {
-        .Some(h) => h,
-        .None => backend.ir.NONE,
-    }
-    let saw_name = name_head != backend.ir.NONE
+    let saw_name = prof.by_name.contains(name)
 
-    if prof.has_v2 {
-        let exact_wc: u32 = backend.ir.NONE
-        let cur = name_head
-        while cur != backend.ir.NONE {
-            let ci = cur.to_u64()
-            if prof.records[ci].has_name && pgo_v2_key_matches(prof, ci, key) {
-                if prof.records[ci].mode == .Full {
-                    return .Matched(ci)
-                }
-                if exact_wc == backend.ir.NONE { exact_wc = cur }
+    if prof.has_v2 && key.nblocks <= PGO_MAX_U32 && key.nedges <= PGO_MAX_U32 {
+        let full_body = PgoV2BodyKey {
+            digest: pgo_digest_key(key.content_hash),
+            cfg_hash: key.cfg_hash_v2,
+            nblocks: key.nblocks.to_u32(),
+            nedges: key.nedges.to_u32(),
+            mode: pgo_mode_tag(.Full),
+        }
+        let wc_body = full_body
+        wc_body.mode = pgo_mode_tag(.WarmColdOnly)
+
+        if saw_name {
+            let nkey = PgoV2Key { body: full_body, has_name: true, name: name.clone() }
+            if prof.by_v2.get_cloned(nkey) is .Some(idx) {
+                return .Matched(idx.to_u64())
             }
-            cur = prof.next_same_name[ci]
-        }
-        if exact_wc != backend.ir.NONE {
-            return .Matched(exact_wc.to_u64())
+            nkey.body = wc_body
+            if prof.by_v2.get_cloned(nkey) is .Some(idx) {
+                return .Matched(idx.to_u64())
+            }
         }
 
-        let hkey = pgo_hash_prefix(key.content_hash)
-        let hcur: u32 = match prof.by_hash.lookup(hkey) {
-            .Some(h) => h,
-            .None => backend.ir.NONE,
-        }
-        let full_idx: u32 = backend.ir.NONE
-        let full_hits: u64 = 0
-        let wc_idx: u32 = backend.ir.NONE
-        let wc_hits: u64 = 0
-        while hcur != backend.ir.NONE {
-            let ci = hcur.to_u64()
-            if pgo_v2_key_matches(prof, ci, key) {
-                if prof.records[ci].mode == .Full {
-                    full_idx = hcur
-                    full_hits += 1
-                } else {
-                    wc_idx = hcur
-                    wc_hits += 1
+        match prof.by_hash.get_cloned(full_body) {
+            .Some(idx) => {
+                if idx != backend.ir.NONE { return .Matched(idx.to_u64()) }
+            }
+            .None => {
+                if prof.by_hash.get_cloned(wc_body) is .Some(idx) && idx != backend.ir.NONE {
+                    return .Matched(idx.to_u64())
                 }
             }
-            hcur = prof.next_same_hash[ci]
         }
-        if full_hits == 1 { return .Matched(full_idx.to_u64()) }
-        if full_hits == 0 && wc_hits == 1 { return .Matched(wc_idx.to_u64()) }
     }
 
-    if prof.has_v1 {
-        let cur = name_head
-        while cur != backend.ir.NONE {
-            let ci = cur.to_u64()
-            if prof.records[ci].version == PGO_VERSION_V1 &&
-                prof.records[ci].cfg_hash == key.cfg_hash_v1 &&
-                prof.records[ci].nblocks.to_u64() == key.nblocks {
-                return .Matched(ci)
-            }
-            cur = prof.next_same_name[ci]
+    if prof.has_v1 && saw_name && key.nblocks <= PGO_MAX_U32 {
+        let v1_key = PgoV1Key {
+            cfg_hash: key.cfg_hash_v1,
+            nblocks: key.nblocks.to_u32(),
+            name: name.clone(),
+        }
+        if prof.by_v1.get_cloned(v1_key) is .Some(idx) {
+            return .Matched(idx.to_u64())
         }
     }
 
