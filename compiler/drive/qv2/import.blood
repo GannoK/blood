@@ -1375,6 +1375,17 @@ priv fn qv2_trim_index_for_import(mut ix: blood.ingest.NameIndex) {
     ix = blood.ingest.NameIndex { frozen, entries, trait_outputs }
 }
 
+/// Take the full `NameIndex` out of `ix`, leaving clones of only the tables
+/// `qv2_trim_index_for_import` retains so a caller can import and still restage later.
+priv fn split_index_for_import(mut ix: blood.ingest.NameIndex) -> blood.ingest.NameIndex {
+    let keep = blood.ingest.NameIndex {
+        frozen: ix.frozen.clone(),
+        entries: ix.entries.clone(),
+        trait_outputs: ix.trait_outputs.clone(),
+    }
+    std.mem.replace(mut ix, move keep)
+}
+
 /// Every definition the branch holds right now. The thin session admits only the head's
 /// catalog pages (never a history audit); a corrupt page is authoritative and stays an error.
 priv fn qv2_entries(mut owner: blood.store_v2.Session) -> Vec<blood_core.DefEntry> needs { std.sys.Fs } fails { blood.query.QueryFault } {
@@ -1514,20 +1525,51 @@ pub fn import_query_edits(mut owner: blood.store_v2.Session, lib: QueryStd, delt
 
 /// Same as `import_query_edits`, charging `StageParse`..`StageImport` to `prof`.
 /// Call with an active `prof` only inside a `FallbackFullStage` span.
+/// Candidate source and baseline-row retention policy for `import_query_batch_profiled`.
+priv enum ImportSeed {
+    Fresh
+    Frozen(blood.ingest.FrozenNames)
+    /// Pre-staged full candidate (for callers that also retain its `NameIndex`).
+    Staged(blood.ingest.Candidate)
+    /// Strictly additive `stage_mounted` candidate layered onto an already-imported `owner`:
+    /// existing rows stay in place, colliding `DefName`s reject as `DuplicateDefinition`, and
+    /// baseline lineages resolve through `targets`.
+    Overlay {
+        cand: blood.ingest.Candidate
+        targets: Map<blood.ingest.Lineage, blood_core.DraftTarget>
+    }
+}
+
 priv fn import_query_edits_profiled(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, mut prof: blood.drive_core.RunProfile, test_paths: Set<str> = Set.new(), bodies: blood.ingest.StageBodies = .Skim) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
     let index = blood.query.MethodIndex {}
-    import_query_batch_profiled(mut owner, lib, delta, rule, continuity, workers, packages, mut registry, mut sites, mut index, .None, mut prof, test_paths, bodies)?
+    import_query_batch_profiled(
+        mut owner, lib, delta, rule, continuity, workers, packages,
+        mut registry, mut sites, mut index, .Fresh, mut prof, test_paths, bodies,
+    )?
 }
 
 fn import_query_batch(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, mut index: blood.query.MethodIndex, move frozen: Option<blood.ingest.FrozenNames>, test_paths: Set<str> = Set.new()) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
     let off = blood.drive_core.RunProfile.off()
-    import_query_batch_profiled(mut owner, lib, delta, rule, continuity, workers, packages, mut registry, mut sites, mut index, move frozen, mut off, test_paths)?
+    let seed: ImportSeed = match move frozen { .Some(n) => .Frozen(move n), .None => .Fresh }
+    import_query_batch_profiled(
+        mut owner, lib, delta, rule, continuity, workers, packages,
+        mut registry, mut sites, mut index, move seed, mut off, test_paths,
+    )?
 }
 
-priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, mut index: blood.query.MethodIndex, move frozen: Option<blood.ingest.FrozenNames>, mut prof: blood.drive_core.RunProfile, test_paths: Set<str> = Set.new(), bodies: blood.ingest.StageBodies = .Skim) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
+priv fn import_query_batch_profiled(
+    mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta,
+    rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64,
+    packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites,
+    mut index: blood.query.MethodIndex, move seed: ImportSeed,
+    mut prof: blood.drive_core.RunProfile, test_paths: Set<str> = Set.new(),
+    bodies: blood.ingest.StageBodies = .Skim,
+) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
     let pkgs = delta.pkgs.clone()
-    let keep_library = frozen is .Some
-    if keep_library && continuity.len() != 0 { fail ImportFault.Query(.Invalid) }
+    let keep_library = seed is .Frozen
+    let keep_base = seed is .Overlay
+    let incremental = keep_library || keep_base
+    if incremental && continuity.len() != 0 { fail ImportFault.Query(.Invalid) }
 
     // ---- the branch this batch is judged against --------------------------------------------
     let listed = try { qv2_entries(mut owner)? } catch { fault => fail ImportFault.Query(fault) }
@@ -1558,13 +1600,25 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
     }
 
     // ---- the real binder: one capture, one candidate, no K1 cache ----------------------------
-    let has_frozen = frozen is .Some
-    let cand = try {
-        if frozen is .Some(names) {
-            // Frozen-name overlay imports run outside `FallbackFullStage` and stay unprofiled.
-            let mounted = blood.ingest.NameIndex { pkgs: pkgs.clone(), frozen: move names }
-            blood.ingest.stage_mounted(delta, rule, workers, move mounted)?
-        } else { query_std_stage_profiled(lib, delta, rule, workers, mut prof, .Skip, bodies)? }
+    let (cand, seed_targets) = try {
+        match move seed {
+            .Frozen(names) => {
+                // Overlay imports run outside `FallbackFullStage` and stay unprofiled.
+                let mounted = blood.ingest.NameIndex { pkgs: pkgs.clone(), frozen: move names }
+                let staged = blood.ingest.stage_mounted(delta, rule, workers, move mounted)?
+                (move staged, Map.new<blood.ingest.Lineage, blood_core.DraftTarget>())
+            }
+            .Fresh => {
+                let staged = query_std_stage_profiled(
+                    lib, delta, rule, workers, mut prof, .Skip, bodies,
+                )?
+                (move staged, Map.new<blood.ingest.Lineage, blood_core.DraftTarget>())
+            }
+            .Staged(staged) => {
+                (move staged, Map.new<blood.ingest.Lineage, blood_core.DraftTarget>())
+            }
+            .Overlay { cand: staged, targets: prior } => (move staged, move prior)
+        }
     } catch {
         blood.drive_core.Corrupt { .. } => fail ImportFault.Query(.Invalid)
         blood.Unsupported { .. } => fail ImportFault.Query(.Unavailable)
@@ -1573,7 +1627,11 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
         fail ImportFault.Rejected(move cand.faults)
     }
 
-    let import_span = if has_frozen { blood.drive_core.ProfileSpan.Off } else { blood.drive_core.start_span(mut prof, .StageImport) }
+    let import_span = if incremental {
+        blood.drive_core.ProfileSpan.Off
+    } else {
+        blood.drive_core.start_span(mut prof, .StageImport)
+    }
     defer { let _ = blood.drive_core.finish_span(mut prof, import_span) }
 
     // Drop staging-only tables before allocating import buffers; only `frozen` (for `query_slot`),
@@ -1595,7 +1653,9 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
     let decls: Vec<ImportDecl> = Vec.with_capacity<ImportDecl>(moves.len())
     for op in move moves {
         match move op {
-            blood.ingest.Move.Remove { .. } => ()
+            blood.ingest.Move.Remove { .. } => {
+                if keep_base { fail ImportFault.Query(.Invalid) }
+            }
             blood.ingest.Move.Set { binding } => {
                 let key = projection.remove(binding.name) ?? fail ImportFault.Malformed("no item projection for ${binding.name} in ${binding.path}")
                 let visibility: blood.query.Visibility = if binding.is_private() { .Private } else { .Public }
@@ -1626,8 +1686,10 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
     // unrepresentable collision until the mechanical namespace split, so the later one is
     // declined (and named) instead of merged into its namesake or silently dropped.
     let clashes: Vec<blood.ingest.LocatedFault> = []
-    for i in 1..decls.len() {
-        if decls[i - 1].name == decls[i].name {
+    for i in 0..decls.len() {
+        let dup = (i > 0 && decls[i - 1].name == decls[i].name)
+            || (keep_base && base_by_name.contains(decls[i].name))
+        if dup {
             let label = blood.declared_join(decls[i].name.ns, decls[i].name.label)
             clashes.push(qv2_fault_code(decls[i].binding.path, blood.Code.DuplicateDefinition, "'${decls[i].name.pkg}:$label' is claimed by two declarations; one logical namespace holds one definition per label"))
         }
@@ -1637,7 +1699,8 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
     // ---- identity: keep the base row, keep a witnessed rename, or mint a local draft ---------
     let bound: Vec<Option<blood_core.DefId>> = Vec.with_capacity<Option<blood_core.DefId>>(decls.len())
     let targets: Vec<blood_core.DraftTarget> = Vec.with_capacity<blood_core.DraftTarget>(decls.len())
-    let line_target: Map<blood.ingest.Lineage, blood_core.DraftTarget> = Map.with_capacity<blood.ingest.Lineage, blood_core.DraftTarget>(decls.len())
+    let line_target = move seed_targets
+    line_target.reserve(decls.len())
     // An empty branch with no renames keeps no row: every declaration mints a local draft.
     let unbound = rename_to.len() == 0 && base_by_name.len() == 0
     for i in 0..decls.len() {
@@ -1656,6 +1719,9 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
         let target = match pick {
             Option.Some(id) => blood_core.DraftTarget.Bound(id)
             Option.None => blood_core.DraftTarget.Local(blood_core.DraftId { index: (i + 1u64).to_u32() })
+        }
+        if keep_base && line_target.contains(decls[i].lineage) {
+            fail ImportFault.Query(.Invalid)
         }
         line_target.insert(decls[i].lineage, target)
         bound.push(pick)
@@ -1800,9 +1866,11 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
     // ---- a removal this capture still names leaves the branch --------------------------------
     // stage_v3 binds the entire capture against an empty view. It cannot emit removals
     // for declarations only the accepted snapshot knew about.
-    for entry in listed {
-        if keep_library && entry.id.hi == blood.query.LIBRARY_WRITER { continue }
-        if !claimed.contains(entry.id) { edits.push(.DeleteDef(entry.id)) }
+    if !keep_base {
+        for entry in listed {
+            if keep_library && entry.id.hi == blood.query.LIBRARY_WRITER { continue }
+            if !claimed.contains(entry.id) { edits.push(.DeleteDef(entry.id)) }
+        }
     }
     sites.capture_on(move cand, workers)
     edits
