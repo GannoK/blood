@@ -4,7 +4,7 @@
 set -eu
 
 BLOOD_WEB_REPO="${BLOOD_WEB_REPO:-https://github.com/anomalyco/blood-web.git}"
-BLOOD_WEB_REV="${BLOOD_WEB_REV:-d6a39558e986daa8b5cc08a76d80da173d0a9ff1}"
+BLOOD_WEB_REV="${BLOOD_WEB_REV:-902671ab369fa9dabde4d755c5154a99b82f4a38}"
 BLOOD_BIN="${BLOOD_BIN:-blood}"
 BLOOD_DB="${BLOOD_DB:-target/blood-store}"
 BASE_PATH="${BASE_PATH:-}"
@@ -110,7 +110,10 @@ case "$DOCS_BLOOD_DB" in
   /*) ;;
   *) DOCS_BLOOD_DB="$SITE_DIR/$DOCS_BLOOD_DB" ;;
 esac
-DOCS_BASE_PATH="${BASE_PATH%/}/docs/web"
+case "$BASE_PATH" in
+  ""|/*) DOCS_BASE_PATH="${BASE_PATH%/}/docs/web" ;;
+  *) DOCS_BASE_PATH="/${BASE_PATH%/}/docs/web" ;;
+esac
 (
   cd .blood-web
   mkdir -p target

@@ -4,7 +4,7 @@ Built in pure Blood on [`anomalyco/blood-web`](https://github.com/anomalyco/bloo
 
 ## Build
 
-Requires Blood `0.0.29`, `clang`, and `lld` (`wasm-ld`):
+Requires Blood `0.0.30`, `clang`, and `lld` (`wasm-ld`):
 
 ```sh
 sh site/build.sh
