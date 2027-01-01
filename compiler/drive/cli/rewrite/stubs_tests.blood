@@ -770,6 +770,97 @@ test "check_release_replace_rules rejects deleted, colliding, mismatched-origin,
     }
 }
 
+test "check_release_replace_rules stages only std and referenced pkg closures" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("blood-rewrite-stubs-scope")?
+        defer { let _ = try tmp.close() }
+        let repo = tmp.path.clone()
+        let disk = blood.drive_core.system_disk()
+        b2b_put(repo, "workspace.blood", """
+            Workspace {
+                members: [
+                    "pkg/leaf", "pkg/mid", "pkg/demo", "pkg/demo/sub", "pkg/demo/broken_sub",
+                    "pkg/extra", "pkg/tag", "pkg/noted", "pkg/tbroken", "pkg/unrelated",
+                ]
+            }
+            """)
+        b2b_put(repo, "pkg/leaf/package.blood", "Package { name: \"leaf\" }\n")
+        b2b_put(repo, "pkg/leaf/lib.blood", "namespace leaf\npub struct Leaf { pub v: u64 }\n")
+        b2b_put(
+            repo, "pkg/mid/package.blood",
+            "Package { name: \"mid\", deps: [Dep { name: \"leaf\" }] }\n",
+        )
+        b2b_put(
+            repo, "pkg/mid/lib.blood",
+            "namespace mid\npub struct Mid { pub inner: leaf.Leaf }\n",
+        )
+        b2b_put(repo, "pkg/demo/package.blood", """
+            Package {
+                name: "demo"
+                deps: [Dep { name: "mid" }]
+                test_deps: [Dep { name: "tbroken" }]
+            }
+            """)
+        b2b_put(repo, "pkg/demo/lib.blood", """
+            namespace demo
+            pub fn live(m: mid.Mid) -> u64 { m.inner.v }
+            pub fn take(x: u64) -> u64 { x }
+            """)
+        b2b_put(repo, "pkg/demo/sub/package.blood", "Package { name: \"demo.sub\" }\n")
+        b2b_put(repo, "pkg/demo/sub/lib.blood", "namespace demo.sub\npub fn keep() -> u64 { 1 }\n")
+        b2b_put(
+            repo, "pkg/demo/broken_sub/package.blood",
+            "Package { name: \"demo.broken_sub\" }\n",
+        )
+        b2b_put(repo, "pkg/demo/broken_sub/lib.blood", "namespace demo.broken_sub\npub fn bad( {\n")
+        b2b_put(repo, "pkg/extra/package.blood", "Package { name: \"extra\" }\n")
+        b2b_put(repo, "pkg/extra/lib.blood", "namespace extra\npub const K: u64 = 1u64\n")
+        b2b_put(repo, "pkg/tag/package.blood", "Package { name: \"tag\" }\n")
+        b2b_put(repo, "pkg/tag/lib.blood", "namespace tag\npub struct Tag {}\n")
+        b2b_put(repo, "pkg/noted/package.blood", "Package { name: \"noted\" }\n")
+        b2b_put(repo, "pkg/noted/lib.blood", "namespace noted\npub fn ok() -> u64 { 1u64 }\n")
+        b2b_put(repo, "pkg/tbroken/package.blood", "Package { name: \"tbroken\" }\n")
+        b2b_put(repo, "pkg/tbroken/lib.blood", "namespace tbroken\npub fn bad( {\n")
+        b2b_put(repo, "pkg/unrelated/package.blood", "Package { name: \"unrelated\" }\n")
+        b2b_put(repo, "pkg/unrelated/lib.blood", "namespace unrelated\npub fn bad( {\n")
+
+        // Pulls in `demo` -> `mid` -> `leaf`, `demo.sub`, `extra` (pattern ref), `tag` (typed
+        // hole), and `noted` (`.Note` with `old_sig`), while skipping `tbroken` (`test_deps`),
+        // `demo.broken_sub`, and `unrelated` (even when a hole is named `$unrelated`).
+        let ok_m = blood.rewrite.Migration.parse(r##"Migration { to: "2027.1.1", rules: [
+            .Replace {
+                pattern: r#"demo.old_mid($unrelated)"#, to: r#"demo.live($unrelated)"#,
+                origin: .Blood, old_sig: "pub fn demo.old_mid(m: mid.Mid) -> u64",
+            }
+            .Replace { pattern: r#"demo.take(extra.K)"#, to: "1u64", origin: .Blood }
+            .Replace {
+                pattern: r#"demo.sub.old($t: tag.Tag)"#, to: "demo.sub.keep()", origin: .Blood,
+                old_sig: "pub fn demo.sub.old<T>(t: T) -> u64",
+            }
+            .Note {
+                symbol: "noted.Old", message: "removed", origin: .Blood,
+                old_sig: "pub struct noted.Old { pub v: u64 }",
+            }
+        ] }"##)?
+        if check_release_replace_rules(mut disk, repo, [ok_m]) is .Err(msg) {
+            std.test.fail_msg("expected scoped release guard ok, got: $msg")
+        }
+
+        // Referencing `demo.broken_sub` pulls it into the staged closure and fails on its syntax.
+        let bad_sub = blood.rewrite.Migration.parse(r##"Migration { to: "2027.1.1", rules: [
+            .Replace { pattern: r#"demo.broken_sub.x()"#, to: "0u64", origin: .Blood }
+        ] }"##)?
+        match check_release_replace_rules(mut disk, repo, [bad_sub]) {
+            .Ok(()) => std.test.fail_msg("expected broken_sub staging failure")
+            .Err(msg) => std.test.assert_msg(
+                msg.contains("broken_sub/lib.blood"),
+                "expected broken_sub parse failure, got: $msg",
+            )
+        }
+    }
+}
+
 priv fn has_note_old_sig(m: blood.rewrite.Migration) -> bool {
     for rule in m.rules {
         if rule is .Note { old_sig: .Some(_), .. } { return true }
@@ -777,11 +868,79 @@ priv fn has_note_old_sig(m: blood.rewrite.Migration) -> bool {
     false
 }
 
+/// Insert every strict dot-delimited prefix of `sym` so `prefixes.contains(pname)` matches
+/// `blood.pkg_name_under(sym, pname)` in `O(1)` and bare hole names never match a package.
+priv fn insert_symbol_prefixes(mut prefixes: Set<str>, sym: str) {
+    let n = sym.len()
+    let at: u64 = 0
+    while at < n {
+        let dot = std.text.find_byte_in(sym, at, n, '.')
+        if dot >= n { break }
+        if dot > 0 { let _ = prefixes.insert(sym[0..dot].clone()) }
+        at = dot + 1
+    }
+}
+
+/// Collect strict package-name prefixes referenced by `.Replace` patterns and `old_sig` symbols
+/// across `steps` (matching `find_stub_owner_pkg`'s `Package.name` prefix contract).
+priv fn collect_release_rule_prefixes(steps: [blood.rewrite.Migration]) -> Set<str> {
+    let prefixes = Set.new<str>()
+    for step in steps {
+        if !needs_replace(step) && !has_note_old_sig(step) { continue }
+        for rule in step.rules {
+            match rule {
+                .Replace { pattern, .. } => {
+                    if (try blood.find.parse_stmts(pattern)) is .Ok((tree, _)) {
+                        for ty in tree.types {
+                            if ty.kind is .Path { name, .. } {
+                                insert_symbol_prefixes(mut prefixes, name)
+                            }
+                        }
+                        let expr_paths: Vec<Option<str>> = Vec.with_capacity(tree.exprs.len())
+                        for ex in tree.exprs {
+                            let cur: Option<str> = match ex.kind {
+                                .Path { name } => {
+                                    insert_symbol_prefixes(mut prefixes, name)
+                                    .Some(name.clone())
+                                }
+                                .Field { base, name } => {
+                                    let bi = base.index()
+                                    if bi < expr_paths.len() && expr_paths[bi] is .Some(pfx) {
+                                        if pfx != "" { let _ = prefixes.insert(pfx.clone()) }
+                                        .Some("$pfx.$name")
+                                    } else { .None }
+                                }
+                                .DotCall { recv, .. } => {
+                                    let ri = recv.index()
+                                    if ri < expr_paths.len() && expr_paths[ri] is .Some(pfx) {
+                                        if pfx != "" { let _ = prefixes.insert(pfx.clone()) }
+                                    }
+                                    .None
+                                }
+                                _ => .None
+                            }
+                            expr_paths.push(move cur)
+                        }
+                    }
+                }
+                .Note { symbol, old_sig: .Some(_), .. } =>
+                    insert_symbol_prefixes(mut prefixes, canon_symbol_key(symbol))
+                .Note | .Rename | .Pass => ()
+            }
+            if validate_rule_old_sig("migration", rule) is .Ok(.Some(sig)) {
+                insert_symbol_prefixes(mut prefixes, canon_symbol_key(sig.symbol))
+            }
+        }
+    }
+    prefixes
+}
+
 /// Validate `.Replace` rules in tracked `releases/migrations/` steps by staging `repo_root`'s
-/// non-test `std/` and `pkg/` packages through the production stub planner, read-only importer,
-/// `find_shadowing_stubs`, and `build_replace_catalog` (with empty check roots). Rejects missing,
-/// non-first-party, or mismatched `origin`, targetless patterns, absent symbols without `old_sig`,
-/// colliding or shadowing `old_sig` entries, and `old_sig` signatures that fail to stage/resolve.
+/// non-test `std/` and referenced `pkg/` ordinary-dependency closures (via `pkg_filter_program`)
+/// through the production stub planner, read-only importer, `find_shadowing_stubs`, and
+/// `build_replace_catalog` (with empty check roots). Rejects missing, non-first-party, or
+/// mismatched `origin`, targetless patterns, absent symbols without `old_sig`, colliding or
+/// shadowing `old_sig` entries, and `old_sig` signatures that fail to stage/resolve.
 priv fn check_release_replace_rules(
     mut disk: blood.drive_core.Disk,
     repo_root: str,
@@ -793,10 +952,35 @@ priv fn check_release_replace_rules(
     let root = if repo_root == "" { "." } else if repo_root.len() > 1 && repo_root.ends_with("/") {
         repo_root[0..repo_root.len() - 1].clone()
     } else { repo_root.clone() }
-    let .Ok(disc) = discover_rewrite_program(mut disk, root) else {
-        return .Err("failed to discover repository at `$root`")
+    let disc = match discover_rewrite_program(mut disk, root) {
+        .Ok(d) => d
+        .Err(why) => return .Err("failed to discover repository at `$root`: $why")
     }
-    let prog = move disc.program
+    let raw_prog = move disc.program
+    let .Some(members) = blood.drive_core.pkg_program_member_entries(raw_prog, .None) else {
+        return .Err("failed to list workspace members at `$root`")
+    }
+    let std_names = Set.new<str>()
+    for p in raw_prog.pkgs {
+        if !p.is_external && p.trust is .Std {
+            let _ = std_names.insert(raw_prog.names.get_cloned(p.id) ?? p.name.clone())
+        }
+    }
+    let prefixes = collect_release_rule_prefixes(steps)
+    let roots: Vec<blood.drive_core.PkgMemberKey> = []
+    for m in members {
+        let is_pkg = m.key.root_rel == "pkg" || m.key.root_rel.starts_with("pkg/")
+        if std_names.contains(m.key.name)
+            || (is_pkg && m.key.name != "" && prefixes.contains(m.key.name))
+        {
+            roots.push(m.key.clone())
+        }
+    }
+    let .Some(prog) = blood.drive_core.pkg_filter_program(
+        move raw_prog, roots.view_of(), .Ordinary,
+    ) else {
+        return .Err("failed to filter package closure at `$root`")
+    }
     let release_origins: Map<blood.PackageId, blood.rewrite.Migration.Origin> = Map.new()
     let kept_pkgs: Vec<blood.PkgMeta> = []
     for p in prog.pkgs {
@@ -806,10 +990,11 @@ priv fn check_release_replace_rules(
         else { continue }
         kept_pkgs.push(p.clone())
     }
+    let root_index = blood.ingest.PkgRootIndex.new(prog.pkgs)
     prog.files = [
         mf.clone() for mf in prog.files
         if !mf.is_test && !blood.drive_core.pkg_external_dir(mf.path)
-            && release_origins.contains(blood.ingest.pkg_id_of_path(prog.pkgs, mf.path))
+            && release_origins.contains(root_index.pkg_id(mf.path))
     ]
     prog.dependencies = [(a, b) for (a, b) in prog.dependencies if release_origins.contains(a) && release_origins.contains(b)]
     prog.allow_ffi_test_deps = []
