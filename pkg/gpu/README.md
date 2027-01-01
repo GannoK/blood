@@ -46,7 +46,7 @@ creation, safe swapchain presentation, and external-memory sharing through `exte
   resource (destroying it only after `LeaseTracker.reclaim` confirms no fence still holds it),
   call `remove`, and call `insert`.
 - `TEX_TRANSIENT` textures use exactly `TEX_RENDER_ATTACHMENT | TEX_TRANSIENT` with one mip and
-  reject `LoadOp.Load` / `StoreOp.Store` and resolve targets. `SimTexture.data` lays storage out
+  reject `LoadOp.Load` / `StoreOp.Store` and resolve targets. `SimTex.data` lays storage out
   mip-major then slice, keeping mip 0 at byte offset 0 so whole-texture copies stay identical.
 
 ## Queue, coordinates and diagnostics

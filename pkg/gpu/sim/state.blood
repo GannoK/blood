@@ -44,10 +44,10 @@ pub enum SimFaultKind {
     Submit
 }
 
-/// Canonical trace record appended by `Gpu.Sim` for resource lifecycle ops, submitted commands,
-/// fences, and device loss. Note: `ClearColor` / `LoadOp` / `StoreOp` are validated on
-/// `begin_render`, not rasterized into texture bytes; bind-group builder and encoder-state setters
-/// are validated in place and do not emit separate trace rows.
+/// Canonical trace record appended by `Gpu.Sim` for core resource lifecycle ops, copies, direct
+/// dispatches/draws, fences, and device loss. Bind-group builders, encoder-state setters, and
+/// extended commands (fill, texture copy, indirect, barrier, query) are validated and executed
+/// directly without emitting extra `SimOp` rows.
 @derive(Copy, Eq, Show)
 pub enum SimOp {
     CreateBuffer { id: u64, size: u64 }
@@ -213,6 +213,8 @@ priv struct SimBindSet {
     priv device_gen: u64
     priv entries: Vec<SimBindEntry>
     priv seen_bindings: std.Set<u32> = std.Set.new()
+    priv dyn_total_count: u32 = 0u32
+    priv dyn_uniform_count: u32 = 0u32
 }
 
 @derive(Copy, Eq)
@@ -263,6 +265,12 @@ priv enum SimCmd {
     ResolveQuerySet { query_set: u64, first: u32, count: u32, dst: u64, dst_offset: u64 }
 }
 
+@derive(Copy, Eq, Hash)
+priv struct SimQuerySlot {
+    priv query_set: u64
+    priv index: u32
+}
+
 priv struct SimDepList {
     priv items: Vec<u64> = []
     priv seen: std.Set<u64> = std.Set.new()
@@ -298,6 +306,7 @@ priv struct SimEncoder {
     priv dep_groups: SimDepList
     priv dep_samplers: SimDepList
     priv dep_qsets: SimDepList
+    priv pending_queries: std.Set<SimQuerySlot>
     priv cmds: Vec<SimCmd>
 }
 
@@ -415,17 +424,41 @@ priv fn sim_owns(issuer: u64, raw: u64, expected_issuer: u64) -> bool {
         && (raw & SIM_PAYLOAD_MASK) != 0u64
 }
 
+priv fn sim_capabilities() -> DeviceCapabilities {
+    DeviceCapabilities {
+        backend: .Sim
+        timestamp_period_ns: 1.0f64
+        supports_timestamps: true
+        supports_indirect_first_instance: true
+        supports_msaa_4x: true
+        supports_msaa_8x: true
+        supports_transient_attachment: true
+        supports_depth_clip_control: true
+        supports_rg11b10_renderable: true
+        supports_depth_bias_clamp: true
+    }
+}
+
 priv fn sim_take_fault(mut st: SimState, kind: SimFaultKind) -> bool {
-    for fault in mut st.faults {
-        let f = fault
+    let i: u64 = 0u64
+    while i < st.faults.len() {
+        let f = st.faults[i]
         if f.kind == kind && f.remaining > 0u32 {
             if f.skip > 0u32 {
-                fault = SimFault { kind, skip: f.skip - 1u32, remaining: f.remaining }
+                st.faults[i] = SimFault { kind, skip: f.skip - 1u32, remaining: f.remaining }
                 return false
             }
-            fault = SimFault { kind, skip: 0u32, remaining: f.remaining - 1u32 }
+            let rem = f.remaining - 1u32
+            if rem == 0u32 {
+                let last = st.faults.len() - 1u64
+                if i < last { st.faults.swap(i, last) }
+                st.faults.truncate(last)
+            } else {
+                st.faults[i] = SimFault { kind, skip: 0u32, remaining: rem }
+            }
             return true
         }
+        i += 1u64
     }
     false
 }
@@ -699,6 +732,36 @@ priv fn sim_validate_encoder_deps(st: SimState, ei: u64) -> bool {
     true
 }
 
+priv fn sim_validate_whole_copy_cmd(
+    st: SimState, buf_id: u64, buf_off: u64, tex_id: u64,
+    width: u32, height: u32, bpp: u32, buf_bpr: u64,
+) -> bool {
+    let .Some(bi) = sim_find_buf(st, buf_id) else { return false }
+    let .Some(ti) = sim_find_tex(st, tex_id) else { return false }
+    let td = st.textures[ti].desc
+    let row = width.to_u64() * bpp.to_u64()
+    td.width == width && td.height == height && td.samples == 1u32
+        && !td.usage.has(TEX_TRANSIENT) && !(td.format is .Depth32FloatStencil8)
+        && sim_range_ok(buf_off, 0u64, st.buffers[bi].desc.size)
+        && plane_fits(st.buffers[bi].desc.size - buf_off, buf_bpr, row, height)
+}
+
+priv fn sim_validate_region_copy_cmd(
+    st: SimState, buf_id: u64, buf_off: u64, tex_id: u64,
+    layout: RowLayout, tex_region: TextureRegion, dir: SimCopyDir,
+) -> bool {
+    let .Some(bi) = sim_find_buf(st, buf_id) else { return false }
+    let .Some(ti) = sim_find_tex(st, tex_id) else { return false }
+    let bd = st.buffers[bi].desc
+    let td = st.textures[ti].desc
+    let (bu, tu) = sim_copy_dir_usages(dir)
+    if !bd.usage.has(bu) || !td.usage.has(tu) { return false }
+    let .Ok(bytes) = try validate_texture_region(td, tex_region, layout, buf_off) else {
+        return false
+    }
+    buf_off <= bd.size && bytes <= bd.size - buf_off
+}
+
 priv fn sim_validate_cmd(st: SimState, cmd: SimCmd) -> bool {
     match cmd {
         .CopyBuffer { src, src_off, dst, dst_off, len } => {
@@ -708,40 +771,16 @@ priv fn sim_validate_cmd(st: SimState, cmd: SimCmd) -> bool {
             sim_range_ok(src_off, len, st.buffers[si].desc.size) && sim_range_ok(dst_off, len, st.buffers[di].desc.size)
         }
         .CopyBufToTex { src, src_off, dst, width, height, bpp, src_bpr } => {
-            let .Some(si) = sim_find_buf(st, src) else { return false }
-            let .Some(ti) = sim_find_tex(st, dst) else { return false }
-            let row = width.to_u64() * bpp.to_u64()
-            st.textures[ti].desc.width == width && st.textures[ti].desc.height == height
-                && st.textures[ti].desc.samples == 1u32
-                && sim_range_ok(src_off, 0u64, st.buffers[si].desc.size)
-                && plane_fits(st.buffers[si].desc.size - src_off, src_bpr, row, height)
+            sim_validate_whole_copy_cmd(st, src, src_off, dst, width, height, bpp, src_bpr)
         }
         .CopyTexToBuf { src, dst, dst_off, width, height, bpp, dst_bpr } => {
-            let .Some(ti) = sim_find_tex(st, src) else { return false }
-            let .Some(di) = sim_find_buf(st, dst) else { return false }
-            let row = width.to_u64() * bpp.to_u64()
-            st.textures[ti].desc.width == width && st.textures[ti].desc.height == height
-                && st.textures[ti].desc.samples == 1u32
-                && sim_range_ok(dst_off, 0u64, st.buffers[di].desc.size)
-                && plane_fits(st.buffers[di].desc.size - dst_off, dst_bpr, row, height)
+            sim_validate_whole_copy_cmd(st, dst, dst_off, src, width, height, bpp, dst_bpr)
         }
         .CopyBufToTexRegion { src, src_off, dst, layout, tex_region } => {
-            let .Some(si) = sim_find_buf(st, src) else { return false }
-            let .Some(ti) = sim_find_tex(st, dst) else { return false }
-            let bd = st.buffers[si].desc
-            let td = st.textures[ti].desc
-            if !bd.usage.has(BUF_COPY_SRC) || !td.usage.has(TEX_COPY_DST) { return false }
-            let .Ok(bytes) = try validate_texture_region(td, tex_region, layout, src_off) else { return false }
-            src_off <= bd.size && bytes <= bd.size - src_off
+            sim_validate_region_copy_cmd(st, src, src_off, dst, layout, tex_region, .BufToTex)
         }
         .CopyTexToBufRegion { src, dst, dst_off, layout, tex_region } => {
-            let .Some(ti) = sim_find_tex(st, src) else { return false }
-            let .Some(di) = sim_find_buf(st, dst) else { return false }
-            let td = st.textures[ti].desc
-            let bd = st.buffers[di].desc
-            if !bd.usage.has(BUF_COPY_DST) || !td.usage.has(TEX_COPY_SRC) { return false }
-            let .Ok(bytes) = try validate_texture_region(td, tex_region, layout, dst_off) else { return false }
-            dst_off <= bd.size && bytes <= bd.size - dst_off
+            sim_validate_region_copy_cmd(st, dst, dst_off, src, layout, tex_region, .TexToBuf)
         }
         .FillBuffer { dst, offset, size, word: _ } => {
             let .Some(di) = sim_find_buf(st, dst) else { return false }
@@ -785,6 +824,32 @@ priv fn sim_validate_cmd(st: SimState, cmd: SimCmd) -> bool {
             if first.to_u64() + count.to_u64() > st.query_sets[qi].count.to_u64() { return false }
             (dst_offset % 8u64) == 0u64
                 && sim_range_ok(dst_offset, count.to_u64() * 8u64, st.buffers[di].desc.size)
+        }
+    }
+}
+
+priv fn sim_apply_whole_copy(
+    mut st: SimState, buf_id: u64, buf_off: u64, tex_id: u64,
+    width: u32, height: u32, bpp: u32, buf_bpr: u64, dir: SimCopyDir,
+) {
+    let .Some(bi) = sim_find_buf(st, buf_id) else { return }
+    let .Some(ti) = sim_find_tex(st, tex_id) else { return }
+    let row = width.to_u64() * bpp.to_u64()
+    let buf_len = st.buffers[bi].data.len()
+    match dir {
+        .BufToTex => {
+            let _ = copy_rows(
+                mut st.textures[ti].data, row,
+                st.buffers[bi].data.view_of()[buf_off..buf_len], buf_bpr, row, height,
+            )
+            st.ops.push(.CopyBufToTex { src: buf_id, dst: tex_id, width, height })
+        }
+        .TexToBuf => {
+            let _ = copy_rows(
+                mut st.buffers[bi].data[buf_off..buf_len], buf_bpr,
+                st.textures[ti].data.view_of(), row, row, height,
+            )
+            st.ops.push(.CopyTexToBuf { src: tex_id, dst: buf_id, width, height })
         }
     }
 }
@@ -853,20 +918,10 @@ priv fn sim_apply_cmd(mut st: SimState, cmd: SimCmd) {
             st.ops.push(.CopyBuffer { src, dst, len })
         }
         .CopyBufToTex { src, src_off, dst, width, height, bpp, src_bpr } => {
-            let .Some(si) = sim_find_buf(st, src) else { return }
-            let .Some(ti) = sim_find_tex(st, dst) else { return }
-            let row = width.to_u64() * bpp.to_u64()
-            let src_len = st.buffers[si].data.len()
-            let _ = copy_rows(mut st.textures[ti].data, row, st.buffers[si].data.view_of()[src_off..src_len], src_bpr, row, height)
-            st.ops.push(.CopyBufToTex { src, dst, width, height })
+            sim_apply_whole_copy(mut st, src, src_off, dst, width, height, bpp, src_bpr, .BufToTex)
         }
         .CopyTexToBuf { src, dst, dst_off, width, height, bpp, dst_bpr } => {
-            let .Some(ti) = sim_find_tex(st, src) else { return }
-            let .Some(di) = sim_find_buf(st, dst) else { return }
-            let row = width.to_u64() * bpp.to_u64()
-            let dst_len = st.buffers[di].data.len()
-            let _ = copy_rows(mut st.buffers[di].data[dst_off..dst_len], dst_bpr, st.textures[ti].data.view_of(), row, row, height)
-            st.ops.push(.CopyTexToBuf { src, dst, width, height })
+            sim_apply_whole_copy(mut st, dst, dst_off, src, width, height, bpp, dst_bpr, .TexToBuf)
         }
         .CopyBufToTexRegion { src, src_off, dst, layout, tex_region } => {
             sim_apply_region_copy(mut st, src, src_off, dst, layout, tex_region, .BufToTex)
