@@ -218,9 +218,36 @@ priv fn stackless_filter_leaf_cands(
     kept
 }
 
+priv const DEAD_PLAIN_MAX_ROUNDS: u64 = 8
+
+@derive(Copy)
+priv enum StoreElideStep { None, Elided, Overflow }
+
+priv struct DeadPlainScratch {
+    priv base_cand: Vec<bool>,
+    priv cand: Vec<bool>,
+    priv elided: Vec<bool>,
+    priv stores: Vec<(u64, u64, u64)>,
+    priv reg_used: Vec<bool>,
+    priv loc: compiler.LocalOperands,
+}
+
 @inline
 priv fn is_plain_scalar_ty(types: [compiler.BirTypeNode], ty: u32) -> bool {
     ty.to_u64() < types.len() && types[ty.to_u64()] is .Unit | .Bool | .Scalar | .Simd
+}
+
+/// Exact zero literal for a plain non-SIMD scalar type (all `BirScalar` variants fit in 64 bits).
+@inline
+priv fn plain_zero_lit(types: [compiler.BirTypeNode], ty: u32) -> Option<compiler.BirLiteral> {
+    let tu = ty.to_u64()
+    if tu >= types.len() { return .None }
+    match types[tu] {
+        .Unit => .Some(.Unit)
+        .Bool => .Some(.Bool { value: false })
+        .Scalar { scalar } => .Some(.Scalar { scalar, bits: 0 })
+        _ => .None
+    }
 }
 
 /// Returns `true` when `sl` names a non-wildcard source local emitted into DWARF debug info.
@@ -231,10 +258,214 @@ priv fn slot_is_debug_visible(sl: compiler.BirSlot, src_locals: [str]) -> bool {
     pu < src_locals.len() && src_locals[pu] != "" && src_locals[pu] != "_"
 }
 
-/// Replaces unprojected stores into write-only, strictly plain scalar `.Local` slots (such as
-/// `let _ = gate.wait_cancel(.None)`) with `Const { dst: fresh, value: .Unit }` in place so
-/// `(bb_id, inst_idx)` indices in `UnitLoweringPlan.sites` stay unchanged while dead call returns
-/// stop reserving a `ret_area` slot.
+@inline
+priv fn clear_dead_plain_loc(mut loc: compiler.LocalOperands) {
+    loc.defs.clear()
+    loc.reads.clear()
+    loc.slots.clear()
+}
+
+@inline
+priv fn mark_dead_plain_reg(mut used: Vec<bool>, r: u32) {
+    let ru = r.to_u64()
+    if ru < used.len() { used[ru] = true }
+}
+
+priv fn elide_dead_plain_stores_once(
+    mut f: compiler.BirFunction,
+    mut own: compiler.FnOwnership,
+    types: [compiler.BirTypeNode],
+    uty: u32,
+    mut sc: DeadPlainScratch,
+) -> StoreElideStep {
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    let nb = f.blocks.len()
+    if ns == 0 { return .None }
+    for s in 0..ns {
+        sc.cand[s] = sc.base_cand[s]
+        sc.elided[s] = false
+    }
+    sc.stores.clear()
+    for bi in 0..nb {
+        let blk = f.blocks[bi]
+        let ob = own.blocks[bi]
+        for ii in 0..blk.insts.len() {
+            let inst = blk.insts[ii]
+            let io = ob.insts[ii]
+            if inst.op is .StorePlace { place, src }
+                && place.projections.is_empty() && inst.ownership is .None
+                && io.dead_uses.is_empty() && io.single_use_dead.is_empty()
+                && io.unused_def is .None
+                && place.root.to_u64() < ns && src.to_u64() < nr
+                && !own.regs[src.to_u64()].borrowed && !own.regs[src.to_u64()].needs_zero
+                && is_plain_scalar_ty(types, f.reg_types[src.to_u64()])
+            {
+                let su = place.root.to_u64()
+                let only_self = for ch in io.changes {
+                    if ch.slot.to_u64() != su { break false }
+                } else { true }
+                if only_self {
+                    sc.stores.push((bi, ii, su))
+                    continue
+                }
+            }
+            for ch in io.changes {
+                if ch.slot.to_u64() < ns { sc.cand[ch.slot.to_u64()] = false }
+            }
+            clear_dead_plain_loc(mut sc.loc)
+            compiler.BirIds.push_locals(inst.op, mut sc.loc)
+            if inst.ownership is .Some(oo) { compiler.BirIds.push_locals(oo, mut sc.loc) }
+            for sid in sc.loc.slots { if sid.to_u64() < ns { sc.cand[sid.to_u64()] = false } }
+        }
+        clear_dead_plain_loc(mut sc.loc)
+        compiler.BirIds.push_locals(blk.term, mut sc.loc)
+        for sid in sc.loc.slots { if sid.to_u64() < ns { sc.cand[sid.to_u64()] = false } }
+    }
+    let total_elided: u64 = 0
+    for (_, _, s) in sc.stores { if sc.cand[s] { total_elided += 1 } }
+    if total_elided == 0 { return .None }
+    let max_u32 = std.u32.MAX.to_u64()
+    if total_elided > max_u32 || f.reg_types.len() > max_u32 - total_elided { return .Overflow }
+    let plain = compiler.RcFlags { borrowed: false, needs_zero: false }
+    for (bi, ii, s) in sc.stores {
+        if !sc.cand[s] { continue }
+        let dst = f.reg_types.len().to_u32()
+        f.reg_types.push(uty)
+        own.regs.push(plain)
+        f.blocks[bi].insts[ii].op = .Const { dst, value: .Unit }
+        own.blocks[bi].insts[ii].changes = []
+        sc.elided[s] = true
+    }
+    for s in 0..ns {
+        if !sc.elided[s] { continue }
+        for bi in 0..nb { own.blocks[bi].entry[s] = .Uninit }
+    }
+    .Elided
+}
+
+priv fn mark_dead_plain_used_regs(
+    f: compiler.BirFunction,
+    own: compiler.FnOwnership,
+    mut sc: DeadPlainScratch,
+) {
+    let nr = f.reg_types.len()
+    for i in 0..sc.reg_used.len() { sc.reg_used[i] = false }
+    while sc.reg_used.len() < nr { sc.reg_used.push(false) }
+    for we in f.wired {
+        for lvl in we.wired.levels {
+            for se in lvl.states {
+                clear_dead_plain_loc(mut sc.loc)
+                compiler.BirIds.push_locals(se.state.place, mut sc.loc)
+                for r in sc.loc.reads { mark_dead_plain_reg(mut sc.reg_used, r) }
+            }
+        }
+    }
+    for bi in 0..f.blocks.len() {
+        let blk = f.blocks[bi]
+        let ob = own.blocks[bi]
+        for r in ob.dead_on_entry { mark_dead_plain_reg(mut sc.reg_used, r) }
+        for ii in 0..blk.insts.len() {
+            let inst = blk.insts[ii]
+            let io = ob.insts[ii]
+            for r in io.dead_uses { mark_dead_plain_reg(mut sc.reg_used, r) }
+            for r in io.single_use_dead { mark_dead_plain_reg(mut sc.reg_used, r) }
+            if io.unused_def is .Some(r) { mark_dead_plain_reg(mut sc.reg_used, r) }
+            clear_dead_plain_loc(mut sc.loc)
+            compiler.BirIds.push_locals(inst.op, mut sc.loc)
+            if inst.ownership is .Some(oo) { compiler.BirIds.push_locals(oo, mut sc.loc) }
+            for r in sc.loc.reads { mark_dead_plain_reg(mut sc.reg_used, r) }
+        }
+        clear_dead_plain_loc(mut sc.loc)
+        compiler.BirIds.push_locals(blk.term, mut sc.loc)
+        for r in sc.loc.reads { mark_dead_plain_reg(mut sc.reg_used, r) }
+    }
+}
+
+priv fn dead_plain_read_lit(
+    f: compiler.BirFunction,
+    own: compiler.FnOwnership,
+    types: [compiler.BirTypeNode],
+    sc: DeadPlainScratch,
+    inst: compiler.BirInst,
+    io: compiler.InstOwnership,
+) -> Option<(u32, compiler.BirLiteral)> {
+    if !io.changes.is_empty() || !io.dead_uses.is_empty()
+        || !io.single_use_dead.is_empty() || io.unused_def is .Some
+    {
+        return .None
+    }
+    let nr = f.reg_types.len()
+    match inst.op {
+        .LoadPlace { dst, place } => {
+            if !place.projections.is_empty() { return .None }
+            let su = place.root.to_u64()
+            let du = dst.to_u64()
+            if su >= sc.base_cand.len() || !sc.base_cand[su] || du >= nr || sc.reg_used[du] {
+                return .None
+            }
+            if own.regs[du].borrowed || own.regs[du].needs_zero { return .None }
+            let own_ok = match inst.ownership {
+                .None => true
+                .Some(.Copy { dst: od, access: .Root { at } }) =>
+                    od == dst && at.root == place.root && at.projections.is_empty()
+                .Some(_) => false
+            }
+            if !own_ok { return .None }
+            let lit = plain_zero_lit(types, f.reg_types[du]) ?? return .None
+            .Some((dst, lit))
+        }
+        .Copy { dst, src } => {
+            let du = dst.to_u64()
+            let su = src.to_u64()
+            if du >= nr || su >= nr || sc.reg_used[du] { return .None }
+            if own.regs[du].borrowed || own.regs[du].needs_zero
+                || own.regs[su].borrowed || own.regs[su].needs_zero
+                || !is_plain_scalar_ty(types, f.reg_types[su])
+            {
+                return .None
+            }
+            let own_ok = match inst.ownership {
+                .None => true
+                .Some(.CopyReg { dst: od, src: .Inspect { reg } }) => od == dst && reg == src
+                .Some(_) => false
+            }
+            if !own_ok { return .None }
+            let lit = plain_zero_lit(types, f.reg_types[du]) ?? return .None
+            .Some((dst, lit))
+        }
+        _ => .None
+    }
+}
+
+priv fn elide_dead_plain_reads_once(
+    mut f: compiler.BirFunction,
+    own: compiler.FnOwnership,
+    types: [compiler.BirTypeNode],
+    mut sc: DeadPlainScratch,
+) -> bool {
+    mark_dead_plain_used_regs(f, own, mut sc)
+    let changed = false
+    for bi in 0..f.blocks.len() {
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let repl = dead_plain_read_lit(
+                f, own, types, sc, f.blocks[bi].insts[ii], own.blocks[bi].insts[ii],
+            )
+            if repl is .Some((dst, lit)) {
+                f.blocks[bi].insts[ii].op = .Const { dst, value: lit }
+                f.blocks[bi].insts[ii].ownership = .None
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+/// Iteratively replaces unprojected stores into write-only, strictly plain scalar `.Local`/`.Temp`
+/// slots (such as `let _ = gate.wait_cancel(.None)` and fused leaf-wrapper join slots) and unread
+/// plain-scalar `LoadPlace`/`Copy` instructions with `Const` in place, keeping `(bb_id, inst_idx)`
+/// indices in `UnitLoweringPlan.sites` unchanged so dead call returns stop reserving `ret_area`.
 priv fn elide_dead_plain_slot_stores(
     mut f: compiler.BirFunction,
     types: [compiler.BirTypeNode],
@@ -247,37 +478,12 @@ priv fn elide_dead_plain_slot_stores(
     let ns = f.slots.len()
     let nr = f.reg_types.len()
     let nb = f.blocks.len()
-    if ns == 0 || nb == 0 { return }
+    if nb == 0 { return }
     let counted = std.mem.replace<Option<compiler.FnOwnership>>(mut f.counted, .None)
     let .Some(own) = move counted else { return }
-    if own.regs.len() != nr || own.slots.len() != ns || own.blocks.len() != nb
-        || own.blocks[0].entry.len() != ns
-    {
+    if own.regs.len() != nr || own.slots.len() != ns || own.blocks.len() != nb {
         f.counted = .Some(move own)
         return
-    }
-    let cand: Vec<bool> = Vec.with_capacity(ns)
-    for s in 0..ns {
-        let sl = f.slots[s]
-        let ok = sl.kind is .Local && !sl.guarded && sl.ownership is .Ordinary
-            && !slot_is_debug_visible(sl, src_locals)
-            && own.blocks[0].entry[s] is .Uninit
-            && !own.slots[s].borrowed && !own.slots[s].needs_zero
-            && is_plain_scalar_ty(types, sl.ty)
-        cand.push(ok)
-    }
-    for p in f.params { if p.slot.to_u64() < ns { cand[p.slot.to_u64()] = false } }
-    for we in f.wired {
-        for lvl in we.wired.levels {
-            for se in lvl.states {
-                let r = se.state.place.root.to_u64()
-                if r < ns { cand[r] = false }
-            }
-        }
-    }
-    let stores: Vec<(u64, u64, u64)> = []
-    let loc = compiler.LocalOperands {
-        defs: [], reads: [], slots: [], writes: [], places: [], capture: .IdsOnly,
     }
     for bi in 0..nb {
         if own.blocks[bi].insts.len() != f.blocks[bi].insts.len()
@@ -286,57 +492,42 @@ priv fn elide_dead_plain_slot_stores(
             f.counted = .Some(move own)
             return
         }
-        let blk = f.blocks[bi]
-        let ob = own.blocks[bi]
-        for ii in 0..blk.insts.len() {
-            let inst = blk.insts[ii]
-            let io = ob.insts[ii]
-            if inst.op is .StorePlace { place, src }
-                && place.projections.len() == 0 && inst.ownership is .None
-                && io.dead_uses.len() == 0 && io.single_use_dead.len() == 0
-                && io.unused_def is .None
-                && place.root.to_u64() < ns && src.to_u64() < nr
-                && !own.regs[src.to_u64()].borrowed && !own.regs[src.to_u64()].needs_zero
-                && is_plain_scalar_ty(types, f.reg_types[src.to_u64()])
-            {
-                let su = place.root.to_u64()
-                let only_self = for ch in io.changes {
-                    if ch.slot.to_u64() != su { break false }
-                } else { true }
-                if only_self {
-                    stores.push((bi, ii, su))
-                    continue
-                }
+    }
+    let base_cand: Vec<bool> = Vec.with_capacity(ns)
+    for s in 0..ns {
+        let sl = f.slots[s]
+        let ok = sl.kind is .Local | .Temp && !sl.guarded && sl.ownership is .Ordinary
+            && !slot_is_debug_visible(sl, src_locals)
+            && own.blocks[0].entry[s] is .Uninit
+            && !own.slots[s].borrowed && !own.slots[s].needs_zero
+            && is_plain_scalar_ty(types, sl.ty)
+        base_cand.push(ok)
+    }
+    for p in f.params { if p.slot.to_u64() < ns { base_cand[p.slot.to_u64()] = false } }
+    for we in f.wired {
+        for lvl in we.wired.levels {
+            for se in lvl.states {
+                let r = se.state.place.root.to_u64()
+                if r < ns { base_cand[r] = false }
             }
-            for ch in io.changes { if ch.slot.to_u64() < ns { cand[ch.slot.to_u64()] = false } }
-            loc.defs.clear()
-            loc.reads.clear()
-            loc.slots.clear()
-            compiler.BirIds.push_locals(inst.op, mut loc)
-            if inst.ownership is .Some(oo) { compiler.BirIds.push_locals(oo, mut loc) }
-            for sid in loc.slots { if sid.to_u64() < ns { cand[sid.to_u64()] = false } }
         }
     }
-    let total_elided: u64 = 0
-    for (_, _, s) in stores { if cand[s] { total_elided += 1 } }
-    if total_elided == 0 || f.reg_types.len() > std.u32.MAX.to_u64() - total_elided {
-        f.counted = .Some(move own)
-        return
+    let sc = DeadPlainScratch {
+        base_cand,
+        cand: Vec.filled(ns, false),
+        elided: Vec.filled(ns, false),
+        stores: [],
+        reg_used: Vec.filled(nr, false),
+        loc: compiler.LocalOperands {
+            defs: [], reads: [], slots: [], writes: [], places: [], capture: .IdsOnly,
+        },
     }
-    let plain = compiler.RcFlags { borrowed: false, needs_zero: false }
-    let elided = Vec.filled(ns, false)
-    for (bi, ii, s) in stores {
-        if !cand[s] { continue }
-        let dst = f.reg_types.len().to_u32()
-        f.reg_types.push(uty)
-        own.regs.push(plain)
-        f.blocks[bi].insts[ii].op = .Const { dst, value: .Unit }
-        own.blocks[bi].insts[ii].changes = []
-        elided[s] = true
-    }
-    for s in 0..ns {
-        if !elided[s] { continue }
-        for bi in 0..nb { own.blocks[bi].entry[s] = .Uninit }
+    for _ in 0..DEAD_PLAIN_MAX_ROUNDS {
+        let step = elide_dead_plain_stores_once(mut f, mut own, types, uty, mut sc)
+        if step is .Overflow { break }
+        // Eliding a store only drops a register read, never a slot read; if no read/copy
+        // becomes dead afterward, no additional slot can turn write-only next round.
+        if !elide_dead_plain_reads_once(mut f, own, types, mut sc) { break }
     }
     f.counted = .Some(move own)
 }

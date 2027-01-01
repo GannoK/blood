@@ -1,6 +1,170 @@
 /// Cost ordering for suspending leaf wrappers.
 namespace blood.emit
 
+priv fn leaf_ty_is_scalar_prim(types: [compiler.BirTypeNode], ty: u32) -> bool {
+    let tu = ty.to_u64()
+    if tu >= types.len() { return false }
+    match types[tu] {
+        .Unit | .Bool | .Scalar | .Simd => true
+        _ => false
+    }
+}
+
+priv fn leaf_reg_may_be_split_slice(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], dst: u32,
+) -> bool {
+    let du = dst.to_u64()
+    if du >= f.reg_types.len() { return true }
+    let tu = f.reg_types[du].to_u64()
+    if tu >= types.len() { return true }
+    match types[tu] {
+        .Slice { elem } => !leaf_ty_is_scalar_prim(types, elem)
+        _ => false
+    }
+}
+
+/// True when `op` already disables both domain slot-isolation analyses (field-local and
+/// element-candidate). A bare `AtomicAddr` still permits `slot_field_local`; a projected
+/// `AtomicAddr` and every other field-alias hazard (including `Fork`) bail both.
+priv fn leaf_op_bails_domain_isolation(op: compiler.BirOp) -> bool {
+    match op {
+        .AtomicAddr { place, .. } => place.projections.len() > 0
+        _ => blood.prove.bir_op_field_alias_hazard(op)
+    }
+}
+
+/// NonEmptyVec obligations are discovered separately by vb_prepare_non_empty_vec.
+/// We lack nominal layouts here, so conservatively include possible sites.
+priv fn leaf_op_may_check_non_empty_vec(op: compiler.BirOp) -> bool {
+    match op {
+        .MakeStruct => true
+        .StorePlace { place, .. } | .BufPop { place, .. } | .BufTruncate { place, .. } =>
+            place.projections.len() > 0
+        _ => false
+    }
+}
+
+/// A new alias hazard may invalidate slot facts used by the caller's inferred proofs or
+/// force `own_copy_hidden_slots` to hide every slot for split-slice copies. Track both
+/// bailouts separately: scalar `CellLoad` bails domain isolation but stays exempt in
+/// `own_copy_hidden_slots`, while bare `AtomicAddr` bails `own_copy_hidden_slots` without
+/// bailing `slot_field_local`.
+priv fn leaf_alias_safe_for_proofs(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode],
+) -> bool {
+    let domain_bailed = false
+    let own_bailed = false
+    let possible_non_empty = false
+    let possible_split_slice = false
+    for block in f.blocks {
+        for inst in block.insts {
+            if !domain_bailed && leaf_op_bails_domain_isolation(inst.op) {
+                domain_bailed = true
+            }
+            if !own_bailed {
+                match inst.op {
+                    .CellLoad { dst, .. } => {
+                        let du = dst.to_u64()
+                        if du < f.reg_types.len() {
+                            let ty = f.reg_types[du]
+                            if ty.to_u64() < types.len()
+                                && !leaf_ty_is_scalar_prim(types, ty)
+                            {
+                                own_bailed = true
+                            }
+                        }
+                    }
+                    .CallFn | .CCall | .MakeStackFn => own_bailed = true
+                    _ => if blood.prove.bir_op_field_alias_hazard(inst.op) {
+                        own_bailed = true
+                    }
+                }
+            }
+            if domain_bailed && own_bailed { return true }
+            if !possible_non_empty && leaf_op_may_check_non_empty_vec(inst.op) {
+                possible_non_empty = true
+            }
+            match inst.op {
+                .BufSlice { dst, .. } | .Call { dst, .. } =>
+                    if !possible_split_slice && leaf_reg_may_be_split_slice(f, types, dst) {
+                        possible_split_slice = true
+                    }
+                _ => ()
+            }
+        }
+    }
+    if !own_bailed && possible_split_slice { return false }
+    domain_bailed || (!possible_non_empty && !blood.prove.bir_fn_has_proof_sites(f))
+}
+
+/// True when a wrapper carries inferred proof sites that could fail under a caller's
+/// field-alias hazard (cleared `read_clean_tys`, emptied `slot_field_local` or
+/// `slot_elem_cand`, or exposed slots across calls and loops). Wrappers that already bail
+/// domain isolation and pure single-block scalar callbacks remain eligible.
+priv fn leaf_has_alias_sensitive_proofs(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode],
+) -> bool {
+    let has_proof = blood.prove.bir_fn_has_proof_sites(f)
+    let sensitive = f.blocks.len() > 1
+    for block in f.blocks {
+        for inst in block.insts {
+            if leaf_op_bails_domain_isolation(inst.op) { return false }
+            if !has_proof && leaf_op_may_check_non_empty_vec(inst.op) {
+                has_proof = true
+            }
+            if !sensitive {
+                match inst.op {
+                    .Copy | .Unary | .Binary | .Const | .Cast => ()
+                    .LoadPlace { place, .. } => {
+                        let su = place.root.to_u64()
+                        if place.projections.len() > 0 || su >= f.slots.len()
+                            || !leaf_ty_is_scalar_prim(types, f.slots[su].ty)
+                        {
+                            sensitive = true
+                        }
+                    }
+                    _ => sensitive = true
+                }
+            }
+        }
+    }
+    has_proof && sensitive
+}
+
+priv fn leaf_place_projects_borrow_only(
+    place: compiler.BirPlace, borrow_only: [bool], want_ty: u32,
+) -> bool {
+    let su = place.root.to_u64()
+    let pn = place.projections.len()
+    if pn == 0 || su >= borrow_only.len() || !borrow_only[su] { return false }
+    for proj in place.projections {
+        if !(proj is .Field | .Variant | .Index) { return false }
+    }
+    compiler.projection_ty(place.projections[pn - 1]) == want_ty
+}
+
+/// True when `f` accesses a direct projection (`.Field`, `.Variant`, or `.Index`, never `.Deref`
+/// or `.UnionField`) of a `borrow_only` parameter slot whose result type is `want_ty`. Matches the
+/// projected place reservations that `plan_unused_reads` elides for inline `@interior_mut` cells
+/// (such as `atomic_addr_of(f.state)`).
+priv fn leaf_has_borrow_only_projection(
+    f: compiler.BirFunction, borrow_only: [bool], want_ty: u32,
+) -> bool {
+    for block in f.blocks {
+        for inst in block.insts {
+            if compiler.any_op_place(
+                inst.op,
+                |place: compiler.BirPlace, _acc: compiler.BirPlaceAccess| -> bool {
+                    leaf_place_projects_borrow_only(place, borrow_only, want_ty)
+                },
+            ) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// A discarded plain result needs neither a merge slot nor stores on the return edges.
 /// Reuse the otherwise dead caller register for one same-typed callee definition, so
 /// the register table stays dense without manufacturing a value at the join.
@@ -9,6 +173,15 @@ priv enum LeafResult {
     Copy,
     Join,
     Discard { reg: u32 },
+}
+
+priv fn push_leaf_liveness(block: compiler.BlockOwnership, mut refs: Vec<u32>) {
+    refs.append_copy(block.dead_on_entry)
+    for io in block.insts {
+        refs.append_copy(io.dead_uses)
+        refs.append_copy(io.single_use_dead)
+        if io.unused_def is .Some(dst) { refs.push(dst) }
+    }
 }
 
 /// Include target-dead blocks and cleanup operands: exact BIR is checked before pruning.
@@ -31,12 +204,7 @@ priv fn leaf_result_uses(f: compiler.BirFunction, fr: compiler.BirFrames) -> Vec
         for edge in fx.edges { compiler.BirIds.push_reads(edge, mut reads) }
         compiler.BirIds.push_reads(fx.result, mut reads)
         if f.counted is .Some(own) {
-            reads.append_copy(own.blocks[bi].dead_on_entry)
-            for io in own.blocks[bi].insts {
-                reads.append_copy(io.dead_uses)
-                reads.append_copy(io.single_use_dead)
-                if io.unused_def is .Some(dst) { reads.push(dst) }
-            }
+            push_leaf_liveness(own.blocks[bi], mut reads)
         }
         for r in reads {
             if r.to_u64() < used.len() { used[r.to_u64()] = true }

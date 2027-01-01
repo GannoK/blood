@@ -38,6 +38,9 @@ priv struct LeafWrapper {
     priv inst_count: u64,
     priv ret_count: u64,
     priv needs_res_slot: bool,
+    priv referenced: Vec<bool>,
+    priv has_alias_hazard: bool,
+    priv has_alias_sensitive_proofs: bool,
     /// `true` for `ParamBorrow` slots holding non-plain types (e.g. `WaitFlag`) that must alias an
     /// unprojected caller `ByPlace Read` slot without copying.
     priv borrow_only_slot: Vec<bool>,
@@ -45,15 +48,20 @@ priv struct LeafWrapper {
     priv read_only_slot: Vec<bool>,
 }
 
+@derive(Copy)
+priv enum PlainPolicy { Strict, AllowInteriorMut }
+
 /// Memoized plain-type check matching `VerifiedModule.is_plain_ty` (non-linear, non-borrowing,
-/// non-`owns_buf`, free of inline `@interior_mut`). Encodes `0` = unseen, `1` = active/non-plain,
-/// and `2 + height` = plain with subtree height `<= PLAIN_TYPE_MAX_DEPTH`.
+/// non-`owns_buf`, and free of inline `@interior_mut` under `.Strict`). Callers must pass
+/// separate memos per `PlainPolicy`. Encodes `0` = unseen, `1` = active/non-plain, and
+/// `2 + height` = plain with subtree height `<= PLAIN_TYPE_MAX_DEPTH`.
 priv fn plain_type_state(
     types: [compiler.BirTypeNode], defs: [blood.link.LayoutId],
     refs: [Option<blood.link.DefRef>],
     nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>,
     ty: u32, depth: u32, mut memo: Map<u32, u8>,
     mut layout_memo: Map<blood.link.LayoutId, u8>, mut budget: u32,
+    policy: PlainPolicy = .Strict,
 ) -> u8 {
     let tu = ty.to_u64()
     if depth > PLAIN_TYPE_MAX_DEPTH || tu >= types.len() { return 1u8 }
@@ -73,7 +81,7 @@ priv fn plain_type_state(
             let ok = for it in items {
                 let cs = plain_type_state(
                     types, defs, refs, nominals, it, depth + 1,
-                    mut memo, mut layout_memo, mut budget,
+                    mut memo, mut layout_memo, mut budget, policy,
                 )
                 if cs < 2u8 { break false }
                 if cs - 1u8 > mh { mh = cs - 1u8 }
@@ -83,7 +91,7 @@ priv fn plain_type_state(
         .Array { elem, .. } => {
             let cs = plain_type_state(
                 types, defs, refs, nominals, elem, depth + 1,
-                mut memo, mut layout_memo, mut budget,
+                mut memo, mut layout_memo, mut budget, policy,
             )
             if cs >= 2u8 && (cs - 1u8).to_u32() <= PLAIN_TYPE_MAX_DEPTH { cs + 1u8 } else { 1u8 }
         }
@@ -95,8 +103,9 @@ priv fn plain_type_state(
                 .Some(id)
             } else { .None }
             let cs = match lid_opt {
-                .Some(lid) =>
-                    plain_layout_state(lid, nominals, depth + 1, mut layout_memo, mut budget)
+                .Some(lid) => plain_layout_state(
+                    lid, nominals, depth + 1, mut layout_memo, mut budget, policy,
+                )
                 .None => 1u8
             }
             if cs >= 2u8 && (cs - 1u8).to_u32() <= PLAIN_TYPE_MAX_DEPTH { cs + 1u8 } else { 1u8 }
@@ -111,6 +120,7 @@ priv fn plain_layout_state(
     lid: blood.link.LayoutId,
     nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>,
     depth: u32, mut layout_memo: Map<blood.link.LayoutId, u8>, mut budget: u32,
+    policy: PlainPolicy = .Strict,
 ) -> u8 {
     if depth > PLAIN_TYPE_MAX_DEPTH { return 1u8 }
     let cached = layout_memo.get_cloned(lid) ?? 0u8
@@ -126,10 +136,11 @@ priv fn plain_layout_state(
     let mh: u8 = 0u8
     let ok = match nominals.get_view(lid) {
         .Some(.Struct { fields, types, defs, repr, linear, interior_mut, .. }) => {
-            !linear && !interior_mut && !(repr is .Union) && for fld in fields {
+            let im_ok = !interior_mut || policy is .AllowInteriorMut
+            !linear && im_ok && !(repr is .Union) && for fld in fields {
                 let cs = plain_type_state(
                     types.view_of(), defs.view_of(), [], nominals, fld.ty, depth + 1,
-                    mut nm, mut layout_memo, mut budget,
+                    mut nm, mut layout_memo, mut budget, policy,
                 )
                 if cs < 2u8 { break false }
                 if cs - 1u8 > mh { mh = cs - 1u8 }
@@ -140,7 +151,7 @@ priv fn plain_layout_state(
                 let vok = for fld in v.fields {
                     let cs = plain_type_state(
                         types.view_of(), defs.view_of(), [], nominals, fld.ty, depth + 1,
-                        mut nm, mut layout_memo, mut budget,
+                        mut nm, mut layout_memo, mut budget, policy,
                     )
                     if cs < 2u8 { break false }
                     if cs - 1u8 > mh { mh = cs - 1u8 }
@@ -172,7 +183,13 @@ priv fn frames_are_plain_empty(fr: compiler.BirFrames, f: compiler.BirFunction) 
     }
     for bi in 0..fr.blocks.len() {
         let bf = fr.blocks[bi]
-        if bf.insts.len() != f.blocks[bi].insts.len() { return false }
+        let block = f.blocks[bi]
+        if bf.insts.len() != block.insts.len() || bf.edges.len() != term_edge_count(block.term) {
+            return false
+        }
+        if block.term is .Return { value, .. } {
+            if !(bf.result is .Some(.Inspect { reg }) && reg == value) { return false }
+        } else if bf.result is .Some { return false }
         for ie in bf.insts {
             if ie.before.len() != 0 || ie.after.len() != 0 { return false }
         }
@@ -181,6 +198,44 @@ priv fn frames_are_plain_empty(fr: compiler.BirFrames, f: compiler.BirFunction) 
         }
     }
     true
+}
+
+/// After `frames_are_plain_empty`, only the return operand can name a register in a frame.
+/// Walk even target-dead blocks: exact BIR remaps and verifies those too. A definition with
+/// no readers still materializes a value, so a use-only liveness query is insufficient.
+priv fn leaf_register_references(
+    f: compiler.BirFunction, fr: compiler.BirFrames, own: compiler.FnOwnership,
+) -> Option<Vec<bool>> {
+    if fr.blocks.len() != f.blocks.len() || own.blocks.len() != f.blocks.len() { return .None }
+    let referenced: Vec<bool> = Vec.filled(f.reg_types.len(), false)
+    let ids = compiler.LocalOperands {
+        defs: [], reads: [], slots: [], writes: [], places: [], capture: .IdsOnly,
+    }
+    for bi in 0..f.blocks.len() {
+        let block = f.blocks[bi]
+        for inst in block.insts {
+            compiler.BirIds.push_locals(inst.op, mut ids)
+            compiler.BirIds.push_locals(inst.ownership, mut ids)
+        }
+        compiler.BirIds.push_locals(block.term, mut ids)
+        compiler.BirIds.push_locals(fr.blocks[bi].result, mut ids)
+        push_leaf_liveness(own.blocks[bi], mut ids.reads)
+        for s in ids.slots {
+            if s.to_u64() >= f.slots.len() { return .None }
+        }
+        for r in ids.defs {
+            if r.to_u64() >= referenced.len() { return .None }
+            referenced[r.to_u64()] = true
+        }
+        for r in ids.reads {
+            if r.to_u64() >= referenced.len() { return .None }
+            referenced[r.to_u64()] = true
+        }
+        ids.defs.clear()
+        ids.reads.clear()
+        ids.slots.clear()
+    }
+    .Some(referenced)
 }
 
 priv fn wrapper_ownership_ok(own: Option<compiler.OwnershipOp>, borrow_only: [bool]) -> bool {
@@ -285,11 +340,6 @@ priv fn checked_inline_body(
             ) < 2u8 { return .None }
         }
     }
-    for ri in 0..nr {
-        if cown.regs[ri].borrowed || cown.regs[ri].needs_zero || plain_type_state(
-            tview, [], refs, nominals, f.reg_types[ri], 0, mut pmemo, mut lmemo, mut pbudget,
-        ) < 2u8 { return .None }
-    }
 
     let read_only: Vec<bool> = Vec.filled(ns, true)
     let writes: Vec<u32> = []
@@ -297,6 +347,7 @@ priv fn checked_inline_body(
     let total_insts: u64 = 0
     let total_rets: u64 = 0
     let suspend_sites: u64 = 0
+    let has_alias_hazard = false
     for bi in 0..nb {
         let blk = f.blocks[bi]
         if blk.id.to_u64() != bi { return .None }
@@ -316,6 +367,7 @@ priv fn checked_inline_body(
         let cob = cown.blocks[bi]
         for ii in 0..blk.insts.len() {
             let inst = blk.insts[ii]
+            if blood.prove.bir_op_field_alias_hazard(inst.op) { has_alias_hazard = true }
             if !wrapper_ownership_ok(inst.ownership, borrow_only.view_of()) { return .None }
             for ch in cob.insts[ii].changes {
                 let su = ch.slot.to_u64()
@@ -353,6 +405,30 @@ priv fn checked_inline_body(
         }
     }
     if total_rets == 0 || work_blocks > LEAF_WRAPPER_MAX_BLOCKS { return .None }
+    // Reserving a Read argument can leave its type behind after the unused load disappears,
+    // including a single projected argument such as `atomic_addr_of(f.state)`. Allow only
+    // unreferenced holes of a borrow-only parameter's exact type or of a non-owning, non-linear
+    // inline cell projected directly from one; `splice_one_leaf_wrapper` drops them.
+    let .Some(referenced) = leaf_register_references(f, fr, cown) else { return .None }
+    let cmemo = Map.new<u32, u8>()
+    let clmemo = Map.new<blood.link.LayoutId, u8>()
+    for ri in 0..nr {
+        let ty = f.reg_types[ri]
+        if ty.to_u64() >= tview.len() || cown.regs[ri].borrowed || cown.regs[ri].needs_zero {
+            return .None
+        }
+        if plain_type_state(
+            tview, [], refs, nominals, ty, 0, mut pmemo, mut lmemo, mut pbudget,
+        ) >= 2u8 { continue }
+        if referenced[ri] { return .None }
+        if f.params.any({ p => borrow_only[p.slot.to_u64()] && p.ty == ty }) { continue }
+        if !leaf_has_borrow_only_projection(f, borrow_only.view_of(), ty) { return .None }
+        if plain_type_state(
+            tview, [], refs, nominals, ty, 0, mut cmemo, mut clmemo, mut pbudget,
+            .AllowInteriorMut,
+        ) < 2u8 { return .None }
+    }
+    let has_alias_sensitive_proofs = leaf_has_alias_sensitive_proofs(f, tview)
     let simple_ret = il_is_simple_ret_ty(cu.unit.unit.types, f.return_type)
     let needs_res_slot = total_rets > 1 || !simple_ret
     let digest = if cu.content_digest.eq(blood.zero_hash()) {
@@ -369,6 +445,9 @@ priv fn checked_inline_body(
         inst_count: total_insts,
         ret_count: total_rets,
         needs_res_slot,
+        referenced,
+        has_alias_hazard,
+        has_alias_sensitive_proofs,
         borrow_only_slot: borrow_only,
         read_only_slot: read_only,
     })
@@ -566,6 +645,10 @@ priv fn splice_one_leaf_wrapper(
     let cnb = callee.blocks.len()
     if bi >= old_nb || ii >= f.blocks[bi].insts.len() { return false }
     if old_nb + cnb + 1 > INLINE_MAX_CALLER_BLOCKS { return false }
+    if w.has_alias_hazard && !leaf_alias_safe_for_proofs(f, types.view_of()) { return false }
+    if w.has_alias_sensitive_proofs && blood.prove.bir_fn_field_alias_hazard(types, f) {
+        return false
+    }
     let call_inst = f.blocks[bi].insts[ii].clone()
     if !(call_inst.ownership is .None) { return false }
     let call_fx = fr.blocks[bi].insts[ii]
@@ -690,8 +773,14 @@ priv fn splice_one_leaf_wrapper(
     let new_ns = f.slots.len()
     let new_count = new_ns - old_ns
     let cnr = callee.reg_types.len()
+    // Keep callee indices stable but charge only real registers to the caller's frame.
+    // The census covers every ID remapped below, including returns and counted liveness.
     let reg_map: Vec<u32> = Vec.with_capacity(cnr)
     for ri in 0..cnr {
+        if !w.referenced[ri] {
+            reg_map.push(std.u32.MAX)
+            continue
+        }
         if result is .Discard { reg } && ri == reg.to_u64() {
             reg_map.push(call_dst)
             continue
@@ -820,7 +909,7 @@ priv fn splice_one_leaf_wrapper(
         }
         let doe: Vec<u32> = [reg_map[r.to_u64()] for r in cob.dead_on_entry]
         let ec = term_edge_count(out_term)
-        let lbl = if cbi == 0 { format_inlined_wrapper_label(w.digest) } else { "" }
+        let lbl = if cbi == 0 { format_inlined_wrapper_label(w.source, w.digest) } else { "" }
         f.blocks.push(compiler.BirBlock {
             id: dst_id, label: lbl, insts: out_insts, term: out_term, loop_origin: .None,
         })
@@ -898,9 +987,23 @@ priv fn leaf_splice_inst_cost(
     by_val + w.inst_count + glue
 }
 
+/// A hinted entry closes the pass on replay. Earlier scalar callbacks each occupy one
+/// block including the result copy. Charge at most one extra argument store per entry,
+/// even for a by-place argument, to bound total growth without persisting a counter.
+priv fn prior_callback_growth(f: compiler.BirFunction) -> Option<u64> {
+    let growth = 0u64
+    for blk in f.blocks {
+        let .Some((source, _)) = parse_inlined_wrapper_label(blk.label) else { continue }
+        if source is .Hinted { return .None }
+        growth += blk.insts.len() + 1
+        if growth >= LEAF_WRAPPER_MAX_GROWTH { return .None }
+    }
+    .Some(growth)
+}
+
 /// Runs up to [[LEAF_WRAPPER_MAX_WAVES]] nesting waves of tiny suspending leaf-wrapper inlining
 /// into `StepCount.Off`, unbudgeted `MayPark` callers in `prog`. Each spliced entry block records
-/// its wrapper digest in `BirBlock.label`, so already-fused callers are skipped on repeat runs and
+/// its wrapper digest in `BirBlock.label`, so hinted splices are skipped on repeat runs and
 /// stay idempotent in both BIR and `inlined_wrapper_digests`. Returns `true` if any caller changed.
 priv fn inline_suspending_leaf_wrappers(
     mut prog: blood.query.ClosedBundle, const_by_hash: Map<blood.Hash, blood.link.UnitId>,
@@ -943,18 +1046,14 @@ priv fn inline_suspending_leaf_wrappers(
         if !has_cand { continue }
 
         let (f, fr) = decode_exact_link_unit(prog.units[ui].unit)?
-        // Match `inline_opt.blood`: caller must be `StepCount.Off` with empty budget/wired/caps,
-        // and skip callers already fused by an earlier `emit_prepare_stackless_bundle` pass.
-        if !(f.budget is .None) || f.wired.len() != 0 || f.call_caps.len() != 0
-            || has_inlined_wrapper_marker(f)
-        {
+        if f.budget is .Some || f.wired.len() != 0 || f.call_caps.len() != 0 {
             continue
         }
+        let .Some(growth) = prior_callback_growth(f) else { continue }
         let types = prog.units[ui].unit.unit.types.clone()
         let urefs = prog.units[ui].unit.unit.refs.clone()
         let rrefs = prog.units[ui].unit.refs.clone()
         let spliced_any = false
-        let growth: u64 = 0
 
         for _ in 0..LEAF_WRAPPER_MAX_WAVES {
             let live: Option<Vec<bool>> = match target {

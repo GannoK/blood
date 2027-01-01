@@ -1,0 +1,327 @@
+/// Separate two closed callback bindings of one dispatcher. A trial changes
+/// only the incoming calls and the identities of its private worker closures.
+/// The ordinary fixed-callback proof has to succeed again on the new graph.
+namespace blood.emit
+
+priv const CALLBACK_TWIN_FILE: str = "$$callback"
+
+/// A bounded number of additional reverse-index walks per program. Each
+/// successful split adds at most one dispatcher and four one-hop workers.
+priv const CALLBACK_MAX_TRIALS: u64 = 4
+priv const CALLBACK_MAX_WORKERS: u64 = 4
+priv const CALLBACK_MAX_INSTS: u64 = 2048
+
+priv struct CallbackPair {
+    priv caller: u64,
+    priv param: u32,
+    priv first: blood.link.UnitId,
+    priv second: blood.link.UnitId,
+}
+
+/// Require one incoming unit, with exactly two distinct concrete arguments
+/// for a single invoked parameter. A missing argument has an Unknown row.
+priv fn callback_pair(
+    rows: [ParkScanEntry], graph: CallbackInputs, ui: u64,
+) -> Option<CallbackPair> {
+    let row = rows[ui]
+    if graph.direct[ui].len() != 1 || !graph.captures[ui].is_empty()
+        || graph.open.contains(row.id) || row.aux.capture_sites.is_empty()
+    { return .None }
+    let caller = graph.direct[ui][0]
+    if caller == ui { return .None }
+    let param: Option<u32> = .None
+    for site in row.scan.indirect_sites {
+        let .Param { idx } = site.callee_flow else { continue }
+        if param is .Some(p) && p != idx { return .None }
+        param = .Some(idx)
+    }
+    let p = param ?? return .None
+    let codes: Vec<blood.link.UnitId> = []
+    for edge in rows[caller].scan.cb_forwards {
+        if edge.callee != row.id || edge.callee_param != p { continue }
+        let .Target { id } = edge.arg else { return .None }
+        if !codes.contains(id) { codes.push(id) }
+        if codes.len() > 2 { return .None }
+    }
+    if codes.len() != 2 { return .None }
+    codes.sort_by(|a, b| -> Ordering { emit_unit_id_cmp(a, b) })
+    .Some(CallbackPair { caller, param: p, first: codes[0], second: codes[1] })
+}
+
+/// The use index certifies that all uses are read-only arguments of direct
+/// calls. The fork verifier permits the job only to run or be forwarded to
+/// another verified job position, with extraction confined to runtime sinks.
+priv fn only_job_uses(
+    prog: blood.query.ClosedBundle, rows: [ParkScanEntry], src: u64, target: blood.link.UnitId,
+) -> bool {
+    let scan = rows[src].scan
+    let confined = false
+    for (_, id, ok) in scan.addr_taken_targets {
+        if id != target { continue }
+        if !ok { return false }
+        confined = true
+    }
+    if !confined { return false }
+    let forwarded = false
+    for edge in scan.cb_forwards {
+        if !(edge.arg is .Target { id } && id == target) { continue }
+        let sink = prog.unit_by_id.get_cloned(edge.callee) ?? return false
+        if sink >= rows.len() || rows[sink].id != edge.callee
+            || rows[sink].aux.fork_job_param != .Some(edge.callee_param)
+        { return false }
+        forwarded = true
+    }
+    forwarded
+}
+
+/// A worker is constructed once in this dispatcher and passed only to
+/// verified job parameters. Never redirect an escaping function pointer.
+priv fn callback_workers(
+    prog: blood.query.ClosedBundle, rows: [ParkScanEntry], graph: CallbackInputs,
+    ui: u64, param: u32, dead: Set<blood.link.UnitId>,
+) -> Option<Vec<u64>> {
+    let row = rows[ui]
+    let cost = row.scan.inst_count.to_u64()
+    let workers: Vec<u64> = []
+    for site in row.aux.capture_sites {
+        if !site.bindings.any({ b => b.1 is .Param { idx } && idx == param }) { continue }
+        let wi = prog.unit_by_id.get_cloned(site.target) ?? return .None
+        if workers.len() >= CALLBACK_MAX_WORKERS || wi >= graph.captures.len()
+            || graph.captures[wi].len() != 1 || !graph.direct[wi].is_empty()
+            || graph.open.contains(site.target) || dead.contains(site.target)
+        { return .None }
+        cost += rows[wi].scan.inst_count.to_u64()
+        if cost > CALLBACK_MAX_INSTS { return .None }
+        if !only_job_uses(prog, rows, ui, site.target) { return .None }
+        workers.push(wi)
+    }
+    if workers.is_empty() { return .None }
+    workers.sort_by(|a: u64, b: u64| -> Ordering { emit_unit_id_cmp(rows[a].id, rows[b].id) })
+    .Some(workers)
+}
+
+/// An internal copy inherits the base source and ABI, like a parking twin.
+/// Keep the selected code in its identity across incremental builds.
+priv fn callback_twin(
+    prog: blood.query.ClosedBundle, ui: u64, code: blood.link.UnitId,
+) -> Option<blood.query.FinalUnit> fails { EmitFault } {
+    let base = prog.units[ui]
+    if base.unit.stub_marks is .Some || base.unit.refs.len() != base.unit.unit.refs.len()
+        || prog.unit_by_hash.get_cloned(base.content) != .Some(ui)
+    { return .None }
+    let name = "${tagged_unit_id_hex(base.id)}_${tagged_unit_id_hex(code)}"
+    let sym = compiler.private_symbol(CALLBACK_TWIN_FILE, name)
+    let sh = compiler.symbol_hash(sym)
+    if prog.unit_by_id.contains(blood.link.unit_id_symbol(sh))
+        || prog.unit_by_hash.contains(blood.link.sym_unit_id(sh))
+    { return .None }
+    let (f, _) = decode_exact_link_unit(base.unit)?
+    if !(f.fork_role is .Ordinary) || f.fails is .Some || f.signal_safe
+        || f.export_name is .Some || f.budget is .Some || !f.wired.is_empty()
+        || f.cold || f.inline_never || f.uses_arena || f.target_features != 0u16
+        || !f.call_caps.is_empty() || has_inlined_wrapper_marker(f)
+    { return .None }
+    .Some(mint_internal_twin(base, move sym)?)
+}
+
+/// Retarget only this dispatcher's lifted closure refs. Other functions
+/// (including cleanup actions) continue to use their original entry points.
+priv fn callback_copies(
+    prog: blood.query.ClosedBundle, ui: u64, workers: [u64], code: blood.link.UnitId,
+) -> Option<Vec<blood.query.FinalUnit>> fails { EmitFault } {
+    let dispatch = callback_twin(prog, ui, code)? ?? return .None
+    let copies: Vec<blood.query.FinalUnit> = []
+    for wi in workers {
+        let worker = callback_twin(prog, wi, code)? ?? return .None
+        let found = false
+        for i in 0..dispatch.unit.refs.len() {
+            if dispatch.unit.refs[i] != .Some(prog.units[wi].content) { continue }
+            if !(dispatch.unit.unit.refs[i] is .Closure) { return .None }
+            dispatch.unit.refs[i] = .Some(worker.content)
+            found = true
+        }
+        if !found { return .None }
+        copies.push(move worker)
+    }
+    copies.push(move dispatch)
+    .Some(copies)
+}
+
+/// Use the exact body for site selection, independently of the cached scan.
+/// The code argument and environment, evaluation order, and call ABI stay put.
+priv fn redirect_callback_calls(
+    prog: blood.query.ClosedBundle, ui: u64, pair: CallbackPair, code: blood.link.UnitId,
+    copy: blood.Hash, const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+) -> Option<blood.link.LinkUnit> fails { EmitFault } {
+    let lu = prog.units[pair.caller].unit
+    let (f, fr) = decode_exact_link_unit(lu)?
+    if !f.wired.is_empty() || !f.call_caps.is_empty() || f.signal_safe || f.budget is .Some
+        || !(f.fork_role is .Ordinary) || lu.stub_marks is .Some
+    { return .None }
+    let refs = emit_unit_refs_with(lu, prog, const_by_hash)
+    let types = lu.unit.types.view_of()
+    let memo = type_sig_memo_new()
+    let flow = compute_callback_flow(f, types, refs.view_of(), .None, mut memo)
+    let urefs = lu.unit.refs.clone()
+    let rrefs = lu.refs.clone()
+    let added: Vec<(u32, blood.Hash, u32)> = []
+    let other = false
+    let pi = pair.param.to_u64()
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            let .Call { dst, callee, args } = f.blocks[bi].insts[ii].op else { continue }
+            if resolve_ref_unit_id(refs.view_of(), callee) != .Some(prog.units[ui].id) {
+                continue
+            }
+            if pi >= args.len() || !(args[pi] is .ByValue { convention: .Read, .. }
+                | .ByPlace { convention: .Read, .. })
+            { return .None }
+            let arg = callback_flow_arg(flow, f, types, refs.view_of(), args[pi], mut memo)
+            let .Target { id } = arg else { return .None }
+            if id != pair.first && id != pair.second { return .None }
+            if id != code {
+                other = true
+                continue
+            }
+            let new_ref = append_rewritten_ref(
+                mut urefs, mut rrefs, mut added, callee, copy,
+            ) ?? return .None
+            f.blocks[bi].insts[ii].op = .Call { dst, callee: new_ref, args: args.clone() }
+        }
+    }
+    if added.is_empty() || !other { return .None }
+    copy_and_prune_call_muts(mut f, added.view_of())
+    .Some(reencode_exact_link_unit(
+        lu, lu.unit.types.clone(), move urefs, move rrefs, f, fr,
+    )?)
+}
+
+/// Use the same runtime marker decoding as Release, including the pin
+/// brackets. Also consider target-dead blocks when proving a new binding.
+priv fn callback_trial_row(
+    prog: blood.query.ClosedBundle, id: blood.link.UnitId, lu: blood.link.LinkUnit,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>, const_u8: Map<blood.link.UnitId, u8>,
+) -> ParkScanEntry fails { EmitFault } {
+    let refs = emit_unit_refs_with(lu, prog, const_by_hash)
+    let values = blood.link.rt_refs_const_u8_map(refs.view_of(), const_u8)
+    let (dec, _) = emit_decode_unit_raw_consts_tracked(
+        lu, move refs, prog.rt_by_name, values.view_of(),
+    )?
+    scan_unit_park_entry(id, dec.function, dec.types, dec.refs.view_of(), lu.symbol, .None)
+}
+
+/// Install the new identities only for the duration of the proof. No old
+/// body changes until both the dispatcher and every new worker have spliced
+/// a call to the chosen callback. No benefit means no added code.
+priv fn try_callback_pair(
+    mut prog: blood.query.ClosedBundle, mut rows: Vec<ParkScanEntry>,
+    ui: u64, workers: [u64], pair: CallbackPair, code: blood.link.UnitId,
+    dead: Set<blood.link.UnitId>, const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+) -> bool fails { EmitFault } {
+    let copies = callback_copies(prog, ui, workers, code)? ?? return false
+    let dispatch = copies[workers.len()].content
+    let caller = pair.caller
+    let redirected = redirect_callback_calls(
+        prog, ui, pair, code, dispatch, const_by_hash,
+    )? ?? return false
+    let start = prog.units.len()
+    for cu in move copies {
+        let i = prog.units.len()
+        prog.unit_by_id.insert(cu.id, i)
+        prog.unit_by_hash.insert(cu.content, i)
+        prog.units.push(move cu)
+    }
+    let const_u8 = emit_const_u8_map(prog)
+    let new_row = callback_trial_row(prog, rows[caller].id, redirected, const_by_hash, const_u8)?
+    let old = std.mem.replace(mut rows[caller], move new_row)
+    for i in start..prog.units.len() {
+        let cu = prog.units[i]
+        rows.push(callback_trial_row(prog, cu.id, cu.unit, const_by_hash, const_u8)?)
+    }
+    let changed = Set.new<u64>()
+    let di = start + workers.len()
+    let cost = rows[di].scan.inst_count.to_u64()
+    let confined = for i in start..di {
+        cost += rows[i].scan.inst_count.to_u64()
+        if !only_job_uses(prog, rows.view_of(), di, rows[i].id) { break false }
+    } else { true }
+    if confined && cost <= CALLBACK_MAX_INSTS {
+        inline_fixed_callbacks(
+            mut prog, rows.view_of(), dead, Set.new(), const_by_hash, mut changed,
+            start, .Some(code),
+        )?
+    }
+    if changed.len() != prog.units.len() - start {
+        for i in start..prog.units.len() {
+            let _ = prog.unit_by_id.remove(prog.units[i].id)
+            let _ = prog.unit_by_hash.remove(prog.units[i].content)
+        }
+        prog.units.truncate(start)
+        rows.truncate(start)
+        rows[caller] = move old
+        return false
+    }
+    prog.units[caller].content_digest = blood.query.raw_unit_content_digest(redirected.unit)
+    prog.units[caller].unit = move redirected
+    for i in start..prog.units.len() {
+        let cu = prog.units[i]
+        rows[i] = callback_trial_row(prog, cu.id, cu.unit, const_by_hash, const_u8)?
+    }
+    true
+}
+
+/// Stable discovery and a fixed program-wide budget, including failed trials.
+/// Leave the other binding on the base and let normal propagation handle it.
+priv fn split_callback_pairs(
+    mut prog: blood.query.ClosedBundle, mut rows: Vec<ParkScanEntry>,
+    dead: Set<blood.link.UnitId>, const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    mut touched: Set<u64>,
+) fails { EmitFault } {
+    let start = rows.len()
+    if start != prog.units.len() { return }
+    let order: Vec<u64> = []
+    for i in 0..start {
+        let cu = prog.units[i]
+        if cu.unit.symbol is .Some(.Private { file, .. }) && file == CALLBACK_TWIN_FILE {
+            return
+        }
+        if rows[i].aux.capture_sites.is_empty() || rows[i].scan.indirect_sites.is_empty()
+            || dead.contains(rows[i].id)
+        { continue }
+        order.push(i)
+    }
+    if order.is_empty() { return }
+    order.sort_by(|a: u64, b: u64| -> Ordering { emit_unit_id_cmp(rows[a].id, rows[b].id) })
+    let inputs = callback_inputs(prog, rows.view_of())
+    let trials = 0u64
+    for ui in order {
+        let .Some(graph) = inputs else { break }
+        let .Some(pair) = callback_pair(rows.view_of(), graph, ui) else { continue }
+        if dead.contains(rows[pair.caller].id) { continue }
+        let workers = callback_workers(
+            prog, rows.view_of(), graph, ui, pair.param, dead,
+        ) ?? continue
+        for code in [pair.first, pair.second] {
+            if trials >= CALLBACK_MAX_TRIALS { break }
+            if dead.contains(code) { continue }
+            let leaf = scalar_callback_leaf(
+                prog, rows.view_of(), graph, code, Set.new(), const_by_hash,
+            )?
+            if leaf is .None { continue }
+            trials += 1
+            if try_callback_pair(
+                mut prog, mut rows, ui, workers.view_of(), pair, code, dead, const_by_hash,
+            )? {
+                let _ = touched.insert(pair.caller)
+                inputs = callback_inputs(prog, rows.view_of())
+                break
+            }
+        }
+        if trials >= CALLBACK_MAX_TRIALS { break }
+    }
+    if prog.units.len() > start && !prog.graph_nodes.is_empty() {
+        let nodes = std.mem.take(mut prog.graph_nodes)
+        emit_append_twin_nodes(mut nodes, prog.units, prog.unit_by_id)
+        prog.graph_nodes = move nodes
+    }
+}

@@ -118,9 +118,103 @@ priv fn resolve_callback(
     result
 }
 
+@inline
+priv fn callback_helper_plain_ty(types: [compiler.BirTypeNode], ty: u32) -> bool {
+    let tu = ty.to_u64()
+    tu < types.len() && types[tu] is .Scalar | .Bool | .Unit
+}
+
+@inline
+priv fn callback_helper_plain_slot(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode], slot: u32,
+) -> bool {
+    let su = slot.to_u64()
+    su < f.slots.len() && callback_helper_plain_ty(types, f.slots[su].ty)
+}
+
+@inline
+priv fn callback_helper_take_ok(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode],
+    dst: u32, slot: u32, own: Option<compiler.OwnershipOp>,
+) -> bool {
+    let du = dst.to_u64()
+    if !callback_helper_plain_slot(f, types, slot) || du >= f.reg_types.len()
+        || !callback_helper_plain_ty(types, f.reg_types[du])
+    {
+        return false
+    }
+    match own {
+        .None => true
+        .Some(.Take { dst: od, access: .Root { at } }) =>
+            od == dst && at.root == slot && at.projections.is_empty()
+        .Some(_) => false
+    }
+}
+
+@inline
+priv fn callback_helper_drop_ok(
+    f: compiler.BirFunction, types: [compiler.BirTypeNode],
+    slot: u32, own: Option<compiler.OwnershipOp>,
+) -> bool {
+    if !callback_helper_plain_slot(f, types, slot) { return false }
+    match own {
+        .None => true
+        .Some(.Drop { access: .Root { at }, reuse: .None, .. }) =>
+            at.root == slot && at.projections.is_empty()
+        .Some(_) => false
+    }
+}
+
+/// Keep a scalar helper as an ordinary Call. Its own overflow policy, loop and
+/// checked operations stay in that function. Require a mirrorable arithmetic
+/// leaf so the newly exposed edge cannot park, poll, or introduce dispatch.
+priv fn callback_arithmetic_helper(
+    prog: blood.query.ClosedBundle, rows: [ParkScanEntry], id: blood.link.UnitId,
+    counted: Set<blood.link.UnitId>,
+) -> bool fails { EmitFault } {
+    let ui = prog.unit_by_id.get_cloned(id) ?? return false
+    if ui >= rows.len() || rows[ui].id != id || counted.contains(id) { return false }
+    let scan = rows[ui].scan
+    if !scan.is_inline_hint || scan.is_leaf || scan.is_sched_root || scan.is_cap_fn
+        || scan.has_budget || scan.is_export || scan.is_c_fn || rows[ui].aux.is_implicit_rt_callee
+        || !scan.direct_callees.is_empty() || !scan.indirect_sites.is_empty()
+    { return false }
+    let lu = prog.units[ui].unit
+    if lu.stub_marks is .Some { return false }
+    let (f, _) = decode_exact_link_unit(lu)?
+    let types = lu.unit.types.view_of()
+    if !blood.link.direct_leaf_eligible(f, lu.unit.types) || f.fails is .Some
+        || !f.needs.is_empty() || !f.wired.is_empty() || !f.call_caps.is_empty()
+        || compiler.checks_contract(f) || f.return_type.to_u64() >= types.len()
+        || !(types[f.return_type.to_u64()] is .Scalar | .Bool)
+    { return false }
+    for p in f.params {
+        if !(p.convention is .Read) || p.ty.to_u64() >= types.len()
+            || !(types[p.ty.to_u64()] is .Scalar | .Bool)
+        {
+            return false
+        }
+    }
+    for block in f.blocks {
+        if block.term is .Suspend | .Interrupt { return false }
+        for inst in block.insts {
+            match inst.op {
+                .LoadPlace { place, .. } | .StorePlace { place, .. }
+                    if place.projections.is_empty() => ()
+                .TakeSlot { dst, slot }
+                    if callback_helper_take_ok(f, types, dst, slot, inst.ownership) => ()
+                .DropSlot { slot }
+                    if callback_helper_drop_ok(f, types, slot, inst.ownership) => ()
+                .Copy | .Unary | .Binary | .Const | .Cast => ()
+                _ => return false
+            }
+        }
+    }
+    true
+}
+
 /// The lifted body must take exactly the user argument, with no environment
-/// formals. Only plain scalar arithmetic: no external symbols, context reads,
-/// stack captures, ownership transfers, suspension or changed call attributes.
+/// formals. It may forward scalar values to one proven arithmetic helper.
 priv fn scalar_callback_leaf(
     prog: blood.query.ClosedBundle, rows: [ParkScanEntry], graph: CallbackInputs,
     code: blood.link.UnitId, counted: Set<blood.link.UnitId>,
@@ -131,7 +225,7 @@ priv fn scalar_callback_leaf(
     if graph.captures[ti].len() != 0 || counted.contains(code)
         || rows[ti].scan.is_leaf || rows[ti].scan.is_cap_fn || rows[ti].aux.is_implicit_rt_callee
         || rows[ti].scan.inst_count > STACKLESS_LEAF_INLINE_MAX_INSTS
-        || rows[ti].scan.direct_callees.len() != 0 || rows[ti].scan.indirect_sites.len() != 0
+        || rows[ti].scan.direct_callees.len() > 1 || rows[ti].scan.indirect_sites.len() != 0
         || rows[ti].scan.is_c_fn || rows[ti].scan.is_export
     { return .None }
     let cu = prog.units[ti]
@@ -139,18 +233,30 @@ priv fn scalar_callback_leaf(
     let .Some(w) = checked_inline_body(cu, refs.view_of(), prog.nominals, Set.new(), .Callback)?
         else { return .None }
     let f = w.function
-    if f.params.len() != 1 || f.blocks.len() != 1 || f.call_muts.len() != 0
+    if f.params.len() != 1 || f.blocks.len() != 1 || f.call_muts.len() > 1
         || !(f.params[0].convention is .Read) || w.needs_res_slot
         || !(w.types[f.params[0].ty.to_u64()] is .Scalar | .Bool)
         || !(w.types[f.return_type.to_u64()] is .Scalar | .Bool)
     { return .None }
+    let helper: Option<u32> = .None
     for inst in f.blocks[0].insts {
         match inst.op {
             .LoadPlace { place, .. } if place.root == f.params[0].slot
                 && place.projections.len() == 0 => ()
+            .Call { callee, args, .. } if helper is .None => {
+                if args.any({ a => !(a is .ByValue { convention: .Read, .. }) }) {
+                    return .None
+                }
+                let id = resolve_ref_unit_id(refs.view_of(), callee) ?? return .None
+                if !callback_arithmetic_helper(prog, rows, id, counted)? { return .None }
+                helper = .Some(callee)
+            }
             .Copy | .Unary | .Binary | .Const | .Cast => ()
             _ => return .None
         }
+    }
+    for cm in f.call_muts {
+        if helper != .Some(cm.callee) || !cm.args.is_empty() { return .None }
     }
     for ty in f.reg_types {
         if !(w.types[ty.to_u64()] is .Scalar | .Bool) { return .None }
@@ -201,7 +307,7 @@ priv fn inline_fixed_callbacks(
     mut prog: blood.query.ClosedBundle, rows: [ParkScanEntry],
     dead: Set<blood.link.UnitId>,
     counted: Set<blood.link.UnitId>, const_by_hash: Map<blood.Hash, blood.link.UnitId>,
-    mut touched: Set<u64>,
+    mut touched: Set<u64>, first: u64 = 0, required_code: Option<blood.link.UnitId> = .None,
 ) fails { EmitFault } {
     if !(prog.entry is .Main) { return }
     if !(prog.rt_mode is .Program) || !(prog.entry_abi is .Program)
@@ -209,7 +315,7 @@ priv fn inline_fixed_callbacks(
     let .Some(graph) = callback_inputs(prog, rows) else { return }
     let bindings = Map.new<(u64, u64), Option<blood.link.UnitId>>()
     let leaves = Map.new<blood.link.UnitId, Option<LeafWrapper>>()
-    for ui in 0..rows.len() {
+    for ui in first..rows.len() {
         let row = rows[ui]
         if graph.open.contains(row.id) || counted.contains(row.id)
             || dead.contains(row.id) || row.scan.indirect_sites.is_empty()
@@ -225,6 +331,7 @@ priv fn inline_fixed_callbacks(
             if site.sig_hash == UNKNOWN_FN_SIG_HASH { continue }
             let .Param { idx } = site.callee_flow else { continue }
             let .Some(id) = fixed_callback(rows, graph, ui, idx, mut bindings) else { continue }
+            if required_code is .Some(want) && id != want { continue }
             if dead.contains(id) { continue }
             if !leaves.contains(id) {
                 leaves.insert(id, scalar_callback_leaf(
