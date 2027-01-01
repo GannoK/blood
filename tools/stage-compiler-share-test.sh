@@ -827,6 +827,8 @@ assert_ok "build-linux-compiler-release.sh calls log_cpu_topology" grep -qx 'log
 assert_ok "build-linux-compiler-release.sh calls run_pgo_train" grep -qx '    run_pgo_train' "$blcr"
 assert_ok "build-linux-compiler-release.sh unsets BLOOD_PGO_TRAIN_JOBS and BLOOD_THREADS" \
     grep -q '^unset .*BLOOD_PGO_TRAIN_JOBS BLOOD_THREADS' "$blcr"
+assert_ok "build-linux-compiler-release.sh unsets BLOOD_TOOLCHAIN_AUTO, BLOOD_NATIVE_TARGET, and BLOOD_LD" \
+    grep -q '^unset BLOOD_TOOLCHAIN_AUTO BLOOD_NATIVE_TARGET BLOOD_LD ' "$blcr"
 assert_ok "build-linux-compiler-release.sh binds and defers INT trap (130)" \
     sh -c 'grep -qF "trap '\''trap \"\" HUP INT TERM; exit 130'\'' INT" "$1" && grep -qF "pgo_pending_sig=130'\'' INT" "$1"' _ "$blcr"
 
