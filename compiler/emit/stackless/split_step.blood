@@ -2,6 +2,12 @@
 /// slot-home allocation, segment lowering, and suspend-call splitting with exact `FnOwnership`.
 namespace blood.emit
 
+/// True iff `step_uin` must emit and verify a `FRAME_STATE_ABORT` entry arm.
+/// Matches `FRAME_FLAG_HAS_CLEANUP` (`plan.needs_cleanup_flag`) even in `RtMode.Program`.
+priv fn frame_needs_abort_arm(plan: FramePlan) -> bool {
+    plan.recoverable_unwind || plan.needs_cleanup_flag
+}
+
 priv fn lower_step_ordinary_inst(
     mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
     m: compiler.BirModule, mut memo: compiler.AbiMemo, fn_index: Map<u32, u64>,
@@ -11,10 +17,14 @@ priv fn lower_step_ordinary_inst(
     orig_states: [compiler.SlotState], sf_at: Map<u64, u64>, bi: u64,
     mut scratch: RegMapScratch, mut cert: SplitCert,
 ) fails { compiler.BodyGap } {
+    let ikey = (bi << 32) | ii.to_u64()
+    let defer_cap_takes = inst.op is .MakeStackFn
+        && (sf_at.contains(ikey) || cap_plan.sync_sf_scope.contains(ikey))
     let deferred_rc: Vec<u32> = []
+    let cap_takes: Vec<u32> = []
     populate_step_reg_map(
-        mut b, tbl, m, memo, orig, plan, ss, bi, ii.to_u64(), inst, orig_io,
-        mut scratch, mut deferred_rc, mut cert,
+        mut b, tbl, m, memo, orig, plan, ss, bi, ii.to_u64(), inst, orig_io, defer_cap_takes,
+        mut scratch, mut deferred_rc, mut cap_takes, mut cert,
     )?
     let id_map = scratch.id_map
     let reg_map = scratch.id_map.regs.view_of()
@@ -24,7 +34,11 @@ priv fn lower_step_ordinary_inst(
         remove_reg_from_vec(mut mapped_io.dead_uses, mr)
         remove_reg_from_vec(mut mapped_io.single_use_dead, mr)
     }
-    let ikey = (bi << 32) | ii.to_u64()
+    for tr in cap_takes {
+        let mr = reg_map[tr.to_u64()]
+        remove_reg_from_vec(mut mapped_io.dead_uses, mr)
+        remove_reg_from_vec(mut mapped_io.single_use_dead, mr)
+    }
     let mapped_own_raw: Option<compiler.OwnershipOp> = match inst.ownership {
         .Some(row) => .Some(compiler.BirIds.map_ids(row, id_map))
         .None => .None
@@ -182,7 +196,7 @@ priv fn lower_step_ordinary_inst(
             let (mk_ii, raw_cl, fin_cl) = rewrite_stack_captures(
                 mut b, mut tbl, env, m, mut memo, fn_index, plan, sfi.to_u32(), sf, in_loop,
                 ov_slot, ss.fp, orig.reg_types[dst.to_u64()], code,
-                orig, orig_caps.view_of(), captures.view_of(), move mapped_io,
+                orig, orig_caps.view_of(), cap_takes.view_of(), captures.view_of(), move mapped_io,
             )?
             clear_moved_maybe_by_place_bytes(mut b, tbl, plan, ss, orig_caps.view_of())?
             cert.val_map.push(SplitValEntry {
@@ -215,15 +229,20 @@ priv fn lower_step_ordinary_inst(
             }
             let mk_ii = rewrite_sync_owning_stack_fn(
                 mut b, mut tbl, env, m, mut memo, plan, ss.fp, sc_slot, reg_map[dst.to_u64()],
-                code, orig, orig_caps.view_of(), captures.view_of(), move mapped_io, inst.origin,
+                code, orig, orig_caps.view_of(), cap_takes.view_of(), captures.view_of(),
+                move mapped_io, inst.origin,
             )?
             clear_moved_maybe_by_place_bytes(mut b, tbl, plan, ss, orig_caps.view_of())?
             mk_ii
         }
-        .RtCellAddr { dst, ty, cell: .Tls } if ty == tbl.u64_ty => {
+        .RtCellAddr { dst, ty, cell: .Tls }
+            if reg_map[dst.to_u64()].to_u64() < b.reg_types.len()
+                && b.reg_types[reg_map[dst.to_u64()].to_u64()] == tbl.u64_ty =>
+        {
             let gdst = reg_map[dst.to_u64()]
-            let ci = build_cached_tls_copy_inst(tbl, b.tls_base, gdst, ty, inst.origin)
-                ?? fail compiler.BodyGap { reason: "unexpected TLS cell type" }
+            let ci = build_cached_tls_copy_inst(
+                m, mut memo, tbl, b.tls_base, gdst, b.reg_types[gdst.to_u64()], ty, inst.origin,
+            )? ?? fail compiler.BodyGap { reason: "unexpected TLS cell dst type" }
             builder_push_full(mut b, move ci, move mapped_io)
         }
         _ => {
@@ -305,7 +324,7 @@ priv fn lower_step_terminator(
     mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
     m: compiler.BirModule, mut memo: compiler.AbiMemo, orig: compiler.BirFunction,
     plan: FramePlan, ss: StepState, orig_states: [compiler.SlotState],
-    orig_bb: u32, term: compiler.BirTerminator, mut cert: SplitCert,
+    bi: u64, orig_bb: u32, term: compiler.BirTerminator, mut cert: SplitCert,
 ) fails { compiler.BodyGap } {
     let gbb = b.cur_bb
     match term {
@@ -318,27 +337,42 @@ priv fn lower_step_terminator(
             let gc = materialize_read_reg(mut b, tbl, orig, plan, ss, cond, false, mut cert)?
             let gt = resolve_step_block_target(ss, ss.id_to_idx.get_cloned(then_bb) ?? 0)
             let ge = resolve_step_block_target(ss, ss.id_to_idx.get_cloned(else_bb) ?? 0)
-            builder_set_term(mut b, .Branch { cond: gc, then_bb: gt, else_bb: ge, weights })
+            let succs: Vec<u32> = [then_bb, else_bb]
+            let (bt, vt) = emit_linear_edge_retire(
+                mut b, tbl, orig, plan, ss, bi, succs.view_of(), then_bb, gt,
+            )
+            let (be, ve) = emit_linear_edge_retire(
+                mut b, tbl, orig, plan, ss, bi, succs.view_of(), else_bb, ge,
+            )
+            builder_set_term(mut b, .Branch { cond: gc, then_bb: bt, else_bb: be, weights })
             record_edge(mut cert, .Step, orig_bb, .Some(then_bb),
-                .Branch { taken: true }, gbb, .Some(gt), [])
+                .Branch { taken: true }, gbb, .Some(gt), move vt)
             record_edge(mut cert, .Step, orig_bb, .Some(else_bb),
-                .Branch { taken: false }, gbb, .Some(ge), [])
+                .Branch { taken: false }, gbb, .Some(ge), move ve)
         }
         .Switch { discr, discr_ty, cases, default_bb } => {
             let gd_r = materialize_read_reg(mut b, tbl, orig, plan, ss, discr, false, mut cert)?
+            let succs: Vec<u32> = Vec.with_capacity(cases.len() + 1)
+            compiler.term_push_succs(term, mut succs)
             let gcases: Vec<compiler.BirSwitchCase> = Vec.with_capacity(cases.len())
             for c in cases {
                 let gt = resolve_step_block_target(ss, ss.id_to_idx.get_cloned(c.block) ?? 0)
-                gcases.push(compiler.BirSwitchCase { case: c.case, block: gt })
+                let (bt, vt) = emit_linear_edge_retire(
+                    mut b, tbl, orig, plan, ss, bi, succs.view_of(), c.block, gt,
+                )
+                gcases.push(compiler.BirSwitchCase { case: c.case, block: bt })
                 record_edge(mut cert, .Step, orig_bb, .Some(c.block),
-                    .SwitchCase { value: c.case }, gbb, .Some(gt), [])
+                    .SwitchCase { value: c.case }, gbb, .Some(gt), move vt)
             }
             let gd = resolve_step_block_target(ss, ss.id_to_idx.get_cloned(default_bb) ?? 0)
+            let (bd, vd) = emit_linear_edge_retire(
+                mut b, tbl, orig, plan, ss, bi, succs.view_of(), default_bb, gd,
+            )
             builder_set_term(mut b, .Switch {
-                discr: gd_r, discr_ty, cases: gcases, default_bb: gd,
+                discr: gd_r, discr_ty, cases: gcases, default_bb: bd,
             })
             record_edge(mut cert, .Step, orig_bb, .Some(default_bb),
-                .SwitchDefault, gbb, .Some(gd), [])
+                .SwitchDefault, gbb, .Some(gd), move vd)
         }
         .Return { value, .. } => lower_step_return_or_irq(
             mut b, mut tbl, env, m, mut memo, orig, plan, ss,
@@ -644,7 +678,7 @@ priv fn build_step_function(
         let tgt = if enc.len() > 0 { ss.dispatch_bb[enc[0]] ?? rb } else { rb }
         entry_cases.push(compiler.BirSwitchCase { case: st.state_id.to_u64(), block: tgt })
     }
-    if plan.recoverable_unwind {
+    if frame_needs_abort_arm(plan) {
         let ab = lower_abort_arm(mut b, mut tbl, env, m, mut memo, orig, live, plan, fp)?
         cert.abort_bb = .Some(ab)
         entry_cases.push(compiler.BirSwitchCase {
@@ -852,7 +886,7 @@ priv fn lower_step_segments(
         if reach.seg_reach[bi][seg] {
             lower_step_terminator(
                 mut b, mut tbl, env, m, mut memo, orig, plan, ss,
-                cur_states.view_of(), blk.id, blk.term, mut cert,
+                cur_states.view_of(), bi, blk.id, blk.term, mut cert,
             )?
         }
     }
@@ -869,9 +903,10 @@ priv fn lower_step_suspend_call(
     let st = live.sites[si]
     let sp = plan.sites[si]
     let deferred_rc: Vec<u32> = []
+    let cap_takes: Vec<u32> = []
     populate_step_reg_map(
-        mut b, tbl, m, memo, orig, plan, ss, st.bb_idx.to_u64(), ii.to_u64(), inst, orig_io,
-        mut scratch, mut deferred_rc, mut cert,
+        mut b, tbl, m, memo, orig, plan, ss, st.bb_idx.to_u64(), ii.to_u64(), inst, orig_io, false,
+        mut scratch, mut deferred_rc, mut cap_takes, mut cert,
     )?
     let id_map = scratch.id_map
     let reg_map = scratch.id_map.regs.view_of()

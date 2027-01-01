@@ -1,0 +1,303 @@
+/// Independent verification of synthesized single-block `via_bbs` shims that retire
+/// must-extracted linear-only `RegCell`s on dead `.Step` `.Branch` and `.Switch*` edges.
+namespace blood.emit
+
+@inline
+priv fn via_const_u64(
+    gen: compiler.BirFunction, facts: UnitVerifyFacts, r: u32,
+) -> Option<u64> {
+    let ru = r.to_u64()
+    if ru >= facts.defs.len() { return .None }
+    let .Some((db, di)) = facts.defs[ru] else { return .None }
+    match gen.blocks[db].insts[di].op {
+        .Const { value: .Scalar { scalar: .U64, bits }, .. } => .Some(bits)
+        _ => .None
+    }
+}
+
+@inline
+priv fn via_fp_word_offset(
+    gen: compiler.BirFunction, facts: UnitVerifyFacts, base: u32, off: u32,
+) -> Option<u64> {
+    let .Some(bo) = facts.fp_offs[base.to_u64()] else { return .None }
+    let .Some(co) = via_const_u64(gen, facts, off) else { return .None }
+    if bo > std.u64.MAX - co { return .None }
+    .Some(bo + co)
+}
+
+@inline
+priv fn via_is_u64_ty(gen_types: [compiler.BirTypeNode], ty: u32) -> bool {
+    let tu = ty.to_u64()
+    tu < gen_types.len() && gen_types[tu] is .Scalar { scalar: .U64 }
+}
+
+/// Independently derives the `plan.fields` indices of `RegCell`s eligible for retirement on
+/// original edge `orig_bb -> target_id` from `orig`, `orig_m`, and `plan` (without `StepState`):
+/// non-borrowed, non-ZST, `linear && !owns_buf` `RegCell`s that are live-out of `orig_bb`, not
+/// live-in of `target_id`, not in `target_id`'s `dead_on_entry`, must-extracted on all paths
+/// reaching the end of `orig_bb`, and not consumed in `orig_bb` after their latest definition.
+/// Returns empty for missing/out-of-range block IDs or empty `Trap` targets.
+priv fn eligible_edge_retire_fields(
+    orig_m: compiler.BirModule, mut orig_memo: compiler.AbiMemo,
+    orig: compiler.BirFunction, orig_id_to_idx: Map<u32, u64>,
+    plan: FramePlan, orig_bb: u32, target_id: u32,
+) -> Vec<u64> {
+    let nb = orig.blocks.len()
+    let .Some(bi) = orig_id_to_idx.get_cloned(orig_bb) else { return [] }
+    let .Some(si) = orig_id_to_idx.get_cloned(target_id) else { return [] }
+    if bi >= nb || si >= nb { return [] }
+    let tblk = orig.blocks[si]
+    if tblk.insts.len() == 0 && tblk.term is .Trap { return [] }
+    let nr = orig.reg_types.len()
+    let reg_borrowed = Vec.filled(nr, false)
+    let reg_owns_buf = Vec.filled(nr, false)
+    let reg_linear = Vec.filled(nr, false)
+    let reg_owning = Vec.filled(nr, false)
+    for ri in 0..nr {
+        let ty = orig.reg_types[ri]
+        let bor = compiler.reg_is_borrowed(orig, ri.to_u32())
+        let owns = compiler.owns_buf_or_unknown(orig_m, ty, mut orig_memo)
+        let lin = compiler.type_is_linear_in(orig_m, orig_memo, ty)
+        reg_borrowed[ri] = bor
+        reg_owns_buf[ri] = owns
+        reg_linear[ri] = lin
+        reg_owning[ri] = !bor && (owns || lin)
+    }
+    let succs: Vec<u32> = []
+    compiler.term_push_succs(orig.blocks[bi].term, mut succs)
+    let ninst = orig.blocks[bi].insts.len()
+    let out: Vec<u64> = []
+    for fi in 0..plan.fields.len() {
+        let fld = plan.fields[fi]
+        let .RegCell { reg: r } = fld.kind else { continue }
+        let ru = r.to_u64()
+        if ru >= nr || reg_borrowed[ru] || fld.borrowed { continue }
+        if reg_owns_buf[ru] || fld.owns_buf || !reg_linear[ru] || !fld.linear { continue }
+        let ty = orig.reg_types[ru]
+        if fld.size == 0 || compiler.type_size_align(orig_m, mut orig_memo, ty).size == 0 {
+            continue
+        }
+        if block_dead_on_entry_contains(orig, si, r) { continue }
+        if reg_live_in_blocks(orig, orig_id_to_idx, [target_id], r) { continue }
+        if !reg_live_in_blocks(orig, orig_id_to_idx, succs.view_of(), r) { continue }
+        if !linear_field_extracted_on_all_paths_with(
+            orig, orig_id_to_idx, reg_borrowed.view_of(), reg_owning.view_of(), bi, ninst, r,
+        ) { continue }
+        if block_consumes_linear_after_def(orig, bi, r) { continue }
+        out.push(fi)
+    }
+    out
+}
+
+/// Checks that `vb` is an isolated, unmapped, non-entry `.Step` block with exactly one incoming
+/// reachable terminator edge (from `ce.gen_bb`) and terminator `Jump { target: expected }`.
+priv fn verify_via_block_isolation(
+    gen: compiler.BirFunction, gen_cfg: CfgGraph, cert: SplitCert,
+    ce: SplitEdgeEntry, vb: u32, expected: u32,
+) fails { compiler.BodyGap } {
+    if vb == 0 || vb.to_u64() >= gen.blocks.len() || vb == ce.gen_bb || vb == expected {
+        fail compiler.BodyGap { reason: "step edge via_bb $vb out of range or aliases endpoint" }
+    }
+    for be in cert.block_map {
+        if be.unit is .Step && be.gen_bb == vb {
+            fail compiler.BodyGap { reason: "step edge via_bb $vb aliases mapped orig block" }
+        }
+    }
+    for oe in cert.op_map {
+        if oe.unit is .Step && oe.gen_bb == vb {
+            fail compiler.BodyGap { reason: "step edge via_bb $vb contains mapped orig op" }
+        }
+    }
+    let in_edges: u64 = 0
+    let pred_ok = true
+    for pbi in 0..gen.blocks.len() {
+        if !gen_cfg.reachable[pbi] { continue }
+        for ge in collect_terminator_edges(pbi.to_u32(), gen.blocks[pbi].term) {
+            if ge.target == .Some(vb) {
+                in_edges += 1
+                if pbi.to_u32() != ce.gen_bb { pred_ok = false }
+            }
+        }
+    }
+    if in_edges != 1 || !pred_ok {
+        fail compiler.BodyGap {
+            reason: "step edge via_bb $vb must have single predecessor edge from ${ce.gen_bb}",
+        }
+    }
+    if !(gen.blocks[vb.to_u64()].term is .Jump { target } && target == expected) {
+        fail compiler.BodyGap { reason: "step edge via_bb $vb must jump directly to $expected" }
+    }
+}
+
+/// Verifies a synthesized single-block `via_bbs` shim on a `.Step` `.Branch`/`.Switch*` edge:
+/// - `vb` is non-entry, unmapped (absent from `.Step` `block_map` and `op_map`), distinct from
+///   `ce.gen_bb` and `expected`, reached by exactly one reachable terminator edge (from
+///   `ce.gen_bb`), and ends in `Jump { target: expected }`.
+/// - The independently derived eligible `RegCell` set for `ce.orig_bb -> ce.orig_target` is
+///   non-empty, and `vb`'s `Frame.Load(take: true)` instructions match it 1:1 (exact
+///   `fp + fld.offset`, exact `orig` register type, non-borrowed `dst`, no duplicates or extras).
+/// - Every instruction has `ownership is .None` and is only `Const`, `Binary` (`IntAddWrap` or
+///   `BitAnd`), `RtLoadU64` from an eligible field's `init_mask` word, `RtStoreU64` clearing an
+///   eligible field's `init_bit`, or a matching `Frame.Load(take: true)`.
+/// - Each eligible field with `init_bit is .Some(bit)` is cleared once before its take via an
+///   in-block `RtLoadU64` of `fp + word_off` (with no intervening `RtStoreU64` to `word_off`), a
+///   `U64` `BitAnd` with `std.u64.MAX ^ (1u64 << (bit & 63))` in either operand order, and an
+///   `RtStoreU64` of that result to `fp + word_off`; fields with `init_bit is .None` permit no
+///   `RtStoreU64`.
+priv fn verify_step_edge_via_block(
+    orig_m: compiler.BirModule, mut orig_memo: compiler.AbiMemo,
+    orig: compiler.BirFunction, orig_id_to_idx: Map<u32, u64>, plan: FramePlan,
+    gen: compiler.BirFunction, gen_types: [compiler.BirTypeNode], gen_cfg: CfgGraph,
+    facts: UnitVerifyFacts, cert: SplitCert,
+    ce: SplitEdgeEntry, expected: u32, mut accounted: EdgeSet,
+) -> u32 fails { compiler.BodyGap } {
+    if ce.via_bbs.len() != 1 || !(ce.label is .Branch | .SwitchCase | .SwitchDefault) {
+        fail compiler.BodyGap { reason: "unexpected via_bbs on edge from orig bb ${ce.orig_bb}" }
+    }
+    let ot = ce.orig_target ?? fail compiler.BodyGap {
+        reason: "step edge via_bbs missing orig_target from orig bb ${ce.orig_bb}",
+    }
+    let vb = ce.via_bbs[0]
+    verify_via_block_isolation(gen, gen_cfg, cert, ce, vb, expected)?
+    let eligible = eligible_edge_retire_fields(
+        orig_m, mut orig_memo, orig, orig_id_to_idx, plan, ce.orig_bb, ot,
+    )
+    let ne = eligible.len()
+    if ne == 0 {
+        fail compiler.BodyGap {
+            reason: "step edge via_bb $vb has no eligible linear RegCell to retire",
+        }
+    }
+    let req_mask: Vec<Option<(u64, u64)>> = Vec.with_capacity(ne)
+    for ei in 0..ne {
+        match plan.fields[eligible[ei]].init_bit {
+            .None => req_mask.push(.None)
+            .Some(bit) => {
+                let mo = plan.init_mask_offset ?? fail compiler.BodyGap {
+                    reason: "step edge via_bb $vb init_bit $bit lacks init_mask_offset",
+                }
+                let bu = bit.to_u64()
+                let wi = bu >> 6
+                if bit >= plan.owned_field_count || wi >= plan.init_mask_words.to_u64() {
+                    fail compiler.BodyGap {
+                        reason: "step edge via_bb $vb init_bit $bit out of init_mask bounds",
+                    }
+                }
+                req_mask.push(.Some((mo + wi * 8u64, std.u64.MAX ^ (1u64 << (bu & 63)))))
+            }
+        }
+    }
+    let cleared = Vec.filled(ne, false)
+    let taken = Vec.filled(ne, false)
+    let word_epoch = Map.new<u64, u64>()
+    let load_info = Map.new<u32, (u64, u64)>()
+    let vblk = gen.blocks[vb.to_u64()]
+    for ii in 0..vblk.insts.len() {
+        let inst = vblk.insts[ii]
+        if !(inst.ownership is .None) {
+            fail compiler.BodyGap { reason: "unapproved ownership op in step edge via_bb $vb" }
+        }
+        match inst.op {
+            .Const | .Binary { op: .IntAddWrap | .BitAnd, .. } => ()
+            .RtLoadU64 { dst, base, off } => {
+                let wo = via_fp_word_offset(gen, facts, base, off) ?? fail compiler.BodyGap {
+                    reason: "step edge via_bb $vb RtLoadU64 not at constant fp offset",
+                }
+                let ok_word = for rm in req_mask {
+                    if rm is .Some((rw, _)) && rw == wo { break true }
+                } else { false }
+                if !ok_word {
+                    fail compiler.BodyGap {
+                        reason: "step edge via_bb $vb RtLoadU64 outside eligible init_mask word",
+                    }
+                }
+                load_info.insert(dst, (wo, word_epoch.get_cloned(wo) ?? 0u64))
+            }
+            .RtStoreU64 { base, off, val } => {
+                let wo = via_fp_word_offset(gen, facts, base, off) ?? fail compiler.BodyGap {
+                    reason: "step edge via_bb $vb RtStoreU64 not at constant fp offset",
+                }
+                let .Some((db, di)) = facts.defs[val.to_u64()] else {
+                    fail compiler.BodyGap { reason: "step edge via_bb $vb invalid init_mask store" }
+                }
+                if db != vb.to_u64() || di >= ii {
+                    fail compiler.BodyGap { reason: "step edge via_bb $vb invalid init_mask store" }
+                }
+                let .Binary { op: .BitAnd, operand_ty, lhs, rhs, .. } = vblk.insts[di].op else {
+                    fail compiler.BodyGap { reason: "step edge via_bb $vb invalid init_mask store" }
+                }
+                if !via_is_u64_ty(gen_types, operand_ty)
+                    || !via_is_u64_ty(gen_types, gen.reg_types[val.to_u64()])
+                {
+                    fail compiler.BodyGap { reason: "step edge via_bb $vb non-u64 init_mask clear" }
+                }
+                let cur_ep = word_epoch.get_cloned(wo) ?? 0u64
+                let cm: Option<u64> = if load_info.get_cloned(lhs) == .Some((wo, cur_ep)) {
+                    via_const_u64(gen, facts, rhs)
+                } else if load_info.get_cloned(rhs) == .Some((wo, cur_ep)) {
+                    via_const_u64(gen, facts, lhs)
+                } else { .None }
+                let mask = cm ?? fail compiler.BodyGap {
+                    reason: "step edge via_bb $vb init_mask store lacks fresh load and u64 mask",
+                }
+                let hit: Option<u64> = for ei in 0..ne {
+                    if req_mask[ei] == .Some((wo, mask)) { break .Some(ei) }
+                } else { .None }
+                let ei = hit ?? fail compiler.BodyGap {
+                    reason: "step edge via_bb $vb RtStoreU64 does not clear eligible init_mask bit",
+                }
+                if cleared[ei] || taken[ei] {
+                    fail compiler.BodyGap {
+                        reason: "step edge via_bb $vb duplicate or late init_mask clear",
+                    }
+                }
+                cleared[ei] = true
+                word_epoch.insert(wo, cur_ep + 1)
+            }
+            .Frame { step: .Load { dst, addr, take: true } } => {
+                let off = facts.fp_offs[addr.to_u64()] ?? fail compiler.BodyGap {
+                    reason: "step edge via_bb $vb Frame.Load not at constant fp offset",
+                }
+                let hit: Option<u64> = for ei in 0..ne {
+                    if plan.fields[eligible[ei]].offset == off { break .Some(ei) }
+                } else { .None }
+                let ei = hit ?? fail compiler.BodyGap {
+                    reason: "step edge via_bb $vb takes ineligible frame offset $off",
+                }
+                if taken[ei] {
+                    fail compiler.BodyGap {
+                        reason: "step edge via_bb $vb duplicate take of frame offset $off",
+                    }
+                }
+                let .RegCell { reg: r } = plan.fields[eligible[ei]].kind else {
+                    fail compiler.BodyGap { reason: "step edge via_bb $vb non-RegCell field" }
+                }
+                if gen.reg_types[dst.to_u64()] != orig.reg_types[r.to_u64()]
+                    || compiler.reg_is_borrowed(gen, dst)
+                {
+                    fail compiler.BodyGap {
+                        reason: "step edge via_bb $vb take dst type or borrow mismatch",
+                    }
+                }
+                if req_mask[ei] is .Some && !cleared[ei] {
+                    fail compiler.BodyGap {
+                        reason: "step edge via_bb $vb must clear init_mask bit before take",
+                    }
+                }
+                taken[ei] = true
+            }
+            _ => fail compiler.BodyGap { reason: "unapproved op in step edge via_bb $vb" }
+        }
+    }
+    for ei in 0..ne {
+        if !taken[ei] {
+            fail compiler.BodyGap {
+                reason: "step edge via_bb $vb missing Frame.Load(take: true) for eligible field",
+            }
+        }
+    }
+    insert_accounted_edge(mut accounted, LabeledEdge {
+        from: vb, label: .Goto, target: .Some(expected),
+    })
+    vb
+}

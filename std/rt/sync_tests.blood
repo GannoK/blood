@@ -2058,9 +2058,10 @@ fn trap_after_park(state: u64, stop: u64, jump: u64) {
 /// Slot 2 holds the first of three runs. Slot 0 traps in the last; the middle
 /// packet stays queued until unwind_drain_own. Seeing only our own count proves
 /// recovery already retired the trapped run *and* visited the inner wait.
-fn hold_borrow(state: u64, row: u64, stop: u64, jump: u64) -> u64 {
+fn hold_borrow(state: u64, row: u64, stop: u64, jump: u64, unpinned: bool) -> u64 {
     if row == 1 {
-        if pool_slot() != 2 { provide { A17WaitUnwindChild } { A17WaitUnwindChild.exit_now(71) } }
+        let bad_slot = if unpinned { pool_slot() == 0 } else { pool_slot() != 2 }
+        if bad_slot { provide { A17WaitUnwindChild } { A17WaitUnwindChild.exit_now(71) } }
         let live = rt_load_u64(tls_get(TLS_POOL_RUN_HEAD), RUN_FRAME_LIVE)
         recovery_put(state, 5)
         recovery_await(state, 6)
@@ -2087,7 +2088,9 @@ fn hold_borrow(state: u64, row: u64, stop: u64, jump: u64) -> u64 {
     row
 }
 
-fn stolen_borrow(rows: [u64], state: u64, stop: u64, jump: u64) needs { std.tasks.Tasks } {
+fn stolen_borrow(
+    rows: [u64], state: u64, stop: u64, jump: u64, unpinned: bool,
+) needs { std.tasks.Tasks } {
     let f = tls_get(TLS_POOL_RUN_HEAD)
     let packet = rt_load_u64(f, RUN_FRAME_HEAP_ENV)
     if pool_slot() != 0 || !rt_guard_holds(packet) || tls_get(TLS_POOL_ROOT_TAG) != 1 {
@@ -2098,12 +2101,19 @@ fn stolen_borrow(rows: [u64], state: u64, stop: u64, jump: u64) needs { std.task
     let live = rt_load_u64(f, RUN_FRAME_LIVE)
     recovery_put(state + 8, live)
     recovery_put(state, 4)
-    // Slot 1 has finished the other run and parked, tagged on J alone (ignore upper metadata bits).
-    while (recovery_get(live) & (LIVE_TAG_MASK | LIVE_COUNT)) != ((2u64 << LIVE_TAG_SHIFT) | 1) { pool_yield() }
-    let _ = std.tasks.par_map(rows, |row: u64| -> u64 { hold_borrow(state, row, stop, jump) })
+    // Wait until the lender finished job 1 and parked (task-wait bit when unpinned, else slot tag).
+    let mask = if unpinned { LIVE_TASK_WAIT_BIT | LIVE_COUNT } else { LIVE_TAG_MASK | LIVE_COUNT }
+    let want = if unpinned { LIVE_TASK_WAIT_BIT | 1 } else { (2u64 << LIVE_TAG_SHIFT) | 1 }
+    while (recovery_get(live) & mask) != want { pool_yield() }
+    let _ = std.tasks.par_map(rows, |row: u64| -> u64 {
+        hold_borrow(state, row, stop, jump, unpinned)
+    })
 }
 
 fn lend_to_thief(state: u64, stop: u64, jump: u64) needs { std.tasks.Tasks } {
+    // Pin to slot 1: this test mutates slot 1's DQ_HELP and awaits the carrier-level LIVE_TAG.
+    task_pin_enter()
+    defer task_pin_leave()
     let rows: Vec<u64> = [1, 2, 3, 4, 5, 6]
     let jobs: [u64] = [0, 1]
     let dq = page_deque_at(pool_at(0u64), 1)
@@ -2118,7 +2128,7 @@ fn lend_to_thief(state: u64, stop: u64, jump: u64) needs { std.tasks.Tasks } {
         if job == 1 {
             recovery_put(state, 3)
             recovery_await(state, 4)
-        } else { stolen_borrow(rows.view_of(), state, stop, jump) }
+        } else { stolen_borrow(rows.view_of(), state, stop, jump, false) }
     })
     tls_set(TLS_FLAGS, flags)
     rt_store_u64(dq, DQ_HELP, depth)
@@ -2126,15 +2136,50 @@ fn lend_to_thief(state: u64, stop: u64, jump: u64) needs { std.tasks.Tasks } {
     recovery_put(state, 8)
 }
 
-fn trap_in_steal(state: u64, stop: u64, jump: u64) {
+fn lend_to_thief_unpinned(state: u64, stop: u64, jump: u64) needs { std.tasks.Tasks } {
+    let rows: Vec<u64> = [1, 2, 3, 4, 5, 6]
+    let jobs: [u64] = [0, 1]
+    let flags = rt_sanitize_flags()
+    // Leave slot 1's DQ_HELP untouched: this task parks cooperatively and may abort or migrate.
+    tls_set(TLS_FLAGS, flags | CACHE_GUARD_ON | CACHE_NOCACHE_ON)
+    recovery_put(state, 1)
+    recovery_await(state, 2)
+    std.tasks.par_for(jobs, |job: u64| -> () {
+        if job == 1 {
+            // job 0's guarded packet is already queued; restore slot 1's flags before parking.
+            tls_set(TLS_FLAGS, flags)
+            recovery_put(state, 3)
+            recovery_await(state, 4)
+        } else { stolen_borrow(rows.view_of(), state, stop, jump, true) }
+    })
+    if recovery_get(state) != 7 {
+        provide { A17WaitUnwindChild } { A17WaitUnwindChild.exit_now(77) }
+    }
+    recovery_put(state, 8)
+}
+
+fn trap_in_steal(state: u64, stop: u64, jump: u64, unpinned: bool) {
     // Isolated child: exactly three slots, including on narrower or wider hosts.
     let _ = rt_sanitize_flags()
     let _ = fixed_pool_start(3)
     provide { std.tasks.PoolTasks } {
         scope {
-            let lender = fork { lend_to_thief(state, stop, jump) }
+            let lender = fork {
+                if unpinned { lend_to_thief_unpinned(state, stop, jump) }
+                else { lend_to_thief(state, stop, jump) }
+            }
             recovery_await(state, 1)
-            let reserve = fork { recovery_put(state, 2); recovery_await(state, 4) }
+            let reserve = fork {
+                task_pin_enter()
+                defer task_pin_leave()
+                recovery_put(state, 2)
+                if unpinned {
+                    // Keep slot 2 occupied until row 2 finishes so only 1 peer carrier steals.
+                    while recovery_get(state) < 7 { pool_yield() }
+                } else {
+                    recovery_await(state, 4)
+                }
+            }
             pool_block_hint()
             recovery_await(state, 3)
             // Inject a pre-existing steal below admission to test the unwinder
@@ -2258,7 +2303,7 @@ fn producer_recovery(state: u64, kind: Producer, inject: bool) -> i32 {
 enum RecoveryRace { Trap { trap: RecoveryTrap }, Peer { kind: Producer, inject: bool } }
 
 @derive(Copy)
-enum RecoveryTrap { Park, Steal }
+enum RecoveryTrap { Park, Steal, StealUnpinned }
 
 fn recovery_child(race: RecoveryTrap, state: u64) -> i32 {
     let saved = rt_state_get(STATE_ACTIVE_SCOPE)
@@ -2271,7 +2316,8 @@ fn recovery_child(race: RecoveryTrap, state: u64) -> i32 {
         tls_set(std.sync.TLS_EXPORT_DEPTH, 2)
         match race {
             .Park => trap_after_park(state, saved, jump)
-            .Steal => trap_in_steal(state, saved, jump)
+            .Steal => trap_in_steal(state, saved, jump, false)
+            .StealUnpinned => trap_in_steal(state, saved, jump, true)
         }
         return 78
     }
@@ -2281,6 +2327,27 @@ fn recovery_child(race: RecoveryTrap, state: u64) -> i32 {
         .Park => if recovery_get(state + 16) == 1 && recovery_get(state + 24) == 1 { 0 } else { 80 }
         .Steal => if recovery_get(state) == 8 && (recovery_get(recovery_get(state + 16)) & GUARD_META_STATE_MASK) == GUARD_FREED
             && recovery_get(pool_at(POOL_SLOT0_ACTIVE_OFF)) == 0 && rt_load_u64(page_deque_at(pool_at(0u64), 0), DQ_HELP) == 0 { 0 } else { 81 }
+        .StealUnpinned => {
+            // Row 2 writes 7 before the lender wakes; the lender either aborts (7) or resumes and
+            // exits (8). Require zero parked tasks, an empty W_JOIN bucket for the opaque saved
+            // live key (never dereferenced), and no queued work so a missed wake cannot pass on 7.
+            let page = pool_at(0u64)
+            let st = recovery_get(state)
+            let freed = (recovery_get(recovery_get(state + 16)) & GUARD_META_STATE_MASK)
+                == GUARD_FREED
+            let idle0 = recovery_get(pool_at(POOL_SLOT0_ACTIVE_OFF)) == 0
+                && rt_load_u64(page_deque_at(page, 0), DQ_HELP) == 0
+            let lender_live = recovery_get(state + 8)
+            let tab = std.rt.atomic_load_at<u64>(root_at(ROOT_FUTEX_TAB), .SeqCst)
+            let join_empty = lender_live != 0 && tab != 0
+                && std.rt.atomic_load_at<u32>(
+                    futex_bucket_at(tab, lender_live) + FUTEX_OFF_COUNT, .SeqCst,
+                ) == 0
+            let retired = sched_parked_count() == 0 && join_empty && !pool_any_work_on(page)
+            if !((st == 7 || st == 8) && freed && idle0) { 81 }
+            else if !retired { 84 }
+            else { 0 }
+        }
     }
 }
 
@@ -2339,6 +2406,12 @@ test "forced recovery wakes a registered nested OffPoolTasks cancel waiter befor
 @target(os: "linux", os: "macos")
 test "forced recovery drains nested map borrowers before retiring a stolen par_for packet" {
     assert recovery_race_status(.Trap(.Steal))? == 0
+}
+
+@target(os: "linux", os: "macos")
+test "forced recovery drains nested map borrowers and retires an unpinned stolen par_for lender" {
+    if stackless_compiler_cap() == 0 { return () }
+    assert recovery_race_status(.Trap(.StealUnpinned))? == 0
 }
 
 priv fn a17_nested_starved_trap(saved_scope: u64, jaddr: u64) -> u64 {
@@ -2508,6 +2581,8 @@ priv fn under_spawn_fresh_pool() -> u64 {
 /// left idle, the state `pool_wait`'s `top == false` path used to leave behind. It waits on
 /// `live` until the test releases it.
 priv fn under_spawn_deep_waiter(live: u64) {
+    task_pin_enter()
+    defer task_pin_leave()
     let me: u64 = pool_slot()
     if me == 0u64 || me >= POOL_MAX_SLOTS { return () }
     let d: u64 = page_deque_at(pool_at(0u64), me)
@@ -3550,6 +3625,8 @@ priv fn sync02_wait_forward_scenario(mode: u64) -> i32 needs { std.test.Asserts 
     let code: i32 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         scope {
             let w1 = fork {
+                task_pin_enter()
+                defer task_pin_leave()
                 if pool_slot() != 1u64 {
                     w1_exited.notify_all()
                     1u64
@@ -3584,7 +3661,16 @@ priv fn sync02_wait_forward_scenario(mode: u64) -> i32 needs { std.test.Asserts 
                 pool_yield()
             }
             let res: i32 = if !parked_ok {
-                std.rt.atomic_store_at<u64>(live1, 0u64, std.sync.Ordering.SeqCst)
+                if mode == 1u64 {
+                    let keep = LIVE_TAG_MASK ^ std.u64.MAX
+                    loop {
+                        let cur = std.rt.atomic_load_at<u64>(live1, .Acquire)
+                        if std.rt.atomic_cas_at<u64>(
+                            live1, cur, cur & keep, .SeqCst, .Relaxed,
+                        ).1 { break }
+                    }
+                }
+                pool_done(live1)
                 pool_wake_at(pool_at(0u64), 1u64)
                 82i32
             } else {
@@ -3747,6 +3833,8 @@ priv fn sync02_inject_e2e_scenario() -> i32 needs { std.test.Asserts } {
     let rc_a: i32 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         scope {
             let w1 = fork {
+                task_pin_enter()
+                defer task_pin_leave()
                 let _ = s1_id.store(pool_slot().to_u32(), std.sync.Ordering.SeqCst)
                 w1_started.notify_all()
                 let _ = w1_go.wait_timeout(5_000_000_000u64)
@@ -3755,6 +3843,8 @@ priv fn sync02_inject_e2e_scenario() -> i32 needs { std.test.Asserts } {
             }
             let _ = w1_started.wait_timeout(5_000_000_000u64)
             let w2 = fork {
+                task_pin_enter()
+                defer task_pin_leave()
                 let _ = s2_id.store(pool_slot().to_u32(), std.sync.Ordering.SeqCst)
                 w2_started.notify_all()
                 let _ = w2_go.wait_timeout(5_000_000_000u64)
@@ -3770,7 +3860,10 @@ priv fn sync02_inject_e2e_scenario() -> i32 needs { std.test.Asserts } {
                 let sp: u64 = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, std.sync.Ordering.Acquire)
                 let m: u64 = std.rt.atomic_load_at<u64>(pk, std.sync.Ordering.Acquire)
                 let wl1: u64 = std.rt.atomic_load_at<u64>(d1 + DQ_WAIT_LIVE, std.sync.Ordering.Acquire)
-                if sp == 3u64 && (m & 6u64) == 6u64 && wl1 == live1 && pool_worker_available(page, 2u64) { break true }
+                let s2_parked: bool = (m & 4u64) != 0u64 || unwind_poll_leader_snap(page).0 == 3u64
+                if sp == 3u64 && (m & 2u64) != 0u64 && s2_parked && wl1 == live1
+                    && pool_worker_available(page, 2u64)
+                { break true }
                 if std.rt.monotonic_ns() - t0 > 5_000_000_000u64 { break false }
                 pool_yield()
             }
@@ -3814,6 +3907,8 @@ priv fn sync02_inject_e2e_scenario() -> i32 needs { std.test.Asserts } {
     let rc_b: i32 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         scope {
             let p1 = fork {
+                task_pin_enter()
+                defer task_pin_leave()
                 a_started.notify_all()
                 let _ = both_go.wait_timeout(5_000_000_000u64)
                 pool_wait_with(live1, 0, 1, .WidenWhenFull)
@@ -3821,6 +3916,8 @@ priv fn sync02_inject_e2e_scenario() -> i32 needs { std.test.Asserts } {
             }
             let _ = a_started.wait_timeout(5_000_000_000u64)
             let p2 = fork {
+                task_pin_enter()
+                defer task_pin_leave()
                 b_started.notify_all()
                 let _ = both_go.wait_timeout(5_000_000_000u64)
                 pool_wait_with(live2, 0, 1, .WidenWhenFull)
@@ -7252,13 +7349,30 @@ priv fn pr2937_exit_blocking_child() -> i32 {
     exit_blocking(tok)
     if pool_p_held_seqcst(page1) != 0 { return 85 }
     std.rt.atomic_store_at<u64>(d0 + DQ_BLK_GEN, g0, std.sync.Ordering.SeqCst)
-    // Replaced ROOT_POOL_PAGE with matching DQ_GEN rejects token.
-    if sync02_fresh_pool(2) != 2 { return 86 }
-    let page2 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0)
+    // Replaced ROOT_POOL_PAGE with matching DQ_BLK_GEN rejects token. Use a synthetic page2
+    // instead of a second pool_start() to preserve netpoll_bind_page's one-shot invariant.
+    let page2 = rt_alloc(POOL_PAGE_BYTES)
+    if page2 == 0 { return 86 }
+    zero_bytes(page2, POOL_PAGE_BYTES)
+    let hook1 = std.rt.atomic_load_at<u64>(page1 + POOL_HOOK_OFF, std.sync.Ordering.Acquire)
+    std.rt.atomic_store_at<u64>(page2 + POOL_HOOK_OFF, hook1, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u32>(page2 + POOL_STATE_OFF, POOL_RUNNING, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(
+        page2 + POOL_PAGE_GEN_OFF, tok.page_id + 1, std.sync.Ordering.SeqCst,
+    )
+    pool_st(page2 + POOL_WIDTH_OFF, 2)
+    std.rt.atomic_store_at<u64>(page2 + POOL_SPAWNED_OFF, 1, std.sync.Ordering.SeqCst)
+    pool_st(page_tid_at(page2, 0), pool_tid())
+    let d0_2 = page_deque_at(page2, 0)
+    std.rt.atomic_store_at<u64>(d0_2 + DQ_BLK_GEN, g0, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page2, std.sync.Ordering.SeqCst)
     exit_blocking(tok)
-    if pool_p_held_seqcst(page2) != 0 { return 87 }
+    let p2_held = pool_p_held_seqcst(page2)
+    let p2_bg = std.rt.atomic_load_at<u64>(d0_2 + DQ_BLK_GEN, std.sync.Ordering.SeqCst)
     // Restore page1: dead slot rejects token; valid token retakes once and duplicate is idempotent.
     std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page1, std.sync.Ordering.SeqCst)
+    rt_free(page2)
+    if p2_held != 0 || p2_bg != g0 { return 87 }
     let _ = pool_slot_remember(page1, 0)
     pool_st(page1 + POOL_DEAD_OFF, 1)
     exit_blocking(tok)
@@ -7966,6 +8080,7 @@ priv fn pr2937_await_u64(a: u64, want: u64, ms: u64) -> bool {
 priv fn pr2937_await_parked(page: u64) -> bool {
     for _ in 0..3000 {
         if (pool_ld(page + POOL_PARKED_OFF) & 0xFFFF_FFFF_FFFF_FFFE) != 0 { return true }
+        if unwind_poll_leader_snap(page).0 >= 2 { return true }
         pr2937_sleep_ms(1)
     }
     false
@@ -13456,9 +13571,11 @@ priv fn idle_poll_await_clotmon_state(page: u64, want: u32, timeout_ms: u64) -> 
 /// before slot 1 was scheduled) cannot take `P` mid-observation.
 priv fn idle_poll_other_slots_parked(page: u64, worker_slot: u64) -> bool {
     let spawned = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, .SeqCst)
+    let (leader_raw, _) = unwind_poll_leader_snap(page)
     for s in 0..spawned {
         if s == worker_slot || pool_slot_dead(page, s) { continue }
         if pool_slot_may_retire_on(page, s) { return false }
+        if leader_raw == s + 1 { continue }
         let pka = page_mask_word_at(page, POOL_PARKED_OFF, CH_PARKED_OFF, s >> 6)
         let dpka = page_mask_word_at(page, POOL_DEEP_PARKED_OFF, CH_DEEP_PARKED_OFF, s >> 6)
         let bit: u64 = 1 << (s & 63)
@@ -13665,6 +13782,9 @@ priv fn disarmed_resume_busy_child() {
             provide { std.sys.Host, std.tasks.PoolTasks } {
                 scope {
                     let worker = fork {
+                        // Pin so park_u32 blocks in place without migrating or enqueueing on wake.
+                        task_pin_enter()
+                        defer task_pin_leave()
                         let p_ref = parked.share()
                         let s_ref = stop.share()
                         defer std.sync.Shared.release_atomic(move p_ref)
@@ -13817,6 +13937,8 @@ priv fn held_deterministic_arm(
         }
         return 1
     }
+    task_pin_enter()
+    defer task_pin_leave()
     peer_in_par.notify_all()
     if !release_peer.wait_timeout(10_000_000_000) { r5_child_exit(82) }
     1
@@ -13905,6 +14027,8 @@ priv fn held_lock_par_map_deterministic_child(kind: HeldLockKind) -> i32 {
     let rc: i32 = provide { std.tasks.PoolTasks } {
         scope {
             let holder = fork {
+                task_pin_enter()
+                defer task_pin_leave()
                 let hs = pool_slot()
                 holder_slot.store(hs, .Release)
                 h_started.notify_all()
@@ -13913,6 +14037,8 @@ priv fn held_lock_par_map_deterministic_child(kind: HeldLockKind) -> i32 {
             }
             if !h_started.wait_timeout(5_000_000_000) { r5_child_exit(71) }
             let primer = fork {
+                task_pin_enter()
+                defer task_pin_leave()
                 p_started.notify_all()
                 if !p_go.wait_timeout(5_000_000_000) { r5_child_exit(84) }
             }

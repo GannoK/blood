@@ -2,9 +2,13 @@
 /// `split`, `resume`, `lowering`, `layout`, `liveness`, and `verify`: exhaustive dynamic-pin
 /// classification, `FrameHdr.flags` clearing, recursive entry-shim stack budget, metadata-free
 /// borrow bridge loads, recoverable exit-return tracking in `RetArea`, conservative `.NoEscape`
-/// checks for early `CapNode` drains, pinned-site bracket checks, the unified register-transfer
-/// predicate (`instruction_transfers_orig_reg`), `collect_rec_unwind_def_regs`, and
-/// `compute_dead_entry_may_live_out`.
+/// checks for early `CapNode` drains, pinned-site bracket checks, owning `MakeStackFn`
+/// capture-staging helpers (`orig_cap_is_borrowed`, `reject_live_linear_captures`,
+/// `stage_owning_cap_byval`), linear-only liveness/must-extract/edge-retirement helpers
+/// (`reg_live_in_blocks`, `reg_live_after_inst`, `linear_field_extracted_on_all_paths`,
+/// `extract_transfers_base`, `emit_linear_edge_retire`), the unified
+/// register-transfer predicate (`instruction_transfers_orig_reg`), `collect_rec_unwind_def_regs`,
+/// and `compute_dead_entry_may_live_out`.
 namespace blood.emit
 
 /// Returns `true` when a pinned `MayPark` site requires an emitted
@@ -50,6 +54,12 @@ priv const ENTRY_SHIM_OUTGOING_STAGE_BYTES: u64 = 16
 /// [[check_entry_shim_native_frame]] also checks the `NativeFrame` including callee-saves.
 priv const ENTRY_SHIM_FIXED_OVERHEAD_BYTES: u64 = 160
 
+/// Fixed physical stack overhead of a trap-only recursive `EntryShim` (`exceeds_pinned_depth`),
+/// excluding `deadlines` (48 B) and `blame` (16 B): 16 B prologue, 64 B `frame.saved`, 8 B
+/// `frame.sret`, 8 B `tls` temp, 16 B trap-call staging, and 16 B alignment slack. Omits the
+/// two `step` `MakeStackFn` cells (32 B), `local_ret`, and `builder_init_frame` temporaries.
+priv const ENTRY_SHIM_TRAP_FIXED_OVERHEAD_BYTES: u64 = 128
+
 /// Minimum colored scratch-home extent (bytes) occupied by `builder_init_frame` temporaries in
 /// `start_uin`; shares colored space with the returning load and parameter-transfer loads.
 priv const ENTRY_SHIM_COLORED_FLOOR_BYTES: u64 = 48
@@ -69,25 +79,31 @@ priv fn entry_shim_home_below(top: u64, size: u64, align: u64, cap: u64) -> u64 
     compiler.align_up(end, step_al) ?? cap
 }
 
-/// Enforces the `<= 256 B` physical pre-entry stack budget on recursive `weight > 1` `EntryShim`
-/// wrappers with a conservative analytical model mirroring `compiler/asm/native/frame.blood`:
-/// `local_ret` (or non-`Unit` `zst_ret`) plus its returning load home, pinned parameter homes
-/// (including ZSTs at `>= 8 B`; non-`ParamInout` charged at full `sizeof(T)`), `frame.deadlines`
-/// (48 B when `budget` is set or `steps` is not `.Off`), `frame.blame` (16 B when
-/// `checks_requires(orig)`), and outgoing call staging (16 B).
+/// Enforces [[ENTRY_SHIM_MAX_SRET_BYTES]] on `local_ret` and [[FRAME_SHIM_MAX_BYTES]] on the total
+/// physical pre-entry stack frame of recursive `weight > 1` `EntryShim` wrappers, using a
+/// conservative analytical model mirroring `compiler/asm/native/frame.blood`: `local_ret` (or
+/// non-`Unit` `zst_ret`) plus its returning load home, pinned parameter homes (including ZSTs at
+/// `>= 8 B`; non-`ParamInout` charged at full `sizeof(T)`), `frame.deadlines` (48 B when `budget`
+/// is set or `steps` is not `.Off`), `frame.blame` (16 B when `checks_requires(orig)`), and
+/// outgoing call staging (16 B). Trap-only starts (`plan.exceeds_pinned_depth`) omit `local_ret`,
+/// `step` `MakeStackFn` cells, and param transfers, but still pin every parameter home and stay
+/// bounded by [[FRAME_SHIM_MAX_BYTES]].
 priv fn check_entry_shim_budget(
     m: compiler.BirModule, mut memo: compiler.AbiMemo,
     orig: compiler.BirFunction, plan: FramePlan, ret_sa: compiler.TypeLayout,
     steps: compiler.StepCount,
 ) fails { compiler.BodyGap } {
-    if !plan.needs_entry_shim || plan.exceeds_pinned_depth { return }
-    let lim = ENTRY_SHIM_MAX_SRET_BYTES
-    let over = lim + 1u64
-    if ret_sa.size > lim {
+    if !plan.needs_entry_shim { return }
+    let trap_only = plan.exceeds_pinned_depth
+    let sret_lim = ENTRY_SHIM_MAX_SRET_BYTES
+    if !trap_only && ret_sa.size > sret_lim {
+        let sz = ret_sa.size
         fail compiler.BodyGap {
-            reason: "recursive MayPark entry shim rejects sret return > $lim B (${ret_sa.size} B)",
+            reason: "recursive MayPark entry shim rejects sret return > $sret_lim B ($sz B)",
         }
     }
+    let lim = FRAME_SHIM_MAX_BYTES
+    let over = lim + 1u64
     let is_unit_ret = orig.return_type.to_u64() < m.types.len()
         && m.types[orig.return_type.to_u64()] is .Unit
     let pb = compiler.ptr_bytes(memo.ptr)
@@ -105,18 +121,25 @@ priv fn check_entry_shim_budget(
         let ph = entry_shim_home_below(0u64, sz, al, over)
         if ph > max_param_home { max_param_home = ph }
     }
-    let ret_home = if ret_sa.size == 0 && is_unit_ret { 0u64 } else {
+    let ret_home = if trap_only || (ret_sa.size == 0 && is_unit_ret) { 0u64 } else {
         pinned_top = entry_shim_home_below(pinned_top, ret_sa.size, ret_sa.align, over)
         entry_shim_home_below(0u64, ret_sa.size, ret_sa.align, over)
     }
-    // Returning load, parameter-transfer loads, and init-frame temps share colored space.
-    let colored = std.num.max<u64>(
-        ENTRY_SHIM_COLORED_FLOOR_BYTES, std.num.max<u64>(ret_home, max_param_home),
-    )
+    // Returning load, parameter-transfer loads, and init-frame temps share colored space;
+    // trap-only starts omit local_ret, frame init, and param transfers.
+    let colored = if trap_only { 0u64 } else {
+        std.num.max<u64>(
+            ENTRY_SHIM_COLORED_FLOOR_BYTES, std.num.max<u64>(ret_home, max_param_home),
+        )
+    }
     let deadlines = if orig.budget is .Some || !(steps is .Off) { 48u64 } else { 0u64 }
     let blame = if compiler.checks_requires(orig) { 16u64 } else { 0u64 }
-    let fixed = ENTRY_SHIM_FIXED_OVERHEAD_BYTES + ENTRY_SHIM_OUTGOING_STAGE_BYTES
-        + deadlines + blame
+    let base_fixed = if trap_only {
+        ENTRY_SHIM_TRAP_FIXED_OVERHEAD_BYTES
+    } else {
+        ENTRY_SHIM_FIXED_OVERHEAD_BYTES + ENTRY_SHIM_OUTGOING_STAGE_BYTES
+    }
+    let fixed = base_fixed + deadlines + blame
     let with_load = compiler.checked_add(pinned_top, colored) ?? over
     let raw_total = compiler.checked_add(with_load, fixed) ?? over
     let total = compiler.align_up(raw_total, 16u64) ?? over
@@ -134,8 +157,8 @@ priv fn check_entry_shim_budget(
 priv fn check_entry_shim_native_frame(
     start_uin: compiler.UnitInput, plan: FramePlan, ptr_width: compiler.PtrWidth,
 ) fails { compiler.BodyGap } {
-    if !plan.needs_entry_shim || plan.exceeds_pinned_depth || !(ptr_width is .B64) { return }
-    let lim = ENTRY_SHIM_MAX_SRET_BYTES
+    if !plan.needs_entry_shim || !(ptr_width is .B64) { return }
+    let lim = FRAME_SHIM_MAX_BYTES
     let um = compiler.unit_input_module(start_uin, start_uin.function)
     for on in [compiler.LlvmTarget.Aarch64MacOs, compiler.LlvmTarget.X86_64Linux] {
         let .Ok(total) = (try compiler.native_frame_peak_bytes(
@@ -208,7 +231,7 @@ priv fn callee_param_is_no_escape(
             && plan.param_escape_by_id.get_view(cid) is .Some(escs)
             && arg_idx < escs.len() && escs[arg_idx] is .NoEscape
             && plan.param_addr_escape_by_id.get_view(cid) is .Some(aescs)
-            && arg_idx < aescs.len() && aescs[arg_idx] is .NoEscape
+            && aescs.len() == escs.len() && aescs[arg_idx] is .NoEscape
         if !ok { return false }
     }
     true
@@ -399,43 +422,53 @@ priv fn term_reads_reg(term: compiler.BirTerminator, r: u32) -> bool {
 }
 
 @inline
+priv fn inst_defs_reg(inst: compiler.BirInst, r: u32) -> bool {
+    let (d0, d1) = compiler.op_defs(inst.op)
+    d0 == .Some(r) || d1 == .Some(r) || compiler.own_def_reg(inst.ownership) == .Some(r)
+}
+
+@inline
 priv fn inst_reads_or_defs_reg(
     inst: compiler.BirInst, r: u32, mut reads: Vec<u32>,
 ) -> (bool, bool) {
     reads.clear()
     compiler.op_push_reads(inst.op, mut reads)
     if compiler.own_read_reg(inst.ownership) is .Some(or_) { reads.push(or_) }
-    let rd = reads.contains(r)
-    let (d0, d1) = compiler.op_defs(inst.op)
-    let df = d0 == .Some(r) || d1 == .Some(r) || compiler.own_def_reg(inst.ownership) == .Some(r)
-    (rd, df)
+    (reads.contains(r), inst_defs_reg(inst, r))
 }
 
-/// Returns `true` when `r` may be read before being redefined along any CFG path strictly after
-/// `(bi, ii)` in `orig`. Fails closed (`true`) if `bi` is out of range.
-priv fn reg_live_after_inst(
-    orig: compiler.BirFunction, id_to_idx: Map<u32, u64>, bi: u64, ii: u64, r: u32,
+@inline
+priv fn inst_extracts_linear_field(
+    orig: compiler.BirFunction, reg_borrowed: [bool], reg_owning: [bool],
+    inst: compiler.BirInst, r: u32,
+) -> bool {
+    let (dst, base) = match inst.op {
+        .ExtractField { dst, base, .. } | .ExtractEnumField { dst, src: base, .. } => (dst, base)
+        _ => return false
+    }
+    let du = dst.to_u64()
+    base == r && du < orig.reg_types.len() && !reg_borrowed[du] && reg_owning[du]
+}
+
+/// Returns `true` when `r` may be read before being redefined starting at entry to any block ID in
+/// `start_ids`. Fails closed (`true`) if any visited block ID is missing or out of range in
+/// `id_to_idx`.
+priv fn reg_live_in_blocks(
+    orig: compiler.BirFunction, id_to_idx: Map<u32, u64>, start_ids: [u32], r: u32,
 ) -> bool {
     let nb = orig.blocks.len()
-    if bi >= nb { return true }
-    let reads: Vec<u32> = []
-    let blk = orig.blocks[bi]
-    for k in (ii + 1)..blk.insts.len() {
-        let (rd, df) = inst_reads_or_defs_reg(blk.insts[k], r, mut reads)
-        if rd { return true }
-        if df { return false }
-    }
-    if term_reads_reg(blk.term, r) { return true }
     let visited = Vec.filled(nb, false)
     let work: Vec<u64> = []
-    let succs: Vec<u32> = []
-    compiler.term_push_succs(blk.term, mut succs)
-    for sid in succs {
-        if id_to_idx.get_cloned(sid) is .Some(si) && si < nb && !visited[si] {
+    for sid in start_ids {
+        let .Some(si) = id_to_idx.get_cloned(sid) else { return true }
+        if si >= nb { return true }
+        if !visited[si] {
             visited[si] = true
             work.push(si)
         }
     }
+    let reads: Vec<u32> = []
+    let succs: Vec<u32> = []
     let head: u64 = 0
     while head < work.len() {
         let sb = work[head]
@@ -451,7 +484,9 @@ priv fn reg_live_after_inst(
         succs.clear()
         compiler.term_push_succs(sblk.term, mut succs)
         for sid in succs {
-            if id_to_idx.get_cloned(sid) is .Some(si) && si < nb && !visited[si] {
+            let .Some(si) = id_to_idx.get_cloned(sid) else { return true }
+            if si >= nb { return true }
+            if !visited[si] {
                 visited[si] = true
                 work.push(si)
             }
@@ -460,8 +495,202 @@ priv fn reg_live_after_inst(
     false
 }
 
+/// Returns `true` when `r` may be read before being redefined along any CFG path strictly after
+/// `(bi, ii)` in `orig`. Fails closed (`true`) if `bi` is out of range or a successor is missing
+/// or out of range in `id_to_idx`.
+priv fn reg_live_after_inst(
+    orig: compiler.BirFunction, id_to_idx: Map<u32, u64>, bi: u64, ii: u64, r: u32,
+) -> bool {
+    if bi >= orig.blocks.len() { return true }
+    let reads: Vec<u32> = []
+    let blk = orig.blocks[bi]
+    for k in (ii + 1)..blk.insts.len() {
+        let (rd, df) = inst_reads_or_defs_reg(blk.insts[k], r, mut reads)
+        if rd { return true }
+        if df { return false }
+    }
+    if term_reads_reg(blk.term, r) { return true }
+    let succs: Vec<u32> = []
+    compiler.term_push_succs(blk.term, mut succs)
+    reg_live_in_blocks(orig, id_to_idx, succs.view_of(), r)
+}
+
+/// Returns `true` iff every CFG path from entry (block 0) or the latest definition of `r` reaching
+/// `(bi, ii)` extracts a non-borrowed owning/linear field of `r` strictly before `(bi, ii)`. Fails
+/// closed (`false`) if `bi` is out of range, unreachable, or any reachable block has a successor
+/// missing or out of range in `id_to_idx`.
+@inline
+priv fn linear_field_extracted_on_all_paths(
+    orig: compiler.BirFunction, ss: StepState, bi: u64, ii: u64, r: u32,
+) -> bool {
+    linear_field_extracted_on_all_paths_with(
+        orig, ss.id_to_idx, ss.reg_borrowed.view_of(), ss.reg_owning.view_of(), bi, ii, r,
+    )
+}
+
+/// `StepState`-free core of [[linear_field_extracted_on_all_paths]], shared with `edge_via.blood`.
+priv fn linear_field_extracted_on_all_paths_with(
+    orig: compiler.BirFunction, id_to_idx: Map<u32, u64>,
+    reg_borrowed: [bool], reg_owning: [bool], bi: u64, ii: u64, r: u32,
+) -> bool {
+    let nb = orig.blocks.len()
+    if bi >= nb { return false }
+    let reach = Vec.filled(nb, false)
+    let rwork: Vec<u64> = [0u64]
+    let succs: Vec<u32> = []
+    reach[0] = true
+    let rhead: u64 = 0
+    while rhead < rwork.len() {
+        let b = rwork[rhead]
+        rhead += 1
+        succs.clear()
+        compiler.term_push_succs(orig.blocks[b].term, mut succs)
+        for sid in succs {
+            let .Some(si) = id_to_idx.get_cloned(sid) else { return false }
+            if si >= nb { return false }
+            if !reach[si] {
+                reach[si] = true
+                rwork.push(si)
+            }
+        }
+    }
+    if !reach[bi] { return false }
+    let blk = orig.blocks[bi]
+    let k = std.num.min<u64>(ii, blk.insts.len())
+    while k > 0 {
+        k -= 1
+        let inst = blk.insts[k]
+        if inst_defs_reg(inst, r) { return false }
+        if inst_extracts_linear_field(orig, reg_borrowed, reg_owning, inst, r) { return true }
+    }
+    if bi == 0 { return false }
+    // Forward may-reach-unextracted propagation over reachable blocks.
+    let pass_unext = Vec.filled(nb, false)
+    let unext_in = Vec.filled(nb, false)
+    let work: Vec<u64> = [0u64]
+    unext_in[0] = true
+    for b in 0..nb {
+        if !reach[b] { continue }
+        let from_u = true
+        let from_e = false
+        for inst in orig.blocks[b].insts {
+            if inst_extracts_linear_field(orig, reg_borrowed, reg_owning, inst, r) {
+                from_u = false
+                from_e = false
+            }
+            if inst_defs_reg(inst, r) {
+                from_u = true
+                from_e = true
+            }
+        }
+        pass_unext[b] = from_u
+        if from_e {
+            succs.clear()
+            compiler.term_push_succs(orig.blocks[b].term, mut succs)
+            for sid in succs {
+                let si = id_to_idx.get_cloned(sid) ?? return false
+                if !unext_in[si] {
+                    unext_in[si] = true
+                    work.push(si)
+                }
+            }
+        }
+    }
+    let head: u64 = 0
+    while head < work.len() {
+        let b = work[head]
+        head += 1
+        if b == bi { return false }
+        if !pass_unext[b] { continue }
+        succs.clear()
+        compiler.term_push_succs(orig.blocks[b].term, mut succs)
+        for sid in succs {
+            let si = id_to_idx.get_cloned(sid) ?? return false
+            if !unext_in[si] {
+                unext_in[si] = true
+                work.push(si)
+            }
+        }
+    }
+    true
+}
+
+@inline
+priv fn block_dead_on_entry_contains(orig: compiler.BirFunction, bi: u64, r: u32) -> bool {
+    orig.counted is .Some(own) && bi < own.blocks.len() && own.blocks[bi].dead_on_entry.contains(r)
+}
+
+/// Returns `true` when an instruction in `orig.blocks[bi]` after the latest definition of `r`
+/// already consumes `r` via a non-extract transfer or `dead_uses`.
+priv fn block_consumes_linear_after_def(
+    orig: compiler.BirFunction, bi: u64, r: u32,
+) -> bool {
+    let .Some(own) = orig.counted else { return false }
+    if bi >= own.blocks.len() { return false }
+    let blk = orig.blocks[bi]
+    let k = blk.insts.len()
+    while k > 0 {
+        k -= 1
+        let inst = blk.insts[k]
+        if inst_defs_reg(inst, r) { return false }
+        if k < own.blocks[bi].insts.len() {
+            let io = own.blocks[bi].insts[k]
+            if io.dead_uses.contains(r)
+                || instruction_transfers_orig_reg(own, inst, io, r, true, false)
+            { return true }
+        }
+    }
+    false
+}
+
+/// Emits a synthesized single-block `via` edge shim retiring every non-ZST `linear_only` `RegCell`
+/// that is live-out of `bi`, dead on entry to `target_id` (and absent from its `dead_on_entry`),
+/// must-extracted on all paths reaching the end of `bi`, and not already consumed in `bi`. Skips
+/// empty `Trap` targets (ignored by `verify_field_init_and_sites`). Returns
+/// `(branch_target, via_bbs)` with `b.cur_bb` preserved.
+priv fn emit_linear_edge_retire(
+    mut b: FunctionBuilder, tbl: SharedUnitTables, orig: compiler.BirFunction,
+    plan: FramePlan, ss: StepState, bi: u64, succs: [u32],
+    target_id: u32, gen_target: u32,
+) -> (u32, Vec<u32>) {
+    let nb = orig.blocks.len()
+    let .Some(si) = ss.id_to_idx.get_cloned(target_id) else { return (gen_target, []) }
+    if bi >= nb || si >= nb { return (gen_target, []) }
+    let tblk = orig.blocks[si]
+    if tblk.insts.len() == 0 && tblk.term is .Trap { return (gen_target, []) }
+    let ninst = orig.blocks[bi].insts.len()
+    let retire: Vec<(u64, u32)> = []
+    for fi in 0..plan.fields.len() {
+        let fld = plan.fields[fi]
+        let .RegCell { reg: r } = fld.kind else { continue }
+        let ru = r.to_u64()
+        if ru >= orig.reg_types.len() || fld.borrowed || fld.owns_buf || !fld.linear { continue }
+        if fld.size == 0 || ss.reg_zst[ru] { continue }
+        if block_dead_on_entry_contains(orig, si, r) { continue }
+        if reg_live_in_blocks(orig, ss.id_to_idx, [target_id], r) { continue }
+        if !reg_live_in_blocks(orig, ss.id_to_idx, succs, r) { continue }
+        if !linear_field_extracted_on_all_paths(orig, ss, bi, ninst, r) { continue }
+        if block_consumes_linear_after_def(orig, bi, r) { continue }
+        retire.push((fi, r))
+    }
+    if retire.len() == 0 { return (gen_target, []) }
+    let saved = b.cur_bb
+    let vb = builder_new_block(mut b, "lin_ret_${orig.blocks[bi].id}_$target_id")
+    builder_switch_block(mut b, vb)
+    for (fi, r) in retire {
+        let fld = plan.fields[fi]
+        builder_update_init_mask(mut b, tbl, plan, ss.fp, fld.init_bit, false)
+        let addr = builder_addr_offset(mut b, tbl, ss.fp, fld.offset)
+        let _ = builder_frame_load(mut b, orig.reg_types[r.to_u64()], addr, true, false)
+    }
+    builder_set_term(mut b, .Jump { target: gen_target })
+    builder_switch_block(mut b, saved)
+    (vb, [vb])
+}
+
 /// Computes `extract_ok` for `instruction_transfers_orig_reg`: inline owning-field transfer for
-/// counted bases, or final linear-field transfer (no later read of `r`) for `linear_only` bases.
+/// counted bases, or final projection (no later read of `r`) for `linear_only` bases once a
+/// non-borrowed linear field of `r` is extracted here or on all paths reaching `(bi, ii)`.
 priv fn extract_transfers_base(
     m: compiler.BirModule, memo: compiler.AbiMemo, orig: compiler.BirFunction,
     ss: StepState, bi: u64, ii: u64, inst: compiler.BirInst, r: u32, linear_only: bool,
@@ -473,7 +702,8 @@ priv fn extract_transfers_base(
     let du = dst.to_u64()
     if base != r || du >= orig.reg_types.len() || ss.reg_borrowed[du] { return false }
     if linear_only {
-        return ss.reg_owning[du] && !reg_live_after_inst(orig, ss.id_to_idx, bi, ii, r)
+        if reg_live_after_inst(orig, ss.id_to_idx, bi, ii, r) { return false }
+        return ss.reg_owning[du] || linear_field_extracted_on_all_paths(orig, ss, bi, ii, r)
     }
     ss.reg_owns_buf[du] && extract_is_inline(m, memo, inst.op)
 }
@@ -531,24 +761,44 @@ priv fn reject_live_linear_captures(
 }
 
 /// Stages an originally non-borrowed owning or linear `ByValue` `MakeStackFn` capture into a
-/// `CapNode`. Moves `reg` only on its final unborrowed dead occurrence (or a unique linear-only
-/// `.Move`); otherwise emits `CopyReg(Acquire)` so a borrowed `RegCell` reload, non-final capture,
-/// or earlier duplicate owns an independent copy. Fails closed if a linear value would be retained.
+/// `CapNode`. Allocates the uninitialized `CapNode` before acquiring or taking so a trapping
+/// `frame_cap_push` or earlier sibling `CopyReg(Acquire)` never leaks a duplicate or strands a
+/// transferring `RegCell` sibling listed in `cap_takes`. Moves `reg` only on its final unborrowed
+/// dead occurrence, a deferred `cap_takes` `RegCell` take, or a unique linear-only `.Move`;
+/// otherwise emits `CopyReg(Acquire)`. Fails closed if a linear value would be retained.
 priv fn stage_owning_cap_byval(
     mut b: FunctionBuilder, mut tbl: SharedUnitTables, env: blood.link.DirectEmitEnv,
-    m: compiler.BirModule, mut memo: compiler.AbiMemo, fp: u32, ho: u64,
+    m: compiler.BirModule, mut memo: compiler.AbiMemo, plan: FramePlan, fp: u32, ho: u64,
+    orig_caps: [compiler.BirCallArg], cap_takes: [u32],
     captures: [compiler.BirCallArg], ci: u64, reg: u32, convention: compiler.ParamConvention,
     rt: u32, step_bor: bool, is_owns: bool, is_lin: bool, mut io: compiler.InstOwnership,
 ) -> compiler.BirPlace fails { compiler.BodyGap } {
     let used_later = cap_reg_used_after(captures, ci, reg)
+    let take_rc: Option<u32> = if !used_later && ci < orig_caps.len()
+        && orig_caps[ci] is .ByValue { reg: or_, .. } && slice_contains_u32(cap_takes, or_)
+    {
+        lookup_reg_cell_field(plan, or_)
+    } else { .None }
     let can_take = !step_bor && io.dead_uses.contains(reg) && !used_later
     let lin_move = is_lin && !is_owns && !step_bor && !(convention is .Read) && !used_later
-    if is_lin && !can_take && !lin_move {
+    if is_lin && take_rc is .None && !can_take && !lin_move {
         fail compiler.BodyGap {
             reason: "MakeStackFn consumes live linear ByValue capture reg $reg",
         }
     }
-    let store_r = if !can_take && is_owns {
+    let sa = compiler.type_size_align(m, mut memo, rt)
+    let (node_a, val_a, node_ty, mut_node_ty, val_fidx) =
+        begin_cap_node_value(mut b, mut tbl, env, fp, ho, rt, sa.size, sa.align, is_owns)?
+    let store_r = if take_rc is .Some(fi) {
+        if sa.size == 0 && rt == tbl.unit_ty {
+            builder_const_unit(mut b, tbl)
+        } else {
+            let fld = plan.fields[fi.to_u64()]
+            builder_update_init_mask(mut b, tbl, plan, fp, fld.init_bit, false)
+            let addr = builder_addr_offset(mut b, tbl, fp, fld.offset)
+            builder_frame_load(mut b, rt, addr, true, false)
+        }
+    } else if !can_take && is_owns {
         let dup = builder_new_reg(mut b, rt, false)
         let _ = builder_push_owned(
             mut b, .Copy { dst: dup, src: reg },
@@ -560,10 +810,8 @@ priv fn stage_owning_cap_byval(
         remove_reg_from_vec(mut io.dead_uses, reg)
         remove_reg_from_vec(mut io.single_use_dead, reg)
     }
-    let sa = compiler.type_size_align(m, mut memo, rt)
-    alloc_cap_node_value(
-        mut b, mut tbl, env, fp, ho, rt, sa.size, sa.align, store_r, true, is_owns,
-    )?
+    if sa.size > 0 { let _ = builder_frame_store(mut b, val_a, store_r, true) }
+    finish_cap_node_place(mut b, mut tbl, env, node_a, node_ty, mut_node_ty, val_fidx, rt)?
 }
 
 /// Predicate for whether `inst` transfers ownership of `r` (moving it rather than retaining or
@@ -578,9 +826,10 @@ priv fn stage_owning_cap_byval(
 ///   register in a transferring position (including `CopyReg(Inspect)` to a non-borrowed `dst`,
 ///   and `.Move` `MakeStackFn` captures) is consumed even when `dead_uses` is empty.
 /// - `extract_ok` comes from `extract_transfers_base` (pass `false` when unavailable): inline
-///   non-union/non-cell owning-field extraction for counted bases, or final linear-field
-///   extraction (no later CFG read of `r`) for `linear_only` bases.
-/// - `CCall` is excluded because neither backend moves `CCall` arguments.
+///   non-union/non-cell owning-field extraction for counted bases, or final projection (no later
+///   CFG read of `r`) after/at a must-extracted linear field for `linear_only` bases.
+/// - Counted `CCall` args are excluded because neither backend moves them; `linear_only` `.Move`
+///   `CCall` args are consumed (splitter field state only, e.g. `extern fn close(move h)`).
 /// - `StrPush` is excluded so a last-use `src` stays homed in its `RegCell` across a potentially
 ///   trapping append; LLVM borrows `src` via `str_push_bytes` whenever `!moving(src)`.
 priv fn instruction_transfers_orig_reg(
@@ -600,6 +849,7 @@ priv fn instruction_transfers_orig_reg(
                 reg == r && du < own.regs.len() && !own.regs[du].borrowed
                     && compiler.can_move_reg(own, io, r)
             }
+            // Bits-only linear `Inspect` to a non-borrowed `dst` is treated as a move (not Owned).
             .CopyReg { dst, src: .Inspect { reg } } => {
                 let du = dst.to_u64()
                 linear_only && reg == r && du < own.regs.len() && !own.regs[du].borrowed
@@ -635,6 +885,7 @@ priv fn instruction_transfers_orig_reg(
         }
         .Fork { step: .Publish { outcome: .Value { reg }, .. } } => reg == r
         .Call { args, .. } | .CallFn { args, .. } => args_move_by_value(args.view_of(), r)
+        .CCall { args, .. } => linear_only && args_move_by_value(args.view_of(), r)
         _ => false
     }
 }

@@ -28,7 +28,12 @@ pub const FRAME_MAX_ALIGN: u64 = 0x8000_0000
 
 /// Recursive `MayPark` SCC native-stack depth constants.
 pub const FRAME_DEPTH_PAGE_BYTES: u64 = 4096
-pub const FRAME_SHIM_MAX_BYTES: u64 = 256
+/// Total physical pre-entry native-stack cap (bytes) for a recursive `weight > 1` `EntryShim`.
+/// One quarter of [[FRAME_DEPTH_PAGE_BYTES]] (well inside the worker pre-check stack headroom),
+/// leaving 736 B above the 288 B DevAsm floor (224 B base + 48 B `StepCount` + 16 B `requires`)
+/// so a 256 B `sret` return (512 B pinned + colored) plus parameters still fits cleanly.
+/// Charged into `physical_frame_bytes` whenever `needs_entry_shim` is set.
+pub const FRAME_SHIM_MAX_BYTES: u64 = 1024
 pub const STACKLESS_MAX_NATIVE_DEPTH: u64 = 128
 pub const STACKLESS_MAX_PINNED_DEPTH: u64 = 1024
 
@@ -81,6 +86,17 @@ pub fn frame_alloc_footprint(size: u64, align: u64) -> u64 {
 pub fn frame_depth_weight(physical_frame_bytes: u64) -> u64 {
     if physical_frame_bytes == 0 { return 1u64 }
     ((physical_frame_bytes - 1u64) / FRAME_DEPTH_PAGE_BYTES) + 1u64
+}
+
+/// Charges [[FRAME_SHIM_MAX_BYTES]] into `physical_frame_bytes` once a recursive activation
+/// exceeds one depth page, so `depth_weight * FRAME_DEPTH_PAGE_BYTES` strictly bounds the live
+/// `EntryShim` plus `step` stack usage without circularity (`weight > 1` is monotone).
+@inline
+priv fn finalize_frame_depth(base_phys: u64, is_recursive_scc: bool) -> (u64, u64, bool) {
+    let base_weight = frame_depth_weight(base_phys)
+    if !is_recursive_scc || base_weight <= 1u64 { return (base_phys, base_weight, false) }
+    let phys = saturating_add(base_phys, FRAME_SHIM_MAX_BYTES)
+    (phys, frame_depth_weight(phys), true)
 }
 
 /// Frame allocation mode selected for a unit.
@@ -405,12 +421,12 @@ priv fn make_empty_frame_plan(
     } else { [] }
     let reg_field: Vec<Option<u32>> = if is_mp { Vec.filled(f.reg_types.len(), .None) } else { [] }
     let empty_fields: Vec<FrameField> = []
-    let (so_bytes, phys) = if is_mp {
+    let (so_bytes, base_phys) = if is_mp {
         estimate_physical_frame_bytes(
             m, mut memo, f, live, mode, placements.view_of(), empty_fields.view_of(), extra_stack,
         )
     } else { (0u64, 0u64) }
-    let weight = frame_depth_weight(phys)
+    let (phys, weight, needs_shim) = finalize_frame_depth(base_phys, live.is_recursive_scc)
     let sites: Vec<FrameSitePlan> = if is_mp {
         [
             FrameSitePlan {
@@ -431,9 +447,9 @@ priv fn make_empty_frame_plan(
         recoverable_unwind: rec_unwind, owned_field_count: 0u32, init_mask_offset: .None,
         init_mask_words: 0u32, needs_cleanup_flag: false, stack_only_bytes: so_bytes,
         physical_frame_bytes: phys, depth_weight: weight, is_recursive_scc: live.is_recursive_scc,
-        needs_entry_shim: live.is_recursive_scc && weight > 1u64,
-        exceeds_native_depth: weight > STACKLESS_MAX_NATIVE_DEPTH,
-        exceeds_pinned_depth: weight > STACKLESS_MAX_PINNED_DEPTH,
+        needs_entry_shim: needs_shim,
+        exceeds_native_depth: weight >= STACKLESS_MAX_NATIVE_DEPTH,
+        exceeds_pinned_depth: weight >= STACKLESS_MAX_PINNED_DEPTH,
         colored_reuses: 0u32, slot_placements: placements, reg_field, cap_head_fields: [],
         fields: empty_fields, struct_fields: [], sites,
     }
@@ -834,10 +850,10 @@ pub fn build_frame_layout(
     }
     let slab_class = select_frame_slab_class(placed.frame_size, placed.frame_align)
     let alloc_bytes = frame_alloc_footprint(placed.frame_size, placed.frame_align)
-    let (so_bytes, phys) = estimate_physical_frame_bytes(
+    let (so_bytes, base_phys) = estimate_physical_frame_bytes(
         m, mut memo, f, live, mode, placements.view_of(), fields.view_of(), opts.extra_stack_bytes,
     )
-    let weight = frame_depth_weight(phys)
+    let (phys, weight, needs_shim) = finalize_frame_depth(base_phys, live.is_recursive_scc)
     let needs_cleanup = col.mask_words > 0 || cap_head_fields.len() > 0
     let layout_hash = frame_layout_hash(
         m, self_sym, placed.frame_size, placed.frame_align,
@@ -854,9 +870,9 @@ pub fn build_frame_layout(
         init_mask_offset, init_mask_words: col.mask_words, needs_cleanup_flag: needs_cleanup,
         stack_only_bytes: so_bytes, physical_frame_bytes: phys, depth_weight: weight,
         is_recursive_scc: live.is_recursive_scc,
-        needs_entry_shim: live.is_recursive_scc && weight > 1u64,
-        exceeds_native_depth: weight > STACKLESS_MAX_NATIVE_DEPTH,
-        exceeds_pinned_depth: weight > STACKLESS_MAX_PINNED_DEPTH,
+        needs_entry_shim: needs_shim,
+        exceeds_native_depth: weight >= STACKLESS_MAX_NATIVE_DEPTH,
+        exceeds_pinned_depth: weight >= STACKLESS_MAX_PINNED_DEPTH,
         colored_reuses: reuses, slot_placements: placements, reg_field,
         cap_head_fields, fields, struct_fields: placed.struct_fields, sites,
         layout_hash: .Some(layout_hash), layout_ptr_width: memo.ptr,
@@ -925,7 +941,7 @@ pub fn is_callee_copied_plain_ref(
     if compiler.type_is_linear_in(m, memo, ty) { return false }
     if compiler.holds_inline_str_or_unknown(m, ty, mut memo) { return false }
     if compiler.interior_mut(m, mut memo, ty) { return false }
-    // B32 `.RawBytes` carriers receive a step-local home even when `.Pinned`, so exclude them
+    // B32 `.RawBytes` carriers fail closed with `BodyGap` when `.Pinned`, so exclude them
     // until pinned raw storage has an in-place addressable frame home.
     if typed_or_raw_carrier(m, memo, ty) is .RawBytes { return false }
     let sa = compiler.type_size_align(m, mut memo, ty)
