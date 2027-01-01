@@ -52,6 +52,11 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   preserve initialized value invariants (including `bool`, enum niches, `std.Box`, `std.NonEmptyVec`,
   and `BirTypeNode.Scalar.range`). By contrast, `RtSliceFromParts` requires `bir_is_plain_bytes`
   because its intrinsic contract returns `Want.PlainSlice`.
+- **Baked ranged-scalar constant step budget.** `vb_ranged_scalar_consts_ok`
+  (`compiler/prove/bir/cfg.blood`) lazily indexes enum variant names with `std.BTreeMap` above 16
+  variants and caps traversal (roots plus expanded child edges) at
+  `max(65_536, 8 * (consts + baked nodes + baked edges))`, failing closed as a module-type
+  well-formedness error when many distinct or duplicate type IDs share one large baked aggregate.
 - **No `assume` or bypass flags.** BIR has no `assume` op and no `--unproved`/`--no-prove` flag;
   unproved `Mode.Infer` guards stay `Bounds.Checked` (`compiler/bir/types.blood`) or checked ops.
 - **No SMT in the prover or its CI.** `compiler/prove` stays pure Blood, deterministic, and fast.
