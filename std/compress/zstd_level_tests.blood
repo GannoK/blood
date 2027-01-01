@@ -356,3 +356,103 @@ test "zstd reusable CompressScratch matches fresh scratch across level layout sw
     level_assert_roundtrip(out3.view_of(), tiny)?
     level_assert_roundtrip(out4.view_of(), data128.view_of())?
 }
+
+test "zstd compacted dictionary chains respect level bounds, tries_cap, and reset" {
+    let long_phrase: [u8] = b"TAG0-deep-level-dict-match-payload-0123456789abcdef-END!"
+    let short_phrase: [u8] = b"TAG0-short-YYYY"
+    let dlen: u64 = 393_216
+    let raw: Vec<u8> = Vec.filled(dlen, 0)
+    for i in 0..dlen {
+        raw[i] = ((i * 37 + (i >> 7) * 13) & 0xff).to_u8()
+    }
+    // seed_step(393_216) == 3; align the long phrase and 10 newer collisions to multiples of 3 so
+    // level 1 (2 tries) and level 3 (8 tries) stop early while level 19 (72 tries) reaches it.
+    let base: u64 = ((dlen - 1_024) / 3) * 3
+    for j in 0..long_phrase.len() {
+        raw[base + j] = long_phrase[j]
+    }
+    for k in 1..=10 {
+        let off: u64 = base + k * 72
+        for j in 0..short_phrase.len() {
+            raw[off + j] = short_phrase[j]
+        }
+    }
+    let dict = Dict.raw_content(raw.view_of())
+    let c1 = compress_with_dict_options(long_phrase, dict, EncodeOptions.with_level(1))
+    let c3 = compress_with_dict_options(long_phrase, dict, EncodeOptions.with_level(3))
+    let c19 = compress_with_dict_options(long_phrase, dict, EncodeOptions.with_level(19))
+    assert c19.len() < c1.len()
+    assert c19.len() < c3.len()
+    for frame in [c1.view_of(), c3.view_of(), c19.view_of()] {
+        let got = decompress_with_dict(frame, dict, long_phrase.len())?
+        assert std.bytes.eq(got.view_of(), long_phrase)
+    }
+
+    // Default window (128 KiB) keeps the dictionary chain cap across all levels; a wide window at
+    // level 19 stays bounded by the 1 << 20 post-window ring rather than dictionary length.
+    for lv in [1u8, 3, 9, 19] {
+        let enc = Encoder.with_dict(EncodeOptions.with_level(lv), dict)
+        assert enc.sc.chain.len() <= 393_215
+    }
+    let big_raw: Vec<u8> = Vec.filled(1_572_864, 0x5a)
+    let big_dict = Dict.raw_content(big_raw.view_of())
+    let big_enc = Encoder.with_dict(EncodeOptions { window_log: 23, level: 19 }, big_dict)
+    assert big_enc.sc.chain.len() == 1_048_576
+    assert big_enc.sc.chain.len() < big_raw.len()
+
+    // tries_cap == 0 clamps to 1 and still matches the newest compacted-chain candidate.
+    let probe: Vec<u8> = raw.clone()
+    probe.push_bytes(short_phrase)
+    let span: u64 = short_phrase.len()
+    let heads: buf<u32> = std.buf.filled(HASH_SIZE, 0)
+    let chain: buf<u32> = std.buf.filled(131_072 + span, 1)
+    let lits: buf<u8> = std.buf.filled(span, 0)
+    let seq_buf: buf<SeqCode> = std.buf.new()
+    let phase: HeadsPhase = .Zeroed
+    let r0: u64 = 1
+    let r1: u64 = 4
+    let r2: u64 = 8
+    let (_, cnt0) = find_sequences_dict_tries(
+        probe.view_of(), mut heads, mut phase, mut chain, mut lits, mut seq_buf,
+        mut r0, mut r1, mut r2,
+        DictParams { start: dlen, window: 4_096, dict_len: dlen, frame_before: 0, tries_cap: 0 },
+    )
+    assert cnt0 == 1
+    assert seq_buf.slice(0, cnt0)[0].b.to_u64() == short_phrase.len()
+
+    // Cross seed_step 1 -> 2 (262_140 + 64 >= 262_144) and then stream past the 1 KiB window into
+    // the level hash-chain matcher sharing sc.chain, verifying deterministic reset reuse.
+    let edge_raw: Vec<u8> = Vec.filled(262_140, 0)
+    for i in 0..edge_raw.len() {
+        edge_raw[i] = ((i * 29 + (i >> 6) * 11) & 0xff).to_u8()
+    }
+    let edge_dict = Dict.raw_content(edge_raw.view_of())
+    let part_a = level_periodic(64)
+    let part_b = level_periodic(2_500)
+    let full: Vec<u8> = []
+    full.push_bytes(part_a.view_of())
+    full.push_bytes(part_b.view_of())
+    for lv in [1u8, 19] {
+        let opts = EncodeOptions { window_log: 10, checksum: true, level: lv }
+        let enc = Encoder.with_dict(opts, edge_dict)
+        let chain_len = enc.sc.chain.len()
+        assert chain_len <= 393_215
+        let out1: Vec<u8> = []
+        enc.push(part_a.view_of(), mut out1)
+        enc.flush(mut out1)
+        enc.push(part_b.view_of(), mut out1)
+        enc.finish_reuse(mut out1)?
+        let got = decompress_with_dict(out1.view_of(), edge_dict, full.len())?
+        assert std.bytes.eq(got.view_of(), full.view_of())
+        assert out1.len() * 2 < full.len()
+
+        enc.reset()
+        let out2: Vec<u8> = []
+        enc.push(part_a.view_of(), mut out2)
+        enc.flush(mut out2)
+        enc.push(part_b.view_of(), mut out2)
+        enc.finish_reuse(mut out2)?
+        assert std.bytes.eq(out1.view_of(), out2.view_of())
+        assert enc.sc.chain.len() == chain_len
+    }
+}
