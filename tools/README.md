@@ -16,7 +16,7 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 | [`ctgrind/`](ctgrind/) | Dynamic constant-time verification (Valgrind Memcheck) driver |
 | [`diff-fuzz/`](diff-fuzz/) | Deterministic cross-backend and incremental-vs-fresh differential fuzzer |
 | [`install/`](install/) | POSIX and Windows installer, uninstaller, and Windows packaging scripts |
-| [`ldoracle/`](ldoracle/) | Standalone differential linker oracle test suite |
+| [`ldoracle/`](ldoracle/) | Opt-in differential linker oracle test suite (staged workspace; see [`ldoracle/README.md`](ldoracle/README.md)) |
 | [`mcp-conformance/`](mcp-conformance/) | MCP server and client harness for `@modelcontextprotocol/conformance` |
 | [`mutants/`](mutants/) | Standalone curated semantic mutation-testing catalog and runner (`mutants.main`) |
 | [`own-shadow/`](own-shadow/) | Standalone differential checker for `blood --json check` verdicts and answers (`own_shadow.main`) |
