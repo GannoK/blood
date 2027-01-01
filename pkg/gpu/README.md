@@ -13,8 +13,8 @@ offset/range, all required vertex-buffer slots, and per-instance bounds). Each `
 of silently leaking it.
 
 Backend drivers (Metal, D3D12, Vulkan/wgpu, browser WebGPU) stay outside this package and own the
-hardware last mile. They report limits through `DeviceCapabilities` and adapt native surfaces,
-external-memory sharing, and ray tracing through the `extensions.blood` services.
+hardware last mile. They report limits through `DeviceCapabilities` and adapt native surface
+creation, safe swapchain presentation, and external-memory sharing through `extensions.blood`.
 
 ## Modules
 
@@ -28,7 +28,7 @@ external-memory sharing, and ray tracing through the `extensions.blood` services
 | `descriptors.blood` | Copyable pipeline, sampler, depth/stencil (with depth bias), blend, vertex-layout, viewport, barrier, query, and device-capability descriptors with pull-only validation, explicit indirect-argument layouts, `TextureRegion` / `TextureViewDesc` validation, `BindingSlotMode`, and depth-only pipeline validation. |
 | `bridge.blood` | Raw-handle bridge (`Issuer`, `mint_*` / `peek_*` / `unwrap_*`) translating backend raw IDs into unforgeable linear handles; issuer bit 63 stays clear so IDs never collide with `Gpu.Sim` issuers. |
 | `service.blood` | Capability-safe `service Gpu` contract with typestate encoder/pass transitions, explicit `Fence` submission, samplers, extended/depth-only pipelines, texture views, region copies, dynamic bindings, push constants, indirect draws/dispatches, multi-attachment and view render builders, barriers, and timestamp queries. |
-| `extensions.blood` | `Swapchain`, `Interop`, and `RayTracing` services with native surface handles, present modes, `SurfaceConfig` validation, external-memory handles, and ray-tracing capabilities. |
+| `extensions.blood` | `NativeSurface` (raw `std.ffi.Ptr` surface creation), `Swapchain` (safe lifecycle), and `Interop` (linear `ExternalHandle` with `std.ffi.Ptr` / `std.os.Fd` and caller-owns-on-failure import semantics). |
 | `sim/sim.blood` (with `sim/{ops,state}.blood`) | Sealed multi-service `Gpu.Sim` layer (`provide { Gpu.Sim }` supplies both `Gpu` and `SimGpuTape`) with automatic `SIM_ISSUER_TAG`-tagged issuer IDs, fault injection, deferred fences, device loss, canonical `SimOp` tracing, texture-view tracking/aliasing, mip/layer/z region copies, and transient attachment load/store rules. |
 
 ## Conventions
@@ -62,4 +62,3 @@ external-memory sharing, and ray tracing through the `extensions.blood` services
 - Query `Gpu.format_features` for per-format hardware support and `Gpu.capabilities` for compute
   limits. Portable descriptor validation still applies. `Gpu.compile_shader_with` accepts a
   `ShaderDesc` with an optional label and `fast_math` (true by default; applies to MSL source).
-  Read `Gpu.last_error_detail()` immediately after a failed compile for provider diagnostics.
