@@ -279,9 +279,8 @@ priv fn join_probe_index(mut p: Pager, mut q: Query, t: TableRef, schema: Schema
         let slots = ip.slots.view_of()
         ps.ic.reopen(p, ip.root, .Some(plan), true, 0)
         while !acc.stopped && step_index_to_tuple(
-            mut p, mut ps.ic, plan, ps.key_buf.view_of(), q, t, table, sscan, .None,
-            [], [], sp.start, ip.primary, slots, mut ps.target, mut ps.buf,
-            mut ps.cpage, mut tuple, mut ps.cell_tmp, mut acc.tmp,
+            mut p, plan, .ProbeKey, q, t, table, sscan, .None,
+            [], [], sp.start, ip.primary, slots, mut ps, mut tuple, mut acc.tmp,
         )? is .Loaded {
             join_step(mut tuple)?
             if join_try_loaded(mut p, mut q, t, schema, env, ids, scans, steps, k, res, mut tuple, mut probes, mut acc, mut out)? {
@@ -596,49 +595,150 @@ priv fn emit_outer_loaded(mut p: Pager, mut q: Query, t: TableRef, schema: Schem
 }
 
 /// Ordered streaming mode when the driving base table (`steps[0]`) is walked in
-/// strict rowid order and `ORDER BY outer.rowid [ASC|DESC] LIMIT n [OFFSET m]`
-/// lets execution stop once `cap = offset + limit` rows or groups are produced.
+/// `ORDER BY` order (rowid or matching index) and `LIMIT n [OFFSET m]` lets
+/// execution stop once `cap = offset + limit` rows or groups are produced.
 @derive(Copy, Eq)
-priv enum OuterRowidStream {
+priv enum OuterStream {
     Off,
     Rows { reverse: bool, cap: u64 },
     Groups { reverse: bool, cap: u64 },
 }
 
-priv fn is_src_rowid_expr(q: Query, table: Table, start: u64, e: ExprId) -> bool {
-    if table.without_rowid { return false }
+priv fn unwrap_src_col(q: Query, e: ExprId) -> Option<u64> {
     let sub_mask: u8 = EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN
-    if q.exprs[e.raw].from_outer || (q.exprs[e.raw].hint & sub_mask) != 0 { return false }
-    if !(expr_coll(q, e) is .Binary) || find_sub_by_target(q, e) is .Some { return false }
+    if q.exprs[e.raw].from_outer || (q.exprs[e.raw].hint & sub_mask) != 0 { return .None }
+    if find_sub_by_target(q, e) is .Some { return .None }
     let target: ExprId = gs_target(q, e)
     let node = q.exprs[target.raw]
-    if node.from_outer || (node.hint & sub_mask) != 0 { return false }
-    if target.raw != e.raw && find_sub_by_target(q, target) is .Some { return false }
-    let .Col(ci) = node.kind else { return false }
-    if ci == ROWID_COL { return false }
-    let c: u64 = ci.to_u64()
+    if node.from_outer || (node.hint & sub_mask) != 0 { return .None }
+    if target.raw != e.raw && find_sub_by_target(q, target) is .Some { return .None }
+    let .Col(ci) = node.kind else { return .None }
+    if ci == ROWID_COL { return .None }
+    .Some(ci.to_u64())
+}
+
+priv fn is_src_rowid_expr(q: Query, table: Table, start: u64, e: ExprId) -> bool {
+    if table.without_rowid || !(expr_coll(q, e) is .Binary) { return false }
+    let .Some(c) = unwrap_src_col(q, e) else { return false }
     c >= start && is_src_rowid_local(table, c - start)
 }
 
-priv fn outer_rowid_stream(q: Query, table: Table, start: u64) -> OuterRowidStream {
-    if table.without_rowid { return .Off }
-    if q.distinct || q.stream || has_win(q) || has_win_syntax(q) || q.has_ordered_agg { return .Off }
-    if q.defer_key_err || q.defer_filter is .Some || q.bad_limit is .Some || q.has_per_row_sub { return .Off }
-    if q.arms.len() > 0 || q.value_rows.len() > 0 || q.row_order is .Some { return .Off }
-    if q.order.len() != 1 { return .Off }
-    let .Some(lim) = q.limit else { return .Off }
-    if lim == 0 { return .Off }
+@inline
+priv fn outer_stream_cap(q: Query) -> Option<u64> {
+    if q.order.len() == 0 { return .None }
+    let .Some(lim) = q.limit else { return .None }
+    if lim == 0 { return .None }
+    if q.distinct || q.stream || has_win(q) || has_win_syntax(q) || q.has_ordered_agg { return .None }
+    if q.defer_key_err || q.defer_filter is .Some || q.bad_limit is .Some || q.has_per_row_sub { return .None }
+    if q.arms.len() > 0 || q.value_rows.len() > 0 || q.row_order is .Some { return .None }
+    .Some(q.offset.saturating_add(lim))
+}
+
+priv fn outer_rowid_stream(q: Query, table: Table, start: u64) -> OuterStream {
+    if table.without_rowid || q.order.len() != 1 { return .Off }
+    let .Some(cap) = outer_stream_cap(q) else { return .Off }
     let o = q.order[0]
     // A driving rowid-table column is never NULL and never null-extended, so
     // NULLS FIRST/LAST cannot alter the order.
     if !is_src_rowid_expr(q, table, start, o.expr) { return .Off }
-    let cap: u64 = q.offset.saturating_add(lim)
     if q.has_agg {
         if q.group_by.len() != 1 || !is_src_rowid_expr(q, table, start, q.group_by[0]) { return .Off }
         return .Groups { reverse: o.desc, cap }
     }
     if q.group_by.len() != 0 || q.having is .Some { return .Off }
     .Rows { reverse: o.desc, cap }
+}
+
+/// Returns `(cap, reverse)` when an unaggregated join's `ORDER BY ... LIMIT`
+/// matches `keys` (plus the implicit ascending `BINARY` rowid tail on a
+/// full-column rowid index) starting past `plan_ord_start(access)` in one
+/// consistent physical direction. Callers verify `!has_second_phase(plan)`.
+priv fn outer_index_keys_order(
+    q: Query, table: Table, start: u64, keys: [IndexKey], arity: u64, access: IndexAccess,
+) -> Option<(u64, bool)> {
+    if q.has_agg || q.group_by.len() != 0 || q.having is .Some { return .None }
+    let .Some(cap) = outer_stream_cap(q) else { return .None }
+    let nkeys: u64 = keys.len
+    let ord_start: u64 = plan_ord_start(access)
+    let has_rowid_tail: bool = !table.without_rowid && nkeys > 0 && nkeys == arity
+    let total_keys: u64 = nkeys + if has_rowid_tail { 1 } else { 0 }
+    if ord_start > nkeys || q.order.len() > total_keys - ord_start { return .None }
+    let rev: bool = false
+    for i in 0..q.order.len() {
+        let o = q.order[i]
+        let .Some(c) = unwrap_src_col(q, o.expr) else { return .None }
+        if c < start { return .None }
+        let local: u64 = c - start
+        let coll: Collation = expr_coll(q, o.expr)
+        let pos: u64 = ord_start + i
+        let key_desc: bool = if pos == nkeys {
+            if !(coll is .Binary) || !is_src_rowid_local(table, local) { return .None }
+            false
+        } else {
+            let key = keys[pos]
+            if key.coll is .Unknown || coll != key.coll || key.column.to_u64() >= table.cols.len() {
+                return .None
+            }
+            let is_ipk: bool = !table.without_rowid && table.rowid_alias == .Some(key.column)
+            let matched: bool = if is_ipk {
+                is_src_rowid_local(table, local)
+            } else {
+                local_to_table_col(table, local) == .Some(key.column)
+            }
+            if !matched || col_spec_may_fail(table.cols[key.column]) { return .None }
+            if !is_ipk && null_rank_of(o.nulls, o.desc) != null_rank_of(.Native, o.desc) {
+                return .None
+            }
+            key.desc
+        }
+        let term_rev: bool = o.desc != key_desc
+        if i == 0 { rev = term_rev }
+        else if term_rev != rev { return .None }
+    }
+    .Some((cap, rev))
+}
+
+priv fn outer_index_plan_stream(
+    q: Query, schema: Schema, table: Table, hint: IndexHint, start: u64, plan: IndexPlan,
+) -> OuterStream {
+    if q.order.len() == 0 || q.limit is .None || has_second_phase(plan) { return .Off }
+    if table.without_rowid && !(table.cluster is .Some(c) && c.ordered) { return .Off }
+    let .Some(keys) = plan_index_keys_for(schema, table.name, hint, plan) else { return .Off }
+    match outer_index_keys_order(q, table, start, keys, plan.arity, plan.access) {
+        .Some((cap, reverse)) => .Rows { reverse, cap },
+        .None => .Off,
+    }
+}
+
+/// Picks a full-scan index (preferring a `WITHOUT ROWID` clustered primary key,
+/// otherwise the narrowest non-partial secondary index) that satisfies `q`'s
+/// `ORDER BY ... LIMIT` for driving source `table_idx` at tuple offset `start`.
+priv fn choose_outer_order_index(
+    q: Query, schema: Schema, table_idx: u64, hint: IndexHint, start: u64,
+) -> Option<(IndexPlan, u64)> {
+    if !(hint is .Auto) || q.has_agg || q.group_by.len() != 0 || q.having is .Some { return .None }
+    if outer_stream_cap(q) is .None { return .None }
+    let table = schema.tables[table_idx]
+    if table.without_rowid {
+        let .Some(cluster) = table.cluster else { return .None }
+        if !cluster.ordered { return .None }
+        let ckeys = cluster.terms.view_of()
+        if table.root >= 2 && ckeys.len > 0 &&
+            outer_index_keys_order(q, table, start, ckeys, ckeys.len, .All) is .Some((cap, _)) {
+            return .Some((IndexPlan { tail: .Clustered(table_idx), root: table.root, arity: ckeys.len, access: .All }, cap))
+        }
+    }
+    let best: Option<(IndexPlan, u64)> = .None
+    for i in 0..schema.indexes.len() {
+        let ix = schema.indexes[i]
+        if !usable_table_index(ix, table) { continue }
+        let keys = ix.layout.keys.view_of()
+        let .Some((cap, _)) = outer_index_keys_order(q, table, start, keys, ix.layout.arity, .All) else { continue }
+        if best is .Some((prev, _)) && ix.layout.arity >= prev.arity { continue }
+        let tail: IndexTail = if table.without_rowid { .Primary(i) } else { .Rowid }
+        best = .Some((IndexPlan { tail, root: ix.root, arity: ix.layout.arity, access: .All }, cap))
+    }
+    best
 }
 
 priv const OUTER_GROUP_FLUSH_ROWS: u64 = 64
@@ -668,13 +768,14 @@ priv fn flush_outer_groups(q: Query, t: TableRef, mut acc: Acc) fails { Error } 
     }
 }
 
-/// Finalize completed outer rowids after all of a rowid's joined rows are
-/// emitted. Because each outer rowid is strictly unique and visited in final
-/// `ORDER BY` order, `.Groups` flushes in bounded batches (never larger than
+/// Stop at `cap` for `.Rows`, or finalize completed outer-rowid groups for
+/// `.Groups`, after all of an outer row's joined rows are emitted. `.Groups` is
+/// only used for `outer_rowid_stream`; because each outer rowid is strictly
+/// unique and visited in final `ORDER BY` order, it flushes in bounded batches (never larger than
 /// the remaining `OFFSET` or `LIMIT`, so no extra outer row is read and
 /// leading `OFFSET` rows can be discarded whole) and whenever retained group
 /// bytes reach 1 MiB, freeing `HAVING`-rejected and skipped payloads early.
-priv fn finish_outer_rowid_step(q: Query, t: TableRef, stream: OuterRowidStream, mut acc: Acc) fails { Error } {
+priv fn finish_outer_step(q: Query, t: TableRef, stream: OuterStream, mut acc: Acc) fails { Error } {
     match stream {
         .Off => (),
         .Rows { cap, .. } => {
@@ -704,7 +805,7 @@ priv struct OuterRowidWindow {
     priv range: RowRange = RowRange {},
     priv emit_lo: i64 = std.i64.MIN,
     priv init_last: Option<i64> = .None,
-    priv stream: OuterRowidStream = .Off,
+    priv stream: OuterStream = .Off,
 }
 
 priv fn scan_rowid_outer(
@@ -792,7 +893,7 @@ priv fn scan_rowid_outer(
                     mut tuple, mut probes, mut acc, mut out,
                 )?
                 if !(stream is .Off) {
-                    finish_outer_rowid_step(q, t, stream, mut acc)?
+                    finish_outer_step(q, t, stream, mut acc)?
                 }
             }
         }
@@ -1095,10 +1196,10 @@ priv fn join_outer(
     let start: u64 = sp0.start
     let on_f = sp0.on_filters.view_of()
     let post_f = sp0.post_filters.view_of()
-    let stream: OuterRowidStream = if cur_access is .RowidRange | .FullTable {
-        outer_rowid_stream(q, table, start)
-    } else {
-        .Off
+    let stream: OuterStream = match cur_access {
+        .RowidRange | .FullTable => outer_rowid_stream(q, table, start),
+        .IndexScan(plan, _, _) => outer_index_plan_stream(q, schema, table, q.sources[sp0.source].hint, start, plan),
+        _ => .Off,
     }
     // `join_next` indexes `probes` starting at `k = 1`, so slot 0 holds reusable outer cursor scratch.
     let has_ps0: bool = probes.len() > 0
@@ -1122,7 +1223,7 @@ priv fn join_outer(
                     }
                 }
             }
-            .IndexScan(plan, unique_eq, _) if plan.tail is .Rowid && plan.arity == 1 => {
+            .IndexScan(plan, unique_eq, _) if (stream is .Off || unique_eq) && plan.tail is .Rowid && plan.arity == 1 => {
                 if plan.access is .Bounded(key, aff, bounds) && !(aff is .Real | .Text) && key.coll is .Binary {
                     if bounds.lo is .Some(le) && bounds.hi is .Some(he) && le.inclusive && he.inclusive {
                         if le.value is .Int(lv) && he.value is .Int(hv) && lv <= hv {
@@ -1200,9 +1301,8 @@ priv fn join_outer(
                     let .Some(j) = ps0.ic.next(mut p, b"")? else { break }
                     tuple.bytes.clear()
                     if load_clustered_local(
-                        mut p, mut ps0.ic, j, .None, b"", q, t, table, sscan, split,
-                        on_f, post_f, start, mut ps0.buf, mut ps0.cpage,
-                        mut tuple, mut ps0.cell_tmp, mut acc.tmp,
+                        mut p, j, .None, .Query(.Asc), q, t, table, sscan, split,
+                        on_f, post_f, start, mut ps0, mut tuple, mut acc.tmp,
                     )? is .Loaded {
                         dispatch_outer_matched(
                             mut p, mut q, t, schema, env, ids, scans, steps,
@@ -1221,22 +1321,29 @@ priv fn join_outer(
         }
         .IndexScan(plan, unique_eq, _) => {
             let (primary, slots) = index_primary_locator(schema, table, plan.tail)?
+            let reverse: bool = stream is .Rows { reverse: true, .. }
+            let dir: Direction = if reverse { .Desc } else { .Asc }
             ps0.target.clear()
-            ps0.ic.reopen(p, plan.root, .Some(plan), true, 0)
+            // `index_cursor_prev` requires a fresh cursor opened with `seek = .None`.
+            ps0.ic.reopen(p, plan.root, if reverse { .None } else { .Some(plan) }, true, 0)
             while !acc.stopped {
                 tuple.bytes.clear()
                 match step_index_to_tuple(
-                    mut p, mut ps0.ic, plan, q.lits.view_of(), q, t, table, sscan, split,
+                    mut p, plan, .Query(dir), q, t, table, sscan, split,
                     on_f, post_f, start, primary, slots.view_of(),
-                    mut ps0.target, mut ps0.buf, mut ps0.cpage,
-                    mut tuple, mut ps0.cell_tmp, mut acc.tmp,
+                    mut ps0, mut tuple, mut acc.tmp,
                 )? {
                     .End => break,
                     .Skip => (),
-                    .Loaded => dispatch_outer_matched(
-                        mut p, mut q, t, schema, env, ids, scans, steps,
-                        mut tuple, mut probes, mut acc, mut out,
-                    )?,
+                    .Loaded => {
+                        dispatch_outer_matched(
+                            mut p, mut q, t, schema, env, ids, scans, steps,
+                            mut tuple, mut probes, mut acc, mut out,
+                        )?
+                        if !(stream is .Off) {
+                            finish_outer_step(q, t, stream, mut acc)?
+                        }
+                    }
                 }
                 if unique_eq { break }
             }

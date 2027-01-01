@@ -951,3 +951,244 @@ test "join streams outer rowid ORDER BY and GROUP BY with early LIMIT stop" {
         assert run_bound_ints(mut st, mut db, [.Int(100), .Int(3), .Int(2)])? == "98,980;97,970;96,960;"
     }
 }
+
+test "join streams outer secondary and clustered index ORDER BY with early LIMIT stop" {
+    provide { std.sys.MemFs } {
+        // 1. Overflow-page proof: 40 x 8 KB rows (~320 overflow pages), ordered on a
+        //    secondary index (k1, k2) plus implicit rowid tail, eq-prefix (beating
+        //    earlier ix_big_k1 via the +8 order bonus), and composite range.
+        {
+            let db = Database.open_writer("/join_ix_ov.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size = 1024;")?
+            let _ = db.exec("""
+                CREATE TABLE big (id INTEGER PRIMARY KEY, k1 INT, k2 INT, ref_id INT, body TEXT);
+                CREATE INDEX ix_big_k1 ON big(k1);
+                CREATE INDEX ix_big_k1_k2 ON big(k1, k2);
+                CREATE TABLE refs (id INTEGER PRIMARY KEY, name TEXT);
+                INSERT INTO refs VALUES (1, 'ok');
+                BEGIN;
+                """)?
+            let payload: OwnedVal = .Text(Vec.filled(8000, 'x'))
+            for i in 1i64..41 {
+                let k1: i64 = if i <= 20 { 1 } else { 2 }
+                // Scramble k2 relative to rowid so table order cannot satisfy ORDER BY.
+                let k2: i64 = (i * 17) % 41
+                let _ = db.exec_params(
+                    "INSERT INTO big VALUES (?, ?, ?, 1, ?)",
+                    [.Int(i), .Int(k1), .Int(k2), payload.clone()],
+                )?
+            }
+            let _ = db.exec("COMMIT")?
+        }
+        // Verify exact top rows against NOT INDEXED full-scan results and check frame budget.
+        for (sql, ref_sql, max_frames) in [
+            (
+                "SELECT b.id, b.body, r.name FROM big b LEFT JOIN refs r ON r.id = b.ref_id ORDER BY b.k1 DESC, b.k2 DESC LIMIT 2",
+                "SELECT b.id FROM big b NOT INDEXED LEFT JOIN refs r ON r.id = b.ref_id ORDER BY b.k1 DESC, b.k2 DESC LIMIT 2",
+                60u64,
+            ),
+            (
+                "SELECT b.id, b.body, r.name FROM big b JOIN refs r ON r.id = b.ref_id ORDER BY b.k1 ASC, b.k2 ASC LIMIT 2 OFFSET 2",
+                "SELECT b.id FROM big b NOT INDEXED JOIN refs r ON r.id = b.ref_id ORDER BY b.k1 ASC, b.k2 ASC LIMIT 2 OFFSET 2",
+                80u64,
+            ),
+            (
+                "SELECT b.id, b.body, r.name FROM big b LEFT JOIN refs r ON r.id = b.ref_id WHERE b.k1 = 1 ORDER BY b.k2 DESC LIMIT 2",
+                "SELECT b.id FROM big b NOT INDEXED LEFT JOIN refs r ON r.id = b.ref_id WHERE b.k1 = 1 ORDER BY b.k2 DESC LIMIT 2",
+                60u64,
+            ),
+            (
+                "SELECT b.id, b.body, r.name FROM big b LEFT JOIN refs r ON r.id = b.ref_id WHERE b.k1 = 2 AND b.k2 BETWEEN 5 AND 30 ORDER BY b.k2 DESC LIMIT 2",
+                "SELECT b.id FROM big b NOT INDEXED LEFT JOIN refs r ON r.id = b.ref_id WHERE b.k1 = 2 AND b.k2 BETWEEN 5 AND 30 ORDER BY b.k2 DESC LIMIT 2",
+                60u64,
+            ),
+            (
+                "SELECT b.id, b.body, r.name FROM big b LEFT JOIN refs r ON r.id = b.ref_id ORDER BY b.k1 DESC, b.k2 DESC, b.id DESC LIMIT 2",
+                "SELECT b.id FROM big b NOT INDEXED LEFT JOIN refs r ON r.id = b.ref_id ORDER BY b.k1 DESC, b.k2 DESC, b.id DESC LIMIT 2",
+                60u64,
+            ),
+        ] {
+            let rd = Database.open("/join_ix_ov.db")?
+            defer Database.close(move rd)
+            let rs = rd.query(sql)?
+            let used = rd.session.pager.pool.frames.len() - rd.session.pager.pool.free
+            let want = rd.query(ref_sql)?
+            assert rs.rows.len() == 2 && want.rows.len() == 2
+            assert rs.rows[0].vals[0] is .Int(g0) && want.rows[0].vals[0] is .Int(w0) && g0 == w0
+            assert rs.rows[1].vals[0] is .Int(g1) && want.rows[1].vals[0] is .Int(w1) && g1 == w1
+            assert rs.rows[0].vals[1] is .Text(t0) && t0.len() == 8000
+            assert used < max_frames
+        }
+
+        // 2. Semantics: NULLs (ASC/DESC index, NULLS FIRST/LAST), mixed-direction index,
+        //    composite eq+range on DESC key, collation match/mismatch (incl. alias & ordinal),
+        //    partial index skipped, inverted range, self-join, and WITHOUT ROWID
+        //    (clustered PK and secondary index).
+        let db = Database.open_writer("/join_ix_sem.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE a (id INTEGER PRIMARY KEY, k INT, m1 INT, m2 INT, s TEXT, flag INT);
+            CREATE INDEX ix_a_k_desc ON a(k DESC);
+            CREATE INDEX ix_a_mix ON a(m1 ASC, m2 DESC);
+            CREATE INDEX ix_a_s_nc ON a(s COLLATE NOCASE);
+            CREATE INDEX ix_a_part ON a(flag) WHERE flag > 0;
+            CREATE TABLE b (id INTEGER PRIMARY KEY, aid INT, v INT);
+            CREATE INDEX ix_b_aid ON b(aid);
+            CREATE TABLE wr (k1 INT, k2 INT, s INT, PRIMARY KEY (k1, k2)) WITHOUT ROWID;
+            CREATE INDEX ix_wr_s ON wr(s);
+            BEGIN;
+            """)?
+        for i in 1i64..201 {
+            let k: OwnedVal = if i <= 3 { .Null } else { .Int((i * 37) % 200) }
+            let m1: i64 = i % 10
+            let m2: i64 = i
+            let pfx: u8 = if i % 2 == 0 { 'a' } else { 'B' }
+            let sb: Vec<u8> = [pfx, (48 + i / 100).to_u8(), (48 + (i / 10) % 10).to_u8(), (48 + i % 10).to_u8()]
+            let flag: i64 = if i == 150 { 1 } else { 0 }
+            let _ = db.exec_params(
+                "INSERT INTO a VALUES (?, ?, ?, ?, ?, ?)",
+                [.Int(i), move k, .Int(m1), .Int(m2), .Text(move sb), .Int(flag)],
+            )?
+            let _ = db.exec_params("INSERT INTO b VALUES (?, ?, ?)", [.Int(i), .Int(i), .Int(i * 10)])?
+            let _ = db.exec_params("INSERT INTO wr VALUES (?, ?, ?)", [.Int(i / 5), .Int(i % 5), .Int(200 - i)])?
+        }
+        let _ = db.exec("COMMIT")?
+
+        for (sql, ref_sql) in [
+            (
+                "SELECT a.id FROM a LEFT JOIN b ON b.aid = a.id ORDER BY a.k DESC, a.id ASC LIMIT 4",
+                "SELECT a.id FROM a NOT INDEXED LEFT JOIN b ON b.aid = a.id ORDER BY a.k DESC, a.id ASC LIMIT 4",
+            ),
+            (
+                "SELECT a.id FROM a LEFT JOIN b ON b.aid = a.id ORDER BY a.k ASC, a.id DESC LIMIT 5",
+                "SELECT a.id FROM a NOT INDEXED LEFT JOIN b ON b.aid = a.id ORDER BY a.k ASC, a.id DESC LIMIT 5",
+            ),
+            (
+                "SELECT a.id FROM a LEFT JOIN b ON b.aid = a.id ORDER BY a.k DESC NULLS FIRST, a.id ASC LIMIT 4",
+                "SELECT a.id FROM a NOT INDEXED LEFT JOIN b ON b.aid = a.id ORDER BY a.k DESC NULLS FIRST, a.id ASC LIMIT 4",
+            ),
+            (
+                "SELECT a.id FROM a LEFT JOIN b ON b.aid = a.id ORDER BY a.k ASC NULLS LAST, a.id ASC LIMIT 4",
+                "SELECT a.id FROM a NOT INDEXED LEFT JOIN b ON b.aid = a.id ORDER BY a.k ASC NULLS LAST, a.id ASC LIMIT 4",
+            ),
+            (
+                "SELECT a.id FROM a LEFT JOIN b ON b.aid = a.id WHERE a.k < 50 ORDER BY a.k ASC, a.id DESC LIMIT 4",
+                "SELECT a.id FROM a NOT INDEXED LEFT JOIN b ON b.aid = a.id WHERE a.k < 50 ORDER BY a.k ASC, a.id DESC LIMIT 4",
+            ),
+            (
+                "SELECT a.id FROM a LEFT JOIN b ON b.aid = a.id WHERE a.k > 100 AND a.k < 50 ORDER BY a.k ASC LIMIT 4",
+                "SELECT a.id FROM a NOT INDEXED LEFT JOIN b ON b.aid = a.id WHERE a.k > 100 AND a.k < 50 ORDER BY a.k ASC LIMIT 4",
+            ),
+            (
+                "SELECT a.id FROM a JOIN b ON b.aid = a.id ORDER BY a.m1 ASC, a.m2 DESC LIMIT 4",
+                "SELECT a.id FROM a NOT INDEXED JOIN b ON b.aid = a.id ORDER BY a.m1 ASC, a.m2 DESC LIMIT 4",
+            ),
+            (
+                "SELECT a.id FROM a JOIN b ON b.aid = a.id ORDER BY a.m1 DESC, a.m2 ASC LIMIT 4",
+                "SELECT a.id FROM a NOT INDEXED JOIN b ON b.aid = a.id ORDER BY a.m1 DESC, a.m2 ASC LIMIT 4",
+            ),
+            (
+                "SELECT a.id FROM a JOIN b ON b.aid = a.id WHERE a.m1 = 9 AND a.m2 > 50 ORDER BY a.m2 ASC LIMIT 4",
+                "SELECT a.id FROM a NOT INDEXED JOIN b ON b.aid = a.id WHERE a.m1 = 9 AND a.m2 > 50 ORDER BY a.m2 ASC LIMIT 4",
+            ),
+            (
+                "SELECT a.id FROM a JOIN b ON b.aid = a.id ORDER BY a.m1 DESC, a.m2 DESC LIMIT 4",
+                "SELECT a.id FROM a NOT INDEXED JOIN b ON b.aid = a.id ORDER BY a.m1 DESC, a.m2 DESC LIMIT 4",
+            ),
+            (
+                "SELECT a.id, a.s AS sk FROM a JOIN b ON b.aid = a.id ORDER BY sk COLLATE NOCASE DESC LIMIT 4",
+                "SELECT a.id, a.s AS sk FROM a NOT INDEXED JOIN b ON b.aid = a.id ORDER BY sk COLLATE NOCASE DESC LIMIT 4",
+            ),
+            (
+                "SELECT a.id, a.s AS sk FROM a JOIN b ON b.aid = a.id ORDER BY sk COLLATE BINARY DESC LIMIT 4",
+                "SELECT a.id, a.s AS sk FROM a NOT INDEXED JOIN b ON b.aid = a.id ORDER BY sk COLLATE BINARY DESC LIMIT 4",
+            ),
+            (
+                "SELECT a.id, a.m1, a.m2 FROM a JOIN b ON b.aid = a.id ORDER BY 2 DESC, 3 ASC LIMIT 4",
+                "SELECT a.id, a.m1, a.m2 FROM a NOT INDEXED JOIN b ON b.aid = a.id ORDER BY 2 DESC, 3 ASC LIMIT 4",
+            ),
+            (
+                "SELECT a.id FROM a JOIN b ON b.aid = a.id ORDER BY a.flag ASC, a.id ASC LIMIT 3",
+                "SELECT a.id FROM a NOT INDEXED JOIN b ON b.aid = a.id ORDER BY a.flag ASC, a.id ASC LIMIT 3",
+            ),
+            (
+                "SELECT a1.id FROM a a1 JOIN a a2 ON a2.id = a1.id ORDER BY a2.m1 DESC, a2.m2 ASC LIMIT 4",
+                "SELECT a1.id FROM a a1 NOT INDEXED JOIN a a2 ON a2.id = a1.id ORDER BY a2.m1 DESC, a2.m2 ASC LIMIT 4",
+            ),
+            (
+                "SELECT w.k1 * 10 + w.k2 FROM wr w LEFT JOIN b ON b.aid = w.s ORDER BY w.k1 DESC, w.k2 DESC LIMIT 4 OFFSET 2",
+                "SELECT w.k1 * 10 + w.k2 FROM wr w NOT INDEXED LEFT JOIN b ON b.aid = w.s ORDER BY w.k1 DESC, w.k2 DESC LIMIT 4 OFFSET 2",
+            ),
+            (
+                "SELECT w.k1 * 10 + w.k2 FROM wr w LEFT JOIN b ON b.aid = w.s WHERE w.k1 BETWEEN 5 AND 15 ORDER BY w.k1 DESC, w.k2 DESC LIMIT 4",
+                "SELECT w.k1 * 10 + w.k2 FROM wr w NOT INDEXED LEFT JOIN b ON b.aid = w.s WHERE w.k1 BETWEEN 5 AND 15 ORDER BY w.k1 DESC, w.k2 DESC LIMIT 4",
+            ),
+            (
+                "SELECT w.s FROM wr w LEFT JOIN b ON b.aid = w.s ORDER BY w.s DESC LIMIT 4",
+                "SELECT w.s FROM wr w NOT INDEXED LEFT JOIN b ON b.aid = w.s ORDER BY w.s DESC LIMIT 4",
+            ),
+        ] {
+            let got = db.query(sql)?
+            let want = db.query(ref_sql)?
+            assert got.rows.len() == want.rows.len()
+            for r in 0..got.rows.len() {
+                assert got.rows[r].vals[0] is .Int(gv) && want.rows[r].vals[0] is .Int(wv) && gv == wv
+            }
+        }
+
+        // 3. Planner selection: small LIMIT picks Plan.Join (index probe); large LIMIT,
+        //    unindexed outer filter, non-key inner filter, NOT INDEXED, partial index,
+        //    non-native NULLS placement, and direction mismatch keep Plan.HashJoin.
+        let _ = db.exec("BEGIN;")?
+        for i in 201i64..601 {
+            let _ = db.exec_params(
+                "INSERT INTO a VALUES (?, ?, ?, ?, 'z', 0)",
+                [.Int(i), .Int(i), .Int(i % 10), .Int(i)],
+            )?
+            let _ = db.exec_params("INSERT INTO b VALUES (?, ?, ?)", [.Int(i), .Int(i), .Int(i * 10)])?
+        }
+        let _ = db.exec("COMMIT")?
+        let p_small = db.query("SELECT a.id, b.v FROM a JOIN b ON b.aid = a.id ORDER BY a.m1 DESC, a.m2 ASC LIMIT 5")?
+        assert p_small.outcome.plan is .Join && p_small.rows.len() == 5
+        let p_left = db.query("SELECT a.id, b.v FROM a LEFT JOIN b ON b.aid = a.id ORDER BY a.k DESC NULLS LAST LIMIT 5")?
+        assert p_left.outcome.plan is .Join && p_left.rows.len() == 5
+        let p_wr = db.query("SELECT w.k1, b.v FROM wr w LEFT JOIN b ON b.aid = w.s ORDER BY w.k1 DESC, w.k2 DESC LIMIT 5")?
+        assert p_wr.outcome.plan is .Join && p_wr.rows.len() == 5
+        let p_wrs = db.query("SELECT w.s, b.v FROM wr w LEFT JOIN b ON b.aid = w.s ORDER BY w.s DESC LIMIT 5")?
+        assert p_wrs.outcome.plan is .Join && p_wrs.rows.len() == 5
+        let p_big = db.query("SELECT a.id, b.v FROM a JOIN b ON b.aid = a.id ORDER BY a.m1 DESC, a.m2 ASC LIMIT 500")?
+        assert p_big.outcome.plan is .HashJoin && p_big.rows.len() == 500
+        let p_unidx = db.query("SELECT a.id, b.v FROM a JOIN b ON b.aid = a.id WHERE a.flag = 1 ORDER BY a.m1 DESC, a.m2 ASC LIMIT 5")?
+        assert p_unidx.outcome.plan is .HashJoin && p_unidx.rows.len() == 1
+        let p_inner = db.query("SELECT a.id, b.v FROM a JOIN b ON b.aid = a.id WHERE b.v = 10 ORDER BY a.m1 DESC, a.m2 ASC LIMIT 5")?
+        assert p_inner.outcome.plan is .HashJoin && p_inner.rows.len() == 1
+        let p_noix = db.query("SELECT a.id, b.v FROM a NOT INDEXED JOIN b ON b.aid = a.id ORDER BY a.m1 DESC, a.m2 ASC LIMIT 5")?
+        assert p_noix.outcome.plan is .HashJoin && p_noix.rows.len() == 5
+        let p_part = db.query("SELECT a.id, b.v FROM a JOIN b ON b.aid = a.id ORDER BY a.flag DESC LIMIT 5")?
+        assert p_part.outcome.plan is .HashJoin && p_part.rows.len() == 5
+        let p_nf = db.query("SELECT a.id, b.v FROM a JOIN b ON b.aid = a.id ORDER BY a.k DESC NULLS FIRST LIMIT 5")?
+        assert p_nf.outcome.plan is .HashJoin && p_nf.rows.len() == 5
+        let p_mism = db.query("SELECT a.id, b.v FROM a JOIN b ON b.aid = a.id ORDER BY a.m1 DESC, a.m2 DESC LIMIT 5")?
+        assert p_mism.outcome.plan is .HashJoin && p_mism.rows.len() == 5
+
+        // 4. Prepared statement cache across repeated LIMIT/OFFSET and parameterized filters.
+        let st1 = db.prepare("SELECT a.id, b.v FROM a JOIN b ON b.aid = a.id ORDER BY a.m1 DESC, a.m2 ASC LIMIT ?1 OFFSET ?2")?
+        defer test_close_statement(move st1, mut db)
+        assert run_bound_ints(mut st1, mut db, [.Int(2), .Int(0)])? == "9,90;19,190;"
+        assert run_bound_ints(mut st1, mut db, [.Int(2), .Int(0)])? == "9,90;19,190;"
+        assert run_bound_ints(mut st1, mut db, [.Int(2), .Int(1)])? == "19,190;29,290;"
+
+        let st2 = db.prepare("SELECT a.id, b.v FROM a LEFT JOIN b ON b.aid = a.id WHERE a.m1 = ?1 ORDER BY a.m2 ASC LIMIT ?2")?
+        defer test_close_statement(move st2, mut db)
+        assert run_bound_ints(mut st2, mut db, [.Int(9), .Int(2)])? == "9,90;19,190;"
+        assert run_bound_ints(mut st2, mut db, [.Int(3), .Int(2)])? == "3,30;13,130;"
+        assert run_bound_ints(mut st2, mut db, [.Null, .Int(2)])? == ""
+
+        // Parameterized non-leading filter on WITHOUT ROWID clustered PK (not cached as .All).
+        let st3 = db.prepare("SELECT w.k1, w.k2 FROM wr w LEFT JOIN b ON b.aid = w.s WHERE w.k2 <= ?1 ORDER BY w.k1 DESC, w.k2 DESC LIMIT 2")?
+        defer test_close_statement(move st3, mut db)
+        assert run_bound_ints(mut st3, mut db, [.Int(1)])? == "40,0;39,1;"
+        assert run_bound_ints(mut st3, mut db, [.Int(0)])? == "40,0;39,0;"
+    }
+}
