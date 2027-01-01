@@ -289,6 +289,7 @@ priv fn pkg_link_validate_spec(mut disk: Disk, from: LinkSpec, root: str, dir: s
     let (phys_root, phys_dir) = pkg_physical_anchor(disk, root, dir, package_cache)?
     for p in from.c_sources { pkg_link_nested_path(mut disk, dir, phys_root, phys_dir, p)? }
     for p in from.include_dirs { pkg_link_nested_path(mut disk, dir, phys_root, phys_dir, p)? }
+    for p in from.public_include_dirs { pkg_link_validate_public_include(mut disk, dir, PkgLinkPath { root: phys_root.clone(), dir: phys_dir.clone(), text: p.clone() })? }
     for p in from.lib_dirs { pkg_link_nested_path(mut disk, dir, phys_root, phys_dir, p)? }
     for x in from.c_flags { pkg_link_nested_flag(mut disk, dir, phys_root, phys_dir, x)? }
     for x in from.ld_flags {
@@ -924,6 +925,7 @@ priv fn PkgNativeResolver.resolve_scoped(mut r: PkgNativeResolver, mut disk: Dis
             }
         }
     }
+    pkg_link_apply_public_includes(disk, mut out, r.found, reached.view_of(), parsed_target, r.clean, r.package_cache)?
     // Gate declared C symbols on every dependency-reachable local member, including plain `Dep`
     // edges without `allow_ffi: true` and (under `.GateTests`/`.LinkTests`) local `test_deps`,
     // while keeping native link inputs and callbacks restricted to `reached`. External packages are
@@ -1071,5 +1073,388 @@ priv fn pkg_ensure_symbols_dir(mut disk: Disk, dir: str) -> bool needs { std.os.
         (try ensure_cache_dir(dir)).is_ok()
     } else {
         (try disk_make_dir(mut disk, dir)).is_ok()
+    }
+}
+
+/// Maximum directory nesting depth walked beneath one `Link.public_include_dirs` entry.
+priv const PUBLIC_INCLUDE_MAX_DEPTH: u64 = 32u64
+/// Maximum total entries (files and subdirectories) walked beneath one `public_include_dirs` entry.
+priv const PUBLIC_INCLUDE_MAX_ENTRIES: u64 = 16_384u64
+priv const PUBLIC_INCLUDE_DENT_BUF: u64 = 4096u64
+
+/// Bounds for [[pkg_link_validate_public_include]]'s fail-closed subtree walk.
+@derive(Copy)
+priv struct PublicIncludeLimits {
+    priv max_depth: u64 = PUBLIC_INCLUDE_MAX_DEPTH
+    priv max_entries: u64 = PUBLIC_INCLUDE_MAX_ENTRIES
+}
+
+/// Open `p` relative to `pkg_dir` one segment at a time without following symbolic links, failing
+/// closed if any component is missing, a symbolic link, or not a directory.
+priv fn pkg_link_open_public_include_fd(
+    move cur: std.os.DirFd,
+    full: str,
+    p: str,
+) -> std.os.DirFd needs { std.os.Libc } fails { WorkspaceFault } {
+    for seg in p.split("/") {
+        if seg == "" || seg == "." { continue }
+        let raw = try { cur.fstatat(seg, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+            std.os.Errno { code } => {
+                std.os.DirFd.close_quiet(move cur)
+                if code == std.os.ENOENT || code == std.os.ENOTDIR {
+                    fail WorkspaceFault.Malformed {
+                        path: full.clone(),
+                        at: "public_include_dirs entry '$p' does not exist or is not a directory",
+                    }
+                }
+                fail WorkspaceFault.Unreadable { path: full.clone() }
+            }
+        }
+        let kind = std.sys.stat_meta(raw).kind
+        if kind is std.sys.FileKind.Symlink {
+            std.os.DirFd.close_quiet(move cur)
+            fail WorkspaceFault.Malformed {
+                path: full.clone(),
+                at: "public_include_dirs entry '$p' contains symbolic link component '$seg'",
+            }
+        }
+        if !(kind is std.sys.FileKind.Dir) {
+            std.os.DirFd.close_quiet(move cur)
+            fail WorkspaceFault.Malformed {
+                path: full.clone(),
+                at: "public_include_dirs entry '$p' must be a real directory",
+            }
+        }
+        let next = try { cur.open_dir_at_nofollow(seg)? } catch {
+            std.os.Errno { code } => {
+                std.os.DirFd.close_quiet(move cur)
+                if code == std.os.ELOOP {
+                    fail WorkspaceFault.Malformed {
+                        path: full.clone(),
+                        at: "public_include_dirs entry '$p' contains symbolic link component '$seg'",
+                    }
+                }
+                if code == std.os.ENOENT || code == std.os.ENOTDIR {
+                    fail WorkspaceFault.Malformed {
+                        path: full.clone(),
+                        at: "public_include_dirs entry '$p' does not exist or is not a directory",
+                    }
+                }
+                fail WorkspaceFault.Unreadable { path: full.clone() }
+            }
+        }
+        std.os.DirFd.close_quiet(move cur)
+        cur = move next
+    }
+    cur
+}
+
+/// Bounded descriptor-anchored walk beneath an already-opened `public_include_dirs` directory.
+/// Rejects symbolic links, `.blood` entries, nested `package.blood` files, non-UTF-8 names, and
+/// special files; fails closed on read errors or when `limits` is exceeded.
+priv fn pkg_link_walk_public_include_fd(
+    dir_fd: std.os.DirFd,
+    full: str,
+    rel: str,
+    depth: u64,
+    mut seen: u64,
+    limits: PublicIncludeLimits,
+) needs { std.os.Libc } fails { WorkspaceFault } {
+    if depth > limits.max_depth {
+        fail WorkspaceFault.Malformed {
+            path: full.clone(),
+            at: "public_include_dirs entry '$rel' exceeds max depth (${limits.max_depth})",
+        }
+    }
+    let buf = std.bytes.Bytes.zeroed(PUBLIC_INCLUDE_DENT_BUF)
+    let cursor = std.os.DirCursor.new()
+    loop {
+        let next_opt = try { cursor.next(dir_fd, mut buf, PUBLIC_INCLUDE_DENT_BUF)? } catch {
+            std.os.Errno { .. } => fail WorkspaceFault.Unreadable { path: full.clone() }
+        }
+        let .Some(d) = next_opt else { break }
+        let name = try {
+            std.bytes.to_str(buf.view_range(d.name_off, d.name_off + d.name_len))?
+        } catch {
+            std.Malformed { .. } => fail WorkspaceFault.Malformed {
+                path: full.clone(),
+                at: "public_include_dirs entry '$rel' contains a non-UTF-8 entry",
+            }
+        }
+        if name == "." || name == ".." { continue }
+        seen += 1u64
+        if seen > limits.max_entries {
+            fail WorkspaceFault.Malformed {
+                path: full.clone(),
+                at: "public_include_dirs entry '$rel' exceeds max entries (${limits.max_entries})",
+            }
+        }
+        let child_rel = "$rel/$name"
+        if name == ".blood" {
+            fail WorkspaceFault.Malformed {
+                path: full.clone(),
+                at: "public_include_dirs entry '$child_rel' enters reserved .blood directory",
+            }
+        }
+        let raw = try { dir_fd.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+            std.os.Errno { .. } => fail WorkspaceFault.Unreadable { path: full.clone() }
+        }
+        match std.sys.stat_meta(raw).kind {
+            std.sys.FileKind.Symlink => fail WorkspaceFault.Malformed {
+                path: full.clone(),
+                at: "public_include_dirs contains symbolic link '$child_rel'",
+            }
+            std.sys.FileKind.File => {
+                if name == "package.blood" {
+                    fail WorkspaceFault.Malformed {
+                        path: full.clone(),
+                        at: "public_include_dirs contains nested package manifest '$child_rel'",
+                    }
+                }
+            }
+            std.sys.FileKind.Dir => {
+                if depth + 1u64 > limits.max_depth {
+                    fail WorkspaceFault.Malformed {
+                        path: full.clone(),
+                        at: "public_include_dirs entry '$child_rel' exceeds max depth (${limits.max_depth})",
+                    }
+                }
+                let child = try { dir_fd.open_dir_at_nofollow(name)? } catch {
+                    std.os.Errno { code } => {
+                        if code == std.os.ELOOP {
+                            fail WorkspaceFault.Malformed {
+                                path: full.clone(),
+                                at: "public_include_dirs contains symbolic link '$child_rel'",
+                            }
+                        }
+                        fail WorkspaceFault.Unreadable { path: full.clone() }
+                    }
+                }
+                defer std.os.DirFd.close_quiet(move child)
+                pkg_link_walk_public_include_fd(child, full, child_rel, depth + 1u64, mut seen, limits)?
+            }
+            std.sys.FileKind.Other => fail WorkspaceFault.Malformed {
+                path: full.clone(),
+                at: "public_include_dirs contains non-regular entry '$child_rel'",
+            }
+        }
+    }
+}
+
+/// Bounded fallback walk for non-POSIX system disks (Windows/Wasm) and in-memory test disks.
+priv fn pkg_link_walk_public_include_disk(
+    mut disk: Disk,
+    full: str,
+    cur_full: str,
+    rel: str,
+    depth: u64,
+    mut seen: u64,
+    limits: PublicIncludeLimits,
+) needs { std.os.Libc } fails { WorkspaceFault } {
+    if depth > limits.max_depth {
+        fail WorkspaceFault.Malformed {
+            path: full.clone(),
+            at: "public_include_dirs entry '$rel' exceeds max depth (${limits.max_depth})",
+        }
+    }
+    let .Some((names, invalid)) = disk_try_list(mut disk, cur_full) else {
+        fail WorkspaceFault.Unreadable { path: full.clone() }
+    }
+    if invalid.len() > 0u64 {
+        fail WorkspaceFault.Malformed {
+            path: full.clone(),
+            at: "public_include_dirs entry '$rel' contains a non-UTF-8 entry",
+        }
+    }
+    let is_sys = disk.is_system()
+    for name in names {
+        if name == "." || name == ".." { continue }
+        seen += 1u64
+        if seen > limits.max_entries {
+            fail WorkspaceFault.Malformed {
+                path: full.clone(),
+                at: "public_include_dirs entry '$rel' exceeds max entries (${limits.max_entries})",
+            }
+        }
+        let child_rel = "$rel/$name"
+        if name == ".blood" {
+            fail WorkspaceFault.Malformed {
+                path: full.clone(),
+                at: "public_include_dirs entry '$child_rel' enters reserved .blood directory",
+            }
+        }
+        let child_full = join_root_rel(cur_full, name)
+        if is_sys {
+            let .Some(st) = pkg_lstat_meta(child_full)? else {
+                fail WorkspaceFault.Unreadable { path: full.clone() }
+            }
+            match st.kind {
+                std.sys.FileKind.Symlink => fail WorkspaceFault.Malformed {
+                    path: full.clone(),
+                    at: "public_include_dirs contains symbolic link '$child_rel'",
+                }
+                std.sys.FileKind.File => {
+                    if name == "package.blood" {
+                        fail WorkspaceFault.Malformed {
+                            path: full.clone(),
+                            at: "public_include_dirs contains nested package manifest '$child_rel'",
+                        }
+                    }
+                }
+                std.sys.FileKind.Dir => {
+                    pkg_link_walk_public_include_disk(
+                        mut disk, full, child_full, child_rel, depth + 1u64, mut seen, limits,
+                    )?
+                }
+                std.sys.FileKind.Other => fail WorkspaceFault.Malformed {
+                    path: full.clone(),
+                    at: "public_include_dirs contains non-regular entry '$child_rel'",
+                }
+            }
+        } else if pkg_has_file(mut disk, child_full)? {
+            if name == "package.blood" {
+                fail WorkspaceFault.Malformed {
+                    path: full.clone(),
+                    at: "public_include_dirs contains nested package manifest '$child_rel'",
+                }
+            }
+        } else {
+            pkg_link_walk_public_include_disk(
+                mut disk, full, child_full, child_rel, depth + 1u64, mut seen, limits,
+            )?
+        }
+    }
+}
+
+/// Validate one `Link.public_include_dirs` entry: run [[pkg_link_nested_path]], reject `.blood`
+/// segments on external packages too, require a real non-symlink directory to exist (failing closed
+/// on `ENOENT`), and run a bounded no-follow walk beneath it.
+priv fn pkg_link_validate_public_include(
+    mut disk: Disk,
+    logical_dir: str,
+    at: PkgLinkPath,
+    limits: PublicIncludeLimits = PublicIncludeLimits {},
+) needs { std.os.Libc } fails { WorkspaceFault } {
+    let root = at.root
+    let dir = at.dir
+    let p = at.text
+    for seg in p.split("/") {
+        if seg == ".blood" {
+            fail WorkspaceFault.Malformed {
+                path: pkg_manifest_name(logical_dir),
+                at: "public_include_dirs entry '$p' enters reserved .blood directory",
+            }
+        }
+    }
+    pkg_link_nested_path(mut disk, logical_dir, root, dir, p)?
+    let full = pkg_link_path(root, dir, p)
+    let seen: u64 = 0u64
+    if disk.is_system() && !(std.os.target() is .Windows | .Wasm) {
+        let pkg_full = pkg_link_path(root, dir, ".")
+        let pkg_fd = try { std.os.DirFd.open_dir_nofollow(pkg_full)? } catch {
+            std.os.Errno { .. } => fail WorkspaceFault.Unreadable { path: pkg_full }
+        }
+        let inc_fd = pkg_link_open_public_include_fd(move pkg_fd, full, p)?
+        defer std.os.DirFd.close_quiet(move inc_fd)
+        pkg_link_walk_public_include_fd(inc_fd, full, p, 0u64, mut seen, limits)?
+        return
+    }
+    if disk.is_system() {
+        let .Some(st) = pkg_lstat_meta(full)? else {
+            fail WorkspaceFault.Malformed {
+                path: full,
+                at: "public_include_dirs entry '$p' does not exist or is not a directory",
+            }
+        }
+        if st.kind is std.sys.FileKind.Symlink {
+            fail WorkspaceFault.Malformed {
+                path: full,
+                at: "public_include_dirs entry '$p' is a symbolic link",
+            }
+        }
+        if !(st.kind is std.sys.FileKind.Dir) {
+            fail WorkspaceFault.Malformed {
+                path: full,
+                at: "public_include_dirs entry '$p' must be a real directory",
+            }
+        }
+    } else if pkg_has_file(mut disk, full)? {
+        fail WorkspaceFault.Malformed {
+            path: full,
+            at: "public_include_dirs entry '$p' must be a real directory",
+        }
+    }
+    pkg_link_walk_public_include_disk(mut disk, full, full, p, 0u64, mut seen, limits)?
+}
+
+/// Apply target-matched `Link.public_include_dirs` after all matching `Ffi.links` entries have been
+/// merged: append each package's own exported dirs after all of its own `include_dirs` (deduped,
+/// only when its unit has `sources`), and propagate exported dirs into `dep_include_dirs` strictly
+/// across direct ordinary `deps` edges with `allow_ffi: true` between distinct packages in
+/// `reached`. Never creates an empty `NativeUnitGroup` for a header-only package.
+priv fn pkg_link_apply_public_includes(
+    disk: Disk,
+    mut out: LinkSpec,
+    found: Vec<PkgFound>,
+    reached: [u64],
+    target: Target,
+    root: str,
+    package_cache: Option<str>,
+) fails { WorkspaceFault } {
+    let reached_set = Set.with_capacity<u64>(reached.len())
+    let exported = Map.new<u64, Vec<str>>()
+    for k in reached {
+        let _ = reached_set.insert(k)
+        let f = found[k]
+        let .Some(ffi) = f.manifest.ffi else { continue }
+        let dirs: Vec<str> = []
+        let anchor: Option<(str, str)> = .None
+        for link in ffi.links {
+            if !link.target.matches(target) || link.public_include_dirs.len() == 0u64 { continue }
+            let (phys_root, phys_dir) = match anchor {
+                .Some(pair) => pair.clone()
+                .None => {
+                    let pair = pkg_physical_anchor(disk, root, f.dir, package_cache)?
+                    anchor = .Some(pair.clone())
+                    pair
+                }
+            }
+            for p in link.public_include_dirs {
+                let q = pkg_link_path(phys_root, phys_dir, p)
+                if !dirs.contains(q) { dirs.push(q) }
+            }
+        }
+        if dirs.len() > 0u64 { exported.insert(k, move dirs) }
+    }
+    if exported.is_empty() { return }
+    let unit_by_pkg = Map.with_capacity<str, u64>(out.units.len())
+    for ui in 0u64..out.units.len() {
+        unit_by_pkg.insert(out.units[ui].pkg.clone(), ui)
+    }
+    for k in reached {
+        let f = found[k]
+        let .Some(ui) = unit_by_pkg.get_cloned(f.dir) else { continue }
+        if out.units[ui].sources.len() == 0u64 { continue }
+        if exported.get_view(k) is .Some(own_dirs) {
+            for q in own_dirs.view_of() {
+                if !out.units[ui].include_dirs.contains(q) {
+                    out.units[ui].include_dirs.push(q.clone())
+                }
+                if !out.include_dirs.contains(q) {
+                    out.include_dirs.push(q.clone())
+                }
+            }
+        }
+        for d in f.manifest.deps {
+            if !d.allow_ffi { continue }
+            let .Some(dk) = pkg_dep_index(found, f.dir, d) else { continue }
+            if dk == k || !reached_set.contains(dk) { continue }
+            let .Some(dep_dirs) = exported.get_view(dk) else { continue }
+            for q in dep_dirs.view_of() {
+                if !out.units[ui].dep_include_dirs.contains(q) {
+                    out.units[ui].dep_include_dirs.push(q.clone())
+                }
+            }
+        }
     }
 }
