@@ -1156,9 +1156,9 @@ priv fn join_outer(
     env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan],
     mut tuple: Tuple, mut probes: Vec<ProbeState>, mut walk: TableCursor,
     mut acc: Acc, mut out: Output,
-) needs { std.sys.Fs } fails { Error } {
+) -> SourceAccess needs { std.sys.Fs } fails { Error } {
     let cur_access: SourceAccess = access
-    if cur_access is .Empty { return }
+    if cur_access is .Empty { return access }
     let resume_emit: i64 = std.i64.MIN
     let resume_last: Option<i64> = .None
     let sp0 = steps[0]
@@ -1179,12 +1179,12 @@ priv fn join_outer(
                 if load_rowid_fast(mut p, table, sscan, target, start, false, mut probes[0], mut tuple)? {
                     emit_outer_loaded(mut p, mut q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
                 }
-                return
+                return access
             }
             .RowidRange(range) if stream is .Off && sscan.fast_load && !table.without_rowid && range.lo <= range.hi &&
                 (range.lo != std.i64.MIN || range.hi != std.i64.MAX) => {
                 match scan_rowid_outer_fast(mut p, mut q, t, schema, table, sscan, range, start, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)? {
-                    .Done => return
+                    .Done => return access
                     .At(seek_lo, emit_lo, init_last) => {
                         cur_access = .RowidRange(RowRange { lo: seek_lo, hi: range.hi })
                         resume_emit = emit_lo
@@ -1192,7 +1192,7 @@ priv fn join_outer(
                     }
                 }
             }
-            .IndexScan(plan, unique_eq, _) if (stream is .Off || unique_eq) && plan.tail is .Rowid && plan.arity == 1 => {
+            .IndexScan(plan, unique_eq, _) if stream is .Off && plan.tail is .Rowid && plan.arity == 1 => {
                 if plan.access is .Bounded(key, aff, bounds) && !(aff is .Real | .Text) && key.coll is .Binary {
                     if bounds.lo is .Some(le) && bounds.hi is .Some(he) && le.inclusive && he.inclusive {
                         if le.value is .Int(lv) && he.value is .Int(hv) && lv <= hv {
@@ -1220,7 +1220,7 @@ priv fn join_outer(
                                         )?
                                     }
                                 }
-                                return
+                                return access
                             }
                         }
                     }
@@ -1245,8 +1245,56 @@ priv fn join_outer(
         ps0.cell_tmp.clear()
         if has_ps0 { probes[0] = move ps0 }
     }
+    if cur_access is .IndexScan(plan, unique_eq, _) {
+        let saved_steps: u64 = tuple.steps
+        let saved_tvf_ret: u64 = acc.tvf_retained
+        let ran: Result<(), Error> = try {
+            let (primary, slots) = index_primary_locator(schema, table, plan.tail)?
+            let reverse: bool = stream is .Rows { reverse: true, .. }
+            let dir: Direction = if reverse { .Desc } else { .Asc }
+            ps0.target.clear()
+            // `index_cursor_prev` requires a fresh cursor opened with `seek = .None`.
+            ps0.ic.reopen(p, plan.root, if reverse { .None } else { .Some(plan) }, true, 0)
+            while !acc.stopped {
+                tuple.bytes.clear()
+                match step_index_to_tuple(
+                    mut p, plan, .Query(dir), q, t, table, sscan, split,
+                    on_f, post_f, start, primary, slots.view_of(),
+                    mut ps0, mut tuple, mut acc.tmp,
+                )? {
+                    .End => break,
+                    .Skip => (),
+                    .Loaded => {
+                        dispatch_outer_matched(
+                            mut p, mut q, t, schema, env, ids, scans, steps,
+                            mut tuple, mut probes, mut acc, mut out,
+                        )?
+                        if !(stream is .Off) {
+                            finish_outer_step(q, t, stream, mut acc)?
+                        }
+                    }
+                }
+                if unique_eq { break }
+            }
+        }
+        match ran {
+            .Ok(()) => return access,
+            // Retry an unforced, buffered ordered secondary scan as `.FullTable` on
+            // `Error.Unsupported` (e.g. >MAX_BUFFERED_RECORD entry or reserved serial
+            // type). Driving-source predicates stay on `steps[0]`, and `out` is
+            // untouched while `!q.stream`.
+            .Err(.Unsupported) if !q.stream && !(q.sources[sp0.source].hint is .Force) &&
+                !(plan.tail is .Clustered) && !(stream is .Off) => {
+                ps0 = empty_probe_state()
+                reset_join_exec(q, env.hash_key, saved_steps, saved_tvf_ret, mut tuple, mut probes, mut walk, mut acc)
+                cur_access = .FullTable
+                stream = outer_rowid_stream(q, table, start)
+            }
+            .Err(err) => fail err,
+        }
+    }
     match cur_access {
-        .Empty | .Materialized(_) => (),
+        .Empty | .Materialized(_) | .IndexScan => (),
         .RowidPoint(target) => {
             tuple.bytes.clear()
             ps0.cpage.pgno = 0
@@ -1288,34 +1336,6 @@ priv fn join_outer(
                 )?
             }
         }
-        .IndexScan(plan, unique_eq, _) => {
-            let (primary, slots) = index_primary_locator(schema, table, plan.tail)?
-            let reverse: bool = stream is .Rows { reverse: true, .. }
-            let dir: Direction = if reverse { .Desc } else { .Asc }
-            ps0.target.clear()
-            // `index_cursor_prev` requires a fresh cursor opened with `seek = .None`.
-            ps0.ic.reopen(p, plan.root, if reverse { .None } else { .Some(plan) }, true, 0)
-            while !acc.stopped {
-                tuple.bytes.clear()
-                match step_index_to_tuple(
-                    mut p, plan, .Query(dir), q, t, table, sscan, split,
-                    on_f, post_f, start, primary, slots.view_of(),
-                    mut ps0, mut tuple, mut acc.tmp,
-                )? {
-                    .End => break,
-                    .Skip => (),
-                    .Loaded => {
-                        dispatch_outer_matched(
-                            mut p, mut q, t, schema, env, ids, scans, steps,
-                            mut tuple, mut probes, mut acc, mut out,
-                        )?
-                        if !(stream is .Off) {
-                            finish_outer_step(q, t, stream, mut acc)?
-                        }
-                    }
-                }
-                if unique_eq { break }
-            }
-        }
     }
+    if cur_access is .FullTable { .FullTable } else { access }
 }
