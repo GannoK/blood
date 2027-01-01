@@ -80,7 +80,7 @@ Name a one-type-owned decl `Owner.Companion` (one dot), never concatenated (`Own
 - Applies to `struct`, `enum`, `layer`, companion `service` (`std.sys.Signals.TestControl`), and `trait` owners (live: `fn Trait.helper<I: Trait>`; (target) `{Trait}.Attrs`). E.g. `Tree.Iter<T>`, `Error.Kind`, `Query.Builder`.
 - Refinements may carry constructor/helper fns (`std.NonMaxU32.new`), test/capture layers helper fns (`std.sys.Signals.Test.inject`); neither refinements nor layers own companion types; fns own no companions. No dummy owners to group unrelated names.
 - Package contracts (`sql.Error`, `csv.Options`, `http.Config`) and typed IDs (`TyId`, `ArgId`, `DefId`, `NodeId`) stay bare. Never reuse an owner's variant name (`Owner.Variant`; shadows qualified lookup).
-- **Generated companions:** `@deriver` outputs of kind `fn`, `struct`, `enum`, `layer`, and `impl` may use `{T}.Companion` (`const` stays single-segment; `service` is a valid target with `{op}`, not an output kind). Live: `sql.Table` -> `User.Cols`, `sql.Params` -> `PairParams.Slots`, `http.Api` -> `ApiTodos.Http.{Routes,Route,Url,App}` (derive target stays owner), `std.SoA` -> `Particle.SoA` (plus `.View`, `.Ref`, `.Iter`).
+- **Generated companions:** `@deriver` outputs of kind `fn`, `struct`, `enum`, `layer`, and `impl` may use `{T}.Companion` (`const` stays single-segment; `service` is a valid target with `{op}`, not an output kind). Live: `sql.Table` -> `User.Cols`, `sql.Params` -> `PairParams.Slots`, `http.Api` -> `ApiTodos.Http.{Routes,Route,Url,Loopback}` (derive target stays owner), `std.SoA` -> `Particle.SoA` (plus `.View`, `.Ref`, `.Iter`).
 
 ### Service and layer names
 
