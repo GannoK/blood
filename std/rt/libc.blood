@@ -792,6 +792,77 @@ priv shareable extern service PosixDlSys {
     @target(os: "macos") @indirect priv fn call_mach_exec_header(fp: u64) -> u64
 }
 
+/// Whether `addr` falls inside a `PT_LOAD` segment of the mapped little-endian `Elf64_Phdr` table
+/// `(phdr, phent, phnum)` (from `AT_PHDR`/`AT_PHENT`/`AT_PHNUM`). Derives the load bias from
+/// `PT_PHDR`, or for `static`/`static-pie` executables without `PT_PHDR` from a same-page
+/// `Elf64_Ehdr` immediately preceding `phdr` (`e_phoff == 64`) and a `p_offset == 0` `PT_LOAD`.
+/// Rejects `PN_XNUM` (`0xffff`), non-56-byte entries, and address overflow; returns `false` on any
+/// unrecognized layout so callers fall back to `dladdr`.
+@cold
+@overflow(trap)
+priv fn linux_elf64_phdrs_contain(phdr: u64, phent: u64, phnum: u64, addr: u64) -> bool {
+    if addr == 0u64 || phdr < 4096u64 || phent != 56u64 || phnum == 0u64 || phnum >= 0xffffu64 {
+        return false
+    }
+    let table_bytes: u64 = phnum * 56u64
+    if table_bytes > std.u64.MAX - phdr { return false }
+    let has_bias = false
+    let bias: u64 = 0u64
+    let has_load0 = false
+    let load0_vaddr: u64 = 0u64
+    for i: u64 in 0u64..phnum {
+        let cur: u64 = phdr + i * 56u64
+        let p_type: u64 = rt_load_u64(cur, 0u64) & 0xffff_ffffu64
+        if p_type == 6u64 {
+            bias = std.u64.wrapping_sub(phdr, rt_load_u64(cur, 16u64))
+            has_bias = true
+            break
+        }
+        if p_type == 1u64 && !has_load0 && rt_load_u64(cur, 8u64) == 0u64
+            && rt_load_u64(cur, 32u64) >= 64u64 + table_bytes {
+            load0_vaddr = rt_load_u64(cur, 16u64)
+            has_load0 = true
+        }
+    }
+    if !has_bias {
+        // `(phdr & 0xfff) == 64` guarantees `phdr - 64` shares `phdr`'s mapped page (4/16/64 KiB).
+        if !has_load0 || (phdr & 0xfffu64) != 64u64 { return false }
+        let ehdr: u64 = phdr - 64u64
+        // `e_ident[0..6]` == "\x7fELF", ELFCLASS64 (2), ELFDATA2LSB (1); `e_phoff` == 64.
+        if (rt_load_u64(ehdr, 0u64) & 0xffff_ffff_ffffu64) != 0x0102_464c_457fu64 { return false }
+        if rt_load_u64(ehdr, 32u64) != 64u64 { return false }
+        if (rt_load_u64(ehdr, 54u64) & 0xffff_ffffu64) != (56u64 | (phnum << 16u64)) { return false }
+        bias = std.u64.wrapping_sub(ehdr, load0_vaddr)
+    }
+    for i: u64 in 0u64..phnum {
+        let cur: u64 = phdr + i * 56u64
+        if (rt_load_u64(cur, 0u64) & 0xffff_ffffu64) != 1u64 { continue }
+        let start: u64 = std.u64.wrapping_add(bias, rt_load_u64(cur, 16u64))
+        let memsz: u64 = rt_load_u64(cur, 40u64)
+        if addr >= start && addr - start < memsz { return true }
+    }
+    false
+}
+
+/// Lock-free Linux check for whether `addr` lies in the main executable's mapped `PT_LOAD` segments
+/// via `getauxval(AT_PHDR/AT_PHENT/AT_PHNUM)`, avoiding `dlsym`/`dladdr` and the OS loader lock.
+@cold
+@overflow(trap)
+priv fn linux_addr_in_main_exe(addr: u64) -> bool {
+    if std.os.linux() {
+        let (phdr, phent, phnum): (u64, u64, u64) = provide { RtSecureEnv } {
+            (
+                RtSecureEnv.getauxval(3u64),
+                RtSecureEnv.getauxval(4u64),
+                RtSecureEnv.getauxval(5u64),
+            )
+        }
+        linux_elf64_phdrs_contain(phdr, phent, phnum, addr)
+    } else {
+        false
+    }
+}
+
 /// Pins the POSIX image containing `addr` for the rest of the process without calling Blood's
 /// allocator (libc's `dlopen` may allocate internally), so a later `dlclose` cannot unmap
 /// registered `pthread_atfork` or `pthread_key_create` callbacks. `std.rt` pins directly instead
@@ -801,6 +872,8 @@ priv shareable extern service PosixDlSys {
 @overflow(trap)
 priv fn posix_pin_module(addr: u64) -> bool {
     if std.os.target() is .Windows | .Wasm || addr == 0u64 { return false }
+    // Recognize the main executable via AT_PHDR before touching dlsym and the OS loader lock.
+    if std.os.linux() && linux_addr_in_main_exe(addr) { return true }
     let rtld: u64 = if std.os.linux() { LINUX_RTLD_DEFAULT } else { DARWIN_RTLD_DEFAULT }
     let dl_addr: u64 = rt_dlsym_optional(rtld, "dladdr")
     let dl_open: u64 = rt_dlsym_optional(rtld, "dlopen")
@@ -892,10 +965,15 @@ priv fn std.sys.linux_lib_symbol(soname: str, name: str) -> Option<u64> {
     std.rt.rt_linux_lib_symbol(soname, name)
 }
 
-/// [[posix_pin_module]] for `std.sys`: pins the POSIX image containing `addr` for the rest of the
-/// process without calling Blood's allocator, returning `false` on failure (fail closed).
+/// Pins this runtime's own POSIX image (containing `addr`, which must live in the same image as
+/// `std.rt`, never a foreign shared object) without calling Blood's allocator. Skips dynamic-loader
+/// calls when `RtMode.Library` has already latched [[ROOT_IMAGE_PINNED]] (or on Linux when `addr`
+/// lies in the main executable via [[linux_addr_in_main_exe]]); returns `false` on failure.
 @cold
-priv fn std.sys.posix_pin_module(addr: u64) -> bool {
+priv fn std.sys.posix_pin_self_module(addr: u64) -> bool {
+    if std.os.target() is .Windows | .Wasm || addr == 0u64 { return false }
+    let pinned = std.rt.atomic_load_at<u32>(std.rt.root_at(std.rt.ROOT_IMAGE_PINNED), std.sync.Ordering.Acquire)
+    if pinned != 0u32 { return true }
     std.rt.posix_pin_module(addr)
 }
 

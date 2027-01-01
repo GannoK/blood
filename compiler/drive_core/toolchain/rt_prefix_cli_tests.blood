@@ -167,9 +167,128 @@ int main(int argc, char **argv) {
 }
 """
 
+priv const RT_PREFIX_SIG_CTOR_MOD_C: str = """
+extern void host_on_ctor(void);
+__attribute__((constructor)) static void init_mod(void) { host_on_ctor(); }
+"""
+
+/// Bounded `dlopen` constructor host: warms a worker with `pfx_thread_enter` and an empty signal
+/// watch, then `dlopen`s `ctor.so` whose constructor asks the worker to open its first non-empty
+/// signal watch and waits up to 5s (`CLOCK_MONOTONIC`). Without `LOAD_PLUGIN`, links `libplug.a`
+/// into the main executable with `--wrap=dladdr` returning 0 so `ROOT_IMAGE_PINNED` stays 0 and
+/// `AT_PHDR` is isolated; with `LOAD_PLUGIN`, loads `plug_plain.so` so `ROOT_IMAGE_PINNED` is
+/// isolated.
+priv const RT_PREFIX_SIG_CTOR_HOST_C: str = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef LOAD_PLUGIN
+extern int32_t pfx_thread_enter(void);
+extern int32_t plug_watch_empty(void);
+extern int32_t plug_watch_usr1(void);
+static atomic_int g_da_blocked = 0;
+int __wrap_dladdr(const void *addr, void *info) {
+    (void)addr; (void)info;
+    atomic_fetch_add_explicit(&g_da_blocked, 1, memory_order_relaxed);
+    return 0;
+}
+#endif
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cv;
+static int g_warm = 0, g_go = 0, g_done = 0, g_ctor_done = 0, g_ctor_rc = -1;
+static int32_t g_warm_rc = -1, g_wrc = -1;
+static int32_t (*g_enter)(void), (*g_empty)(void), (*g_watch)(void);
+
+static void *worker(void *arg) {
+    (void)arg;
+    int32_t rc = (g_enter() == 0 && g_empty() == 0) ? 0 : 1;
+    pthread_mutex_lock(&g_mu);
+    g_warm_rc = rc; g_warm = 1;
+    pthread_cond_signal(&g_cv);
+    while (!g_go) pthread_cond_wait(&g_cv, &g_mu);
+    pthread_mutex_unlock(&g_mu);
+    int32_t wrc = g_watch();
+    pthread_mutex_lock(&g_mu);
+    g_wrc = wrc; g_done = 1;
+    pthread_cond_signal(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+    return NULL;
+}
+
+void host_on_ctor(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_sec += 5;
+    pthread_mutex_lock(&g_mu);
+    g_go = 1;
+    pthread_cond_signal(&g_cv);
+    int rc = 0;
+    while (!g_done && rc == 0) rc = pthread_cond_timedwait(&g_cv, &g_mu, &ts);
+    g_ctor_done = g_done; g_ctor_rc = rc;
+    pthread_mutex_unlock(&g_mu);
+}
+
+int main(int argc, char **argv) {
+    alarm(15);
+#ifdef LOAD_PLUGIN
+    if (argc != 3) return 2;
+    void *ph = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
+    if (!ph) { fprintf(stderr, "plug dlopen: %s\\n", dlerror()); return 3; }
+    g_enter = (int32_t (*)(void))dlsym(ph, "pfx_thread_enter");
+    g_empty = (int32_t (*)(void))dlsym(ph, "plug_watch_empty");
+    g_watch = (int32_t (*)(void))dlsym(ph, "plug_watch_usr1");
+    if (!g_enter || !g_empty || !g_watch) return 4;
+#else
+    if (argc != 2) return 2;
+    g_enter = pfx_thread_enter; g_empty = plug_watch_empty; g_watch = plug_watch_usr1;
+#endif
+    pthread_condattr_t ca;
+    if (pthread_condattr_init(&ca) != 0 || pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) != 0
+        || pthread_cond_init(&g_cv, &ca) != 0) return 5;
+    pthread_condattr_destroy(&ca);
+    pthread_t th;
+    if (pthread_create(&th, NULL, worker, NULL) != 0) return 6;
+    pthread_mutex_lock(&g_mu);
+    while (!g_warm) pthread_cond_wait(&g_cv, &g_mu);
+    int32_t warm_rc = g_warm_rc;
+    pthread_mutex_unlock(&g_mu);
+    if (warm_rc != 0) return 7;
+#ifndef LOAD_PLUGIN
+    if (atomic_load_explicit(&g_da_blocked, memory_order_relaxed) <= 0) return 8;
+#endif
+    void *ch = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!ch) { fprintf(stderr, "ctor dlopen: %s\\n", dlerror()); return 9; }
+    if (pthread_join(th, NULL) != 0) return 10;
+    if (!g_ctor_done || g_ctor_rc != 0 || g_wrc != 0) {
+        fprintf(stderr, "ctor_wait done=%d rc=%d wrc=%d\\n", g_ctor_done, g_ctor_rc, g_wrc);
+        return 20;
+    }
+    puts("CTOR_OK");
+    return 0;
+}
+"""
+
+priv fn rtpfx_run_ok(label: str, argv: Vec<str>) -> str needs { std.os.Libc, std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    let ran = std.sys.Process.run_status(cmd)?
+    let rc = blood.drive_core.exit_code(ran.status)
+    if rc != 0 { std.os.eprint("$label exit $rc: ${ran.stderr}")? }
+    assert rc == 0
+    ran.stdout
+}
+
 /// A Linux `--rt-prefix` staticlib linked into a shared object without `-Wl,-z,nodelete` pins
-/// itself via the signal TLS path even when LLVM `@__blood_pin_image`'s direct `dlopen` is refused
-/// by `--wrap=dlopen`, so `dlclose` keeps it mapped and both TLS destructors exit cleanly.
+/// itself via the signal TLS path when `@__blood_pin_image`'s direct `dlopen` is refused by
+/// `--wrap=dlopen`, and skips loader calls during a `dlopen` constructor both in the main
+/// executable (`AT_PHDR`) and in an already-pinned shared object (`ROOT_IMAGE_PINNED`).
 test "linux --rt-prefix staticlib in shared object stays pinned across dlclose before pthread exit" {
     if !(std.os.target() is .Linux) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
@@ -183,23 +302,30 @@ test "linux --rt-prefix staticlib in shared object stays pinned across dlclose b
 Package {
     name: "plug"
     src: "src"
-    ffi: Ffi { symbols: ["plug_watch_usr1"] }
+    ffi: Ffi { symbols: ["plug_watch_empty", "plug_watch_usr1"] }
 }
 """)?
         bp_write("$root/src/plug.blood", """
 namespace plug
 
+priv fn watch_once(sigs: Vec<std.sys.Signal>) -> i32 needs { std.sys.Signals } {
+    try {
+        let w = std.sys.Signals.open(sigs)?
+        std.sys.Signals.close(move w)?
+        0i32
+    } catch {
+        std.sys.IoError { .. } => 1i32,
+    }
+}
+
+@export("plug_watch_empty")
+pub fn watch_empty() -> i32 {
+    provide { std.sys.SystemProcess, std.sys.Signals.Live } { watch_once([]) }
+}
+
 @export("plug_watch_usr1")
 pub fn watch_usr1() -> i32 {
-    provide { std.sys.SystemProcess, std.sys.Signals.Live } {
-        try {
-            let w = std.sys.Signals.open([std.sys.Signal.Usr1])?
-            std.sys.Signals.close(move w)?
-            0i32
-        } catch {
-            std.sys.IoError { .. } => 1i32,
-        }
-    }
+    provide { std.sys.SystemProcess, std.sys.Signals.Live } { watch_once([std.sys.Signal.Usr1]) }
 }
 """)?
         let archive = "$dir/libplug.a"
@@ -208,34 +334,47 @@ pub fn watch_usr1() -> i32 {
         let cc = blood.drive_core.cc_program()
         bp_write("$dir/wrap.c", RT_PREFIX_SIG_DLCLOSE_WRAP_C)?
         let so = "$dir/plug.so"
-        let link_so = std.sys.Process.run_status(std.sys.argv_command([
+        let _ = rtpfx_run_ok("link plug.so", [
             cc.clone(), "-shared", "-fPIC", "-std=c11", "-Wall", "-Wextra", "-Werror",
             "-Wl,--wrap=dlopen", "$dir/wrap.c",
-            "-Wl,--whole-archive", archive, "-Wl,--no-whole-archive",
+            "-Wl,--whole-archive", archive.clone(), "-Wl,--no-whole-archive",
             "-o", so.clone(), "-pthread", "-ldl", "-lm",
-        ]))?
-        if blood.drive_core.exit_code(link_so.status) != 0 {
-            std.os.eprint(link_so.stderr)?
-        }
-        assert blood.drive_core.exit_code(link_so.status) == 0
+        ])?
         bp_write("$dir/host.c", RT_PREFIX_SIG_DLCLOSE_HOST_C)?
         let host = "$dir/host"
-        let link_host = std.sys.Process.run_status(std.sys.argv_command([
-            cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
+        let _ = rtpfx_run_ok("link host", [
+            cc.clone(), "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
             "$dir/host.c", "-o", host.clone(), "-ldl",
-        ]))?
-        if blood.drive_core.exit_code(link_host.status) != 0 {
-            std.os.eprint(link_host.stderr)?
-        }
-        assert blood.drive_core.exit_code(link_host.status) == 0
-        let run_cmd = std.sys.command(host)
-        std.sys.arg(mut run_cmd, so)
-        let ran = std.sys.Process.run_status(run_cmd)?
-        let run_rc = blood.drive_core.exit_code(ran.status)
-        if run_rc != 0 {
-            std.os.eprint("host exit $run_rc: ${ran.stderr}")?
-        }
-        assert run_rc == 0
-        assert ran.stdout.contains("OK")
+        ])?
+        assert rtpfx_run_ok("host", [host, so])?.contains("OK")
+
+        // Bounded dlopen-constructor checks: main-exe (AT_PHDR) and already-pinned .so (ROOT_IMAGE_PINNED).
+        bp_write("$dir/ctor_mod.c", RT_PREFIX_SIG_CTOR_MOD_C)?
+        bp_write("$dir/ctor_host.c", RT_PREFIX_SIG_CTOR_HOST_C)?
+        let ctor_so = "$dir/ctor.so"
+        let _ = rtpfx_run_ok("link ctor.so", [
+            cc.clone(), "-shared", "-fPIC", "-std=c11", "-Wall", "-Wextra", "-Werror",
+            "$dir/ctor_mod.c", "-o", ctor_so.clone(),
+        ])?
+        let ctor_main = "$dir/ctor_main"
+        let _ = rtpfx_run_ok("link ctor_main", [
+            cc.clone(), "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
+            "-Wl,-z,now", "-rdynamic", "-Wl,--wrap=dladdr",
+            "$dir/ctor_host.c", archive.clone(), "-o", ctor_main.clone(), "-ldl", "-lm",
+        ])?
+        assert rtpfx_run_ok("ctor_main", [ctor_main, ctor_so.clone()])?.contains("CTOR_OK")
+        let so_plain = "$dir/plug_plain.so"
+        let _ = rtpfx_run_ok("link plug_plain.so", [
+            cc.clone(), "-shared", "-fPIC",
+            "-Wl,--whole-archive", archive, "-Wl,--no-whole-archive",
+            "-o", so_plain.clone(), "-pthread", "-ldl", "-lm",
+        ])?
+        let ctor_plug = "$dir/ctor_plug"
+        let _ = rtpfx_run_ok("link ctor_plug", [
+            cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
+            "-DLOAD_PLUGIN", "-Wl,-z,now", "-rdynamic",
+            "$dir/ctor_host.c", "-o", ctor_plug.clone(), "-ldl",
+        ])?
+        assert rtpfx_run_ok("ctor_plug", [ctor_plug, ctor_so, so_plain])?.contains("CTOR_OK")
     }
 }
