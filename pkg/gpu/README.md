@@ -29,7 +29,7 @@ creation, safe swapchain presentation, and external-memory sharing through `exte
 | `bridge.blood` | Raw-handle bridge (`Issuer`, `mint_*` / `peek_*` / `unwrap_*`) translating backend raw IDs into unforgeable linear handles; issuer bit 63 stays clear so IDs never collide with `Gpu.Sim` issuers. |
 | `service.blood` | Capability-safe `service Gpu` contract with typestate encoder/pass transitions, explicit `Fence` submission, samplers, extended/depth-only pipelines, texture views, region copies, dynamic bindings, push constants, indirect draws/dispatches, multi-attachment and view render builders, barriers, and timestamp queries. |
 | `extensions.blood` | `NativeSurface` (raw `std.ffi.Ptr` surface creation), `Swapchain` (safe lifecycle), and `Interop` (linear `ExternalHandle` with `std.ffi.Ptr` / `std.os.Fd` and caller-owns-on-failure import semantics). |
-| `sim/sim.blood` (with `sim/{ops,state}.blood`) | Sealed multi-service `Gpu.Sim` layer (`provide { Gpu.Sim }` supplies both `Gpu` and `SimGpuTape`) with automatic `SIM_ISSUER_TAG`-tagged issuer IDs, fault injection, deferred fences, device loss, canonical `SimOp` tracing, texture-view tracking/aliasing, mip/layer/z region copies, and transient attachment load/store rules. |
+| `sim/sim.blood` (with `sim/{ops,state}.blood`) | Sealed multi-service `Gpu.Sim` layer (`provide { Gpu.Sim }` supplies `Gpu`, `SimGpuTape`, `NativeSurface`, `Swapchain`, and `Interop`) with automatic `SIM_ISSUER_TAG`-tagged issuer IDs, fault injection, deferred fences, device loss, canonical `SimOp` tracing, texture-view tracking/aliasing, mip/layer/z region copies, and transient attachment load/store rules. |
 
 ## Conventions
 
@@ -58,7 +58,8 @@ creation, safe swapchain presentation, and external-memory sharing through `exte
   dependent dispatches within one compute pass. It cannot synchronize invocations inside a dispatch.
 - `write_buffer` is queue ordered and may block on earlier submissions. Commands recorded but
   still unsubmitted observe the new contents. With `SimGpuTape.set_auto_complete(false)`, writes
-  to buffers referenced by pending submissions fail with `InvalidUsage` until their fences complete.
+  and reads on buffers referenced by pending submissions fail with `InvalidUsage` until their
+  fences complete.
 - Query `Gpu.format_features` for per-format hardware support and `Gpu.capabilities` for compute
   limits. Portable descriptor validation still applies. `Gpu.compile_shader_with` accepts a
   `ShaderDesc` with an optional label and `fast_math` (true by default; applies to MSL source).
