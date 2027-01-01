@@ -3,9 +3,9 @@
 // Run directly with `bun pkg/ui/web/js/embed_test.js` (also imported by `replay.js`).
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
-import { EV } from './abi.js'
+import { EV, FLAG_ANIMATING, FLAG_HAS_DEADLINE } from './abi.js'
 import { isWasmSource, openWindow } from './window.js'
-import { ensureLiveRegions, start } from './host.js'
+import { ensureHostStyle, ensureLiveRegions, mount, start } from './host.js'
 import { isUrlObject, normalizeRendererOptions, renderer } from './render.js'
 import { emitEvent, makeFakeWasm, makeMockDom } from './test_fixtures.js'
 
@@ -90,7 +90,7 @@ function makeDemoWasm(overrides = {}) {
 
     // 0n, non-safe-integer, and async (incl. rejecting) openers reject without unhandled rejections.
     await assert.rejects(() => openWindow(mod, 100, 50, false, { open: () => 0n }), /Failed to open window/)
-    for (const bad of [async () => 1n, async () => { throw Error('late') }, () => 1.5, () => Infinity]) {
+    for (const bad of [async () => 1n, async () => { throw Error('late') }, () => 1.5, () => Infinity, () => Number.MAX_SAFE_INTEGER + 1]) {
       await assert.rejects(() => openWindow(mod, 100, 50, false, { open: bad }), TypeError)
     }
     await new Promise(r => setImmediate(r))
@@ -417,7 +417,7 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
     assert.equal(isUrlObject(new URL('https://example.test/ui.wgsl')), true)
     assert.equal(isUrlObject({ href: 'https://example.test/ui.wgsl' }), false)
     assert.deepEqual(normalizeRendererOptions(), { backend: 'auto', wgslUrl: undefined, device: undefined })
-    for (const bad of ['webgpu', '', null, 123, Symbol('b')]) {
+    for (const bad of ['webgpu', '', null, 123, Symbol('b'), Object.create(null)]) {
       await assert.rejects(() => renderer(makeCanvas(), () => {}, null, { backend: bad }), RangeError)
     }
     for (const bad of [null, 123, { href: 'https://example.test/a.wgsl' }]) {
@@ -552,6 +552,8 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
         globalThis.gc()
       }
       assert.deepEqual(refs.map(r => r.deref()), [undefined, undefined, undefined, undefined, undefined])
+      assert.equal(typeof gcDev.device.lost.then, 'function')
+      assert.equal(gcDev.state.destroyed, 0)
     }
 
     // 4e. Missing navigator.gpu falls back to Canvas 2D without fetching or destroying device.
@@ -674,4 +676,511 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
   }
 }
 
-console.log('embed_test: ok (4 groups)')
+// 5. mount(root, opts), class-scoped ensureHostStyle(doc), injectStyle, reservedKeys,
+//    pause/resume/destroy, error routing, and start() class cleanup/announce parity.
+{
+  const mod = new WebAssembly.Module(EMPTY_WASM)
+  const keys = [
+    'document', 'window', 'navigator', 'fetch', 'matchMedia',
+    'requestAnimationFrame', 'cancelAnimationFrame', 'setTimeout', 'clearTimeout',
+    'ResizeObserver', 'devicePixelRatio', 'GPUBufferUsage',
+  ]
+  const saved = Object.fromEntries(keys.map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]))
+  const origInst = WebAssembly.instantiate
+  const origError = console.error
+  const setG = (k, v) => Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true })
+  const LAYER_CLASSES = [
+    'blood-ui-back', 'blood-ui-labels', 'blood-ui-access',
+    'blood-ui-overlay', 'blood-ui-overlay-labels', 'blood-ui-access-overlay',
+  ]
+
+  function setupEnv({ docOpts, wasmFactory } = {}) {
+    const { doc, body, makeEl } = makeDoc(docOpts)
+    const win = makeEl('window')
+    const fetches = []
+    const rafs = new Map()
+    const timers = new Map()
+    const observers = []
+    let nextRaf = 1, nextTimer = 1
+    setG('document', doc)
+    setG('window', win)
+    setG('navigator', {})
+    setG('devicePixelRatio', 1)
+    setG('matchMedia', () => ({ matches: false }))
+    setG('fetch', async url => {
+      fetches.push(String(url))
+      return { ok: true, async text() { return '' }, async arrayBuffer() { return EMPTY_WASM.buffer.slice(0) } }
+    })
+    setG('requestAnimationFrame', cb => { const id = nextRaf++; rafs.set(id, cb); return id })
+    setG('cancelAnimationFrame', id => { rafs.delete(id) })
+    setG('setTimeout', (cb, ms) => { const id = nextTimer++; timers.set(id, { cb, ms }); return id })
+    setG('clearTimeout', id => { timers.delete(id) })
+    setG('ResizeObserver', class {
+      constructor(cb) { this.cb = cb; this.disconnected = false; observers.push(this) }
+      observe() {}
+      disconnect() { this.disconnected = true }
+    })
+    const demos = []
+    WebAssembly.instantiate = async () => {
+      const demo = wasmFactory ? wasmFactory(demos.length) : makeDemoWasm()
+      demos.push(demo)
+      return { exports: demo.fake.exports }
+    }
+    const addDecoys = () => {
+      const decoys = {}
+      for (const [tag, id, text] of [
+        ['div', 'surface', 'decoy-surface'],
+        ['strong', 'status', 'decoy-status'],
+        ['span', 'counter', 'decoy-counter'],
+        ['span', 'stats', 'decoy-stats'],
+        ['span', 'renderer', 'decoy-renderer'],
+        ['p', 'error', ''],
+        ['input', 'back-toggle', ''],
+        ['input', 'labels-toggle', ''],
+        ['input', 'inspect', ''],
+      ]) {
+        const n = makeEl(tag, id)
+        n.textContent = text
+        if (id === 'error') n.hidden = true
+        if (id === 'back-toggle' || id === 'labels-toggle') n.checked = false
+        body.appendChild(n)
+        decoys[id] = n
+      }
+      return decoys
+    }
+    const makeRoot = (w = 200, h = 120) => {
+      const r = makeEl('div')
+      r.clientWidth = w
+      r.clientHeight = h
+      r.getBoundingClientRect = () => ({ left: 0, top: 0, width: r.clientWidth, height: r.clientHeight })
+      body.appendChild(r)
+      return r
+    }
+    return { doc, body, makeEl, win, fetches, rafs, timers, observers, demos, addDecoys, makeRoot }
+  }
+
+  const assertDecoysUntouched = decoys => {
+    assert.equal(decoys.surface.children.length, 0)
+    assert.equal(decoys.surface.classList.contains('blood-ui-surface'), false)
+    assert.equal(decoys.status.textContent, 'decoy-status')
+    assert.equal(decoys.counter.textContent, 'decoy-counter')
+    assert.equal(decoys.stats.textContent, 'decoy-stats')
+    assert.equal(decoys.renderer.textContent, 'decoy-renderer')
+    assert.equal(decoys.error.hidden, true)
+    assert.equal(decoys.error.textContent, '')
+    for (const id of ['back-toggle', 'labels-toggle', 'inspect']) {
+      assert.equal(decoys[id].listeners.get('change')?.size ?? 0, 0)
+    }
+  }
+
+  try {
+    // 5a. ensureHostStyle(doc) scopes per document, uses class-only selectors, and exposes 3 CSS vars.
+    {
+      const env = setupEnv()
+      const other = makeDoc()
+      assert.doesNotThrow(() => ensureHostStyle(null)())
+      const relOther = ensureHostStyle(other.doc)
+      assert.equal(env.doc.getElementById('blood-ui-host-style'), null)
+      const styleEl = other.doc.getElementById('blood-ui-host-style')
+      assert.ok(styleEl)
+      const css = styleEl.textContent
+      assert.doesNotMatch(css, /#(?:surface|back|labels|access|overlay|overlay-labels|access-overlay)\b/)
+      for (const cls of ['blood-ui-surface', ...LAYER_CLASSES, 'blood-ui-sr-only']) {
+        assert.ok(css.includes(`.${cls}`), `missing .${cls}`)
+      }
+      assert.ok(css.includes('var(--blood-ui-input-color, #efeff1)'))
+      assert.ok(css.includes('var(--blood-ui-caret-color, #b9d5ff)'))
+      assert.ok(css.includes('var(--blood-ui-focus-color, #dee2e7)'))
+      relOther()
+      assert.equal(other.doc.getElementById('blood-ui-host-style'), null)
+    }
+
+    // 5b. mount() validates root and all opts before any DOM mutation or fetch.
+    {
+      const env = setupEnv()
+      const root = env.makeRoot()
+      root.dataset.height = '240'
+      for (const badRoot of [null, undefined, 'div', 42, {}, { nodeType: 3 }, { nodeType: 9 }]) {
+        await assert.rejects(() => mount(badRoot, { wasm: '/a.wasm' }), TypeError)
+      }
+      for (const badOpts of [null, 'x', 7]) {
+        await assert.rejects(() => mount(root, badOpts), TypeError)
+      }
+      for (const bad of [
+        { injectStyle: 'yes' }, { injectStyle: 0 }, { injectStyle: null },
+        { onError: 'nope' }, { onError: null },
+        { reservedKeys: 'jk' }, { reservedKeys: '' }, { reservedKeys: 123 },
+        { reservedKeys: null }, { reservedKeys: {} }, { reservedKeys: ['j', 1] },
+        { reservedKeys: new Set([Symbol('k')]) },
+        { open: 1 }, { wasm: 1 },
+      ]) {
+        await assert.rejects(() => mount(root, { wasm: '/a.wasm', ...bad }), TypeError)
+      }
+      await assert.rejects(() => mount(root, { wasm: '/a.wasm', backend: Object.create(null) }), RangeError)
+      await assert.rejects(() => mount(root, { wasm: '/a.wasm', wheel: Object.create(null) }), RangeError)
+      assert.equal(root.children.length, 0)
+      assert.equal(root.style.height, undefined)
+      assert.equal(root.classList.contains('blood-ui-surface'), false)
+      assert.equal(env.doc.getElementById('blood-ui-host-style'), null)
+      assert.equal(env.doc.getElementById('blood-ui-live-polite'), null)
+      assert.deepEqual(env.fetches, [])
+    }
+
+    // 5c. Multi-instance mount(): 0 per-instance IDs, decoys untouched, pre-existing child/class
+    //     preserved, missing dataset tolerated, shared style/live regions refcounted, injectStyle: false.
+    {
+      const env = setupEnv()
+      const decoys = env.addDecoys()
+      const rA = env.makeRoot(200, 100)
+      rA.classList.add('host-card')
+      const siblingCanvas = env.makeEl('canvas')
+      siblingCanvas.width = 77
+      siblingCanvas.height = 33
+      rA.appendChild(siblingCanvas)
+      const rB = env.makeRoot(160, 80)
+      rB.classList.add('blood-ui-surface')
+      delete rB.dataset
+
+      const hA = await mount(rA, { wasm: mod })
+      const hB = await mount(rB, { wasm: mod })
+      assert.deepEqual(Object.keys(hA).sort(), ['destroy', 'kind', 'pause', 'resume'])
+      assert.equal(hA.kind, 'Canvas 2D')
+      assert.equal(hB.kind, 'Canvas 2D')
+      assert.equal(hA.destroy.announce, undefined)
+      assertDecoysUntouched(decoys)
+
+      // rA keeps siblingCanvas untouched (not resized) followed by 6 ID-less layers in order.
+      assert.equal(rA.children.length, 7)
+      assert.equal(rA.children[0], siblingCanvas)
+      assert.equal(siblingCanvas.width, 77)
+      assert.equal(siblingCanvas.height, 33)
+      const layersA = rA.children.slice(1)
+      assert.deepEqual(layersA.map(n => n.tagName), ['CANVAS', 'CANVAS', 'DIV', 'CANVAS', 'CANVAS', 'DIV'])
+      for (let i = 0; i < 6; i++) {
+        assert.equal(layersA[i].id, '')
+        assert.equal(layersA[i].classList.contains(LAYER_CLASSES[i]), true)
+        assert.equal(rB.children[i].id, '')
+        assert.equal(rB.children[i].classList.contains(LAYER_CLASSES[i]), true)
+      }
+      assert.equal(layersA[0].width, 200)
+      assert.equal(layersA[0].height, 100)
+      assert.equal(layersA[0].style.visibility, undefined)
+      assert.equal(rA.classList.contains('blood-ui-surface'), true)
+      assert.ok(env.doc.getElementById('blood-ui-host-style'))
+      assert.ok(env.doc.getElementById('blood-ui-live-polite'))
+      assert.ok(env.doc.getElementById('blood-ui-live-assertive'))
+
+      // Destroying A preserves shared style/live regions for B, removes only A's created nodes/classes.
+      hA.destroy()
+      hA.destroy()
+      assert.deepEqual(rA.children, [siblingCanvas])
+      assert.equal(rA.classList.contains('host-card'), true)
+      assert.equal(rA.classList.contains('blood-ui-surface'), false)
+      assert.ok(env.doc.getElementById('blood-ui-host-style'))
+      assert.ok(env.doc.getElementById('blood-ui-live-polite'))
+      assert.equal(env.demos[0].closes.length, 1)
+      assert.equal(env.demos[1].closes.length, 0)
+
+      // Destroying B releases shared style/live regions and preserves pre-existing blood-ui-surface.
+      hB.destroy()
+      assert.equal(rB.children.length, 0)
+      assert.equal(rB.classList.contains('blood-ui-surface'), true)
+      assert.equal(env.doc.getElementById('blood-ui-host-style'), null)
+      assert.equal(env.doc.getElementById('blood-ui-live-polite'), null)
+      assert.equal(env.doc.getElementById('blood-ui-live-assertive'), null)
+      assertDecoysUntouched(decoys)
+
+      // injectStyle: false skips <style id="blood-ui-host-style">.
+      const rC = env.makeRoot()
+      const hC = await mount(rC, { wasm: mod, injectStyle: false })
+      assert.equal(env.doc.getElementById('blood-ui-host-style'), null)
+      assert.equal(rC.classList.contains('blood-ui-surface'), true)
+      hC.destroy()
+    }
+
+    // 5d. reservedKeys: snapshot semantics, case-sensitive, blocks PageDown/PageUp/Escape/char,
+    //     and runs after isTextTarget.
+    {
+      const env = setupEnv()
+      const root = env.makeRoot()
+      const list = ['j', 'PageDown', 'PageUp', 'Escape']
+      const h = await mount(root, { wasm: mod, reservedKeys: list, captureScroll: true })
+      list.push('k')
+      list.shift()
+      const steps = env.demos[0].fake.calls.steps
+      const mkKey = (key, target = root, extra = {}) => ({
+        key, target, defaultPrevented: false, prevented: false,
+        metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false, repeat: false,
+        preventDefault() { this.prevented = true; this.defaultPrevented = true },
+        ...extra,
+      })
+      env.doc.activeElement = root
+      const before = steps.length
+      for (const k of ['j', 'PageDown', 'PageUp', 'Escape']) {
+        const e = mkKey(k)
+        emitEvent(env.win, 'keydown', e)
+        assert.equal(e.prevented, false, `${k} should not be prevented`)
+      }
+      assert.equal(steps.length, before)
+
+      // Case-sensitive ('J' is not 'j') and post-mount mutation ('k') has no effect.
+      const eUpper = mkKey('J', root, { shiftKey: true })
+      emitEvent(env.win, 'keydown', eUpper)
+      assert.equal(eUpper.prevented, true)
+      const eK = mkKey('k')
+      emitEvent(env.win, 'keydown', eK)
+      assert.equal(eK.prevented, true)
+      assert.deepEqual(
+        steps.slice(before).filter(s => s.kind === EV.key).map(s => s.a),
+        ['J'.codePointAt(0), 'k'.codePointAt(0)],
+      )
+
+      // Text target (e.g. Tab modality sync when 'Tab' is reserved) runs before reservedKeys.
+      h.destroy()
+      const hTab = await mount(root, { wasm: mod, reservedKeys: new Set(['Tab']) })
+      const tabSteps = env.demos[1].fake.calls.steps
+      emitEvent(root, 'pointerdown', {
+        pointerId: 1, button: 0, isPrimary: true, clientX: 5, clientY: 5, target: root, preventDefault() {},
+      })
+      emitEvent(root, 'pointerup', { pointerId: 1, clientX: 5, clientY: 5, target: root })
+      const inp = env.makeEl('input')
+      env.body.appendChild(inp)
+      const beforeTab = tabSteps.length
+      emitEvent(env.win, 'keydown', mkKey('Tab', inp))
+      assert.equal(tabSteps.slice(beforeTab).some(s => s.kind === EV.key && s.a === 0), true)
+      hTab.destroy()
+    }
+
+    // 5e. pause() / resume() / destroy(): cancels rAF/timer, detaches window pointer listeners,
+    //     suppresses work while paused, re-syncs resize and pending wake on resume, idempotent.
+    {
+      const env = setupEnv({
+        wasmFactory: () => {
+          const d = makeDemoWasm()
+          d.fake.headerState.flags = FLAG_ANIMATING
+          return d
+        },
+      })
+      const root = env.makeRoot(200, 100)
+      const h = await mount(root, { wasm: mod })
+      const fake = env.demos[0].fake
+      assert.equal(env.rafs.size, 1)
+
+      // Start a pointer drag without setPointerCapture so window capture listeners attach.
+      emitEvent(root, 'pointerdown', {
+        pointerId: 7, button: 0, isPrimary: true, clientX: 10, clientY: 10, target: root, preventDefault() {},
+      })
+      assert.equal(env.win.listeners.get('pointerup')?.size ?? 0, 1)
+      assert.equal(env.win.listeners.get('pointercancel')?.size ?? 0, 1)
+
+      // pause() cancels the held press, cancels rAF, detaches window pointer listeners, and is idempotent.
+      h.pause()
+      assert.equal(fake.calls.steps.at(-1).kind, EV.blur)
+      const stepsAfterFirstPause = fake.calls.steps.length
+      h.pause()
+      assert.equal(fake.calls.steps.length, stepsAfterFirstPause)
+      assert.equal(env.rafs.size, 0)
+      assert.equal(env.win.listeners.get('pointerup')?.size ?? 0, 0)
+      assert.equal(env.win.listeners.get('pointercancel')?.size ?? 0, 0)
+
+      // Events and resize while paused do not step Wasm or schedule rAF/timers.
+      const stepsAtPause = fake.calls.steps.length
+      emitEvent(root, 'pointerdown', {
+        pointerId: 8, button: 0, isPrimary: true, clientX: 20, clientY: 20, target: root, preventDefault() {},
+      })
+      assert.equal(env.win.listeners.get('pointerup')?.size ?? 0, 0)
+      emitEvent(root, 'wheel', { clientX: 10, clientY: 10, deltaX: 0, deltaY: 20, deltaMode: 0, defaultPrevented: false, preventDefault() {} })
+      root.clientWidth = 320
+      root.clientHeight = 180
+      emitEvent(env.win, 'resize', {})
+      assert.equal(fake.calls.steps.length, stepsAtPause)
+      assert.equal(env.rafs.size, 0)
+      assert.equal(root.children[0].width, 200)
+
+      // resume() runs resize() and re-arms rAF; second resume() is a no-op.
+      h.resume()
+      assert.equal(root.children[0].width, 320)
+      assert.equal(root.children[0].height, 180)
+      assert.equal(fake.calls.steps.at(-1).kind, EV.resize)
+      assert.equal(env.rafs.size, 1)
+      const stepsAfterResume = fake.calls.steps.length
+      h.resume()
+      assert.equal(fake.calls.steps.length, stepsAfterResume)
+
+      // Timer wakeup is cancelled on pause() and re-armed on resume() without a resize.
+      fake.headerState.flags = FLAG_HAS_DEADLINE
+      fake.headerState.deadlineNs = BigInt(Math.round((performance.now() + 500) * 1e6))
+      const [rafCb] = env.rafs.values()
+      env.rafs.clear()
+      rafCb()
+      assert.equal(env.timers.size, 1)
+      h.pause()
+      assert.equal(env.timers.size, 0)
+      h.resume()
+      assert.equal(env.timers.size, 1)
+
+      // destroy() while paused cleans up, and resume()/pause() after destroy() are no-ops.
+      h.pause()
+      h.destroy()
+      h.resume()
+      h.pause()
+      h.destroy()
+      assert.equal(env.rafs.size, 0)
+      assert.equal(env.timers.size, 0)
+      assert.equal(root.children.length, 0)
+      assert.equal(env.observers[0].disconnected, true)
+      assert.equal(env.demos[0].closes.length, 1)
+    }
+
+    // 5f. Error handling: startup failures reject & clean up without calling onError or touching
+    //     decoys; post-mount errors call onError (or console.error when omitted); none after destroy.
+    {
+      const env = setupEnv()
+      const decoys = env.addDecoys()
+      const root = env.makeRoot()
+      root.classList.add('keep')
+      root.dataset.height = '150'
+      const seen = []
+
+      // openWindow failure.
+      await assert.rejects(
+        () => mount(root, { wasm: mod, open: () => { throw Error('open boom') }, onError: e => seen.push(e) }),
+        /open boom/,
+      )
+      assert.deepEqual(seen, [])
+      assert.equal(root.children.length, 0)
+      assert.equal(root.style.height, undefined)
+      assert.equal(root.classList.contains('keep'), true)
+      assert.equal(root.classList.contains('blood-ui-surface'), false)
+      assert.equal(env.doc.getElementById('blood-ui-host-style'), null)
+      assert.equal(env.doc.getElementById('blood-ui-live-polite'), null)
+      assertDecoysUntouched(decoys)
+
+      // Initial resize()/step failure (bad ABI) rejects mount() instead of calling onError.
+      const envBad = setupEnv({
+        wasmFactory: () => {
+          const d = makeDemoWasm()
+          d.fake.headerState.abi = 1
+          return d
+        },
+      })
+      const decoysBad = envBad.addDecoys()
+      const rootBad = envBad.makeRoot()
+      await assert.rejects(
+        () => mount(rootBad, { wasm: mod, onError: e => seen.push(e) }),
+        /Unsupported ui_web ABI version 1/,
+      )
+      assert.deepEqual(seen, [])
+      assert.equal(rootBad.children.length, 0)
+      assert.equal(rootBad.classList.contains('blood-ui-surface'), false)
+      assert.equal(envBad.doc.getElementById('blood-ui-host-style'), null)
+      assert.equal(envBad.doc.getElementById('blood-ui-live-polite'), null)
+      assert.equal(envBad.demos[0].closes.length, 1)
+      assertDecoysUntouched(decoysBad)
+
+      // Post-mount Wasm error invokes onError(err) without touching #status/#error.
+      const envPost = setupEnv()
+      const decoysPost = envPost.addDecoys()
+      const rootPost = envPost.makeRoot()
+      const hPost = await mount(rootPost, { wasm: mod, onError: e => seen.push(e) })
+      envPost.demos[0].fake.headerState.abi = 99
+      rootPost.clientWidth = 250
+      emitEvent(envPost.win, 'resize', {})
+      assert.equal(seen.length, 1)
+      assert.match(seen[0].message, /Unsupported ui_web ABI version 99/)
+      assertDecoysUntouched(decoysPost)
+      hPost.destroy()
+
+      // Omitted onError logs via console.error without touching #status/#error.
+      const logged = []
+      console.error = (...args) => logged.push(args[0])
+      const rootLog = envPost.makeRoot()
+      const hLog = await mount(rootLog, { wasm: mod })
+      envPost.demos[1].fake.headerState.abi = 98
+      rootLog.clientWidth = 260
+      emitEvent(envPost.win, 'resize', {})
+      assert.equal(logged.length, 1)
+      assert.match(logged[0].message, /Unsupported ui_web ABI version 98/)
+      assertDecoysUntouched(decoysPost)
+      hLog.destroy()
+      console.error = origError
+
+      // WebGPU kind + post-destroy device.lost does not invoke onError.
+      const ctx2d = { setTransform() {}, clearRect() {}, save() {}, restore() {} }
+      const envGpu = setupEnv({
+        docOpts: {
+          getContext(_node, kind) {
+            if (kind === '2d') return ctx2d
+            if (kind === 'webgpu') {
+              return { configure() {}, unconfigure() {}, getCurrentTexture() { return { createView() { return {} } } } }
+            }
+            return null
+          },
+        },
+      })
+      let resolveLost
+      const gpuDevice = {
+        createShaderModule() { return {} },
+        async createRenderPipelineAsync() { return { getBindGroupLayout() { return {} } } },
+        createBuffer() { return { destroy() {} } },
+        createBindGroup() { return {} },
+        createCommandEncoder() {
+          return {
+            beginRenderPass() {
+              return { setPipeline() {}, setBindGroup() {}, draw() {}, end() {} }
+            },
+            finish() { return {} },
+          }
+        },
+        queue: { writeBuffer() {}, submit() {} },
+        destroy() {},
+        lost: new Promise(r => { resolveLost = r }),
+      }
+      setG('GPUBufferUsage', { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 })
+      setG('navigator', { gpu: { getPreferredCanvasFormat: () => 'bgra8unorm' } })
+      const gpuErrs = []
+      const hGpu = await mount(envGpu.makeRoot(), {
+        wasm: mod, device: gpuDevice, wgslUrl: '/ui.wgsl', onError: e => gpuErrs.push(e),
+      })
+      assert.equal(hGpu.kind, 'WebGPU')
+      hGpu.destroy()
+      resolveLost({ reason: 'destroyed' })
+      await Promise.resolve()
+      await Promise.resolve()
+      assert.deepEqual(gpuErrs, [])
+    }
+
+    // 5g. start() attaches all 7 classes, removes only added classes on teardown, and keeps announce.
+    {
+      setG('navigator', {})
+      const env = installHostEnv(setG)
+      env.surface.classList.add('blood-ui-surface')
+      const stop = await start({ wasm: mod })
+      assert.equal(typeof stop, 'function')
+      assert.equal(typeof stop.announce, 'function')
+      assert.equal(env.surface.classList.contains('blood-ui-surface'), true)
+      for (const [id, cls] of [
+        ['back', 'blood-ui-back'], ['labels', 'blood-ui-labels'], ['access', 'blood-ui-access'],
+        ['overlay', 'blood-ui-overlay'], ['overlay-labels', 'blood-ui-overlay-labels'],
+        ['access-overlay', 'blood-ui-access-overlay'],
+      ]) {
+        assert.equal(env.doc.getElementById(id).classList.contains(cls), true, `#${id} missing .${cls}`)
+      }
+      stop()
+      assert.equal(env.surface.classList.contains('blood-ui-surface'), true)
+      assert.equal(env.doc.getElementById('back').classList.contains('blood-ui-back'), false)
+      assert.equal(env.doc.getElementById('labels').classList.contains('blood-ui-labels'), false)
+      assert.equal(env.doc.getElementById('access').classList.contains('blood-ui-access'), false)
+      assert.equal(env.doc.getElementById('overlay'), null)
+    }
+  } finally {
+    console.error = origError
+    WebAssembly.instantiate = origInst
+    for (const k of keys) {
+      if (saved[k]) Object.defineProperty(globalThis, k, saved[k])
+      else delete globalThis[k]
+    }
+  }
+}
+
+console.log('embed_test: ok (5 groups)')

@@ -25,7 +25,7 @@ export const isUrlObject = v => {
 export function normalizeRendererOptions(opts = {}) {
   const backend = opts?.backend !== undefined ? opts.backend : 'auto'
   if (backend !== 'auto' && backend !== 'canvas2d') {
-    throw RangeError(`Invalid renderer backend: ${String(backend)}`)
+    throw RangeError("opts.backend must be 'auto' or 'canvas2d'")
   }
   const wgslUrl = opts?.wgslUrl
   if (wgslUrl !== undefined && typeof wgslUrl !== 'string' && !isUrlObject(wgslUrl)) {
